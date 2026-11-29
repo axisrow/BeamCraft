@@ -165,6 +165,21 @@ impl TaskSpec {
         })
     }
 
+    /// Reports a specification bound to another project before model work starts.
+    pub fn project_mismatch(&self, revision: &Revision) -> Option<TaskFinding> {
+        let expected = self.project.to_string();
+        let actual = revision.manifest().content().project().as_str();
+        (expected != actual).then(|| TaskFinding {
+            code: "TASK_PROJECT_MISMATCH",
+            status: "fail",
+            requirement: None,
+            target: "project_id".into(),
+            expected: Json::text(expected),
+            actual: Json::text(actual),
+            message: "the approved specification belongs to another project",
+        })
+    }
+
     /// Compares task facts and evaluates approved corner cuts in the same verified revision.
     /// Geometry is measured even when the corresponding model record is missing or altered.
     pub fn check_revision(
@@ -176,20 +191,11 @@ impl TaskSpec {
         limit: usize,
     ) -> Run<TaskCheck> {
         let content = revision.manifest().content();
-        let same_project = self.project.to_string() == content.project().as_str();
         let mut findings = Vec::new();
 
         let inspection = crate::plate::inspect_revision_observing(revision, |prims| {
-            if !same_project {
-                findings.push(TaskFinding {
-                    code: "TASK_PROJECT_MISMATCH",
-                    status: "fail",
-                    requirement: None,
-                    target: "project_id".into(),
-                    expected: Json::text(self.project.to_string()),
-                    actual: Json::text(content.project().as_str()),
-                    message: "the approved specification belongs to another project",
-                });
+            if let Some(finding) = self.project_mismatch(revision) {
+                findings.push(finding);
                 return;
             }
             for (index, requirement) in self.requirements.iter().enumerate() {

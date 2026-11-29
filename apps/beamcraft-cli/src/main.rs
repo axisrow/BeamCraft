@@ -152,7 +152,7 @@ fn main() -> std::process::ExitCode {
         }
         Some(Route::ExportView) => return export_view(&args),
         Some(Route::ScreenshotView) => {
-            let (json, exit) = view_screenshot::execute(&args);
+            let (json, exit) = view_screenshot::execute(&args, None);
             let (json, exit) = check_cmd::with_summary(&args, json, exit);
             return print_json(&json, exit);
         }
