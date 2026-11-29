@@ -48,7 +48,9 @@ policy in `docs/plan/test-gate.md`; this supersedes the literal-Cargo rule from 
 
 Targeted Cargo/nextest commands remain iteration tools (nextest alone runs no doctests). A
 quick smoke after a build:
-`cargo run -p beamcraft-cli -- --version`. CI also checks WASM compatibility, dependencies,
+`cargo run -p beamcraft-cli -- --version`. The built binary is named `beamcraft`, not
+`beamcraft-cli`: run it directly as `target/debug/beamcraft`. CI also checks WASM compatibility,
+dependencies,
 fixtures and module boundaries. Release packaging is unchanged.
 
 ## Conventions

@@ -105,6 +105,8 @@ is fine; copying from them is not.
   removed.
 - Any control channel, scripting server or MCP server is **opt-in**, loopback-only and
   token-authenticated. Never enable one by default or widen its bind address.
+- The CLI package `beamcraft-cli` builds the binary `beamcraft` (not `beamcraft-cli`):
+  `cargo run -p beamcraft-cli` and `target/debug/beamcraft` run the same program.
 
 ## 4. Never crash
 
