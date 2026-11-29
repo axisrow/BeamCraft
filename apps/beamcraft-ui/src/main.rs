@@ -41,7 +41,8 @@
 
 use beamcraft_engine::synthetic::plate_scene;
 use beamcraft_engine::{Limits, Representation, ViewPin, ViewSnapshot};
-use beamcraft_model::digest::Sha256;
+use beamcraft_model::digest::{ContentDigest, Sha256};
+use beamcraft_model::error::ErrorCode;
 use beamcraft_ui::app::{App, Source, load_icon};
 use beamcraft_ui::scene::Scene;
 use beamcraft_ui::shell::Shell;
@@ -88,6 +89,7 @@ fn options() -> Result<BTreeMap<String, String>, Error> {
                 | "--perf-run"
                 | "--samples"
                 | "--screenshot"
+                | "--expected-manifest-digest"
                 | "--yaw"
                 | "--pitch"
                 | "--projection"
@@ -116,6 +118,20 @@ fn number(map: &BTreeMap<String, String>, key: &str, default: u32) -> Result<u32
 /// What a run printed and its exit status, or `None` for a window that just closed.
 fn run() -> Result<Option<(String, u8)>, Error> {
     let map = options()?;
+    let expected_manifest = map
+        .get("--expected-manifest-digest")
+        .map(|digest| digest.parse::<ContentDigest>())
+        .transpose()
+        .map_err(|_| usage())?;
+    if expected_manifest.is_some()
+        && (!map.contains_key("--store")
+            || !map.contains_key("--screenshot")
+            || map.contains_key("--metrics")
+            || map.contains_key("--synthetic")
+            || map.contains_key("--colour-set"))
+    {
+        return Err(usage());
+    }
     // The scripted check of the view workflow runs on the window's state alone, without a window.
     if let Some(path) = map.get("--self-test") {
         if map.len() != 1 {
@@ -369,6 +385,15 @@ fn run() -> Result<Option<(String, u8)>, Error> {
                 Some(_) => return Err(usage()),
             }
         };
+        if let Some(expected) = expected_manifest
+            && snapshot.pin().revision() != expected
+        {
+            return Err(Error::Rejected(beamcraft_ui::Rejection {
+                code: ErrorCode::BaseRevisionMismatch.as_str().into(),
+                message: "the loaded view differs from the checked task revision".into(),
+                diagnostics: "[]".into(),
+            }));
+        }
         // The default catalogue colours ride the screenshot (issue 535): the same tints the
         // window gives a freshly opened model, evaluated by the window's own path. A
         // `--colour-set` names a built-in preset or a colour-sets file holding exactly one
@@ -429,7 +454,8 @@ fn run() -> Result<Option<(String, u8)>, Error> {
         // item 37): the same `annotation-list` query the window's panel runs, painted by the
         // same painter. A store without annotations or a failed query renders without them;
         // a source file has no store to query, so it renders without them.
-        let annotations = if ifc_source.is_some() {
+        // The standalone annotation query can read a newer head than a checked view.
+        let annotations = if ifc_source.is_some() || expected_manifest.is_some() {
             Vec::new()
         } else {
             beamcraft_ui::command::run(
