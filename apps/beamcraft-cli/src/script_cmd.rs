@@ -150,10 +150,7 @@ fn script_envelope(mut summary: Json, mut replies: Vec<Json>) -> Json {
     // The envelope is one reply like any other and stays inside the output budget the
     // same way as the write summaries. Retain the oldest replies and count omissions.
     let mut omitted = 0u64;
-    loop {
-        let Json::Object(entries) = &mut summary else {
-            break;
-        };
+    while let Json::Object(entries) = &mut summary {
         entries.insert("replies".to_owned(), Json::Array(replies.clone()));
         if omitted != 0 {
             entries.insert("replies_omitted".to_owned(), Json::uint(omitted));
