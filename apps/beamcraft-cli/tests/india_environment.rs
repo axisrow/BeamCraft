@@ -86,10 +86,10 @@ fn the_shipped_india_environment_lists_its_sections_and_provenance() {
     ]);
     assert_eq!(text(&listed, "outcome"), "library");
     assert_eq!(text(at(&listed, &["environment"]), "id"), "india");
-    assert_eq!(num(&listed, &["entry_count"]), 293.0);
+    assert_eq!(num(&listed, &["entry_count"]), 313.0);
     assert_eq!(at(&listed, &["shadowed"]).array().unwrap().len(), 0);
     let libraries = at(&listed, &["libraries"]).array().unwrap();
-    assert_eq!(libraries.len(), 4);
+    assert_eq!(libraries.len(), 5);
     let info = at(&libraries[0], &["library"]);
     assert_eq!(text(info, "id"), "india-is808-npb-profiles");
     assert_eq!(text(info, "version"), "1");
@@ -105,6 +105,10 @@ fn the_shipped_india_environment_lists_its_sections_and_provenance() {
     );
     assert_eq!(
         text(at(&libraries[3], &["library"]), "id"),
+        "india-is808-mpc-profiles"
+    );
+    assert_eq!(
+        text(at(&libraries[4], &["library"]), "id"),
         "india-is808-sloping-flange-profiles"
     );
     let entries = at(&listed, &["entries"]).array().unwrap();
@@ -121,9 +125,9 @@ fn the_shipped_india_environment_lists_its_sections_and_provenance() {
         "--offset",
         "256",
     ]);
-    assert_eq!(num(&paged, &["entry_count"]), 293.0);
+    assert_eq!(num(&paged, &["entry_count"]), 313.0);
     let rest = at(&paged, &["entries"]).array().unwrap();
-    assert_eq!(rest.len(), 37);
+    assert_eq!(rest.len(), 57);
     let entries: Vec<&Json> = entries.iter().chain(rest.iter()).collect();
     let npb300 = entries
         .iter()
@@ -185,6 +189,20 @@ fn the_shipped_india_environment_lists_its_sections_and_provenance() {
     assert_eq!(num(mc200, &["parameters_mm", "s"]), 6.2);
     assert_eq!(num(mc200, &["parameters_mm", "t"]), 11.4);
     assert_eq!(num(mc200, &["parameters_mm", "r1"]), 3.2);
+    // The parallel flange channel series carries the channel family's tw/tf instead of the
+    // tapered s/t: same depth and web/flange thicknesses as MC200 (the same rolls, spread),
+    // a parallel flange and the larger toe radius the taper-free family does not carry.
+    let mpc200 = entries
+        .iter()
+        .find(|e| text(e, "designation") == "MPC200")
+        .unwrap();
+    assert_eq!(text(mpc200, "library_id"), "india-is808-mpc-profiles");
+    assert_eq!(num(mpc200, &["parameters_mm", "h"]), 200.0);
+    assert_eq!(num(mpc200, &["parameters_mm", "b"]), 75.0);
+    assert_eq!(num(mpc200, &["parameters_mm", "tw"]), 6.2);
+    assert_eq!(num(mpc200, &["parameters_mm", "tf"]), 11.4);
+    assert_eq!(num(mpc200, &["parameters_mm", "r"]), 11.0);
+    assert_eq!(num(mpc200, &["area_mm2"]), 2840.0);
 }
 
 #[test]
@@ -208,7 +226,7 @@ fn a_project_created_with_the_india_environment_resolves_its_designations() {
     // The designation round rides one process: a designation of the pack resolves through
     // the project's own environment copy, with no --library option naming any file, and
     // every catalogue figure below is the standard's published value.
-    let cases: [(&str, &str, &str, &str, f64, f64); 4] = [
+    let cases: [(&str, &str, &str, &str, f64, f64); 5] = [
         // profile, start, end, kind, catalogue area mm2, mass kg (area x length x 7850 kg/m3).
         // A designation of the sloping-flange beam series: the declared area wins for the
         // quantities and the tapered outline draws without a declared-area warning.
@@ -232,14 +250,17 @@ fn a_project_created_with_the_india_environment_resolves_its_designations() {
         ("MB200", "8000,0,0", "14000,0,0", "beam", 3080.0, 145.068),
         // A designation of the sloping-flange channel series.
         ("MC200", "16000,0,0", "22000,0,0", "beam", 2840.0, 133.764),
+        // A designation of the parallel flange channel series: same printed area as MC200,
+        // resolved through the channel family.
+        ("MPC200", "24000,0,0", "30000,0,0", "beam", 2840.0, 133.764),
     ];
     // A designation the shipped series do not publish is refused, not silently substituted:
-    // the MB series steps 250 to 300 without a 275, and the deep light beams the standard
+    // the MB series steps 250 to 300 without a 275, the deep light beams the standard
     // prints (LB225 to LB600) are not in the pack - their published toe radius exceeds the toe
     // thickness the standard's own annex A computes, so no admitted tapered outline expresses
-    // them. The parallel flange channels (MPC, table 8) and the bearing piles are different
-    // families and are not shipped either.
-    let absent = ["MB275", "LB300", "MPC200"];
+    // them - and the MPC series steps 250 to 300 without a 275 too. The bearing piles and the
+    // angles are different families and are not shipped either.
+    let absent = ["MB275", "LB300", "MPC275"];
     let member = |profile: &str, kind: &str, start: &str, end: &str| {
         Scripted::ok(&[
             "create-member",
@@ -279,7 +300,7 @@ fn a_project_created_with_the_india_environment_resolves_its_designations() {
         ]));
     }
     let replies = f.script(&store, &lines);
-    // Replies 0..4 carry the members, 4..7 the refusals (the refused lines commit nothing).
+    // Replies 0..5 carry the members, 5..8 the refusals (the refused lines commit nothing).
     for (index, (profile, _, _, _, area, mass)) in cases.iter().enumerate() {
         let made = &replies[index];
         assert_eq!(text(made, "outcome"), "member_created", "{profile}");
@@ -290,7 +311,7 @@ fn a_project_created_with_the_india_environment_resolves_its_designations() {
     }
     for (index, designation) in absent.iter().enumerate() {
         assert_eq!(
-            text(&replies[4 + index], "code"),
+            text(&replies[5 + index], "code"),
             "NOT_FOUND",
             "{designation}"
         );
@@ -300,7 +321,7 @@ fn a_project_created_with_the_india_environment_resolves_its_designations() {
     // catalogue figures without the environment being named.
     let inspected = f.ok(&["inspect-elements", "--store", &store]);
     let members = at(&inspected, &["members"]).array().unwrap();
-    assert_eq!(members.len(), 4);
+    assert_eq!(members.len(), 5);
     for member in members {
         let stored = at(member, &["stored_quantities"]);
         assert_eq!(text(at(stored, &["volume"]), "freshness"), "current");
