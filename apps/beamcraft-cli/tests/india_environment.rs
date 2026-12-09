@@ -127,8 +127,21 @@ fn the_shipped_india_environment_lists_its_sections_and_provenance() {
     ]);
     assert_eq!(num(&paged, &["entry_count"]), 330.0);
     let rest = at(&paged, &["entries"]).array().unwrap();
-    assert_eq!(rest.len(), 74);
-    let entries: Vec<&Json> = entries.iter().chain(rest.iter()).collect();
+    // The second page caps at the 64-entry limit; the tail arrives on a third page.
+    assert_eq!(rest.len(), 64);
+    let paged3 = f.ok(&[
+        "list-library",
+        "--environment",
+        ENVIRONMENT,
+        "--limit",
+        "64",
+        "--offset",
+        "320",
+    ]);
+    assert_eq!(num(&paged3, &["entry_count"]), 330.0);
+    let tail = at(&paged3, &["entries"]).array().unwrap();
+    assert_eq!(tail.len(), 10);
+    let entries: Vec<&Json> = entries.iter().chain(rest.iter()).chain(tail.iter()).collect();
     let npb300 = entries
         .iter()
         .find(|e| text(e, "designation") == "NPB300x150x42.24")
