@@ -372,9 +372,8 @@ impl ParametricSection {
     /// `g(k) * r^2` with `g(k) = cot(pi/4 + alpha/2) - (pi/4 - alpha/2)`, which is
     /// `1 - pi/4` at `k = 0`. Each of the four (I) or two (C) root fillets adds `g(k) * r^2`
     /// and each toe fillet removes `g(k) * r1^2`; a toe radius admitted on the spanning form
-    /// ([`ToeArc`]) removes its exact spanning sliver instead, the arc the published rows
-    /// carry. The value is only meaningful for admitted values; a wrong number of values gives
-    /// `0.0`.
+    /// removes its exact spanning sliver instead, the arc the published rows carry. The value
+    /// is only meaningful for admitted values; a wrong number of values gives `0.0`.
     pub fn exact_area_mm2(&self) -> f64 {
         const K: f64 = 1.0 - core::f64::consts::FRAC_PI_4;
         // `count` bend pairs of a cold-formed section; none when the radius is zero.
