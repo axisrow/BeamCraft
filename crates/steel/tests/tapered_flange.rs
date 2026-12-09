@@ -41,6 +41,11 @@ type Row<'a> = (&'a str, [f64; 7]);
 const GB_I_SLOPE: f64 = 1.0 / 6.0;
 /// Slope of the GB/T 706-2016 channel inner flange faces: 1:10.
 const GB_C_SLOPE: f64 = 0.1;
+/// Slope of the deep IS 808:2021 rows: the print's 98-degree angle over the flange plane is
+/// 8 degrees of taper, `tan(8 degrees)` to the last ulp, the value the shipped pack stores.
+const IS808_K98: f64 = 0.14054083470239143;
+/// Slope of the wide IS 808:2021 WB rows: the print's 96-degree angle is 6 degrees of taper.
+const IS808_K96: f64 = 0.10510423526567647;
 
 /// Tighter-than-D3 drift bound of the GB/T 706 rows, whose slope the standard prints exactly.
 const GB_DRIFT_BOUND: f64 = 0.005;
@@ -299,6 +304,67 @@ fn the_gost_tables_sweep_without_the_warning_across_the_printed_slope_ranges() {
     }
 }
 
+/// One IS 808:2021 toe-fit row: h, b, s, t, r, r1 in mm and the declared area in cm2, as the
+/// 2021 print publishes it. All seventeen are `tapered_i` rows whose printed toe radius R2
+/// exceeds the toe thickness the standard's own annex A computes for the row
+/// (`T - (B - t)/4 * tan` of the slope): the deep light beams of table 2, the wide WB 250 and
+/// WB 300 of table 1 and the column sections SC 200/220/250 of table 5.
+const IS808_TOE_FIT_ROWS_K8: [Row<'static>; 15] = [
+    ("LB 225", [225.0, 100.0, 5.8, 8.6, 12.0, 6.0, 29.9]),
+    ("LB 250", [250.0, 125.0, 6.1, 8.2, 13.0, 6.5, 35.5]),
+    ("LB 275", [275.0, 140.0, 6.4, 8.8, 14.0, 7.0, 42.0]),
+    ("LB 300", [300.0, 150.0, 6.7, 9.4, 15.0, 7.5, 48.0]),
+    ("LB(P) 300", [300.0, 140.0, 7.0, 11.6, 15.0, 7.5, 52.8]),
+    ("LB 325", [325.0, 165.0, 7.0, 9.8, 16.0, 8.0, 54.8]),
+    ("LB 350", [350.0, 165.0, 7.4, 11.4, 16.0, 8.0, 63.0]),
+    ("LB 400", [400.0, 165.0, 8.0, 12.5, 16.0, 8.0, 72.4]),
+    ("LB 450", [450.0, 170.0, 8.6, 13.4, 16.0, 8.0, 83.1]),
+    ("LB 500", [500.0, 180.0, 9.2, 14.1, 17.0, 8.5, 95.4]),
+    ("LB 550", [550.0, 190.0, 9.9, 15.0, 18.0, 9.0, 110.0]),
+    ("LB 600", [600.0, 210.0, 10.5, 15.5, 20.0, 10.0, 127.0]),
+    ("SC 200", [200.0, 200.0, 9.0, 15.0, 18.0, 9.0, 76.7]),
+    ("SC 220", [220.0, 220.0, 9.5, 16.0, 18.0, 9.0, 89.6]),
+    ("SC 250", [250.0, 250.0, 10.0, 17.0, 23.0, 11.5, 109.0]),
+];
+
+const IS808_TOE_FIT_ROWS_K6: [Row<'static>; 2] = [
+    ("WB 250", [250.0, 200.0, 6.7, 9.0, 10.0, 5.0, 52.0]),
+    ("WB 300", [300.0, 200.0, 7.4, 10.0, 11.0, 5.5, 61.3]),
+];
+
+#[test]
+fn the_published_is808_toe_fit_rows_admit_on_the_spanning_toe() {
+    // The seventeen rows the #705 pack excluded: their published toe radius passes the local
+    // thickness, so the end-face-only toe admission refused them while every printed
+    // dimension is real. The spanning toe arc expresses them without moving a dimension: the
+    // rows admit, the exact closed-form area stays well inside the D3 margin at the printed
+    // slope (a roll-pass maximum, like the 1989 edition's column header; worst row 0.4
+    // percent) and the D3 warning stays silent. Three 2021 area cells contradict the same
+    // row's printed mass column and the 1989 edition (SC 250 prints 108 against a mass worth
+    // 109.0, LB 550 prints 109 against 109.9, LB 600 prints 126 against 126.6); the areas
+    // here are the corrected closed-form values those checks agree on.
+    assert_eq!(
+        sweep(
+            SectionFamily::TaperedI,
+            &IS808_TOE_FIT_ROWS_K8,
+            IS808_K98,
+            0.008
+        ),
+        15,
+        "the deep light beams and column sections admit"
+    );
+    assert_eq!(
+        sweep(
+            SectionFamily::TaperedI,
+            &IS808_TOE_FIT_ROWS_K6,
+            IS808_K96,
+            0.008
+        ),
+        2,
+        "the wide WB rows admit"
+    );
+}
+
 #[test]
 fn the_tapered_outline_carries_the_slope_symmetry_and_toe_radius() {
     use beamcraft_kernel::profile::Point2;
@@ -332,6 +398,19 @@ fn the_tapered_outline_carries_the_slope_symmetry_and_toe_radius() {
             SectionFamily::TaperedC,
             [50.0, 37.0, 4.5, 7.0, 7.0, 3.5, GB_C_SLOPE],
             GB_C_SLOPE,
+        ),
+        // A spanning toe each: the published LB 325 row (its 8 mm toe radius passes the
+        // 4.25 mm toe thickness the annex A reading computes) and a synthetic channel with
+        // the same form.
+        (
+            SectionFamily::TaperedI,
+            [325.0, 165.0, 7.0, 9.8, 16.0, 8.0, IS808_K98],
+            IS808_K98,
+        ),
+        (
+            SectionFamily::TaperedC,
+            [50.0, 37.0, 4.5, 7.0, 10.0, 8.0, 0.1],
+            0.1,
         ),
     ] {
         let section = ParametricSection::new(family, values.to_vec()).unwrap();
@@ -438,9 +517,10 @@ fn the_tapered_outline_carries_the_slope_symmetry_and_toe_radius() {
 #[test]
 fn degenerate_tapered_parameters_are_refused_before_any_point() {
     use beamcraft_model::error::ErrorCode;
-    // A slope that consumes the toe thickness, a toe radius that does not fit it, and a root
-    // radius that does not fit the flange are `INVALID_ARGUMENT` naming the parameter; the
-    // kernel outline reports the same refusal as a shape failure.
+    // A slope that consumes the toe thickness, a toe arc that runs off the flange face, and a
+    // root radius that does not fit the flange are `INVALID_ARGUMENT` naming the parameter;
+    // the kernel outline reports the same refusal as a shape failure. A radius of 100 mm on
+    // the 31.75 mm leg pushes the toe arc's tangent point past the root fillet's.
     let cases: [(SectionFamily, [f64; 7], ErrorCode); 3] = [
         (
             SectionFamily::TaperedI,
@@ -449,7 +529,7 @@ fn degenerate_tapered_parameters_are_refused_before_any_point() {
         ),
         (
             SectionFamily::TaperedI,
-            [100.0, 68.0, 4.5, 7.6, 6.5, 5.0, GB_I_SLOPE],
+            [100.0, 68.0, 4.5, 7.6, 6.5, 100.0, GB_I_SLOPE],
             ErrorCode::InvalidArgument,
         ),
         (

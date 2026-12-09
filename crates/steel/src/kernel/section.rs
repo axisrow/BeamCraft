@@ -28,7 +28,9 @@
 
 use crate::kernel::member::{StraightMember, check_placement, locate, solid_length};
 use crate::model::command::SectionPlacement;
-use crate::model::section::{CustomSection, ParametricSection, SectionFamily, SectionShape};
+use crate::model::section::{
+    CustomSection, ParametricSection, SectionFamily, SectionShape, ToeArc,
+};
 use beamcraft_geom::tolerance::Tolerance;
 use beamcraft_geom::{MemberFrame, Point3, RigidTransform};
 use beamcraft_kernel::diagnostic::{Failure, Field};
@@ -434,9 +436,11 @@ fn fillet_arc(
 /// GOST 8239 / 8240, EN 10365 UPN), centred on the middle of its `b` by `h` bounding box:
 /// vertical end faces, inner faces of slope `k` rising toward the web, `t` the flange
 /// thickness at the middle of the leg (GB/T 706 "middle leg thickness"), `r` the root fillets
-/// and `r1` the toe fillets, every outer corner sharp. A zero radius leaves the sharp corner;
-/// each arc takes `forced_segments / 4` chords when given, else a quarter of the
-/// [`detailed_arcs`] count of the larger radius.
+/// and `r1` the toe fillets, every outer corner sharp. A toe radius past the end-face fit
+/// ([`ToeArc`]'s spanning form, the published IS 808:2021 deep light beams and column rows)
+/// spans the whole flange tip: its arc runs from the outer-face tip corner to its face
+/// tangent. A zero radius leaves the sharp corner; each arc takes `forced_segments / 4` chords
+/// when given, else a quarter of the [`detailed_arcs`] count of the larger radius.
 fn tapered_outline(
     section: &ParametricSection,
     forced_segments: Option<u64>,
@@ -488,20 +492,44 @@ fn tapered_outline(
             usize::try_from(segments_for(r.max(r1))? / 4).map_err(|_| contour_failure())?
         }
     };
+    // The toe arc's centre for one flange tip. On the end-face form it sits `r1` in from the
+    // tip on the face's material offset and the arc begins on the end face; on the spanning
+    // form ([`ToeArc`]) it sits at the solved distance and the arc begins at the outer-face
+    // tip corner, whose straight end face vanishes.
+    let toe_centre = |face: &Face, right: bool| -> (Point2, bool) {
+        let toe_arc = ToeArc::solve(r1, toe, k);
+        let centre_x = if right {
+            b - toe_arc.centre_offset_mm
+        } else {
+            toe_arc.centre_offset_mm
+        };
+        let centre = Point2::new(centre_x, face.centre_y(centre_x, r1, false));
+        (centre, toe_arc.spans)
+    };
     let mut points = Vec::new();
     points.push(Point2::new(0.0, 0.0));
     points.push(Point2::new(b, 0.0));
     // Bottom flange, right end: the toe fillet (end face into the inclined face), then the
     // root fillet (inclined face into the web face).
     if r1 > 0.0 {
-        let centre = Point2::new(b - r1, face_br.centre_y(b - r1, r1, false));
-        points.extend(fillet_arc(
+        let (centre, spans) = toe_centre(&face_br, true);
+        let mut arc = fillet_arc(
             centre,
             r1,
-            Point2::new(b, centre.y),
+            if spans {
+                Point2::new(b, 0.0)
+            } else {
+                Point2::new(b, centre.y)
+            },
             face_br.tangent(centre, r1, false),
             steps,
-        ));
+        );
+        // The spanning arc begins at the tip corner already pushed as the previous vertex; the
+        // arc rebuilds its begin point, so drop the repeated vertex.
+        if spans {
+            arc.remove(0);
+        }
+        points.extend(arc);
     } else {
         points.push(Point2::new(b, toe));
     }
@@ -532,14 +560,20 @@ fn tapered_outline(
         points.push(Point2::new(xw1, h - root));
     }
     if r1 > 0.0 {
-        let centre = Point2::new(b - r1, face_tr.centre_y(b - r1, r1, false));
+        let (centre, spans) = toe_centre(&face_tr, true);
         points.extend(fillet_arc(
             centre,
             r1,
             face_tr.tangent(centre, r1, false),
-            Point2::new(b, centre.y),
+            if spans {
+                Point2::new(b, h)
+            } else {
+                Point2::new(b, centre.y)
+            },
             steps,
         ));
+        // On the spanning form the arc already ends at the tip corner, which the next
+        // statement pushes; the exact repeat dedups.
     } else {
         points.push(Point2::new(b, h - toe));
     }
@@ -549,14 +583,23 @@ fn tapered_outline(
         // Top flange, left end: the toe fillet, then the root fillet (the traversal runs back
         // down the web face), mirrored in x about the section centre.
         if r1 > 0.0 {
-            let centre = Point2::new(r1, face_tl.centre_y(r1, r1, false));
-            points.extend(fillet_arc(
+            let (centre, spans) = toe_centre(&face_tl, false);
+            let mut arc = fillet_arc(
                 centre,
                 r1,
-                Point2::new(0.0, centre.y),
+                if spans {
+                    Point2::new(0.0, h)
+                } else {
+                    Point2::new(0.0, centre.y)
+                },
                 face_tl.tangent(centre, r1, false),
                 steps,
-            ));
+            );
+            // The spanning arc begins at the pushed top-left tip corner; drop the repeat.
+            if spans {
+                arc.remove(0);
+            }
+            points.extend(arc);
         } else {
             points.push(Point2::new(0.0, h - toe));
         }
@@ -587,17 +630,26 @@ fn tapered_outline(
             points.push(Point2::new(xw0, root));
         }
         if r1 > 0.0 {
-            let centre = Point2::new(r1, face_bl.centre_y(r1, r1, false));
+            let (centre, spans) = toe_centre(&face_bl, false);
             points.extend(fillet_arc(
                 centre,
                 r1,
                 face_bl.tangent(centre, r1, false),
-                Point2::new(0.0, centre.y),
+                if spans {
+                    Point2::new(0.0, 0.0)
+                } else {
+                    Point2::new(0.0, centre.y)
+                },
                 steps,
             ));
         } else {
             points.push(Point2::new(0.0, toe));
         }
+    }
+    // A spanning bottom-left toe ends at the contour's first vertex (0, 0); the closing edge
+    // is implicit, so the repeated vertex goes.
+    if points.len() > 2 && points.last() == points.first() {
+        points.pop();
     }
     // Centre the outline on the middle of its bounding box, like every family.
     for p in &mut points {

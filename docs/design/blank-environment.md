@@ -48,11 +48,11 @@ saved setting.
   BC-ENV-002) and, since 2026-11-16, a fourth profile library with the legacy sloping-flange
   series of the same edition (tables 1, 2, 5, 6 and 7: the MB/WB medium and wide beams, the
   JB/LB junior and light beams, the SC column and HB heavy sections and the MC/JC/LC channels,
-  102 rows) through the `tapered_i` and `tapered_c` families — the slope column the tables print
+  119 rows) through the `tapered_i` and `tapered_c` families — the slope column the tables print
   as the inner-face angle over the flange plane carries as data per row (its tangent over 90
   degrees), T enters as the mean flange thickness the standard's annex A formulas use, and the
-  seventeen printed rows whose toe radius exceeds the annex-A toe thickness stay out as explicit
-  `NOT_FOUND` cases (see `ATTRIBUTION.md`) and, since 2026-11-16, a material library with the
+  seventeen printed rows whose toe radius exceeds the annex-A toe thickness draw through the
+  kernel's spanning toe arc since 2026-12-09 (see `ATTRIBUTION.md`) and, since 2026-11-16, a material library with the
   complete published grade set of IS 2062:2011 (twenty-eight designations: the E250–E410 levels
   in the sub-qualities A, BR, B0 and C, the E450–E650 levels in A and BR), and `environments/china/`
   (2026-11-15) holds the GB/T 706-2016 tapered-flange I-beam and channel series through the

@@ -1,13 +1,13 @@
 #usda 1.0
 (
-    doc = "BeamCraft India environment: the legacy sloping-flange hot-rolled series of IS 808:2021 - the medium (MB) and wide (WB) beams of tables 1-2, the junior (JB) and light (LB) beams, the column (SC) and heavy beam (HB) sections and the MC/JC/LC channels - through the tapered_i and tapered_c families. The dimensions, areas and masses are the published values of the public standard, re-entered by hand as our own data; no text or table is copied. T is the mean flange thickness at the middle of the leg (the standard's annex A reading) and the slope column's angle over the flange plane carries as k = tan(angle - 90 degrees). Heavier rows of a shared depth take the depth-x-mass designation the standard requires when ordering them; seventeen printed rows whose toe radius exceeds their annex-A toe thickness are absent, named in the tests. Reference data; not a substitute for the standard itself. Provenance: ATTRIBUTION.md."
+    doc = "BeamCraft India environment: the legacy sloping-flange hot-rolled series of IS 808:2021 - the medium (MB) and wide (WB) beams of tables 1-2, the junior (JB) and light (LB) beams, the column (SC) and heavy beam (HB) sections and the MC/JC/LC channels - through the tapered_i and tapered_c families. The dimensions, areas and masses are the published values of the public standard, re-entered by hand as our own data; no text or table is copied. T is the mean flange thickness at the middle of the leg (the standard's annex A reading) and the slope column's angle over the flange plane carries as k = tan(angle - 90 degrees). Heavier rows of a shared depth take the depth-x-mass designation the standard requires when ordering them. The seventeen toe-fit rows whose printed toe radius exceeds their annex-A toe thickness draw through the kernel's spanning toe arc. Reference data; not a substitute for the standard itself. Provenance: ATTRIBUTION.md."
     metersPerUnit = 0.001
     upAxis = "Z"
     customLayerData = {
         string "bim:library:id" = "india-is808-sloping-flange-profiles"
         string "bim:library:title" = "India hot-rolled sections (IS 808:2021: sloping flange beams, columns, heavy beams and channels)"
         string "bim:library:version" = "1"
-        string "bim:library:source" = "IS 808:2021 tables 1-2, 5, 6-7 (sloping flange series), re-entered by hand as our own data; cross-checked between the IS 808:2021 text and the IS 808:1989 scan (archive.org gov.in.is.808.2021, gov.in.is.808.1989); no table copied; retrieved 2026-11-16"
+        string "bim:library:source" = "IS 808:2021 tables 1-2, 5, 6-7, re-entered by hand as our own data; cross-checked between the IS 808:2021 and IS 808:1989 scans (archive.org gov.in.is.808.2021, gov.in.is.808.1989); no table copied; retrieved 2026-11-16, toe-fit rows 2026-12-09"
         string "bim:library:licence" = "MPL-2.0"
     }
 )
@@ -317,6 +317,38 @@ def Scope "Library"
             double steel:profile:k = 0.10510423526567647
             double steel:profile:areaMm2 = 4320
             double steel:profile:massPerMeterKg = 33.93
+            string steel:profile:standard = "IS 808:2021"
+        }
+
+        def Scope "WB250"
+        {
+            string steel:profile:designation = "WB250"
+            token steel:profile:family = "tapered_i"
+            double steel:profile:hMm = 250
+            double steel:profile:bMm = 200
+            double steel:profile:sMm = 6.7
+            double steel:profile:tMm = 9
+            double steel:profile:rMm = 10
+            double steel:profile:r1Mm = 5
+            double steel:profile:k = 0.10510423526567647
+            double steel:profile:areaMm2 = 5200
+            double steel:profile:massPerMeterKg = 40.84
+            string steel:profile:standard = "IS 808:2021"
+        }
+
+        def Scope "WB300"
+        {
+            string steel:profile:designation = "WB300"
+            token steel:profile:family = "tapered_i"
+            double steel:profile:hMm = 300
+            double steel:profile:bMm = 200
+            double steel:profile:sMm = 7.4
+            double steel:profile:tMm = 10
+            double steel:profile:rMm = 11
+            double steel:profile:r1Mm = 5.5
+            double steel:profile:k = 0.10510423526567647
+            double steel:profile:areaMm2 = 6130
+            double steel:profile:massPerMeterKg = 48.12
             string steel:profile:standard = "IS 808:2021"
         }
 
@@ -640,6 +672,198 @@ def Scope "Library"
             string steel:profile:standard = "IS 808:2021"
         }
 
+        def Scope "LB225"
+        {
+            string steel:profile:designation = "LB225"
+            token steel:profile:family = "tapered_i"
+            double steel:profile:hMm = 225
+            double steel:profile:bMm = 100
+            double steel:profile:sMm = 5.8
+            double steel:profile:tMm = 8.6
+            double steel:profile:rMm = 12
+            double steel:profile:r1Mm = 6
+            double steel:profile:k = 0.14054083470239143
+            double steel:profile:areaMm2 = 2990
+            double steel:profile:massPerMeterKg = 23.47
+            string steel:profile:standard = "IS 808:2021"
+        }
+
+        def Scope "LB250"
+        {
+            string steel:profile:designation = "LB250"
+            token steel:profile:family = "tapered_i"
+            double steel:profile:hMm = 250
+            double steel:profile:bMm = 125
+            double steel:profile:sMm = 6.1
+            double steel:profile:tMm = 8.2
+            double steel:profile:rMm = 13
+            double steel:profile:r1Mm = 6.5
+            double steel:profile:k = 0.14054083470239143
+            double steel:profile:areaMm2 = 3550
+            double steel:profile:massPerMeterKg = 27.87
+            string steel:profile:standard = "IS 808:2021"
+        }
+
+        def Scope "LB275"
+        {
+            string steel:profile:designation = "LB275"
+            token steel:profile:family = "tapered_i"
+            double steel:profile:hMm = 275
+            double steel:profile:bMm = 140
+            double steel:profile:sMm = 6.4
+            double steel:profile:tMm = 8.8
+            double steel:profile:rMm = 14
+            double steel:profile:r1Mm = 7
+            double steel:profile:k = 0.14054083470239143
+            double steel:profile:areaMm2 = 4200
+            double steel:profile:massPerMeterKg = 32.96
+            string steel:profile:standard = "IS 808:2021"
+        }
+
+        def Scope "LB300"
+        {
+            string steel:profile:designation = "LB300"
+            token steel:profile:family = "tapered_i"
+            double steel:profile:hMm = 300
+            double steel:profile:bMm = 150
+            double steel:profile:sMm = 6.7
+            double steel:profile:tMm = 9.4
+            double steel:profile:rMm = 15
+            double steel:profile:r1Mm = 7.5
+            double steel:profile:k = 0.14054083470239143
+            double steel:profile:areaMm2 = 4800
+            double steel:profile:massPerMeterKg = 37.72
+            string steel:profile:standard = "IS 808:2021"
+        }
+
+        def Scope "LBP300"
+        {
+            string steel:profile:designation = "LBP300"
+            token steel:profile:family = "tapered_i"
+            double steel:profile:hMm = 300
+            double steel:profile:bMm = 140
+            double steel:profile:sMm = 7
+            double steel:profile:tMm = 11.6
+            double steel:profile:rMm = 15
+            double steel:profile:r1Mm = 7.5
+            double steel:profile:k = 0.14054083470239143
+            double steel:profile:areaMm2 = 5280
+            double steel:profile:massPerMeterKg = 41.5
+            string steel:profile:standard = "IS 808:2021"
+        }
+
+        def Scope "LB325"
+        {
+            string steel:profile:designation = "LB325"
+            token steel:profile:family = "tapered_i"
+            double steel:profile:hMm = 325
+            double steel:profile:bMm = 165
+            double steel:profile:sMm = 7
+            double steel:profile:tMm = 9.8
+            double steel:profile:rMm = 16
+            double steel:profile:r1Mm = 8
+            double steel:profile:k = 0.14054083470239143
+            double steel:profile:areaMm2 = 5480
+            double steel:profile:massPerMeterKg = 43.07
+            string steel:profile:standard = "IS 808:2021"
+        }
+
+        def Scope "LB350"
+        {
+            string steel:profile:designation = "LB350"
+            token steel:profile:family = "tapered_i"
+            double steel:profile:hMm = 350
+            double steel:profile:bMm = 165
+            double steel:profile:sMm = 7.4
+            double steel:profile:tMm = 11.4
+            double steel:profile:rMm = 16
+            double steel:profile:r1Mm = 8
+            double steel:profile:k = 0.14054083470239143
+            double steel:profile:areaMm2 = 6300
+            double steel:profile:massPerMeterKg = 49.44
+            string steel:profile:standard = "IS 808:2021"
+        }
+
+        def Scope "LB400"
+        {
+            string steel:profile:designation = "LB400"
+            token steel:profile:family = "tapered_i"
+            double steel:profile:hMm = 400
+            double steel:profile:bMm = 165
+            double steel:profile:sMm = 8
+            double steel:profile:tMm = 12.5
+            double steel:profile:rMm = 16
+            double steel:profile:r1Mm = 8
+            double steel:profile:k = 0.14054083470239143
+            double steel:profile:areaMm2 = 7240
+            double steel:profile:massPerMeterKg = 56.82
+            string steel:profile:standard = "IS 808:2021"
+        }
+
+        def Scope "LB450"
+        {
+            string steel:profile:designation = "LB450"
+            token steel:profile:family = "tapered_i"
+            double steel:profile:hMm = 450
+            double steel:profile:bMm = 170
+            double steel:profile:sMm = 8.6
+            double steel:profile:tMm = 13.4
+            double steel:profile:rMm = 16
+            double steel:profile:r1Mm = 8
+            double steel:profile:k = 0.14054083470239143
+            double steel:profile:areaMm2 = 8310
+            double steel:profile:massPerMeterKg = 65.22
+            string steel:profile:standard = "IS 808:2021"
+        }
+
+        def Scope "LB500"
+        {
+            string steel:profile:designation = "LB500"
+            token steel:profile:family = "tapered_i"
+            double steel:profile:hMm = 500
+            double steel:profile:bMm = 180
+            double steel:profile:sMm = 9.2
+            double steel:profile:tMm = 14.1
+            double steel:profile:rMm = 17
+            double steel:profile:r1Mm = 8.5
+            double steel:profile:k = 0.14054083470239143
+            double steel:profile:areaMm2 = 9540
+            double steel:profile:massPerMeterKg = 74.92
+            string steel:profile:standard = "IS 808:2021"
+        }
+
+        def Scope "LB550"
+        {
+            string steel:profile:designation = "LB550"
+            token steel:profile:family = "tapered_i"
+            double steel:profile:hMm = 550
+            double steel:profile:bMm = 190
+            double steel:profile:sMm = 9.9
+            double steel:profile:tMm = 15
+            double steel:profile:rMm = 18
+            double steel:profile:r1Mm = 9
+            double steel:profile:k = 0.14054083470239143
+            double steel:profile:areaMm2 = 11000
+            double steel:profile:massPerMeterKg = 86.28
+            string steel:profile:standard = "IS 808:2021"
+        }
+
+        def Scope "LB600"
+        {
+            string steel:profile:designation = "LB600"
+            token steel:profile:family = "tapered_i"
+            double steel:profile:hMm = 600
+            double steel:profile:bMm = 210
+            double steel:profile:sMm = 10.5
+            double steel:profile:tMm = 15.5
+            double steel:profile:rMm = 20
+            double steel:profile:r1Mm = 10
+            double steel:profile:k = 0.14054083470239143
+            double steel:profile:areaMm2 = 12700
+            double steel:profile:massPerMeterKg = 99.39
+            string steel:profile:standard = "IS 808:2021"
+        }
+
         def Scope "SC100"
         {
             string steel:profile:designation = "SC100"
@@ -733,6 +957,54 @@ def Scope "Library"
             double steel:profile:k = 0.14054083470239143
             double steel:profile:areaMm2 = 6430
             double steel:profile:massPerMeterKg = 50.48
+            string steel:profile:standard = "IS 808:2021"
+        }
+
+        def Scope "SC200"
+        {
+            string steel:profile:designation = "SC200"
+            token steel:profile:family = "tapered_i"
+            double steel:profile:hMm = 200
+            double steel:profile:bMm = 200
+            double steel:profile:sMm = 9
+            double steel:profile:tMm = 15
+            double steel:profile:rMm = 18
+            double steel:profile:r1Mm = 9
+            double steel:profile:k = 0.14054083470239143
+            double steel:profile:areaMm2 = 7670
+            double steel:profile:massPerMeterKg = 60.24
+            string steel:profile:standard = "IS 808:2021"
+        }
+
+        def Scope "SC220"
+        {
+            string steel:profile:designation = "SC220"
+            token steel:profile:family = "tapered_i"
+            double steel:profile:hMm = 220
+            double steel:profile:bMm = 220
+            double steel:profile:sMm = 9.5
+            double steel:profile:tMm = 16
+            double steel:profile:rMm = 18
+            double steel:profile:r1Mm = 9
+            double steel:profile:k = 0.14054083470239143
+            double steel:profile:areaMm2 = 8960
+            double steel:profile:massPerMeterKg = 70.41
+            string steel:profile:standard = "IS 808:2021"
+        }
+
+        def Scope "SC250"
+        {
+            string steel:profile:designation = "SC250"
+            token steel:profile:family = "tapered_i"
+            double steel:profile:hMm = 250
+            double steel:profile:bMm = 250
+            double steel:profile:sMm = 10
+            double steel:profile:tMm = 17
+            double steel:profile:rMm = 23
+            double steel:profile:r1Mm = 11.5
+            double steel:profile:k = 0.14054083470239143
+            double steel:profile:areaMm2 = 10900
+            double steel:profile:massPerMeterKg = 85.54
             string steel:profile:standard = "IS 808:2021"
         }
 
