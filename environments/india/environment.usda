@@ -6,7 +6,7 @@
         string "bim:environment:id" = "india"
         string "bim:environment:version" = "1"
         string "bim:environment:title" = "India (IS 808:2021, IS 3757, IS 2062:2011)"
-        string[] "bim:environment:libraries" = ["profiles-is808-npb.usda", "profiles-is808-wpb-100-260.usda", "profiles-is808-wpb-280-900.usda", "profiles-is808-sloping-flange.usda"]
+        string[] "bim:environment:libraries" = ["profiles-is808-npb.usda", "profiles-is808-wpb-100-260.usda", "profiles-is808-wpb-280-900.usda", "profiles-is808-mpc.usda", "profiles-is808-sloping-flange.usda"]
         string[] "bim:environment:fastener-libraries" = ["is-fasteners.usda"]
         string[] "bim:environment:material-libraries" = ["materials-is-2062.usda"]
     }

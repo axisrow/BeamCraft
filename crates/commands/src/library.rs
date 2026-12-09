@@ -4692,8 +4692,9 @@ mod tests {
             environment.info.material_libraries,
             ["materials-is-2062.usda"]
         );
-        // The profile and fastener namespaces are unchanged by the material listing.
-        assert_eq!(environment.sources.len(), 4);
+        // The profile and fastener namespaces are unchanged by the material listing: five
+        // profile libraries ride the environment (NPB, the two WPB bands, MPC, sloping flange).
+        assert_eq!(environment.sources.len(), 5);
         assert_eq!(environment.fastener_sources.len(), 1);
         assert_eq!(environment.material_sources.len(), 1);
         let materials = &environment.material_sources[0];
@@ -7939,6 +7940,140 @@ mod tests {
             5480.0,
             43.07,
         );
+    }
+
+    #[test]
+    fn the_shipped_india_mpc_library_reads_with_every_entry_admitted() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../environments/india/profiles-is808-mpc.usda"
+        );
+        let library = load(path).unwrap();
+        assert_eq!(library.info.id, "india-is808-mpc-profiles");
+        assert_eq!(library.info.version.as_deref(), Some("1"));
+        assert!(
+            library
+                .info
+                .licence
+                .as_deref()
+                .is_some_and(|l| !l.is_empty()),
+            "the shipped library declares its licence"
+        );
+        assert!(
+            library
+                .info
+                .source
+                .as_deref()
+                .is_some_and(|s| !s.is_empty()),
+            "the shipped library declares its source"
+        );
+        // No transcription slips: every entry is admitted.
+        assert_eq!(library.rejected, []);
+        assert_eq!(library.entries.len(), 20);
+        let mut designations = Vec::new();
+        let mut warned = 0;
+        for entry in &library.entries {
+            let DefinitionRecord::SectionProfile {
+                shape: SectionShape::Parametric(parametric),
+                section,
+            } = &entry.record
+            else {
+                panic!("{} is not a parametric section", entry.designation);
+            };
+            assert_eq!(parametric.family(), SectionFamily::Channel);
+            assert_eq!(
+                section.standard.as_deref(),
+                Some("IS 808:2021"),
+                "{}",
+                entry.designation
+            );
+            // Every declared mass follows its declared area at 7850 kg/m3 within 1 percent.
+            let area = section.area_mm2.unwrap();
+            let mass = section.mass_per_meter_kg.unwrap();
+            let mass_from_area = area * 7850.0 / 1.0e6;
+            assert!(
+                (mass - mass_from_area).abs() / mass <= 0.01,
+                "{}: mass {mass} kg/m vs area-derived {mass_from_area}",
+                entry.designation
+            );
+            // The channel family keeps the root radius and draws the toe sharp, and the
+            // published areas include the toe rounding: eighteen rows stay within the D3
+            // 1 percent band (the worst, MPC75, sits 0.99 percent off), while MPC100
+            // and MPC125 sit just past it (1.5 and 1.2 percent). Owner decision of
+            // 2026-10-18: a warning, never a refusal; the quantities use the published area.
+            if let Some(warning) = entry.record.declared_area_warning() {
+                warned += 1;
+                assert_eq!(warning.declared_mm2, area, "{}", entry.designation);
+                assert!(
+                    warning.relative_difference < 0.02,
+                    "{}: declared area {area} mm2 is {} off the outline",
+                    entry.designation,
+                    warning.relative_difference
+                );
+                assert!(
+                    matches!(entry.designation.as_str(), "MPC100" | "MPC125"),
+                    "{} warns unexpectedly",
+                    entry.designation
+                );
+            }
+            designations.push(entry.designation.clone());
+        }
+        assert_eq!(warned, 2, "rows carrying the declared-area warning");
+        // The parallel flange channel series exactly as IS 808:2021 table 8 publishes it:
+        // twenty rows. Where one depth carries several rows the heavier ones - the print's
+        // starred rows, ordered by mentioning the mass - take the depth-x-mass designation
+        // form, and the print's star is a footnote marker and is dropped.
+        designations.sort();
+        let expected = [
+            "MPC100",
+            "MPC125",
+            "MPC125x13.7",
+            "MPC150",
+            "MPC150x17.7",
+            "MPC175",
+            "MPC175x21.7",
+            "MPC200",
+            "MPC200x24.3",
+            "MPC225",
+            "MPC225x30.7",
+            "MPC250",
+            "MPC250x34.2",
+            "MPC250x38.1",
+            "MPC300",
+            "MPC300x41.5",
+            "MPC300x46.2",
+            "MPC350",
+            "MPC400",
+            "MPC75",
+        ];
+        assert_eq!(designations, expected);
+        // The depths the series does not publish (no 275), a mass form of a row that ships
+        // only as the bare depth (MPC 400 carries no mass variants), and the queue's MCP
+        // spelling (the older industry shorthand; the standard prints MPC) stay absent.
+        for absent in ["MPC275", "MPC300x50.1", "MPC400x50.1", "MCP200", "MCP300"] {
+            assert_eq!(
+                library.entry(absent).unwrap_err().code,
+                ErrorCode::NotFound,
+                "{absent} is not in the shipped series"
+            );
+        }
+        // Spot rows against the print: dimensions, catalogue area and mass.
+        let spot = |designation: &str, values: [f64; 5], area: f64, mass: f64| {
+            let entry = library.entry(designation).unwrap();
+            let DefinitionRecord::SectionProfile {
+                shape: SectionShape::Parametric(p),
+                section,
+            } = &entry.record
+            else {
+                panic!("{designation} is not a parametric section");
+            };
+            assert_eq!(p.values(), values, "{designation}");
+            assert_eq!(section.area_mm2, Some(area), "{designation}");
+            assert_eq!(section.mass_per_meter_kg, Some(mass), "{designation}");
+        };
+        spot("MPC200", [200.0, 75.0, 6.2, 11.4, 11.0], 2840.0, 22.3);
+        spot("MPC125x13.7", [125.0, 66.0, 6.0, 8.1, 9.5], 1750.0, 13.7);
+        spot("MPC350", [350.0, 100.0, 8.3, 13.5, 14.0], 5430.0, 42.7);
     }
 
     #[test]
