@@ -4692,8 +4692,9 @@ mod tests {
             environment.info.material_libraries,
             ["materials-is-2062.usda"]
         );
-        // The profile and fastener namespaces are unchanged by the material listing.
-        assert_eq!(environment.sources.len(), 4);
+        // The profile and fastener namespaces are unchanged by the material listing: five
+        // profile libraries ride the environment (NPB, the two WPB bands, MPC, sloping flange).
+        assert_eq!(environment.sources.len(), 5);
         assert_eq!(environment.fastener_sources.len(), 1);
         assert_eq!(environment.material_sources.len(), 1);
         let materials = &environment.material_sources[0];
