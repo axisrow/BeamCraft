@@ -12,6 +12,13 @@
 //!
 //! Honesty limits: replay of an `op_id` is decided from the head model, as in `edit`. A bend
 //! record is removed by undoing its command; there is no removal command in this slice.
+//!
+//! The directional pass (`CutByPass`, the maintainer's direction on upstream #769 item 6a)
+//! rides the same transaction: the engine decides the flat portions the pass cuts and
+//! authors one ordinary A04 hole record per portion on the developed blank; the adapter
+//! writes the complete record set, re-evaluates the bent body and publishes one revision.
+//! The record ids are checked across every record vocabulary and their retirement
+//! histories, as in `hole`.
 
 use crate::definition::material_lookup;
 use crate::plate::{check_footprint, decode, evaluate_decoded, part_mesh_change};
@@ -28,10 +35,11 @@ use session::pipeline::{
     Base, RevisionSummary, control, has_head, host_uuid, integrity, load_base, open_base, summarize,
 };
 use std::collections::BTreeMap;
+use steel::engine::bend::{PassHole, cut_by_pass};
 use steel::engine::command::evaluate_plate;
 use steel::engine::committed::PlateRecord;
 use steel::layer as steel_layer;
-use steel::model::command::BendPlate;
+use steel::model::command::{BendPlate, CutByPass};
 
 fn not_found() -> Refusal {
     Refusal::from(beamcraft_model::command::CommandError::new(
@@ -271,5 +279,277 @@ fn replay(
         revision: old.revision,
         footprint: None,
         changed_layers: Vec::new(),
+    }))
+}
+
+/// Inputs of one `cut_by_pass` call beyond the command itself.
+#[derive(Debug, Clone)]
+pub struct CutByPassRequest {
+    /// The logical operation. A retry with the same id and identical content is a replay.
+    pub op_id: OpId,
+    /// Identity of the revision this call creates.
+    pub revision_id: RevisionId,
+    /// The acting user (trusted context).
+    pub actor: Uuid7,
+    /// Project of a store that has no revision yet; such a store is `NOT_FOUND`.
+    pub project: ProjectId,
+    /// Workspace of a store that has no revision yet.
+    pub workspace: WorkspaceId,
+    /// The command.
+    pub command: CutByPass,
+}
+
+/// Result of one `cut_by_pass` command.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CutByPassApplied {
+    /// True when the same operation was already committed and nothing was written.
+    pub replayed: bool,
+    /// The target plate from the accepted revision, including on replay.
+    pub plate: Box<PlateRecord>,
+    /// The revision that holds the result.
+    pub revision: RevisionSummary,
+    /// The declared footprint; `None` for a replay.
+    pub footprint: Option<Footprint>,
+    /// Names of the layers whose bytes changed (empty for a replay).
+    pub changed_layers: Vec<String>,
+    /// The portions the pass cut, in the order it met them; empty for a replay.
+    pub holes: Vec<PassHole>,
+}
+
+/// Runs one `CutByPass` command and publishes the next revision, or replays the operation.
+///
+/// The plumbing follows `add_hole_command`: open and verify the head, resolve the target,
+/// decide replay from the accepted request evidence, let the engine decide the portions and
+/// author the hole records on the developed blank, re-evaluate the bent body, write the
+/// record set and the rebuilt mesh (also on every instance that shares the plate's
+/// definition) and commit as one transaction.
+pub fn cut_by_pass_record(
+    store: &RevisionStore,
+    request: &CutByPassRequest,
+    hook: &mut dyn CommitHook,
+) -> Result<CutByPassApplied, Refusal> {
+    let command = &request.command;
+    command.validate_arguments()?;
+    let fingerprint = command.content_fingerprint()?;
+    // A replay must be recognizable before anything else is read.
+    if let Some(replayed) = replay_pass(store, request, fingerprint)? {
+        return Ok(replayed);
+    }
+    let control = control();
+    let (head, base) = load_base(store, &request.project, &request.workspace)?;
+    if !has_head(&head) {
+        return Err(not_found());
+    }
+    if let Some(replayed) = replay_pass(store, request, fingerprint)? {
+        return Ok(replayed);
+    }
+    let before: BTreeMap<String, ContentDigest> = base
+        .assets
+        .iter()
+        .map(|a| (a.name.clone(), a.digest))
+        .collect();
+    let base_request = open_base(&base)?;
+    let Base {
+        project,
+        workspace,
+        generation: base_generation,
+        expected,
+        ..
+    } = base;
+    let (plates, members, definitions, instances, history, hole_history, member_hole_history) = {
+        let mut reader = Reader::default();
+        let opened = reader.open(base_request.clone(), &control)?;
+        let decoded = decode(&reader, &opened, &control)?;
+        let (plates, members) = evaluate_decoded(&decoded)?;
+        if decoded
+            .plates
+            .iter()
+            .any(|(p, _)| p.id == command.target_id)
+            && !plates.iter().any(|p| p.authored.id == command.target_id)
+            && members.iter().all(|m| m.authored.id != command.target_id)
+        {
+            return Err(beamcraft_model::command::CommandError::new(
+                ErrorCode::DependencyUnavailable,
+                "target_id",
+                "the target plate has no evaluated geometry to drill",
+            )
+            .into());
+        }
+        (
+            plates,
+            members,
+            decoded.definitions,
+            decoded.instances,
+            decoded.cut_history,
+            decoded.hole_history,
+            decoded.member_hole_history,
+        )
+    };
+    let record = plates
+        .iter()
+        .find(|r| r.authored.id == command.target_id)
+        .ok_or_else(not_found)?;
+    // The record ids are unused in the project, not only on the target (F04 section 4): one
+    // project-wide space, as in `add_hole_command`.
+    let used = |id: &OpId| {
+        let id = *id;
+        hole_history.values().any(|h| h.retired.contains(&id))
+            || member_hole_history
+                .values()
+                .any(|h| h.retired.contains(&id))
+            || history.values().any(|h| h.retired.contains(&id))
+            || plates.iter().any(|p| {
+                p.authored.hole_records.iter().any(|r| r.operation_id == id)
+                    || p.authored.cuts.iter().any(|c| c.operation_id == id)
+                    || p.authored.bends.iter().any(|b| b.operation_id == id)
+            })
+            || members.iter().any(|m| {
+                m.authored.hole_records.iter().any(|r| r.operation_id == id)
+                    || m.authored.cuts.iter().any(|c| c.operation_id == id)
+            })
+    };
+    let materials = material_lookup(&definitions);
+    let canonical = instances.definition(command.target_id)?;
+    let outcome = cut_by_pass(
+        command,
+        Some(&record.authored),
+        &used,
+        hole_history
+            .get(&command.target_id)
+            .map_or(0, |h| usize::from(h.next_ordinal)),
+    )?;
+    let material = outcome
+        .authored
+        .material
+        .as_ref()
+        .map(&materials)
+        .transpose()?;
+    let body = evaluate_plate(&outcome.authored)?;
+    let quantities = body.quantities_for(material)?;
+    let element = PlateRecord {
+        authored: outcome.authored.clone(),
+        body,
+        quantities,
+    };
+    // Every instance of a shared definition takes the same records and the same body.
+    let mut others: Vec<PlateRecord> = Vec::new();
+    for id in instances.group(command.target_id)? {
+        if id == command.target_id {
+            continue;
+        }
+        let mut authored = plates
+            .iter()
+            .find(|p| p.authored.id == id)
+            .ok_or_else(|| integrity("shared drilled plate is not evaluated"))?
+            .authored
+            .clone();
+        authored.hole_records = element.authored.hole_records.clone();
+        let body = evaluate_plate(&authored)?;
+        let material = authored.material.as_ref().map(&materials).transpose()?;
+        let quantities = body.quantities_for(material)?;
+        others.push(PlateRecord {
+            authored,
+            body,
+            quantities,
+        });
+    }
+    let mut changes = vec![
+        steel_layer::hole_records(canonical.to_string(), element.authored.hole_records.clone()),
+        part_mesh_change(&element)?,
+    ];
+    for other in &others {
+        changes.push(part_mesh_change(other)?);
+    }
+    let mut footprint = outcome
+        .footprint
+        .clone()
+        .union(instances.dependencies(command.target_id)?)?;
+    for id in instances.group(command.target_id)? {
+        if id != command.target_id {
+            footprint =
+                footprint.union(Footprint::for_update(id, false, false, true, false, None)?)?;
+        }
+    }
+    let schema = schema_identity()?;
+    let (mut author, opened) =
+        crate::scope::open_author(store, base_request, false, schema, &control)?;
+    let prepared = author.prepare(
+        Prepare {
+            context: opened.context.clone(),
+            op_id: request.op_id.to_string(),
+            actor: request.actor.to_string(),
+            schema,
+            resources: Vec::new(),
+            changes,
+        },
+        &control,
+    )?;
+    check_footprint(&prepared, &footprint)?;
+    let changed = changed_layers(&prepared, &before);
+    let committed = publish_revision(
+        store,
+        &PublishRequest {
+            footprint: &footprint,
+            fingerprint,
+            prepared: &prepared,
+            schema,
+            project: &project,
+            workspace: &workspace,
+            revision_id: &request.revision_id,
+            op: host_uuid(&request.op_id.to_string())?,
+            base_generation,
+            expected: &expected,
+        },
+        hook,
+    )?;
+    if committed.outcome == CommitOutcome::Replayed {
+        return Err(integrity("an unseen operation was reported as replayed"));
+    }
+    Ok(CutByPassApplied {
+        replayed: false,
+        plate: Box::new(element),
+        revision: summarize(&committed.info),
+        footprint: Some(footprint),
+        changed_layers: changed,
+        holes: outcome.holes,
+    })
+}
+
+/// The accepted command evidence of this `op_id`, when the operation was already committed.
+fn replay_pass(
+    store: &RevisionStore,
+    request: &CutByPassRequest,
+    fingerprint: ContentDigest,
+) -> Result<Option<CutByPassApplied>, Refusal> {
+    let op = host_uuid(&request.op_id.to_string())?;
+    let Some((evidence, revision)) = crate::command_evidence::accepted(store, &op)? else {
+        return Ok(None);
+    };
+    if evidence.fingerprint != fingerprint {
+        return Err(reuse());
+    }
+    let old = crate::plate::inspect_revision(&revision)?;
+    let plate = old
+        .plates
+        .iter()
+        .find(|p| p.authored.id == request.command.target_id)
+        .ok_or_else(|| integrity("accepted pass target missing from its revision"))?
+        .clone();
+    // The record of the first portion keeps the operation id.
+    if !plate
+        .authored
+        .hole_records
+        .iter()
+        .any(|r| r.operation_id == request.command.operation_id)
+    {
+        return Err(integrity("accepted pass record missing from its revision"));
+    }
+    Ok(Some(CutByPassApplied {
+        replayed: true,
+        plate: Box::new(plate),
+        revision: old.revision,
+        footprint: None,
+        changed_layers: Vec::new(),
+        holes: Vec::new(),
     }))
 }

@@ -991,6 +991,22 @@ pub const COMMANDS: &[Command] = &[
     ),
     entry(
         Route::Plate,
+        "edit",
+        "cut-by-pass",
+        Access::Write,
+        Ids::Common,
+        &[
+            req("--store", "ROOT"),
+            req("--id", "UUID"),
+            req("--operation-id", "UUID"),
+            req("--point", "X,Y,Z"),
+            req("--direction", "X,Y,Z"),
+            req("--depth", "MM"),
+            req("--diameter", "MM"),
+        ],
+    ),
+    entry(
+        Route::Plate,
         "delete",
         "delete-element",
         Access::Write,

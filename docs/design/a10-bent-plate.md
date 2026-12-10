@@ -142,5 +142,56 @@ on a blank whose fold line is not axis-aligned every ring vertex of two holes is
 authored place on the developed blank. The kernel tests (`strip_hole.rs`) run the cut on a flat
 strip directly: two holes in one seal, and a face that is not the authored strip refusing. The
 CLI end-to-end tests run `add-hole`, `remove-hole` and bolt groups against the real binary. The
-directional pass that selects the portions by a direction and a penetration depth, completing
-the directive, is the next slice on this foundation; native UI invocation is a later slice.
+directional pass of section 7 selects its portions on this foundation; native UI invocation is
+a later slice.
+
+## 7. The directional pass: `cut-by-pass` (upstream #769, item 6a)
+
+The maintainer's workflow (2026-11-22): a simple directional hole or cut that follows the bolt
+workflow — select the part, set a direction and a penetration depth, and cut the folded
+portions the pass actually intersects; a local pass may affect a single portion, a deeper pass
+may reach several.
+
+```text
+beamcraft cut-by-pass --store ROOT --id UUID --operation-id UUID --point X,Y,Z
+    --direction X,Y,Z --depth MM --diameter MM [--op-id UUID] [--revision-id UUID]
+    [--actor-id UUID] [--project-id UUID] [--workspace-id UUID]
+  model::CutByPass -> engine bend::cut_by_pass: the flat runs the pass cuts, one A04 hole
+    record per run on the developed blank -> one revision, one undo unit
+```
+
+* **Portion selection is a 3D question over the folded body.** A flat run is cut when the
+  pass axis crosses the run's mid-surface inside the run, reaches that crossing over
+  `[0, depth]`, and runs right through the thickness there: the pass must start at or before
+  the entry face (a point on the face is outside) and end at or after the exit face. The chord
+  through the thickness must stay across the run, so the pass does not slip into a bend region
+  on its way in or out, and a pass that meets the material of a bend region anywhere over its
+  length refuses; that test narrows the parameter interval of the pass with each condition on
+  the true arcs.
+* **The cut lands on the developed blank.** Each cut run takes one round hole centred where
+  the axis crosses its mid-surface and cut normal to the run by the strip cut of section 6 —
+  the bolt workflow's shape and its ceiling (A14.4): a pass more than 60 degrees off a run's
+  normal refuses rather than leave an oblique opening the A04 vocabulary cannot author. The
+  pass is decided on its axis; the cylinder around it is not tested against neighbouring
+  portions. A local pass cuts one run, a deeper pass may reach several.
+* **Records.** The holes are the ordinary A04 records of section 6, so `remove-hole`,
+  `update-hole`, copy, numbering and reports treat them like any hole. The record of the
+  first run keeps `operation_id`; each later one derives its identity from it and its index
+  in pass order (the A14.4 rule, `derived_op_id`), so a retry authors the same records. The
+  ordinals count on from the plate's persistent hole counter. The replay is the refusal gate:
+  a hole that does not fit inside its run refuses the whole pass.
+* **Refusals.** A non-positive depth or diameter: `INVALID_ARGUMENT`. A pass that meets no
+  portion: `INVALID_ARGUMENT` (the `GEO_OP_NO_EFFECT` mapping, as for a plane cut that
+  misses). `UNSUPPORTED_GEOMETRY`: a pass that starts or ends inside a portion, crosses a bend
+  region, runs along a portion, meets one more than 60 degrees off its normal, a hole that
+  does not fit, a flat or rolled target. Record and ordinal caps: `LIMIT_EXCEEDED`.
+* **Not done.** Rectangular or oval passes; bolt groups drilling a folded plate through a
+  pass; oblique openings; native UI invocation (the engine API and the CLI are this slice).
+
+The engine tests (`crates/steel/src/engine/bend.rs`) pin the `A10/CutByPass/v1` fingerprint
+and the argument rules, a local pass (one record at the exact crossing, the polygon's prism
+removed), the deeper diagonal through a right-angle fold (both legs, closed-form centres, a
+derived record identity, two prisms) and every refusal with its code, field and message; the
+CLI end-to-end tests run the command against the real binary: a local pass with its exact
+centre and prism volume, the replay and one undo unit; the deeper diagonal with its
+`portions`; the refusals with the store unchanged; and the general cuts still refused.

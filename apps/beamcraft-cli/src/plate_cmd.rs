@@ -7,7 +7,9 @@
 
 use crate::report::report_with;
 use beamcraft_commands::array::{ArrayRequest, array_elements, array_ids};
-use beamcraft_commands::bend::{BendRequest, bend_plate_record};
+use beamcraft_commands::bend::{
+    BendRequest, CutByPassRequest, bend_plate_record, cut_by_pass_record,
+};
 use beamcraft_commands::copy::{CopyRequest, PartRecord, copy_element, copy_instance};
 use beamcraft_commands::cut::{
     A13Command, A13Request, CutElement, CutRequest, a13_record, cut_by_plane_record,
@@ -64,8 +66,8 @@ use steel::engine::quantity::{Freshness, is_superseded_algorithm};
 use steel::model::command::{
     AddHole, BendPlate, BendRecord, BendSpec, ChamferPart, CombineParts, CornerStyle,
     CornerTreatment, CreateLoftedPlate, CreatePlate, CreatePolybeam, CreateStraightMember,
-    CutByLine, CutByPart, CutByPlane, CutByPolygon, CutRecord, FitEndToPart, HoleExtent, HoleSpec,
-    KeepSide, MAX_HOLES, MemberKind, PlateCorner, PlateSide, SectionDepthPosition,
+    CutByLine, CutByPart, CutByPass, CutByPlane, CutByPolygon, CutRecord, FitEndToPart, HoleExtent,
+    HoleSpec, KeepSide, MAX_HOLES, MemberKind, PlateCorner, PlateSide, SectionDepthPosition,
     SectionPlacement, SectionPlanePosition, SplitPart,
 };
 use steel::model::command::{
@@ -371,6 +373,13 @@ a13_options!(
     "--angle-rad"
 );
 a13_options!(
+    CUT_BY_PASS_OPTIONS_ALL,
+    "--point",
+    "--direction",
+    "--depth",
+    "--diameter"
+);
+a13_options!(
     A13_CHAMFER_OPTIONS_ALL,
     "--vertex-index",
     "--first-distance",
@@ -561,6 +570,7 @@ fn run(args: &[OsString], candidates: &mut Vec<Json>) -> Run<Json> {
         "split-part" => A13_SPLIT_OPTIONS_ALL,
         "combine-parts" => A13_COMBINE_OPTIONS_ALL,
         "bend-plate" => BEND_OPTIONS_ALL,
+        "cut-by-pass" => CUT_BY_PASS_OPTIONS_ALL,
         "remove-cut" => REMOVE_CUT_OPTIONS,
         "create-workspace" => CREATE_WORKSPACE_OPTIONS,
         "inspect-workspace" | "publish-workspace" => WORKSPACE_OPTIONS,
@@ -643,6 +653,7 @@ fn run(args: &[OsString], candidates: &mut Vec<Json>) -> Run<Json> {
         "split-part" => a13_command(&store, "split-part", &options),
         "combine-parts" => a13_command(&store, "combine-parts", &options),
         "bend-plate" => bend_command(&store, &options),
+        "cut-by-pass" => cut_by_pass_command(&store, &options),
         "create-workspace" | "inspect-workspace" | "publish-workspace" => {
             workspace_command(&store, command, &options, candidates)
         }
@@ -2241,6 +2252,130 @@ fn bend_command(store: &RevisionStore, options: &BTreeMap<&str, &str>) -> Run<Js
         ("revision", revision_json(&result.revision)),
         ("footprint", footprint_json(result.footprint.as_ref())),
     ];
+    if !result.changed_layers.is_empty() {
+        fields.push((
+            "changed_layers",
+            Json::Array(
+                result
+                    .changed_layers
+                    .iter()
+                    .map(|layer| Json::text(layer.clone()))
+                    .collect(),
+            ),
+        ));
+    }
+    Ok(Json::Object(
+        fields
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), value))
+            .collect(),
+    ))
+}
+
+/// Runs `cut-by-pass` (A10, the directional pass): drills a bent plate with a round pass that
+/// starts at `--point`, runs along `--direction` (normalized) over `--depth`, and cuts every
+/// flat portion it runs right through, one hole each, authored on the developed blank. The
+/// reply lists the cut `portions` with their record identities and developed centres; a
+/// replay reports the plate of the accepted revision.
+fn cut_by_pass_command(store: &RevisionStore, options: &BTreeMap<&str, &str>) -> Run<Json> {
+    let mut source = IdSource::system();
+    let mut fresh = || {
+        source.next_id().map_err(|_| Refusal {
+            rule_id: None,
+            code: ErrorCode::BackendUnavailable,
+            message: "no identity could be generated",
+        })
+    };
+    let given = |key: &str| options.get(key).copied();
+    let operation_id =
+        OpId::parse(given("--operation-id").ok_or_else(|| invalid("--operation-id is required"))?)
+            .map_err(id_error)?;
+    let op_id = match given("--op-id") {
+        Some(text) => OpId::parse(text).map_err(id_error)?,
+        None => OpId::from_uuid(fresh()?),
+    };
+    let revision_id = match given("--revision-id") {
+        Some(text) => RevisionId::parse(text).map_err(id_error)?,
+        None => RevisionId::from_uuid(fresh()?),
+    };
+    let actor = match given("--actor-id") {
+        Some(text) => Uuid7::parse(text).map_err(Refusal::from)?,
+        None => Uuid7::parse(&fresh()?.to_string()).map_err(Refusal::from)?,
+    };
+    let project = match given("--project-id") {
+        Some(text) => ProjectId::parse(text).map_err(id_error)?,
+        None => ProjectId::from_uuid(fresh()?),
+    };
+    let workspace = match given("--workspace-id") {
+        Some(text) => WorkspaceId::parse(text).map_err(id_error)?,
+        None => WorkspaceId::from_uuid(fresh()?),
+    };
+    let direction =
+        translation(given("--direction").ok_or_else(|| invalid("--direction is required"))?)?;
+    let squared = direction.iter().map(|v| v * v).sum::<f64>();
+    if !squared.is_finite() || squared <= 0.0 {
+        return Err(invalid("--direction is a non-zero vector"));
+    }
+    let norm = squared.sqrt();
+    let size = |key: &'static str| -> Run<f64> {
+        given(key)
+            .ok_or_else(|| invalid("--depth and --diameter are required"))?
+            .parse::<f64>()
+            .map_err(|_| invalid("a number is malformed"))
+    };
+    let result = cut_by_pass_record(
+        store,
+        &CutByPassRequest {
+            op_id,
+            revision_id,
+            actor,
+            project,
+            workspace,
+            command: CutByPass {
+                target_id: ElementId::parse(
+                    given("--id").ok_or_else(|| invalid("--id is required"))?,
+                )
+                .map_err(id_error)?,
+                operation_id,
+                point_mm: translation(
+                    given("--point").ok_or_else(|| invalid("--point is required"))?,
+                )?,
+                direction: direction.map(|v| v / norm),
+                depth_mm: size("--depth")?,
+                diameter_mm: size("--diameter")?,
+            },
+        },
+        &mut NoFault,
+    )?;
+    let outcome = if result.replayed {
+        "cut_by_pass_replayed"
+    } else {
+        "cut_by_pass_applied"
+    };
+    let mut fields = vec![
+        ("outcome", Json::text(outcome)),
+        ("op_id", Json::text(op_id.to_string())),
+        ("element", plate_json(&result.plate)?),
+        ("revision", revision_json(&result.revision)),
+        ("footprint", footprint_json(result.footprint.as_ref())),
+    ];
+    if !result.holes.is_empty() {
+        let portions = result
+            .holes
+            .iter()
+            .map(|hole| {
+                Ok(Json::object([
+                    ("portion", Json::uint(hole.portion as u64)),
+                    ("operation_id", Json::text(hole.operation_id.to_string())),
+                    (
+                        "centre_mm",
+                        Json::Array(vec![num(hole.centre_mm[0])?, num(hole.centre_mm[1])?]),
+                    ),
+                ]))
+            })
+            .collect::<Run<Vec<_>>>()?;
+        fields.push(("portions", Json::Array(portions)));
+    }
     if !result.changed_layers.is_empty() {
         fields.push((
             "changed_layers",

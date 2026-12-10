@@ -451,6 +451,16 @@ bend-plate --store ROOT --id UUID --operation-id UUID --kind fold|roll --point-a
     [--revision-id UUID] [--actor-id UUID] [--project-id UUID] [--workspace-id UUID]
 ```
 
+### cut-by-pass
+
+write.
+
+```text
+cut-by-pass --store ROOT --id UUID --operation-id UUID --point X,Y,Z --direction X,Y,Z --depth MM
+    --diameter MM [--op-id UUID] [--revision-id UUID] [--actor-id UUID] [--project-id UUID]
+    [--workspace-id UUID]
+```
+
 ## delete
 
 ### delete-element

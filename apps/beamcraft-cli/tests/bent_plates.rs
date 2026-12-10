@@ -390,6 +390,11 @@ fn plate_of(f: &support::StoreFixture, id: &str) -> Json {
     by_id(&plates(f), id).clone()
 }
 
+/// One plate of an inspection reply, owned.
+fn owned_plate(inspection: &Json, id: &str) -> Json {
+    by_id(list(inspection, "plates"), id).clone()
+}
+
 /// A hole record of a bent plate is a hole of the developed blank (item 6a, the foundation
 /// of the directional pass): `add-hole` in developed coordinates drills the flat leg that
 /// contains the hole and only that leg, a hole in a bend region or over a blank edge refuses,
@@ -663,4 +668,297 @@ fn a_fold_refuses_a_plate_whose_holes_a_bolt_group_owns() {
     let folded = &plate_of(&f, &low);
     assert_eq!(hole_count(folded), 0);
     assert_eq!(list(folded, "bends").len(), 1);
+}
+
+const PASS_OP: &str = "019a7bf0-0000-7000-8000-0000000000c1";
+const PASS_HOST_OP: &str = "019a7bf0-0000-7000-8000-0000000000d1";
+const PASS_OP_2: &str = "019a7bf0-0000-7000-8000-0000000000c2";
+const PASS_HOST_OP_2: &str = "019a7bf0-0000-7000-8000-0000000000d2";
+/// The pass undone in the draft workspace, whose fork already carries the ids above.
+const DRAFT_OP: &str = "019a7bf0-0000-7000-8000-0000000000c3";
+const DRAFT_HOST_OP: &str = "019a7bf0-0000-7000-8000-0000000000d3";
+/// The unit diagonal of `+y` and `+z`.
+const DIAGONAL: &str = "0,0.7071067811865476,0.7071067811865476";
+
+/// The arguments of one `cut-by-pass` of record `operation` and request `host`.
+fn pass<'a>(id: &'a str, operation: &'a str, host: &'a str, extra: &[&'a str]) -> Vec<&'a str> {
+    let mut args = vec!["--id", id, "--operation-id", operation, "--op-id", host];
+    args.extend_from_slice(extra);
+    args
+}
+
+/// A local pass cuts one leg: the hole is an ordinary record of the developed blank, centred
+/// where the axis crosses the leg, the body loses the hole's prism, a retry replays, and one
+/// command is one undo unit.
+#[test]
+fn a_local_pass_cuts_one_leg_and_undoes_as_one_unit() {
+    let f = support::StoreFixture::new("a10-pass-local");
+    let id = folded(&f, "Folded");
+    let bent = volume_mm3(by_id(&plates(&f), &id));
+    let extra = [
+        "--point",
+        "500,500,1",
+        "--direction",
+        "0,0,-1",
+        "--depth",
+        "4",
+        "--diameter",
+        "22",
+    ];
+    let applied = ok(&f, "cut-by-pass", &pass(&id, PASS_OP, PASS_HOST_OP, &extra));
+    assert_eq!(text(&applied, "outcome"), "cut_by_pass_applied");
+    let portions = list(&applied, "portions");
+    assert_eq!(portions.len(), 1);
+    assert_eq!(at(&portions[0], &["portion"]).unsigned().unwrap(), 0);
+    assert_eq!(text(&portions[0], "operation_id"), PASS_OP);
+    let centre = list(&portions[0], "centre_mm");
+    assert_eq!(
+        (centre[0].float().unwrap(), centre[1].float().unwrap()),
+        (500.0, 500.0)
+    );
+    let plate = &plate_of(&f, &id);
+    assert_eq!(hole_count(plate), 1);
+    let records = list(plate, "hole_records");
+    assert_eq!(records.len(), 1);
+    assert_eq!(text(&records[0], "operation_id"), PASS_OP);
+    let removed = bent - volume_mm3(plate);
+    assert!(
+        (removed - ngon_area(&list(plate, "holes_mm")[0], 11.0) * 2.0).abs() <= 1e-6 * removed,
+        "{removed}"
+    );
+    // The same request again replays the recorded result and writes nothing.
+    let before = ok(&f, "open-revision", &[]);
+    let replay = ok(&f, "cut-by-pass", &pass(&id, PASS_OP, PASS_HOST_OP, &extra));
+    assert_eq!(text(&replay, "outcome"), "cut_by_pass_replayed");
+    assert_eq!(ok(&f, "open-revision", &[]), before);
+
+    // One command is one undo unit: a personal workspace holds the bent plate, the pass is
+    // applied in it, and the undo rolls the body back to the plain bent plate.
+    let draft = f.root.join("draft-pass");
+    std::fs::create_dir(&draft).unwrap();
+    let draft = draft.to_str().unwrap().to_owned();
+    ok(&f, "create-workspace", &["--workspace-dir", &draft]);
+    let in_draft = |command: &str, extra: &[&str]| {
+        let (code, body) = support::StoreFixture::run_in(&draft, command, extra);
+        assert_eq!(code, 0, "{command} {extra:?}: {body:?}");
+        body
+    };
+    let draft_id = text(
+        at(
+            &in_draft(
+                "create-plate",
+                &[
+                    "--width",
+                    "1000",
+                    "--length",
+                    "2000",
+                    "--thickness",
+                    "2",
+                    "--name",
+                    "Draft",
+                ],
+            ),
+            &["plate"],
+        ),
+        "element_id",
+    );
+    in_draft(
+        "bend-plate",
+        &[
+            "--id",
+            &draft_id,
+            "--operation-id",
+            UNDO_OP,
+            "--kind",
+            "fold",
+            "--point-a",
+            "0,1000,0",
+            "--point-b",
+            "1000,1000,0",
+            "--radius",
+            "8",
+            "--angle-rad",
+            "1.5707963267948966",
+        ],
+    );
+    let plain = volume_mm3(&owned_plate(&in_draft("inspect-elements", &[]), &draft_id));
+    in_draft(
+        "cut-by-pass",
+        &pass(&draft_id, DRAFT_OP, DRAFT_HOST_OP, &extra),
+    );
+    let drilled = owned_plate(&in_draft("inspect-elements", &[]), &draft_id);
+    assert_eq!(hole_count(&drilled), 1);
+    assert!(volume_mm3(&drilled) < plain);
+    // The undo takes no store: it rolls the draft workspace itself.
+    let mut undo = Command::new(env!("CARGO_BIN_EXE_beamcraft"));
+    undo.args(["undo-workspace", "--workspace-dir", draft.as_str()]);
+    let undo = undo.output().unwrap();
+    assert!(
+        undo.status.success(),
+        "{}",
+        String::from_utf8_lossy(&undo.stdout)
+    );
+    let undone = owned_plate(&in_draft("inspect-elements", &[]), &draft_id);
+    assert_eq!(hole_count(&undone), 0);
+    assert_eq!(volume_mm3(&undone), plain);
+}
+
+/// The maintainer's own example: a diagonal pass through the first leg reaches the second
+/// only when it runs deep enough. Each hole sits at the closed-form position of the developed
+/// blank, the second record derives its identity from the first, and both are ordinary hole
+/// records.
+#[test]
+fn a_deeper_pass_reaches_the_second_leg_and_a_local_one_does_not() {
+    let f = support::StoreFixture::new("a10-pass-deep");
+    let id = folded(&f, "Folded");
+    let bent = volume_mm3(by_id(&plates(&f), &id));
+    // The diagonal starts 6 mm under the first leg and meets its mid-surface at `y = 900`.
+    let local = ok(
+        &f,
+        "cut-by-pass",
+        &pass(
+            &id,
+            PASS_OP,
+            PASS_HOST_OP,
+            &[
+                "--point",
+                "500,894,-6",
+                "--direction",
+                DIAGONAL,
+                "--depth",
+                "20",
+                "--diameter",
+                "22",
+            ],
+        ),
+    );
+    assert_eq!(list(&local, "portions").len(), 1);
+    assert_eq!(hole_count(by_id(&plates(&f), &id)), 1);
+    let deep = ok(
+        &f,
+        "cut-by-pass",
+        &pass(
+            &id,
+            PASS_OP_2,
+            PASS_HOST_OP_2,
+            &[
+                "--point",
+                "300,894,-6",
+                "--direction",
+                DIAGONAL,
+                "--depth",
+                "170",
+                "--diameter",
+                "22",
+            ],
+        ),
+    );
+    let portions = list(&deep, "portions");
+    assert_eq!(portions.len(), 2);
+    let ids: Vec<String> = portions
+        .iter()
+        .map(|portion| text(portion, "operation_id"))
+        .collect();
+    assert_eq!(ids[0], PASS_OP_2);
+    assert_ne!(ids[1], PASS_OP_2);
+    // Closed forms of the deep pass, on the line `x = 300`: the first hole where the 45-degree
+    // line `z = y - 900` meets `z = 0`; the second where it meets the second leg's mid-plane,
+    // `y = tangent + 9`, which is `z - 9` up the leg from the end of the bend region.
+    let (mid, half) = (9.0, core::f64::consts::FRAC_PI_4);
+    let leg = 1000.0 - mid * half + mid;
+    let centres = [
+        [300.0, 900.0],
+        [300.0, 1000.0 + mid * half + (leg - 900.0 - mid)],
+    ];
+    for (portion, centre) in portions.iter().zip(centres) {
+        let found = list(portion, "centre_mm");
+        assert!(
+            (found[0].float().unwrap() - centre[0]).abs() <= 1e-9
+                && (found[1].float().unwrap() - centre[1]).abs() <= 1e-9,
+            "{found:?} vs {centre:?}"
+        );
+    }
+    let plate = &plate_of(&f, &id);
+    assert_eq!(hole_count(plate), 3);
+    let records = list(plate, "hole_records");
+    assert_eq!(
+        records
+            .iter()
+            .map(|record| text(record, "operation_id"))
+            .collect::<Vec<_>>(),
+        vec![PASS_OP.to_owned(), PASS_OP_2.to_owned(), ids[1].clone(),]
+    );
+    let removed = bent - volume_mm3(plate);
+    assert!(
+        (removed - 3.0 * ngon_area(&list(plate, "holes_mm")[0], 11.0) * 2.0).abs()
+            <= 1e-6 * removed,
+        "{removed}"
+    );
+    // Each hole is an ordinary record: `remove-hole` takes the second leg's out by itself.
+    ok(&f, "remove-hole", &["--id", &id, "--operation-id", &ids[1]]);
+    assert_eq!(hole_count(by_id(&plates(&f), &id)), 2);
+}
+
+/// A pass that cannot be served refuses with its code and changes nothing; the flat-plate
+/// operations stay refused on a bent plate, so no general cut is admitted.
+#[test]
+fn a_pass_that_cannot_be_served_changes_nothing() {
+    let f = support::StoreFixture::new("a10-pass-refusals");
+    let id = folded(&f, "Folded");
+    let flat = create(&f, "1000", "2000", "Flat");
+    let refused_with = |id: &str, code: &str, extra: &[&str]| {
+        let before = ok(&f, "open-revision", &[]);
+        let (exit, body) = f.run("cut-by-pass", &pass(id, PASS_OP, PASS_HOST_OP, extra));
+        assert_eq!(exit, 2, "{extra:?}: {body:?}");
+        assert_eq!(text(&body, "code"), code, "{extra:?}");
+        assert_eq!(ok(&f, "open-revision", &[]), before, "{extra:?}");
+    };
+    // (target, code, point, direction, depth). The pass meets nothing; it ends inside the
+    // first leg; it crosses the bend region in the corner between the legs; it meets the
+    // first leg 75 degrees off its normal; it runs in the mid-surface of the first leg; a
+    // flat plate is not cut by a pass; a zero depth and a zero direction are argument errors.
+    for (target, code, point, direction, depth) in [
+        (&id, "INVALID_ARGUMENT", "500,500,50", "0,0,-1", "10"),
+        (&id, "UNSUPPORTED_GEOMETRY", "500,500,1", "0,0,-1", "1.5"),
+        (&id, "UNSUPPORTED_GEOMETRY", "500,996,-6", "0,0,1", "20"),
+        (
+            &id,
+            "UNSUPPORTED_GEOMETRY",
+            "500,800,1",
+            "0,0.9659258262890683,-0.25881904510252074",
+            "40",
+        ),
+        (&id, "UNSUPPORTED_GEOMETRY", "500,100,0", "0,1,0", "300"),
+        (&flat, "UNSUPPORTED_GEOMETRY", "500,500,1", "0,0,-1", "4"),
+        (&id, "INVALID_ARGUMENT", "500,500,1", "0,0,-1", "0"),
+        (&id, "INVALID_ARGUMENT", "500,500,1", "0,0,0", "4"),
+    ] {
+        refused_with(
+            target,
+            code,
+            &[
+                "--point",
+                point,
+                "--direction",
+                direction,
+                "--depth",
+                depth,
+                "--diameter",
+                "22",
+            ],
+        );
+    }
+    // The general cuts stay refused on a bent plate: a polygon cut is not admitted.
+    refused(
+        &f,
+        "cut-by-polygon",
+        &[
+            "--id",
+            &id,
+            "--operation-id",
+            HOLE_OP_3,
+            "--polygon",
+            "100,100;200,100;200,200;100,200",
+        ],
+    );
 }
