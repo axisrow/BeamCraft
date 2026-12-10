@@ -141,7 +141,11 @@ fn the_shipped_india_environment_lists_its_sections_and_provenance() {
     assert_eq!(num(&paged3, &["entry_count"]), 330.0);
     let tail = at(&paged3, &["entries"]).array().unwrap();
     assert_eq!(tail.len(), 10);
-    let entries: Vec<&Json> = entries.iter().chain(rest.iter()).chain(tail.iter()).collect();
+    let entries: Vec<&Json> = entries
+        .iter()
+        .chain(rest.iter())
+        .chain(tail.iter())
+        .collect();
     let npb300 = entries
         .iter()
         .find(|e| text(e, "designation") == "NPB300x150x42.24")
