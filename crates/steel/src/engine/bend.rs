@@ -1027,8 +1027,8 @@ fn narrow(interval: [f64; 2], value: f64, slope: f64, at_least: bool) -> [f64; 2
 
 /// The parts of a parameter interval where `q0 + u * dq` stays within `half` of the circle of
 /// `radius` about `centre`: the interval between its crossings of the outer circle, without
-/// the open stretch inside the inner one. A piece is empty when its low end is above its
-/// high end.
+/// the open stretch inside the inner one. A point that does not move is in the band only
+/// between the two circles. A piece is empty when its low end is above its high end.
 fn in_band(
     interval: [f64; 2],
     q0: [f64; 2],
@@ -1065,6 +1065,9 @@ fn in_band(
             [outer[0], outer[1].min(low)],
             [outer[0].max(high), outer[1]],
         ],
+        // A pass with no step in the section plane stays at one point: inside the inner circle
+        // it never reaches the material.
+        None if qq == 0.0 && ee < (radius - half) * (radius - half) => [empty, empty],
         None => [outer, empty],
     }
 }
@@ -1120,10 +1123,11 @@ fn meets_span(
 /// the pass sweeps through the thickness is what meets the material, so it decides both ways:
 /// the chord of a cut run must stay inside the run (it may not slip into a neighbouring bend
 /// region or out through an edge of the blank), and a run whose mid-surface the axis crosses
-/// outside the run still refuses when that chord lies partly inside it. A pass that meets the
-/// material of a bend region refuses, and so does one that runs along a run; a pass that meets
-/// nothing is an argument error. Returns the cut runs with where the axis crosses each, as
-/// `(s, m)` of the developed blank, in the order the pass meets them.
+/// outside the run still refuses when the part of that chord within the length of the pass lies
+/// partly inside it. A pass that meets the material of a bend region refuses, and so does one
+/// that runs along a run; a pass that meets nothing is an argument error. Returns the cut runs
+/// with where the axis crosses each, as `(s, m)` of the developed blank, in the order the pass
+/// meets them.
 fn pass_holes(
     command: &CutByPass,
     folded: &Folded,
@@ -1200,7 +1204,11 @@ fn pass_holes(
             ])
         };
         let [s, m] = on_run(reach);
-        let (near_chord, far_chord) = (on_run(reach - band), on_run(reach + band));
+        // The chord as far as the pass reaches: beyond either end of the pass it meets nothing.
+        let (near_chord, far_chord) = (
+            on_run((reach - band).max(0.0)),
+            on_run((reach + band).min(depth)),
+        );
         let across = (
             near_chord[0].min(far_chord[0]),
             near_chord[0].max(far_chord[0]),
@@ -2379,6 +2387,16 @@ mod tests {
                 "{command:?}"
             );
         }
+        // Nearly parallel to the first leg, inside its thickness band just beyond its free
+        // edge, and stopped short of it: the chord beyond the end of the pass meets nothing.
+        let error = refused(
+            &pass([40.0, -5.0, 0.5], [0.0, 0.96, -0.28], 3.0, 4.0),
+            Some(&authored),
+        );
+        assert_eq!(
+            (error.code, error.field, error.message),
+            (ErrorCode::InvalidArgument, "point_mm", PASS_MISSES)
+        );
         // The targets: a flat plate, a roll, another element and a missing plate.
         let command = pass([40.0, 20.0, 1.0], down, 4.0, 10.0);
         let mut flat = folded_angle();
@@ -2891,6 +2909,17 @@ mod tests {
         assert_eq!(
             (error.code, error.field, error.message),
             (ErrorCode::InvalidArgument, "point_mm", PASS_MISSES)
+        );
+        // Exactly along the fold direction the pass stays on one line of the section: from
+        // inside the hollow of the bend it meets nothing, on the mid radius it meets the bend.
+        let error = refused([40.0, 47.174, 4.7574], [1.0, 0.0, 0.0]);
+        assert_eq!(
+            (error.code, error.message),
+            (ErrorCode::InvalidArgument, PASS_MISSES)
+        );
+        assert_eq!(
+            refused([40.0, 49.2954, 2.636], [1.0, 0.0, 0.0]).message,
+            PASS_BEND
         );
     }
 }

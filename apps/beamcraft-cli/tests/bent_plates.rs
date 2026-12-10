@@ -834,14 +834,16 @@ fn a_pass_that_cannot_be_served_changes_nothing() {
         assert_eq!(text(&body, "code"), code, "{extra:?}");
         assert_eq!(ok(&f, "open-revision", &[]), before, "{extra:?}");
     };
-    // (target, code, point, direction, depth). The pass meets nothing; it ends inside the
-    // first leg; it crosses the bend region in the corner between the legs; it meets the
-    // first leg 75 degrees off its normal; it runs in the mid-surface of the first leg; it
-    // cuts the first leg and meets the second through the second leg's far edge although the
-    // axis crosses that leg beyond its end; a flat plate is not cut by a pass; a zero depth
-    // and a zero direction are argument errors.
+    // (target, code, point, direction, depth). The pass meets nothing, once from above the
+    // first leg and once nearly parallel to it, just beyond its free edge and stopped short of
+    // it; it ends inside the first leg; it crosses the bend region in the corner between the
+    // legs; it meets the first leg 75 degrees off its normal; it runs in the mid-surface of the
+    // first leg; it cuts the first leg and meets the second through the second leg's far edge
+    // although the axis crosses that leg beyond its end; a flat plate is not cut by a pass; a
+    // zero depth and a zero direction are argument errors.
     for (target, code, point, direction, depth) in [
         (&id, "INVALID_ARGUMENT", "500,500,50", "0,0,-1", "10"),
+        (&id, "INVALID_ARGUMENT", "500,-5,0.5", "0,0.96,-0.28", "3"),
         (&id, "UNSUPPORTED_GEOMETRY", "500,500,1", "0,0,-1", "1.5"),
         (&id, "UNSUPPORTED_GEOMETRY", "500,996,-6", "0,0,1", "20"),
         (

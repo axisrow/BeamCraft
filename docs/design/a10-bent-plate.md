@@ -168,10 +168,11 @@ beamcraft cut-by-pass --store ROOT --id UUID --operation-id UUID --point X,Y,Z
   rectangle of the run decides both ways: the chord of a cut run must stay inside the run, so
   the pass does not slip into a bend region on its way in or out or leave through an edge of
   the blank; and a run whose mid-surface the axis crosses outside the run still refuses when
-  that chord lies partly inside it. A pass that meets the material of a bend region anywhere
-  over its length refuses; that test narrows the parameter interval of the pass with each
-  condition on the true arcs, for either way the fold turns, and with its place along the fold
-  direction.
+  the part of that chord within the length of the pass lies partly inside it. A pass that meets
+  the material of a bend region anywhere over its length refuses; that test narrows the
+  parameter interval of the pass with each condition on the true arcs, for either way the fold
+  turns, and with its place along the fold direction; a pass along the fold direction from
+  inside the hollow of a bend meets nothing.
 * **The cut lands on the developed blank.** Each cut run takes one round hole centred where
   the axis crosses its mid-surface and cut normal to the run by the strip cut of section 6 —
   the bolt workflow's shape and its ceiling (A14.4): a pass more than 60 degrees off a run's
@@ -203,7 +204,9 @@ centres, a derived record identity, two prisms) and every refusal with its code,
 message — among them the pass that cuts one leg and meets the second through its far edge. The
 same diagonal cuts both legs of a fold that turns the other way while a pass through that fold's
 bend region refuses, and a pass with a component along the fold direction is placed at its
-drifted crossing while the bend test reads where the pass is along the fold. Swapping the two
+drifted crossing while the bend test reads where the pass is along the fold. A pass nearly
+parallel to a portion beyond its free edge that stops short of it, and a pass along the fold
+direction from inside the hollow of a bend, meet nothing and say so. Swapping the two
 sweep-sign conditions of the bend test, or dropping its narrowing along the fold direction,
 fails these tests. The CLI end-to-end tests run the command against the real binary: a local
 pass with its exact centre and prism volume and its replay; the deeper diagonal with its
