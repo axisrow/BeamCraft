@@ -15,6 +15,8 @@ pub(super) const HELP: &str = concat!(
     "detaching it is DEPENDENCY_CONFLICT until another main part is named); explode-assembly ",
     "--store ROOT --id ASSEMBLY_UUID [same ids] (A16: dissolves one level; the assembly is ",
     "deleted, its direct parts become loose and do not change, sub-assemblies stay assemblies); ",
-    "assemblies --store ROOT (verified head: assemblies, their parts, parent and main part). ",
+    "assemblies --store ROOT [--offset N --limit N] (verified head: assemblies, their ",
+    "parts, parent and main part; each page carries assembly_count, offset, page_size and ",
+    "next_offset, null on the last page). ",
     "delete-element refuses an assembly that still has parts and a main part",
 );
