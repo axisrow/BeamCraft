@@ -43,8 +43,9 @@ cut does. A committed record is re-admitted at every evaluation.
   complement of the largest gap about the apex — gives the true wrap angle
   `theta = theta_dev / sin(phi)`.
 
-Both forms refuse corner treatments, holes, cuts and a thickness side: the unfold is the
-mid-surface, so nothing of the flat-plate evaluation applies.
+Both forms refuse corner treatments, cuts and a thickness side: the unfold is the
+mid-surface, so nothing of the flat-plate evaluation applies. Holes are served on the flat
+runs of a fold (section 6).
 
 ## 3. The body
 
@@ -86,3 +87,46 @@ development alone (machine precision between them). The engine tests replay the 
 invariance through `evaluate_plate`, including the two-radii-one-volume check, and the
 documented refusals. The CLI end-to-end tests run `bend-plate` against the real binary:
 the recorded volume, the replay, the overlapping-fold refusal, the undo, and the copy.
+
+## 6. Holes of the developed blank (upstream #769, item 6a)
+
+A hole of a bent plate is a hole of the developed blank: cut the flat, then bend. The plate's
+ordinary A04 hole records (F04 section 4, amendment A-2) are authored on the blank in
+element-local `z = 0` and need no new attribute, so the schema descriptor is unchanged. The
+maintainer's direction of 2026-11-22 keeps the scope to a simple directional hole or cut; no
+boolean on the curved body, no B-Rep and no general solid modelling is involved.
+
+* **The cut is normal to the flat run.** A record must lie inside one flat run of the fold,
+  clear of the bend regions, the blank edges and the other holes; `evaluate_plate` maps it to
+  that run and cuts it through the run's two broad faces. A record outside every run, and any
+  record on a roll (which has no flat run), is `UNSUPPORTED_GEOMETRY`.
+* **The construction is a strip cut that the G09 seal certifies**
+  (`steel::kernel::strip_hole`). The folded body is the G13 loft of the cross-section along
+  the fold direction, so a flat run is a pair of broad wall faces (`ruled:w<i>`). Both are
+  re-triangulated with the hole rings as further holes through the kernel's cap triangulation
+  and its exact admission (the through hole of a plate keeps its caps the same way), the rings
+  are joined by the hole walls `cut:f.h<ordinal>.s<k>`, and the seal certifies the closed
+  shell against the analytic volume (the body minus each ring's exact prism,
+  `area x thickness`), its Euler characteristic (minus two per hole) and its genus (plus one
+  per hole). The kernel's directed member cutter does not serve the folded body: its bend
+  facets always lie inside a perpendicular cutter's range, and it refuses the mix of flat and
+  faceted walls.
+* **Quantities.** The net volume is the certified mesh, the gross volume stays the thickness
+  times the developed area, and the removed volume is measured between the meshes, so a hole
+  removes exactly its prism whatever the faceting of the bends. A holed bent plate carries the
+  label `kernel-a10-bent-plate-hole-volume/1`; an unholed one keeps its label.
+* **What stays refused.** Plane cuts, polygon cuts, part cuts and corner treatments on a bent
+  plate, and the deprecated create-authored holes. A bolt group that generates holes does not
+  drill a folded plate: its decision reads the developed outline's box in the flat, which is
+  not where the folded material lies (`UNSUPPORTED_GEOMETRY`, field `hole_mode`).
+* **Consequences.** `add-hole`, `update-hole` and `remove-hole` address a bent plate's records
+  in developed coordinates; `bend-plate` on a drilled plate serves the holes that fall in flat
+  runs; `copy-element` carries the records with fresh identities, as for any plate. One
+  command stays one revision and one undo unit.
+
+The engine tests (`crates/steel/src/engine/bend.rs`) compare the removed volume with the
+closed form of the regular polygon's area times the thickness, place the rims of a hole of the
+vertical leg on both of its faces and pin every refusal; the CLI end-to-end test runs
+`add-hole`, `remove-hole` and a bolt group against the real binary. The directional pass that
+selects the portions by a direction and a penetration depth, completing the directive, is the
+next slice on this foundation; native UI invocation is a later slice.

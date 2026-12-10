@@ -596,7 +596,10 @@ pub fn cutter_field(mut error: OpFailure, existing_holes: usize) -> OpFailure {
 }
 
 /// Exact prism volume `|area| * (z1 - z0)` of the cavity, enclosed outward.
-fn prism_volume(cavity: &Cavity, z0: f64, z1: f64) -> Result<Enclosure, OpFailure> {
+///
+/// Shared with the steel crate: a hole through a flat strip of a folded plate is the same
+/// prism of the cavity over the strip's thickness.
+pub fn prism_volume(cavity: &Cavity, z0: f64, z1: f64) -> Result<Enclosure, OpFailure> {
     let range = || OpFailure::numeric(OpField::Volume, OpDefect::NumericRange, Stage::Quantities);
     let points = cavity.points();
     let e = min_exponent(points.iter().flat_map(|p| [p.x, p.y]).chain([z0, z1]));

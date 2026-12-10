@@ -26,6 +26,14 @@ const OVERLAP_OP: &str = "019a7bf0-0000-7000-8000-0000000000a3";
 const UNDO_OP: &str = "019a7bf0-0000-7000-8000-0000000000a4";
 const FOLD_HOST_OP: &str = "019a7bf0-0000-7000-8000-0000000000b1";
 const ROLL_HOST_OP: &str = "019a7bf0-0000-7000-8000-0000000000b2";
+const HOLE_OP: &str = "019a7bf0-0000-7000-8000-0000000000a5";
+const HOLE_OP_2: &str = "019a7bf0-0000-7000-8000-0000000000a6";
+const HOLE_OP_3: &str = "019a7bf0-0000-7000-8000-0000000000a7";
+const GROUP: &str = "019a7bf0-0000-7000-8000-0000000000e1";
+const SYNTHETIC: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../assets/libraries/synthetic-fasteners.usda"
+);
 
 fn ok(f: &support::StoreFixture, command: &str, extra: &[&str]) -> Json {
     let (code, body) = f.run(command, extra);
@@ -338,4 +346,209 @@ fn a_roll_records_the_cylinder_and_a_copy_keeps_it() {
         (copy_volume - volume).abs() <= 1.0,
         "{copy_volume} vs {volume}"
     );
+}
+
+/// A 1000 x 2000 x 2 blank folded 90 degrees on r 8 about `y = 1000`: the first leg lies in
+/// `z = 0` up to `y = 1000 - 9 pi/4`, the second rises from `(1000 - 9 pi/4 + 9, 9)`.
+fn folded(f: &support::StoreFixture, name: &str) -> String {
+    let id = create(f, "1000", "2000", name);
+    bend(
+        f,
+        &id,
+        &[
+            "--operation-id",
+            FOLD_OP,
+            "--kind",
+            "fold",
+            "--point-a",
+            "0,1000,0",
+            "--point-b",
+            "1000,1000,0",
+            "--radius",
+            "8",
+            "--angle-rad",
+            "1.5707963267948966",
+        ],
+    );
+    id
+}
+
+/// The area of the regular inscribed polygon of radius `radius` that a hole of the inspection
+/// lists: a round hole's area as an independent closed form.
+fn ngon_area(hole: &Json, radius: f64) -> f64 {
+    let sides = hole.array().unwrap().len() as f64;
+    0.5 * sides * radius * radius * (core::f64::consts::TAU / sides).sin()
+}
+
+fn hole_count(plate: &Json) -> u64 {
+    at(plate, &["hole_count"]).unsigned().unwrap()
+}
+
+/// One plate of the store's inspection, owned.
+fn plate_of(f: &support::StoreFixture, id: &str) -> Json {
+    by_id(&plates(f), id).clone()
+}
+
+/// A hole record of a bent plate is a hole of the developed blank (item 6a, the foundation
+/// of the directional pass): `add-hole` in developed coordinates drills the flat leg that
+/// contains the hole and only that leg, a hole in a bend region or over a blank edge refuses,
+/// `remove-hole` takes a record out, and a bolt group that generates holes does not drill a
+/// folded plate.
+#[test]
+fn a_hole_record_of_a_bent_plate_is_a_hole_of_the_developed_blank() {
+    let f = support::StoreFixture::new("a10-developed-hole");
+    let id = folded(&f, "Folded");
+    let bent = volume_mm3(by_id(&plates(&f), &id));
+
+    // Inside the first leg: cut normal to it, and the body loses the hole's prism.
+    ok(
+        &f,
+        "add-hole",
+        &[
+            "--id",
+            &id,
+            "--operation-id",
+            HOLE_OP,
+            "--hole-round",
+            "500,500,22",
+        ],
+    );
+    let plate = &plate_of(&f, &id);
+    assert_eq!(hole_count(plate), 1);
+    let holes = list(plate, "holes_mm");
+    assert_eq!(holes.len(), 1);
+    assert_eq!(holes[0].array().unwrap().len(), 36);
+    let removed = bent - volume_mm3(plate);
+    assert!(
+        (removed - ngon_area(&holes[0], 11.0) * 2.0).abs() <= 1e-6 * removed,
+        "{removed}"
+    );
+    assert_eq!(list(plate, "bends").len(), 1);
+
+    // The second leg too: 30 mm up it from the end of the bend region.
+    let up = 1000.0 + 9.0 * core::f64::consts::FRAC_PI_4 + 30.0;
+    ok(
+        &f,
+        "add-hole",
+        &[
+            "--id",
+            &id,
+            "--operation-id",
+            HOLE_OP_2,
+            "--hole-round",
+            &format!("500,{up},22"),
+        ],
+    );
+    let plate = &plate_of(&f, &id);
+    assert_eq!(hole_count(plate), 2);
+    let removed = bent - volume_mm3(plate);
+    assert!(
+        (removed - 2.0 * ngon_area(&list(plate, "holes_mm")[0], 11.0) * 2.0).abs()
+            <= 1e-6 * removed,
+        "{removed}"
+    );
+
+    // In a bend region, or over the blank's end: refused, and the store is unchanged.
+    refused(
+        &f,
+        "add-hole",
+        &[
+            "--id",
+            &id,
+            "--operation-id",
+            HOLE_OP_3,
+            "--hole-round",
+            "500,1005,22",
+        ],
+    );
+    refused(
+        &f,
+        "add-hole",
+        &[
+            "--id",
+            &id,
+            "--operation-id",
+            HOLE_OP_3,
+            "--hole-round",
+            "5,500,22",
+        ],
+    );
+    refused(
+        &f,
+        "cut-by-plane",
+        &[
+            "--id",
+            &id,
+            "--operation-id",
+            HOLE_OP_3,
+            "--point",
+            "0,500,0",
+            "--normal",
+            "0,1,0",
+            "--keep",
+            "positive",
+        ],
+    );
+
+    // A record leaves again by its identity.
+    ok(&f, "remove-hole", &["--id", &id, "--operation-id", HOLE_OP]);
+    assert_eq!(hole_count(by_id(&plates(&f), &id)), 1);
+
+    // A bolt group that generates holes does not drill the folded plate: its decision reads
+    // the developed outline's box in the flat. With `none` the group connects the plate. The
+    // row bears on the first leg at `y = 250` and runs up through the lid above it.
+    let lid = text(
+        at(
+            &ok(
+                &f,
+                "create-plate",
+                &[
+                    "--width",
+                    "1000",
+                    "--length",
+                    "500",
+                    "--thickness",
+                    "10",
+                    "--name",
+                    "Lid",
+                ],
+            ),
+            &["plate"],
+        ),
+        "element_id",
+    );
+    let group = [
+        "--name",
+        "G",
+        "--new-id",
+        GROUP,
+        "--parts",
+        &format!("{id},{lid}"),
+        "--fastener-library",
+        SYNTHETIC,
+        "--designation",
+        "SYN-BOLT-12x50",
+        "--point1",
+        "0,250,0",
+        "--point2",
+        "600,250,0",
+        "--plane-normal",
+        "0,0,1",
+        "--offset-start",
+        "100",
+        "--spacings",
+        "150",
+    ];
+    let before = ok(&f, "open-revision", &[]);
+    let (code, body) = f.run("create-bolt-group", &group);
+    assert_eq!(code, 2, "{body:?}");
+    assert_eq!(text(&body, "code"), "UNSUPPORTED_GEOMETRY", "{body:?}");
+    assert_eq!(ok(&f, "open-revision", &[]), before);
+    let quiet = ok(
+        &f,
+        "create-bolt-group",
+        &[&group[..], &["--hole-mode", "none"]].concat(),
+    );
+    assert_eq!(text(&quiet, "outcome"), "bolt_group_committed");
+    assert_eq!(hole_count(by_id(&plates(&f), &id)), 1);
 }
