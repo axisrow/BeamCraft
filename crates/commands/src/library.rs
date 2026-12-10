@@ -7620,18 +7620,18 @@ mod tests {
         );
         // No transcription slips: every entry is admitted and none warns.
         assert_eq!(library.rejected, []);
-        assert_eq!(library.entries.len(), 102);
+        assert_eq!(library.entries.len(), 119);
         // The slope column prints the angle the inner flange face makes with the flange plane
         // (parallel rows print 90 degrees); every row carries k = tan of the angle over 90
-        // degrees, as printed. The shipped rows split as: 8 degrees - MB, SC and the heavy
-        // WB200x52.09 row; 6 degrees - the other WB rows, the provisional LBP175/LBP200, MC,
-        // LC225 and deeper, and LCP125-LCP300; 4 degrees - HB; 1.5 degrees - JB, JC, the other
-        // LB rows (LB75-LB200 with LBP100) and the shallow plain LC rows (LC75-LC200). The deep
-        // LB rows that also print 8 degrees are the excluded toe-fit rows. The legacy
-        // IS 808:1989 edition prints the same column as "flange slope, max", a roll-pass
-        // maximum, so unlike the GB/T 706 tables there is no tighter-than-D3 bound: the
-        // declared areas reproduce at the printed slope within 0.8 percent (the worst rows
-        // MB500, JB175 and JC125 sit 0.54 to 0.76 percent above the closed form).
+        // degrees, as printed. The shipped rows split as: 8 degrees - MB, the SC column
+        // sections and the deep LB rows, plus the heavy WB200x52.09 row; 6 degrees - the other
+        // WB rows, the provisional LBP175/LBP200, MC, LC225 and deeper, and LCP125-LCP300;
+        // 4 degrees - HB; 1.5 degrees - JB, JC, the shallow LB rows (LB75-LB200 with LBP100)
+        // and the shallow plain LC rows (LC75-LC200). The legacy IS 808:1989 edition prints the
+        // same column as "flange slope, max", a roll-pass maximum, so unlike the GB/T 706
+        // tables there is no tighter-than-D3 bound: the declared areas reproduce at the printed
+        // slope within 0.8 percent (the worst rows MB500, JB175 and JC125 sit 0.54 to 0.76
+        // percent above the closed form).
         let k98 = 8.0_f64.to_radians().tan();
         let k96 = 6.0_f64.to_radians().tan();
         let k94 = 4.0_f64.to_radians().tan();
@@ -7701,7 +7701,7 @@ mod tests {
             }
             designations.push(entry.designation.clone());
         }
-        // Both families exactly as tables 1, 2, 5, 6 and 7 of IS 808:2021 publish them: 62
+        // Both families exactly as tables 1, 2, 5, 6 and 7 of IS 808:2021 publish them: 79
         // sloping flange beams, columns and heavy beams (tapered_i) and 40 sloping flange
         // channels (tapered_c). Where one depth carries several rows the heavier ones take the
         // depth-x-mass form the standard requires when ordering them (WB200x52.09), the star of
@@ -7740,10 +7740,22 @@ mod tests {
             "LB150",
             "LB175",
             "LB200",
+            "LB225",
+            "LB250",
+            "LB275",
+            "LB300",
+            "LB325",
+            "LB350",
+            "LB400",
+            "LB450",
+            "LB500",
+            "LB550",
+            "LB600",
             "LB75",
             "LBP100",
             "LBP175",
             "LBP200",
+            "LBP300",
             "LC100",
             "LC125",
             "LC150",
@@ -7799,11 +7811,16 @@ mod tests {
             "SC150",
             "SC160",
             "SC180",
+            "SC200",
+            "SC220",
+            "SC250",
             "WB150",
             "WB175",
             "WB200",
             "WB200x52.09",
             "WB225",
+            "WB250",
+            "WB300",
             "WB350",
             "WB400",
             "WB450",
@@ -7813,18 +7830,21 @@ mod tests {
             "WB600x145.06",
         ];
         assert_eq!(designations, expected);
-        // Seventeen printed rows are absent: their published toe radius R2 exceeds the toe
-        // thickness the standard's own annex A computes for the same row (T - ((B-t)/4) tan of
-        // the slope), so the exact tapered outline the kernel admits cannot express them
-        // (WB250, WB300, SC200, SC220, SC250, and the deep light beams LB225 to LB600 with
-        // LB(P)300). The depths no series publishes stay absent, as do the parallel flange
-        // channel (MCP/MPC, table 8) and bearing pile (PBP, table 13) series - different
-        // families than the tapered ones this library ships.
+        // The seventeen rows the first cut of this pack excluded ship since the kernel's
+        // spanning toe arc (WB250, WB300, SC200 to SC250, and the deep light beams LB225 to
+        // LB600 with LB(P)300): their published toe radius R2 exceeds the toe thickness the
+        // standard's own annex A computes for the same row (T - ((B-t)/4) tan of the slope),
+        // and the arc runs from the outer-face tip corner to its face tangent, every printed
+        // dimension exact. Three of them carry a corrected area where the 2021 area cell
+        // contradicts the same row's printed mass column and the 1989 edition (SC 250 ships
+        // 10900 against the printed 108, LB 550 ships 11000 against 109, LB 600 ships 12700
+        // against 126; the masses, the 1989 areas and the closed form agree). The depths no
+        // series publishes stay absent, as do the parallel flange channel (MCP/MPC, table 8)
+        // and bearing pile (PBP, table 13) series - different families than the tapered ones
+        // this library ships.
         for absent in [
-            "WB250", "WB300", "SC200", "SC220", "SC250", "LB225", "LB250", "LB275", "LB300",
-            "LBP300", "LB325", "LB350", "LB400", "LB450", "LB500", "LB550", "LB600", "MB275",
-            "MB325", "WB275", "SC190", "JB250", "HB175", "HB500", "JC75", "JC250", "LC450",
-            "MC450", "MPC200", "MCP300", "PBP300",
+            "MB275", "MB325", "WB275", "SC190", "JB250", "HB175", "HB500", "JC75", "JC250",
+            "LC450", "MC450", "MPC200", "MCP300", "PBP300",
         ] {
             assert_eq!(
                 library.entry(absent).unwrap_err().code,
@@ -7886,6 +7906,39 @@ mod tests {
             [400.0, 100.0, 8.0, 14.0, 14.0, 4.8, k96],
             5820.0,
             45.8,
+        );
+        // Toe-fit rows of each slope: the 6-degree WB pair and the deepest shipped light beam,
+        // the 8-degree column with the corrected 10900 area, and the row whose toe radius
+        // passes its annex-A toe thickness furthest (8 against 4.25 mm).
+        spot(
+            "WB250",
+            [250.0, 200.0, 6.7, 9.0, 10.0, 5.0, k96],
+            5200.0,
+            40.84,
+        );
+        spot(
+            "WB300",
+            [300.0, 200.0, 7.4, 10.0, 11.0, 5.5, k96],
+            6130.0,
+            48.12,
+        );
+        spot(
+            "LB600",
+            [600.0, 210.0, 10.5, 15.5, 20.0, 10.0, k98],
+            12700.0,
+            99.39,
+        );
+        spot(
+            "SC250",
+            [250.0, 250.0, 10.0, 17.0, 23.0, 11.5, k98],
+            10900.0,
+            85.54,
+        );
+        spot(
+            "LB325",
+            [325.0, 165.0, 7.0, 9.8, 16.0, 8.0, k98],
+            5480.0,
+            43.07,
         );
     }
 

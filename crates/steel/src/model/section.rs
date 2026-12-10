@@ -171,6 +171,68 @@ fn invalid(field: &'static str, message: &'static str) -> CommandError {
     CommandError::new(ErrorCode::InvalidArgument, field, message)
 }
 
+/// The toe arc of an admitted tapered flange: the arc of radius `r1` tangent to the inclined
+/// inner face on its material side, ending where the flange tip is. While the arc reaches the
+/// end face above the outer face (`r1 * (f - k) <= toe`, `f = sqrt(1 + k^2)`), it begins on the
+/// end face like every toe fillet of GB/T 706. A published radius past that fit (IS 808:2021
+/// prints deep light beams, wide beams and column sections whose toe radius exceeds the toe
+/// thickness the standard's own annex A computes for the row) spans the whole tip instead: the
+/// arc then begins at the outer-face tip corner, where the tangent construction would pierce
+/// the outer face. Every printed dimension stays exact in both forms - the tip corner stays the
+/// corner of the section's `b` by `h` bounding box, and the tangent point is measured on the
+/// face from the tip, so the I's two flange tips and the C's one per flange solve identically
+/// in tip coordinates.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ToeArc {
+    /// Distance from the tip corner to the arc centre, toward the root, in millimetres.
+    pub(crate) centre_offset_mm: f64,
+    /// Whether the arc begins at the outer-face tip corner (the spanning form).
+    pub(crate) spans: bool,
+}
+
+impl ToeArc {
+    /// Solves the toe arc of radius `r1` for a flange of toe (end) thickness `toe` whose inner
+    /// face rises at the slope `k`.
+    pub(crate) fn solve(r1: f64, toe: f64, k: f64) -> Self {
+        let f = (1.0 + k * k).sqrt();
+        let spans = r1 * (f - k) > toe;
+        // The centre sits on the face offset by `r1` into the material, at `r1` from the tip
+        // corner. In tip coordinates (`u` toward the root) that is
+        // `u^2 + (toe + k*u - r1*f)^2 = r1^2`; the quadratic keeps the solution on the tip
+        // side, the other root mirrors past the far end of the face.
+        let centre_offset_mm = if spans {
+            let delta = r1 * f - toe;
+            (k * delta + (f * f * r1 * r1 - delta * delta).sqrt()) / (f * f)
+        } else {
+            r1
+        };
+        Self {
+            centre_offset_mm,
+            spans,
+        }
+    }
+
+    /// Distance from the tip to the arc's tangent point on the inclined face, in millimetres.
+    pub(crate) fn tangent_offset_mm(&self, r1: f64, k: f64) -> f64 {
+        let f = (1.0 + k * k).sqrt();
+        self.centre_offset_mm - r1 * k / f
+    }
+
+    /// The area one toe fillet removes from the sharp outline, in square millimetres. On the
+    /// end-face form it is the wedge-corner sliver `g(k) * r1^2`. On the spanning form the arc
+    /// cuts deeper: the triangle between the sharp tip corner, the tip corner and the tangent
+    /// point, less the circular segment the arc swings out of it (the sweep subtends the tip
+    /// thickness: `cos = 1 - toe / (r1 * f)`).
+    pub(crate) fn sliver_mm2(&self, r1: f64, toe: f64, k: f64) -> f64 {
+        if !self.spans {
+            return fillet(k) * r1 * r1;
+        }
+        let f = (1.0 + k * k).sqrt();
+        let sweep = (1.0 - toe / (r1 * f)).acos();
+        toe * self.tangent_offset_mm(r1, k) / 2.0 - r1 * r1 * (sweep - sweep.sin()) / 2.0
+    }
+}
+
 /// Per-fillet area coefficient of a tapered flange, `g(k) = cot(pi/4 + alpha/2) - (pi/4 -
 /// alpha/2)` with `alpha = atan(k)`: a fillet of radius `r` between a vertical face and an
 /// inner flange face of slope `k` changes the sharp area by `g(k) * r^2` (`1 - pi/4` at
@@ -309,8 +371,9 @@ impl ParametricSection {
     /// face spans the angle `pi/2 - alpha` and changes the sharp area by
     /// `g(k) * r^2` with `g(k) = cot(pi/4 + alpha/2) - (pi/4 - alpha/2)`, which is
     /// `1 - pi/4` at `k = 0`. Each of the four (I) or two (C) root fillets adds `g(k) * r^2`
-    /// and each toe fillet removes `g(k) * r1^2`. The value is only meaningful for admitted
-    /// values; a wrong number of values gives `0.0`.
+    /// and each toe fillet removes `g(k) * r1^2`; a toe radius admitted on the spanning form
+    /// removes its exact spanning sliver instead, the arc the published rows carry. The value
+    /// is only meaningful for admitted values; a wrong number of values gives `0.0`.
     pub fn exact_area_mm2(&self) -> f64 {
         const K: f64 = 1.0 - core::f64::consts::FRAC_PI_4;
         // `count` bend pairs of a cold-formed section; none when the radius is zero.
@@ -321,6 +384,11 @@ impl ParametricSection {
                 0.0
             }
         };
+        // The exact per-fillet toe correction of a tapered family: a root fillet of radius `r`
+        // adds `g(k) * r^2` and a toe fillet removes its [`ToeArc`] sliver.
+        let tapered_toe = |r: f64, r1: f64, toe: f64, k: f64| {
+            fillet(k) * r * r - ToeArc::solve(r1, toe, k).sliver_mm2(r1, toe, k)
+        };
         match (self.family, self.values.as_slice()) {
             (SectionFamily::IShape, &[h, b, tw, tf, r]) => {
                 2.0 * b * tf + (h - 2.0 * tf) * tw + 4.0 * K * r * r
@@ -329,10 +397,10 @@ impl ParametricSection {
                 2.0 * b * tf + (h - 2.0 * tf) * tw + 2.0 * K * r * r
             }
             (SectionFamily::TaperedI, &[h, b, s, t, r, r1, k]) => {
-                h * s + 2.0 * t * (b - s) + 4.0 * fillet(k) * (r * r - r1 * r1)
+                h * s + 2.0 * t * (b - s) + 4.0 * tapered_toe(r, r1, t - k * (b - s) / 4.0, k)
             }
             (SectionFamily::TaperedC, &[h, b, s, t, r, r1, k]) => {
-                h * s + 2.0 * t * (b - s) + 2.0 * fillet(k) * (r * r - r1 * r1)
+                h * s + 2.0 * t * (b - s) + 2.0 * tapered_toe(r, r1, t - k * (b - s) / 2.0, k)
             }
             (SectionFamily::Angle, &[h, b, t, r]) => t * (h + b - t) + K * r * r,
             (SectionFamily::Rhs, &[h, b, t, r]) => {
@@ -426,10 +494,17 @@ impl ParametricSection {
                     "t_mm",
                     "slope consumes the toe thickness",
                 )?;
+                // The toe arc must stay on the flange face: its tangent point lies between the
+                // tip corner and the root fillet's tangent point, which sits
+                // `leg - r * (1 - k / f)` from the tip. A radius past the end-face fit still
+                // admits (the arc then spans the whole tip, `ToeArc`), however far past the
+                // local thickness it reaches.
+                let f = (1.0 + k * k).sqrt();
+                let tangent_offset = ToeArc::solve(r1, toe, k).tangent_offset_mm(r1, k);
                 rule(
-                    r1 < toe,
+                    tangent_offset >= 0.0 && tangent_offset < (b - s) / 2.0 - r * (1.0 - k / f),
                     "r1_mm",
-                    "toe radius does not fit the toe thickness",
+                    "toe arc does not fit the flange face",
                 )
             }
             (SectionFamily::TaperedC, &[h, b, s, t, r, r1, k]) => {
@@ -450,10 +525,13 @@ impl ParametricSection {
                     "t_mm",
                     "slope consumes the toe thickness",
                 )?;
+                // The toe-arc rule of the I family over its one leg per flange.
+                let f = (1.0 + k * k).sqrt();
+                let tangent_offset = ToeArc::solve(r1, toe, k).tangent_offset_mm(r1, k);
                 rule(
-                    r1 < toe,
+                    tangent_offset >= 0.0 && tangent_offset < (b - s) - r * (1.0 - k / f),
                     "r1_mm",
-                    "toe radius does not fit the toe thickness",
+                    "toe arc does not fit the flange face",
                 )
             }
             (SectionFamily::Angle, &[h, b, t, r]) => {
@@ -762,11 +840,12 @@ mod tests {
             area(SectionFamily::Channel, &[200.0, 80.0, 6.0, 10.0, 10.0]),
         );
         // The toe fillets remove exactly the same per-fillet area as the root fillets add,
-        // so a tapered I with r1 = r has the sharp trapezoid area.
+        // so a tapered I with r1 = r on the end-face form has the sharp trapezoid area
+        // (r1 = r = 6.5 spans past the 4.95 mm toe and removes its own deeper sliver).
         close(
             area(
                 SectionFamily::TaperedI,
-                &[100.0, 68.0, 4.5, 7.6, 6.5, 6.5, 1.0 / 6.0],
+                &[100.0, 68.0, 4.5, 7.6, 3.0, 3.0, 1.0 / 6.0],
             ),
             100.0 * 4.5 + 2.0 * 7.6 * 63.5,
         );
@@ -790,6 +869,45 @@ mod tests {
             &[100.0, 68.0, 4.5, 7.6, 6.5, 3.3, 0.2],
         );
         assert!(steeper < tapered, "steeper {steeper} tapered {tapered}");
+    }
+
+    #[test]
+    fn the_toe_arc_forms_meet_continuously_at_the_end_face_fit() {
+        // At the boundary radius (r1 = toe / (f - k)) the spanning form takes over; its centre,
+        // tangent point and sliver continue the end-face form's without a jump.
+        let k: f64 = 0.14054083470239143;
+        let f = (1.0 + k * k).sqrt();
+        let toe = 5.0_f64;
+        let r1 = toe / (f - k);
+        let step = 1.0e-6;
+        let below = ToeArc::solve(r1 * (1.0 - step), toe, k);
+        let above = ToeArc::solve(r1 * (1.0 + step), toe, k);
+        assert!(!below.spans, "just inside the fit the arc ends on the face");
+        assert!(above.spans, "just past the fit the arc spans the tip");
+        // Below the fit the centre rides the end face at exactly r1 from the tip.
+        assert!(
+            (below.centre_offset_mm - r1 * (1.0 - step)).abs() < 1e-9,
+            "{} vs {}",
+            below.centre_offset_mm,
+            r1 * (1.0 - step)
+        );
+        assert!(
+            (above.centre_offset_mm - below.centre_offset_mm).abs() < 1e-3,
+            "{} vs {}",
+            above.centre_offset_mm,
+            below.centre_offset_mm
+        );
+        let tangent_gap = (above.tangent_offset_mm(r1 * (1.0 + step), k)
+            - below.tangent_offset_mm(r1 * (1.0 - step), k))
+        .abs();
+        assert!(tangent_gap < 1e-3, "{tangent_gap}");
+        let sliver_gap = (above.sliver_mm2(r1 * (1.0 + step), toe, k)
+            - below.sliver_mm2(r1 * (1.0 - step), toe, k))
+        .abs();
+        assert!(sliver_gap < 1e-3, "{sliver_gap}");
+        // A zero toe radius removes nothing in either form.
+        let sharp = ToeArc::solve(0.0, toe, k);
+        assert!(!sharp.spans && sharp.sliver_mm2(0.0, toe, k) == 0.0);
     }
 
     #[test]
@@ -971,10 +1089,11 @@ mod tests {
                 &[100.0, 68.0, 4.5, 7.6, 6.5, 3.3, 3.0],
                 "t_mm",
             ),
-            // The toe radius must stay below the toe thickness (4.954 mm here).
+            // The toe arc must stay on the flange face: a radius of 100 mm on the 31.75 mm
+            // leg pushes its tangent point past the root fillet's.
             (
                 SectionFamily::TaperedI,
-                &[100.0, 68.0, 4.5, 7.6, 6.5, 5.0, 1.0 / 6.0],
+                &[100.0, 68.0, 4.5, 7.6, 6.5, 100.0, 1.0 / 6.0],
                 "r1_mm",
             ),
             (
@@ -989,7 +1108,7 @@ mod tests {
             ),
             (
                 SectionFamily::TaperedC,
-                &[50.0, 37.0, 4.5, 7.0, 7.0, 8.0, 0.1],
+                &[50.0, 37.0, 4.5, 7.0, 7.0, 100.0, 0.1],
                 "r1_mm",
             ),
             (SectionFamily::Angle, &[100.0, 8.0, 8.0, 0.0], "t_mm"),
