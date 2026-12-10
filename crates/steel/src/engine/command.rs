@@ -87,6 +87,11 @@ pub const CUT_VOLUME_ALGORITHM: &str =
 /// cross-section, whose analytic value is the unfolded outline area times the thickness.
 pub const BENT_VOLUME_ALGORITHM: &str = "kernel-a10-bent-plate-volume/1;tolerance-policy-3";
 
+/// Algorithm label of a bent plate's volume record once it carries holes (A10): the sealed
+/// G13 loft with the hole records cut normal to their flat runs, each a certified strip cut.
+pub const BENT_HOLED_VOLUME_ALGORITHM: &str =
+    "kernel-a10-bent-plate-hole-volume/1;tolerance-policy-3";
+
 const _: () = assert!(TOLERANCE_POLICY_VERSION == 3);
 
 /// The physical content of a resolved immutable material definition.
@@ -362,7 +367,11 @@ impl PlateBody {
     /// The algorithm label of this body's volume record.
     pub const fn algorithm(&self) -> &'static str {
         if self.bent {
-            BENT_VOLUME_ALGORITHM
+            if self.hole_count != 0 {
+                BENT_HOLED_VOLUME_ALGORITHM
+            } else {
+                BENT_VOLUME_ALGORITHM
+            }
         } else if self.cut_applied {
             CUT_VOLUME_ALGORITHM
         } else if self.hole_count != 0 {
