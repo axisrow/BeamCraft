@@ -330,7 +330,7 @@ pub const COMMANDS: &[Command] = &[
             opt("--contour", "X,Y[,Z];X,Y[,Z];..."),
             opt("--normalize-winding", "true|false"),
             opt("--thickness-side", "top|middle|bottom"),
-            opt("--corners", "V=chamfer:D1[,D2];V=round:R;..."),
+            opt("--corners", "V=SHAPE[:DIMENSIONS][@DZ1,DZ2];..."),
             opt("--name", "TEXT"),
             opt("--class", "INT32"),
             opt("--plane", "OX,OY,OZ,XX,XY,XZ,YX,YY,YZ"),
@@ -739,7 +739,7 @@ pub const COMMANDS: &[Command] = &[
             opt("--material-digest", "SHA256|none"),
             opt("--thickness", "MM"),
             opt("--thickness-side", "top|middle|bottom"),
-            opt("--corners", "V=chamfer:D1[,D2];V=round:R|none"),
+            opt("--corners", "V=SHAPE[:DIMENSIONS][@DZ1,DZ2];...|none"),
             opt("--contour", "X,Y[,Z];X,Y[,Z];..."),
             opt("--axis-point", "X,Y,Z;X,Y,Z;..."),
             opt("--roll", "RAD"),
@@ -822,7 +822,7 @@ pub const COMMANDS: &[Command] = &[
             req("--store", "ROOT"),
             req("--id", "UUID"),
             req("--vertex", "N"),
-            req("--corner", "chamfer:D1[,D2]|round:R|sharp"),
+            req("--corner", "SHAPE[:DIMENSIONS][@DZ1,DZ2]"),
         ],
     ),
     entry(
@@ -2925,7 +2925,11 @@ pub const COMMANDS: &[Command] = &[
         "run-script",
         Access::Write,
         Ids::None,
-        &[req("--store", "ROOT"), req("--file", "FILE")],
+        &[
+            req("--store", "ROOT"),
+            req("--file", "FILE"),
+            opt("--atomic-base", "SHA256"),
+        ],
     ),
 ];
 

@@ -3,6 +3,7 @@
 
 //! Identical identity-option parsing shared by domain command adapters.
 
+pub(crate) use beamcraft_commands::CommandContext;
 use beamcraft_host::revision::Uuid7;
 use beamcraft_model::id::{OpId, ProjectId, RevisionId, WorkspaceId};
 use session::Refusal;
@@ -15,14 +16,6 @@ pub(crate) const CONTEXT_OPTIONS: [&str; 5] = [
     "--project-id",
     "--workspace-id",
 ];
-
-pub(crate) struct CommandContext {
-    pub(crate) op_id: OpId,
-    pub(crate) revision_id: RevisionId,
-    pub(crate) actor: Uuid7,
-    pub(crate) project: ProjectId,
-    pub(crate) workspace: WorkspaceId,
-}
 
 /// Parse in the established order, generating only absent identities from the caller's source.
 pub(crate) fn parse(
@@ -67,35 +60,11 @@ pub(crate) fn default_id(
     slot: &str,
     fresh: &mut dyn FnMut() -> Result<beamcraft_model::id::Uuid7, Refusal>,
 ) -> Result<beamcraft_model::id::Uuid7, Refusal> {
-    let Some(op) = op_id.and_then(|text| OpId::parse(text).ok()) else {
-        return fresh();
-    };
-    derived_id(&op, slot).map_or_else(fresh, Ok)
-}
-
-/// The UUIDv7 [`default_id`] derives from an op id and a slot; `None` only if hashing refused
-/// the (bounded) message, which a slot name cannot cause.
-fn derived_id(op: &OpId, slot: &str) -> Option<beamcraft_model::id::Uuid7> {
-    let mut message = Vec::with_capacity(64 + slot.len());
-    message.extend_from_slice(b"beamcraft:default-id:v1\0");
-    message.extend_from_slice(op.as_bytes());
-    message.extend_from_slice(slot.as_bytes());
-    let digest = beamcraft_model::digest::Sha256::digest(&message).ok()?;
-    let mut bytes = [0u8; 16];
-    for (out, (index, byte)) in bytes.iter_mut().zip(digest.as_bytes().iter().enumerate()) {
-        *out = if index < 6 {
-            op.as_bytes().get(index).copied().unwrap_or(0)
-        } else {
-            *byte
-        };
-    }
-    if let Some(version) = bytes.get_mut(6) {
-        *version = 0x70 | (*version & 0x0f);
-    }
-    if let Some(variant) = bytes.get_mut(8) {
-        *variant = 0x80 | (*variant & 0x3f);
-    }
-    beamcraft_model::id::Uuid7::from_bytes(bytes).ok()
+    session::pipeline::default_command_id(
+        op_id.and_then(|text| OpId::parse(text).ok()),
+        slot,
+        fresh,
+    )
 }
 
 #[cfg(test)]
@@ -113,6 +82,7 @@ mod tests {
             })
         };
         let first = default_id(Some(op), "new_id/0", &mut fresh).unwrap();
+        assert_eq!(first.to_string(), "019a7bf0-0000-7f0b-b00a-2d8a01c09d9a");
         // Deterministic per op and slot, distinct between slots and from the op itself.
         assert_eq!(first, default_id(Some(op), "new_id/0", &mut fresh).unwrap());
         assert_ne!(first, default_id(Some(op), "new_id/1", &mut fresh).unwrap());

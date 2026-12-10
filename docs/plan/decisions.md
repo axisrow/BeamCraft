@@ -4,6 +4,16 @@ Decisions that shape the plan, newest first. Each names its date and, where one 
 document that records it in detail. A later decision overrides an earlier one where they differ.
 Open questions are at the end.
 
+## 2026-11-30
+
+- **Restore process isolation for model operations in both native clients.** Issue
+  [#907](https://github.com/Apibim-com/BeamCraft/issues/907) supersedes U17's
+  in-process placement. The CLI and native UI call shared typed operations through
+  a separately packaged Rust worker. The worker retains the pure-Rust layer engine,
+  manifest verification and parser budgets. Its private pipe protocol carries no CLI
+  invocations. Existing store formats, stable refusal codes and publication semantics
+  continue to apply during the migration.
+
 ## 2026-11-25
 
 - **USA S and C shapes ride the printed slope on the same footing as the W and HP slice; M and

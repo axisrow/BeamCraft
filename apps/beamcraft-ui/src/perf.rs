@@ -13,15 +13,15 @@
 //! - `select:K`: K click selections, each along a ray straight down through the centre of a box
 //!   element of the loaded snapshot (the path a click takes), until its result is shown;
 //! - `cancel:K`: K times: select, press Esc at once (the lookup is no longer wanted) and select
-//!   again; the phase also waits for every CLI process to end, so work that was not wanted but
+//!   again; the phase also waits for every selection read to end, so work that was not wanted but
 //!   still ran is counted;
 //! - `edit:K`: K plates created through the Create panel's command path, each followed by the
 //!   refresh it triggers. This publishes K plates to the store;
 //! - `resize:K`: K window resizes, alternating between two sizes.
 //!
 //! Each phase reports what the process counters ([`crate::stats`]) did, its wall time, the
-//! CPU time eframe measured for its frames and, on Linux, the CPU time of the process and of its
-//! CLI children and the resident set size. The driver only asks the window to act; it never
+//! CPU time eframe measured for its frames and, on Linux, the CPU time of the process and its
+//! children and the resident set size. The driver only asks the window to act; it never
 //! takes a shortcut the window would not take. It is a pure state machine so it can be tested
 //! without a window.
 
@@ -158,10 +158,10 @@ pub fn parse(plan: &str) -> Result<Vec<Phase>, Error> {
     Ok(phases)
 }
 
-/// Worker-side timing of one refresh: the CLI processes it ran and its wall time.
+/// Worker-side timing of one refresh and the model processes it ran.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct RefreshTiming {
-    /// CLI processes started for this refresh.
+    /// Model processes started for this refresh.
     pub processes: u32,
     /// Wall time of the whole refresh on the worker (processes, snapshot rebuild, scene build).
     pub total_ms: f64,
@@ -186,6 +186,8 @@ pub struct Observed<'a> {
     pub selects_finished: u64,
     /// Whether a selection lookup is running.
     pub select_busy: bool,
+    /// Active selection reads, including any reads the user cancelled.
+    pub active_select_reads: u64,
     /// The offscreen target size in pixels.
     pub target: [u32; 2],
     /// CPU seconds eframe measured for the previous frame.
@@ -229,7 +231,7 @@ enum Pending {
     Select {
         finished: u64,
     },
-    /// A cancel step's first click; Esc follows while its lookup runs a CLI process.
+    /// A cancel step's first click; Esc follows while its lookup is running.
     CancelClick {
         finished: u64,
     },
@@ -380,7 +382,7 @@ impl PerfRun {
                 "{{\"phase\":\"{}\",\"parameter\":{},\"wall_ms\":{:.3},\"frames\":{},",
                 "\"viewport_draws\":{},\"submits\":{},\"uploads\":{},\"upload_bytes\":{},",
                 "\"upload_ui_ms\":{:.3},\"pipeline_builds\":{},\"target_builds\":{},",
-                "\"resize_ms\":{:.3},\"cli_runs\":{},\"cli_ms\":{:.3},\"cli_killed\":{},",
+                "\"resize_ms\":{:.3},\"cli_runs\":0,\"cli_ms\":0.000,\"cli_killed\":0,",
                 "\"reloads_applied\":{},\"select_errors\":{},",
                 "\"frame_cpu_ms\":{:.3},\"utime_ticks\":{},\"stime_ticks\":{},",
                 "\"child_utime_ticks\":{},\"child_stime_ticks\":{},\"rss_kib\":{},\"hwm_kib\":{},",
@@ -400,9 +402,6 @@ impl PerfRun {
             delta.pipeline_builds,
             delta.target_builds,
             ns_ms(delta.resize_ns),
-            delta.cli_runs,
-            ns_ms(delta.cli_ns),
-            delta.cli_killed,
             delta.reloads_applied,
             delta.select_errors,
             running.frame_cpu_s * 1000.0,
@@ -587,9 +586,9 @@ impl PerfRun {
         if let Some((pending, since)) = running.pending {
             let waited = now.saturating_duration_since(since);
             if let Pending::CancelClick { finished } = pending {
-                // Esc once the lookup has started a CLI process (or has already answered), the
+                // Esc once the selection read has started (or has already answered), the
                 // way a user gives up a lookup that takes too long; then the next click.
-                if observed.stats.cli_active > 0 || observed.selects_finished > finished {
+                if observed.active_select_reads > 0 || observed.selects_finished > finished {
                     running.pending = Some((
                         Pending::Cancel {
                             finished: observed.selects_finished,
@@ -613,11 +612,11 @@ impl PerfRun {
                 Pending::Select { finished } => {
                     observed.selects_finished > finished && !observed.select_busy
                 }
-                // Abandoned work counts too: the step ends only when no CLI process runs.
+                // Abandoned work counts too: the step ends only when no selection read remains.
                 Pending::Cancel { finished } => {
                     observed.selects_finished > finished
                         && !observed.select_busy
-                        && observed.stats.cli_active == 0
+                        && observed.active_select_reads == 0
                 }
                 Pending::CancelClick { .. } => false,
                 Pending::Edit { commits, reloads } => {
@@ -726,6 +725,7 @@ mod tests {
             last_commit_ok: true,
             selects_finished: 0,
             select_busy: false,
+            active_select_reads: 0,
             target: [800, 600],
             frame_cpu: Some(0.001),
             stats: Sample::default(),
@@ -896,7 +896,7 @@ mod tests {
     }
 
     #[test]
-    fn a_cancel_step_ends_only_when_no_cli_process_runs() {
+    fn a_cancel_step_waits_for_abandoned_selection_reads() {
         let t0 = Instant::now();
         let mut run = PerfRun::new(parse("select:1,cancel:1").unwrap(), "\"x\":1".into());
         assert_eq!(run.step(&observed(t0)).select, Some(0));
@@ -907,16 +907,16 @@ mod tests {
             run.step(&selected).repaint_now,
             "the select phase settles and ends"
         );
-        // The step clicks first, and presses Esc only once the lookup runs a CLI process.
+        // The step clicks first, and presses Esc only once the lookup is running.
         assert_eq!(run.step(&selected).select, Some(0));
         let waiting = run.step(&selected);
         assert!(waiting.cancel.is_none() && waiting.wake_after.is_some());
         let mut looking = observed(t0);
-        looking.stats.cli_active = 1;
+        looking.active_select_reads = 1;
         assert_eq!(run.step(&looking).cancel, Some(0));
         let mut answered = observed(t0);
         answered.selects_finished = 2;
-        answered.stats.cli_active = 1;
+        answered.active_select_reads = 1;
         // An abandoned lookup's process is still running: the step waits for it.
         let waiting = run.step(&answered);
         assert!(!waiting.repaint_now && waiting.wake_after.is_some());

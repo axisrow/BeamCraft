@@ -1,28 +1,28 @@
 // SPDX-License-Identifier: MPL-2.0
 // SPDX-FileCopyrightText: 2026 Apibim
 
-//! V05.2 edit tools, as pure logic: selecting by a mouse click, moving, copying and deleting the
-//! selected element, and undo and redo. Every action is the argument list of the same CLI command
-//! a user types (`update-element --translation`, `copy-element --offset`,
-//! `delete-element`, `undo-workspace`, `redo-workspace`); the reply is read back into a result or
-//! the CLI's own refusal. Nothing here touches a window, a GPU or a process.
-//!
-//! The UI computes no engineering result. The one piece of arithmetic is the display ray through a
-//! clicked pixel (camera math, like the projection in [`crate::camera`]); what the ray hits is the
-//! engine's `pick`. The window runs that query itself on the snapshot it shows ([`pick_in`]), so a click selects what is on screen and starts no
-//! process for it. A move is the absolute translation the user types (the form is pre-filled with
-//! the element's present translation as the engine reports it), so the UI adds nothing up itself.
-//! Property editing is V06.
+//! Viewport picking and the edit forms for part placement, copy, deletion and history.
+//! Picking uses the displayed snapshot. Each accepted form produces a typed model request.
 
 use crate::camera::View;
-use crate::tools::{FormError, ToolError, decode, rejection, text};
-use beamcraft_engine::ViewSnapshot;
+use crate::tools::{FormError, ToolError};
+#[cfg(test)]
+use crate::tools::{decode, rejection, text};
+use beamcraft_commands::edit::translation_between;
+use beamcraft_commands::history::Direction;
+use beamcraft_commands::worker::{
+    CopyPart, DeleteElement, HistoryScope, HistoryStep, Properties, UpdatePart,
+};
 use beamcraft_engine::query::feature::FeatureKind;
 use beamcraft_engine::query::pick::{PickQuery, RayPick, SelectionFilter, pick};
 use beamcraft_engine::solid::rotate_vector;
+use beamcraft_engine::{ElementId, ViewSnapshot};
+#[cfg(test)]
 use beamcraft_json::Json;
 use beamcraft_model::limits::COORDINATE_CAP_MM;
 use std::path::Path;
+#[cfg(test)]
+use steel::model::command::CornerStyle;
 use steel::model::command::{CornerTreatment, PlateCorner};
 
 /// A world-space ray in millimetres.
@@ -246,22 +246,10 @@ pub struct ElementInfo {
     pub contour: Option<PlateContour>,
 }
 
-/// The arguments of the CLI command that reports one element of the accepted revision with its
-/// placement and properties (`inspect-elements --element ID`: a reply of one element, whatever the
-/// size of the model).
-pub fn inspect_element_args(store: &Path, id: &str) -> Vec<String> {
-    vec![
-        "inspect-elements".into(),
-        "--store".into(),
-        store.to_string_lossy().into_owned(),
-        "--element".into(),
-        id.to_owned(),
-    ]
-}
-
 /// Reads the reply of `inspect-elements` for one element. An id the revision does not hold is
 /// `NOT_FOUND`.
-pub fn parse_element_info(
+#[cfg(test)]
+fn parse_element_info(
     id: &str,
     exit_code: Option<i32>,
     stdout: &[u8],
@@ -316,6 +304,7 @@ pub fn parse_element_info(
 /// an unreadable reply, not "no grips": the CLI always reports the contour of a flat plate.
 /// Shared by the selection's light report and the properties panel's details, which read the
 /// same one-element reply and must agree.
+#[cfg(test)]
 pub(crate) fn plate_contour(
     element: &Json,
     translation_mm: [f64; 3],
@@ -375,18 +364,22 @@ pub(crate) fn plate_contour(
             .iter()
             .map(&value)
             .collect::<Result<Vec<_>, ToolError>>()?;
-        let treatment = match (kind.as_str(), numbers.as_slice()) {
-            ("chamfer", [d1]) => CornerTreatment::Chamfer {
-                d1_mm: *d1,
-                d2_mm: *d1,
-            },
-            ("chamfer", [d1, d2]) => CornerTreatment::Chamfer {
-                d1_mm: *d1,
-                d2_mm: *d2,
-            },
-            ("round", [radius]) => CornerTreatment::Round { radius_mm: *radius },
+        let style = CornerStyle::parse(&kind).ok_or_else(unreadable)?;
+        let dimensions = match (style.dimension_count(), numbers.as_slice()) {
+            (0, []) => [0.0; 2],
+            (1, [radius]) => [*radius, 0.0],
+            (2, [d1]) if style == CornerStyle::Chamfer => [*d1; 2],
+            (2, [d1, d2]) => [*d1, *d2],
             _ => return Err(unreadable()),
         };
+        let offsets = match record.get("offsets_mm") {
+            Ok(offsets) => match offsets.array().map_err(|_| unreadable())? {
+                [upper, lower] => [value(upper)?, value(lower)?],
+                _ => return Err(unreadable()),
+            },
+            Err(_) => [0.0; 2],
+        };
+        let treatment = CornerTreatment::new(style, dimensions, offsets).ok_or_else(unreadable)?;
         corners.push(PlateCorner { vertex, treatment });
     }
     Ok(Some(PlateContour {
@@ -397,44 +390,22 @@ pub(crate) fn plate_contour(
     }))
 }
 
-/// The edit actions of this slice.
+/// Editing actions exposed by the window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditKind {
-    /// `update-element --translation`.
+    /// Move a part or a member endpoint.
     Move,
-    /// `copy-element --offset`.
+    /// Copy a part.
     Copy,
-    /// `delete-element`.
+    /// Delete a part.
     Delete,
-    /// `undo-workspace`.
+    /// Undo the last action.
     Undo,
-    /// `redo-workspace`.
+    /// Redo the undone action.
     Redo,
 }
 
 impl EditKind {
-    /// The CLI command.
-    pub fn command(self) -> &'static str {
-        match self {
-            Self::Move => "update-element",
-            Self::Copy => "copy-element",
-            Self::Delete => "delete-element",
-            Self::Undo => "undo-workspace",
-            Self::Redo => "redo-workspace",
-        }
-    }
-
-    /// The `outcome` token of a successful reply.
-    fn outcome(self) -> &'static str {
-        match self {
-            Self::Move => "element_updated",
-            Self::Copy => "element_copied",
-            Self::Delete => "element_deleted",
-            Self::Undo => "workspace_undone",
-            Self::Redo => "workspace_redone",
-        }
-    }
-
     /// A past-tense label for the status line.
     pub fn done(self) -> &'static str {
         match self {
@@ -458,28 +429,35 @@ pub struct Target<'a> {
     pub workspace: Option<&'a Path>,
 }
 
-/// One edit command, ready to run.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Edit {
-    /// The action.
-    pub kind: EditKind,
-    /// The arguments exactly as passed to the CLI, starting with the command name.
-    pub args: Vec<String>,
+/// One typed edit ready for the model worker.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Edit {
+    /// Move a part or replace its member axis.
+    Move(Box<UpdatePart>),
+    /// Copy a part.
+    Copy(CopyPart),
+    /// Delete one element.
+    Delete(DeleteElement),
+    /// Undo or redo one revision.
+    History(HistoryStep),
 }
 
 impl Edit {
-    /// The argument list, one JSON string per line (not a shell command line; see
-    /// [`crate::tools::Prepared::argument_list`]).
-    pub fn argument_list(&self) -> String {
-        self.args
-            .iter()
-            .map(|a| crate::json_string(a))
-            .collect::<Vec<_>>()
-            .join("\n")
+    /// The action shown in the window.
+    pub fn kind(&self) -> EditKind {
+        match self {
+            Self::Move(_) => EditKind::Move,
+            Self::Copy(_) => EditKind::Copy,
+            Self::Delete(_) => EditKind::Delete,
+            Self::History(step) => match step.direction {
+                Direction::Undo => EditKind::Undo,
+                Direction::Redo => EditKind::Redo,
+            },
+        }
     }
 }
 
-fn number(field: &'static str, text: &str) -> Result<String, FormError> {
+fn number(field: &'static str, text: &str) -> Result<f64, FormError> {
     let text = text.trim();
     if text.is_empty() || text.len() > 32 {
         return Err(FormError {
@@ -488,7 +466,7 @@ fn number(field: &'static str, text: &str) -> Result<String, FormError> {
         });
     }
     match text.parse::<f64>() {
-        Ok(value) if value.is_finite() => Ok(text.to_owned()),
+        Ok(value) if value.is_finite() => Ok(value),
         _ => Err(FormError {
             field,
             message: format!("\"{text}\" is not a finite number"),
@@ -496,14 +474,16 @@ fn number(field: &'static str, text: &str) -> Result<String, FormError> {
     }
 }
 
-fn point(field: &'static str, parts: &[String; 3]) -> Result<String, FormError> {
+fn point(field: &'static str, parts: &[String; 3]) -> Result<[f64; 3], FormError> {
     let [x, y, z] = parts;
-    Ok(format!(
-        "{},{},{}",
-        number(field, x)?,
-        number(field, y)?,
-        number(field, z)?
-    ))
+    Ok([number(field, x)?, number(field, y)?, number(field, z)?])
+}
+
+fn selection_id(id: &str) -> Result<ElementId, FormError> {
+    ElementId::parse(id).map_err(|error| FormError {
+        field: "Selection",
+        message: error.to_string(),
+    })
 }
 
 /// The edit panel's state: the selection, the two point forms, and the preview / commit state
@@ -601,8 +581,8 @@ impl MemberAxis {
         [x + tx, y + ty, z + tz]
     }
 
-    /// The `--axis-point` value with `end` moved to the world point `to`.
-    fn moved(&self, end: AxisEnd, to: [f64; 3]) -> String {
+    /// The local axis with `end` moved to the world point `to`.
+    fn moved(&self, end: AxisEnd, to: [f64; 3]) -> [[f64; 3]; 2] {
         let [x, y, z, w] = self.orientation_xyzw;
         let [tx, ty, tz] = self.translation_mm;
         let [px, py, pz] = to;
@@ -613,10 +593,6 @@ impl MemberAxis {
             *point = local;
         }
         points
-            .iter()
-            .map(|[x, y, z]| format!("{x:?},{y:?},{z:?}"))
-            .collect::<Vec<_>>()
-            .join(";")
     }
 }
 
@@ -734,25 +710,49 @@ impl Editor {
         }
     }
 
-    fn axis_args(
+    fn selected_id(&self) -> Result<ElementId, FormError> {
+        let selected = self.selected.as_ref().ok_or_else(|| FormError {
+            field: "Selection",
+            message: "click an element first".into(),
+        })?;
+        selection_id(&selected.id)
+    }
+
+    fn update(&self, id: ElementId, target: Target<'_>, properties: Properties) -> Edit {
+        Edit::Move(Box::new(UpdatePart {
+            store: target.store.to_owned(),
+            id,
+            actor: self.actor.clone(),
+            properties,
+        }))
+    }
+
+    fn copy(&self, source: ElementId, target: Target<'_>, offset_mm: [f64; 3]) -> Edit {
+        Edit::Copy(CopyPart {
+            store: target.store.to_owned(),
+            source,
+            actor: self.actor.clone(),
+            offset_mm,
+            instance: self.copy_instance,
+        })
+    }
+
+    fn move_endpoint(
         &self,
-        id: String,
+        id: ElementId,
         target: Target<'_>,
         axis: &MemberAxis,
         end: AxisEnd,
         to: [f64; 3],
-    ) -> Vec<String> {
-        let mut args = vec![
-            "update-element".to_owned(),
-            "--store".into(),
-            target.store.to_string_lossy().into_owned(),
-            "--id".into(),
+    ) -> Edit {
+        self.update(
             id,
-            "--axis-point".into(),
-            axis.moved(end, to),
-        ];
-        crate::tools::push_actor(&mut args, self.actor.as_deref());
-        args
+            target,
+            Properties {
+                axis_points_mm: Some(axis.moved(end, to).into()),
+                ..Properties::default()
+            },
+        )
     }
 
     /// Takes a released handle drag to run at once and marks the panel busy.
@@ -766,26 +766,13 @@ impl Editor {
         if self.busy {
             return Ok(None);
         }
-        let id = self
-            .selected
-            .as_ref()
-            .map(|s| s.id.clone())
-            .ok_or_else(|| FormError {
-                field: "Selection",
-                message: "click an element first".into(),
-            })?;
-        let args = self.axis_args(id, target, axis, end, to);
+        let edit = self.move_endpoint(self.selected_id()?, target, axis, end, to);
         self.busy = true;
         self.staged = None;
-        Ok(Some(Edit {
-            kind: EditKind::Move,
-            args,
-        }))
+        Ok(Some(edit))
     }
 
-    /// The command for a move or copy of the selection picked by two points (Ctrl+M / Ctrl+C, as
-    /// in Tekla): a move runs `update-element --move-from --move-to`, a copy `copy-element
-    /// --offset (to - from)`. Runs at once, as one undo unit.
+    /// Moves or copies the selected part by two picked points, as one undo unit.
     pub fn begin_two_point(
         &mut self,
         kind: EditKind,
@@ -793,24 +780,20 @@ impl Editor {
         to: [f64; 3],
         target: Target<'_>,
     ) -> Result<Option<Edit>, FormError> {
-        let id = self
-            .selected
-            .as_ref()
-            .map(|s| s.id.clone())
-            .ok_or_else(|| FormError {
-                field: "Selection",
-                message: "click an element first".into(),
-            })?;
-        let args = self.two_point_args(kind, id, from, to, target)?;
+        let selected = self.selected.as_ref().ok_or_else(|| FormError {
+            field: "Selection",
+            message: "click an element first".into(),
+        })?;
+        let edit = self.two_point_edit(kind, &selected.id, from, to, target)?;
         if self.busy {
             return Ok(None);
         }
         self.busy = true;
         self.staged = None;
-        Ok(Some(Edit { kind, args }))
+        Ok(Some(edit))
     }
 
-    /// Marks the panel busy for a batch of commands run as one revision; false while busy.
+    /// Marks the panel busy until the last edit in the selection finishes.
     pub fn begin_batch(&mut self) -> bool {
         if self.busy {
             return false;
@@ -820,151 +803,74 @@ impl Editor {
         true
     }
 
-    /// `delete-element` for `id`.
-    pub fn delete_args(&self, id: String, target: Target<'_>) -> Vec<String> {
-        let mut args = vec![
-            "delete-element".to_owned(),
-            "--store".into(),
-            target.store.to_string_lossy().into_owned(),
-            "--id".into(),
-            id,
-        ];
-        crate::tools::push_actor(&mut args, self.actor.as_deref());
-        args
-    }
-
-    /// The move or copy of `id` by two points.
-    pub fn two_point_args(
+    /// The move or copy of one selected identity by two picked points.
+    pub fn two_point_edit(
         &self,
         kind: EditKind,
-        id: String,
+        id: &str,
         from: [f64; 3],
         to: [f64; 3],
         target: Target<'_>,
-    ) -> Result<Vec<String>, FormError> {
-        let text = |p: [f64; 3]| format!("{},{},{}", p[0], p[1], p[2]);
-        let store = target.store.to_string_lossy().into_owned();
-        let mut args = match kind {
-            EditKind::Move => vec![
-                "update-element".to_owned(),
-                "--store".into(),
-                store,
-                "--id".into(),
+    ) -> Result<Edit, FormError> {
+        let id = selection_id(id)?;
+        let offset = translation_between(from, to);
+        match kind {
+            EditKind::Move => Ok(self.update(
                 id,
-                "--move-from".into(),
-                text(from),
-                "--move-to".into(),
-                text(to),
-            ],
-            EditKind::Copy => vec![
-                if self.copy_instance {
-                    "copy-instance"
-                } else {
-                    "copy-element"
-                }
-                .to_owned(),
-                "--store".into(),
-                store,
-                "--id".into(),
-                id,
-                "--offset".into(),
-                text([to[0] - from[0], to[1] - from[1], to[2] - from[2]]),
-            ],
-            _ => {
-                return Err(FormError {
-                    field: "Command",
-                    message: "only a move or a copy takes two points".into(),
-                });
-            }
-        };
-        crate::tools::push_actor(&mut args, self.actor.as_deref());
-        Ok(args)
+                target,
+                Properties {
+                    move_mm: Some(offset),
+                    ..Properties::default()
+                },
+            )),
+            EditKind::Copy => Ok(self.copy(id, target, offset)),
+            _ => Err(FormError {
+                field: "Command",
+                message: "only a move or a copy takes two points".into(),
+            }),
+        }
     }
 
-    /// The command of `kind` for the present selection and forms. Undo and redo need a workspace.
+    /// Prepares an edit for the current selection or a step in the open model's history.
     pub fn prepare(&self, kind: EditKind, target: Target<'_>) -> Result<Edit, FormError> {
-        if kind == EditKind::Move
-            && let Some((axis, end)) = self.axis_point
-            && let Some(selected) = &self.selected
-        {
-            point("Position", &self.move_to)?;
-            let [x, y, z] = &self.move_to;
-            let [x, y, z] = [x, y, z].map(|part| part.trim().parse::<f64>());
-            let (Ok(x), Ok(y), Ok(z)) = (x, y, z) else {
-                return Err(FormError {
-                    field: "Position",
-                    message: "enter finite numbers".into(),
-                });
-            };
-            return Ok(Edit {
-                kind,
-                args: self.axis_args(selected.id.clone(), target, &axis, end, [x, y, z]),
-            });
-        }
-        let store = target.store.to_string_lossy().into_owned();
-        let id = || {
-            self.selected
-                .as_ref()
-                .map(|s| s.id.clone())
-                .ok_or_else(|| FormError {
-                    field: "Selection",
-                    message: "click an element first".into(),
-                })
-        };
-        let mut args = match kind {
-            EditKind::Move => vec![
-                "update-element".to_owned(),
-                "--store".into(),
-                store,
-                "--id".into(),
-                id()?,
-                "--translation".into(),
-                point("Position", &self.move_to)?,
-            ],
-            EditKind::Copy => vec![
-                if self.copy_instance {
-                    "copy-instance"
-                } else {
-                    "copy-element"
+        Ok(match kind {
+            EditKind::Move => {
+                let id = self.selected_id()?;
+                let to = point("Position", &self.move_to)?;
+                match self.axis_point {
+                    Some((axis, end)) => self.move_endpoint(id, target, &axis, end, to),
+                    None => self.update(
+                        id,
+                        target,
+                        Properties {
+                            translation_mm: Some(to),
+                            ..Properties::default()
+                        },
+                    ),
                 }
-                .to_owned(),
-                "--store".into(),
-                store,
-                "--id".into(),
-                id()?,
-                "--offset".into(),
+            }
+            EditKind::Copy => self.copy(
+                self.selected_id()?,
+                target,
                 point("Offset", &self.copy_offset)?,
-            ],
-            EditKind::Delete => vec![
-                "delete-element".to_owned(),
-                "--store".into(),
-                store,
-                "--id".into(),
-                id()?,
-            ],
-            // A personal workspace steps its draft; a project opened directly steps its own
-            // history, so Ctrl+Z works in every window as it does in Tekla.
-            EditKind::Undo | EditKind::Redo => match target.workspace {
-                Some(workspace) => vec![
-                    kind.command().to_owned(),
-                    "--workspace-dir".into(),
-                    workspace.to_string_lossy().into_owned(),
-                ],
-                None => vec![
-                    if kind == EditKind::Undo {
-                        "undo-revision".to_owned()
-                    } else {
-                        "redo-revision".to_owned()
-                    },
-                    "--store".into(),
-                    store,
-                ],
-            },
-        };
-        if matches!(kind, EditKind::Move | EditKind::Copy | EditKind::Delete) {
-            crate::tools::push_actor(&mut args, self.actor.as_deref());
-        }
-        Ok(Edit { kind, args })
+            ),
+            EditKind::Delete => Edit::Delete(DeleteElement {
+                store: target.store.to_owned(),
+                id: self.selected_id()?,
+                actor: self.actor.clone(),
+            }),
+            EditKind::Undo | EditKind::Redo => Edit::History(HistoryStep {
+                scope: match target.workspace {
+                    Some(workspace) => HistoryScope::Workspace(workspace.to_owned()),
+                    None => HistoryScope::Project(target.store.to_owned()),
+                },
+                direction: if kind == EditKind::Undo {
+                    Direction::Undo
+                } else {
+                    Direction::Redo
+                },
+            }),
+        })
     }
 
     /// Stages a move, copy or delete for review; nothing is run or written.
@@ -989,7 +895,7 @@ impl Editor {
             && self
                 .staged
                 .as_ref()
-                .is_some_and(|s| self.prepare(s.kind, target).is_ok_and(|now| now == *s))
+                .is_some_and(|s| self.prepare(s.kind(), target).is_ok_and(|now| now == *s))
     }
 
     /// Drops the staged edit. Nothing was run, so nothing is published.
@@ -1007,7 +913,7 @@ impl Editor {
     }
 
     /// Takes an undo or redo to run at once (no review: both are themselves undoable) and marks
-    /// the panel busy; refused while busy or without a workspace.
+    /// the panel busy until the worker finishes.
     pub fn begin_direct(
         &mut self,
         kind: EditKind,
@@ -1059,10 +965,26 @@ pub struct Edited {
     pub manifest_digest: String,
     /// The revision's sequence number.
     pub sequence: u64,
-    /// True when the CLI answered an already applied operation again.
+    /// True when an already accepted operation was replayed.
     pub replayed: bool,
 }
 
+impl Edited {
+    pub(crate) fn from_change(
+        kind: EditKind,
+        change: beamcraft_commands::worker::ChangedElement,
+    ) -> Self {
+        Self {
+            kind,
+            element_id: Some(change.id.to_string()),
+            manifest_digest: change.revision.manifest,
+            sequence: change.revision.sequence,
+            replayed: change.replayed,
+        }
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn sequence_of(revision: &Json) -> Option<u64> {
     let value = revision.get("sequence").ok()?;
     value
@@ -1070,256 +992,6 @@ pub(crate) fn sequence_of(revision: &Json) -> Option<u64> {
         .ok()
         .and_then(|s| s.parse().ok())
         .or_else(|| value.unsigned().ok())
-}
-
-/// Reads the reply of an edit command: the accepted revision or the CLI's refusal.
-pub fn parse_edited(
-    kind: EditKind,
-    exit_code: Option<i32>,
-    stdout: &[u8],
-) -> Result<Edited, ToolError> {
-    let reply = match decode(stdout) {
-        Ok(reply) => reply,
-        Err(unreadable) => {
-            return Err(match exit_code {
-                Some(0) => unreadable,
-                _ => ToolError {
-                    code: "CLI_FAILED".into(),
-                    message: "the CLI failed without a JSON reply".into(),
-                },
-            });
-        }
-    };
-    if let Some(error) = rejection(&reply, exit_code) {
-        return Err(error);
-    }
-    let outcome = text(&reply, "outcome").unwrap_or_default();
-    let replayed = outcome.ends_with("_replayed");
-    let project_step = matches!(
-        (kind, outcome.as_str()),
-        (EditKind::Undo, "revision_undone") | (EditKind::Redo, "revision_redone")
-    );
-    if outcome != kind.outcome() && !replayed && !project_step {
-        return Err(ToolError {
-            code: "UNREADABLE_REPLY".into(),
-            message: format!(
-                "unexpected outcome \"{}\"",
-                outcome.chars().take(40).collect::<String>()
-            ),
-        });
-    }
-    let unreadable = || ToolError {
-        code: "UNREADABLE_REPLY".into(),
-        message: "the CLI reply lacks a field".into(),
-    };
-    let revision = reply.get("revision").map_err(|_| unreadable())?;
-    let element_id = match kind {
-        EditKind::Copy => reply
-            .get("element")
-            .ok()
-            .and_then(|e| text(e, "element_id")),
-        EditKind::Delete => text(&reply, "element_id"),
-        EditKind::Move => reply
-            .get("element")
-            .ok()
-            .and_then(|e| text(e, "element_id")),
-        EditKind::Undo | EditKind::Redo => None,
-    };
-    Ok(Edited {
-        kind,
-        element_id,
-        manifest_digest: text(revision, "manifest_digest").ok_or_else(unreadable)?,
-        sequence: sequence_of(revision).ok_or_else(unreadable)?,
-        replayed,
-    })
-}
-
-/// One contour edit the grips commit (V18): the A12.3 command, the vertex or edge it names by
-/// position and the in-plane point, in plate-local millimetres, that the drag ended at.
-#[derive(Debug, Clone, PartialEq)]
-pub enum ContourEdit {
-    /// `move-plate-vertex`: vertex `vertex` moves to `to`.
-    MoveVertex {
-        /// The position of the vertex in the authored contour.
-        vertex: usize,
-        /// The in-plane point it moves to.
-        to: [f64; 2],
-    },
-    /// `insert-plate-vertex`: a sharp vertex is inserted on edge `edge` at `at`.
-    InsertVertex {
-        /// The position of the edge in the authored contour (`edge i` joins vertices `i` and
-        /// `i + 1`).
-        edge: usize,
-        /// The in-plane point of the new vertex.
-        at: [f64; 2],
-    },
-    /// `delete-plate-vertex`: vertex `vertex` goes, with its treatment; the CLI refuses when
-    /// the contour has only three vertices left.
-    DeleteVertex {
-        /// The position of the vertex in the authored contour.
-        vertex: usize,
-    },
-    /// `set-plate-corner`: vertex `vertex` gets `treatment`; `None` makes it sharp again.
-    SetCorner {
-        /// The position of the vertex in the authored contour.
-        vertex: usize,
-        /// The treatment to author, or `None` for a sharp corner.
-        treatment: Option<CornerTreatment>,
-    },
-    /// `move-plate-edge`: both end vertices of `edge` move by the same in-plane vector, so the
-    /// edge translates and its neighbours follow.
-    MoveEdge {
-        /// The position of the edge in the authored contour.
-        edge: usize,
-        /// The in-plane translation, plate-local millimetres.
-        delta: [f64; 2],
-    },
-}
-
-impl ContourEdit {
-    /// The past-tense note the status line shows after the reply.
-    pub fn done(&self) -> &'static str {
-        match self {
-            Self::MoveVertex { .. } => "Moved the contour vertex",
-            Self::InsertVertex { .. } => "Inserted a contour vertex",
-            Self::DeleteVertex { .. } => "Deleted the contour vertex",
-            Self::SetCorner { .. } => "Set the corner treatment",
-            Self::MoveEdge { .. } => "Moved the contour edge",
-        }
-    }
-
-    /// The `--corner` text of a treatment, exactly as a user types it: `sharp` for `None`, then
-    /// the CLI's `chamfer:D1[,D2]` and `round:R`.
-    pub fn corner_text(treatment: Option<&CornerTreatment>) -> String {
-        match treatment {
-            None => "sharp".to_owned(),
-            Some(CornerTreatment::Chamfer { d1_mm, d2_mm }) => {
-                if d1_mm == d2_mm {
-                    format!("chamfer:{d1_mm:?}")
-                } else {
-                    format!("chamfer:{d1_mm:?},{d2_mm:?}")
-                }
-            }
-            Some(CornerTreatment::Round { radius_mm }) => format!("round:{radius_mm:?}"),
-        }
-    }
-
-    /// The argument list of the A12.3 command, exactly as a user types it: the same command, the
-    /// same store and the same in-plane numbers, so what the drag commits is what the CLI saves.
-    pub fn args(&self, store: &Path, id: &str) -> Vec<String> {
-        let point = |p: &[f64; 2]| format!("{:?},{:?}", p[0], p[1]);
-        let (command, position) = match self {
-            Self::MoveVertex { vertex, to } => (
-                "move-plate-vertex",
-                vec![
-                    "--vertex".to_owned(),
-                    vertex.to_string(),
-                    "--to".to_owned(),
-                    point(to),
-                ],
-            ),
-            Self::InsertVertex { edge, at } => (
-                "insert-plate-vertex",
-                vec![
-                    "--edge".to_owned(),
-                    edge.to_string(),
-                    "--point".to_owned(),
-                    point(at),
-                ],
-            ),
-            Self::DeleteVertex { vertex } => (
-                "delete-plate-vertex",
-                vec!["--vertex".to_owned(), vertex.to_string()],
-            ),
-            Self::SetCorner { vertex, treatment } => (
-                "set-plate-corner",
-                vec![
-                    "--vertex".to_owned(),
-                    vertex.to_string(),
-                    "--corner".to_owned(),
-                    Self::corner_text(treatment.as_ref()),
-                ],
-            ),
-            Self::MoveEdge { edge, delta } => (
-                "move-plate-edge",
-                vec![
-                    "--edge".to_owned(),
-                    edge.to_string(),
-                    "--delta".to_owned(),
-                    point(delta),
-                ],
-            ),
-        };
-        let mut args = vec![
-            command.to_owned(),
-            "--store".into(),
-            store.to_string_lossy().into_owned(),
-            "--id".into(),
-            id.to_owned(),
-        ];
-        args.extend(position);
-        args
-    }
-}
-
-/// What a contour edit command reported: the accepted revision, which the view snapshot pins.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ContourEdited {
-    /// The accepted revision's manifest digest.
-    pub manifest_digest: String,
-    /// The revision's sequence number.
-    pub sequence: u64,
-}
-
-/// Reads the reply of a contour edit command: the accepted revision or the CLI's refusal. An
-/// identical retry reports `_replayed` and is accepted like the original (the `UpdateElement`
-/// contract).
-pub fn parse_contour_edited(
-    edit: &ContourEdit,
-    exit_code: Option<i32>,
-    stdout: &[u8],
-) -> Result<ContourEdited, ToolError> {
-    let outcome_of = |edit: &ContourEdit| match edit {
-        ContourEdit::MoveVertex { .. } => "plate_vertex_moved",
-        ContourEdit::InsertVertex { .. } => "plate_vertex_inserted",
-        ContourEdit::DeleteVertex { .. } => "plate_vertex_deleted",
-        ContourEdit::SetCorner { .. } => "plate_corner_set",
-        ContourEdit::MoveEdge { .. } => "plate_edge_moved",
-    };
-    let reply = match decode(stdout) {
-        Ok(reply) => reply,
-        Err(unreadable) => {
-            return Err(match exit_code {
-                Some(0) => unreadable,
-                _ => ToolError {
-                    code: "CLI_FAILED".into(),
-                    message: "the CLI failed without a JSON reply".into(),
-                },
-            });
-        }
-    };
-    if let Some(error) = rejection(&reply, exit_code) {
-        return Err(error);
-    }
-    let outcome = text(&reply, "outcome").unwrap_or_default();
-    if outcome != outcome_of(edit) && !outcome.ends_with("_replayed") {
-        return Err(ToolError {
-            code: "UNREADABLE_REPLY".into(),
-            message: format!(
-                "unexpected outcome \"{}\"",
-                outcome.chars().take(40).collect::<String>()
-            ),
-        });
-    }
-    let unreadable = || ToolError {
-        code: "UNREADABLE_REPLY".into(),
-        message: "the CLI reply lacks a field".into(),
-    };
-    let revision = reply.get("revision").map_err(|_| unreadable())?;
-    Ok(ContourEdited {
-        manifest_digest: text(revision, "manifest_digest").ok_or_else(unreadable)?,
-        sequence: sequence_of(revision).ok_or_else(unreadable)?,
-    })
 }
 
 #[cfg(test)]
@@ -1487,11 +1159,21 @@ mod tests {
         }
     }
 
+    fn moved_properties(edit: &Edit) -> &Properties {
+        let Edit::Move(request) = edit else {
+            panic!("expected a part move")
+        };
+        &request.properties
+    }
+
     fn axis_value(edit: &Edit) -> Vec<f64> {
-        let at = edit.args.iter().position(|a| a == "--axis-point").unwrap();
-        edit.args[at + 1]
-            .split([';', ','])
-            .map(|v| v.parse().unwrap())
+        moved_properties(edit)
+            .axis_points_mm
+            .as_deref()
+            .unwrap()
+            .iter()
+            .flatten()
+            .copied()
             .collect()
     }
 
@@ -1515,32 +1197,35 @@ mod tests {
     #[test]
     fn a_selected_end_is_what_the_move_command_places() {
         let mut editor = Editor::default();
-        editor.select(axis_info("E"));
+        editor.select(axis_info(&info().id));
         let axis = placed_axis();
         assert!((axis.world(AxisEnd::End)[1] - 4200.0).abs() < 1e-6);
 
         editor.select_axis_point(axis, AxisEnd::End);
         editor.move_to = ["100".into(), "5200".into(), "300".into()];
         let edit = editor.prepare(EditKind::Move, target()).unwrap();
-        assert!(!edit.args.iter().any(|a| a == "--translation"));
+        assert_eq!(moved_properties(&edit).translation_mm, None);
         near(&axis_value(&edit), &[0.0, 0.0, 0.0, 5000.0, 0.0, 0.0]);
 
         // Letting go gives the form back to the whole element.
         editor.clear_axis_point();
         let edit = editor.prepare(EditKind::Move, target()).unwrap();
-        assert!(edit.args.iter().any(|a| a == "--translation"));
+        assert_eq!(
+            moved_properties(&edit).translation_mm,
+            Some([100.0, 200.0, 300.0])
+        );
     }
 
     #[test]
     fn a_handle_drag_keeps_the_other_end_and_is_one_edit() {
         let mut editor = Editor::default();
-        editor.select(axis_info("E"));
+        editor.select(axis_info(&info().id));
         let to = [100.0, 700.0, 300.0];
         let edit = editor
             .begin_axis_move(&placed_axis(), AxisEnd::Start, to, target())
             .unwrap()
             .unwrap();
-        assert_eq!(edit.kind, EditKind::Move);
+        assert_eq!(edit.kind(), EditKind::Move);
         near(&axis_value(&edit), &[500.0, 0.0, 0.0, 4000.0, 0.0, 0.0]);
         assert!(editor.busy());
         let second = editor.begin_axis_move(&placed_axis(), AxisEnd::Start, to, target());
@@ -1556,26 +1241,25 @@ mod tests {
                 .begin_two_point(EditKind::Move, from, to, target())
                 .is_err()
         );
-        editor.select(axis_info("E"));
+        editor.select(axis_info(&info().id));
         let moved = editor
             .begin_two_point(EditKind::Move, from, to, target())
             .unwrap()
             .unwrap();
-        let after = |edit: &Edit, flag: &str| {
-            let at = edit.args.iter().position(|a| a == flag).unwrap();
-            edit.args[at + 1].clone()
-        };
-        assert_eq!(moved.args[0], "update-element");
-        assert_eq!(after(&moved, "--move-from"), "100,200,0");
-        assert_eq!(after(&moved, "--move-to"), "600,200,300");
+        let properties = moved_properties(&moved);
+        assert_eq!(properties.move_mm, Some([500.0, 0.0, 300.0]));
+        assert_eq!(properties.translation_mm, None);
         assert!(editor.busy());
         editor.finish();
         let copied = editor
             .begin_two_point(EditKind::Copy, from, to, target())
             .unwrap()
             .unwrap();
-        assert_eq!(copied.args[0], "copy-element");
-        assert_eq!(after(&copied, "--offset"), "500,0,300");
+        let Edit::Copy(request) = copied else {
+            panic!("expected a copy")
+        };
+        assert_eq!(request.offset_mm, [500.0, 0.0, 300.0]);
+        assert!(!request.instance);
         editor.finish();
         assert!(
             editor
@@ -1587,9 +1271,9 @@ mod tests {
     #[test]
     fn another_selection_lets_go_of_the_point() {
         let mut editor = Editor::default();
-        editor.select(axis_info("E"));
+        editor.select(axis_info(&info().id));
         editor.select_axis_point(placed_axis(), AxisEnd::Start);
-        editor.select(axis_info("F"));
+        editor.select(axis_info("019a7bf0-0000-7000-8000-000000000002"));
         assert_eq!(editor.axis_point(), None);
     }
 
@@ -1604,7 +1288,7 @@ mod tests {
     }
 
     #[test]
-    fn the_edit_actions_map_to_the_cli_arguments() {
+    fn the_forms_prepare_typed_part_edits_and_history_steps() {
         let mut editor = Editor::default();
         assert_eq!(
             editor.prepare(EditKind::Move, target()).unwrap_err().field,
@@ -1613,66 +1297,40 @@ mod tests {
         editor.select(info());
         assert_eq!(editor.move_to, ["100", "-20.5", "0"]);
         editor.move_to[0] = " 250 ".into();
+        let moved = editor.prepare(EditKind::Move, target()).unwrap();
         assert_eq!(
-            editor.prepare(EditKind::Move, target()).unwrap().args,
-            [
-                "update-element",
-                "--store",
-                "S",
-                "--id",
-                "019a7bf0-0000-7000-8000-000000000001",
-                "--translation",
-                "250,-20.5,0"
-            ]
+            moved_properties(&moved).translation_mm,
+            Some([250.0, -20.5, 0.0])
         );
         editor.copy_offset = ["0".into(), "800".into(), "0".into()];
+        let Edit::Copy(copied) = editor.prepare(EditKind::Copy, target()).unwrap() else {
+            panic!("expected a copy");
+        };
+        let id = selection_id(&info().id).unwrap();
+        assert_eq!(copied.source, id);
+        assert_eq!(copied.offset_mm, [0.0, 800.0, 0.0]);
         assert_eq!(
-            editor.prepare(EditKind::Copy, target()).unwrap().args,
-            [
-                "copy-element",
-                "--store",
-                "S",
-                "--id",
-                "019a7bf0-0000-7000-8000-000000000001",
-                "--offset",
-                "0,800,0"
-            ]
+            editor.prepare(EditKind::Delete, target()).unwrap(),
+            Edit::Delete(DeleteElement {
+                store: "S".into(),
+                id,
+                actor: None
+            })
         );
-        assert_eq!(
-            editor.prepare(EditKind::Delete, target()).unwrap().args,
-            [
-                "delete-element",
-                "--store",
-                "S",
-                "--id",
-                "019a7bf0-0000-7000-8000-000000000001"
-            ]
-        );
-        assert_eq!(
-            editor.prepare(EditKind::Undo, workspace()).unwrap().args,
-            ["undo-workspace", "--workspace-dir", "W"]
-        );
-        assert_eq!(
-            editor.prepare(EditKind::Redo, workspace()).unwrap().args,
-            ["redo-workspace", "--workspace-dir", "W"]
-        );
-    }
-
-    #[test]
-    fn undo_and_redo_in_a_project_step_its_own_history() {
-        // Owner decision 2026-11-14: Ctrl+Z works in a project opened without a workspace.
-        let editor = Editor::default();
-        assert_eq!(
-            editor.prepare(EditKind::Undo, target()).unwrap().args,
-            ["undo-revision", "--store", "S"]
-        );
-        assert_eq!(
-            editor.prepare(EditKind::Redo, target()).unwrap().args,
-            ["redo-revision", "--store", "S"]
-        );
-        // The project step's reply is read like the workspace one.
-        let reply = br#"{"outcome":"revision_undone","revision":{}}"#;
-        let _ = parse_edited(EditKind::Undo, Some(0), reply);
+        for (kind, direction) in [
+            (EditKind::Undo, Direction::Undo),
+            (EditKind::Redo, Direction::Redo),
+        ] {
+            for (target, scope) in [
+                (target(), HistoryScope::Project("S".into())),
+                (workspace(), HistoryScope::Workspace("W".into())),
+            ] {
+                assert_eq!(
+                    editor.prepare(kind, target).unwrap(),
+                    Edit::History(HistoryStep { scope, direction })
+                );
+            }
+        }
     }
 
     #[test]
@@ -1724,7 +1382,7 @@ mod tests {
         assert!(editor.can_commit(target()));
         // Another selection drops the staged edit.
         let mut other = info();
-        other.id = "x".into();
+        other.id = "019a7bf0-0000-7000-8000-000000000002".into();
         editor.select(other);
         assert!(editor.staged().is_none() && !editor.can_commit(target()));
         editor.move_to[0] = "5".into();
@@ -1734,7 +1392,7 @@ mod tests {
         editor.move_to[0] = "5".into();
         assert!(editor.can_commit(target()));
         let edit = editor.begin_commit(target()).unwrap();
-        assert_eq!(edit.kind, EditKind::Move);
+        assert_eq!(edit.kind(), EditKind::Move);
         assert!(editor.busy() && editor.staged().is_none());
         // No second commit while busy.
         editor.preview(EditKind::Move, target()).unwrap();
@@ -1780,7 +1438,7 @@ mod tests {
             .begin_direct(EditKind::Undo, workspace())
             .unwrap()
             .unwrap();
-        assert_eq!(edit.kind, EditKind::Undo);
+        assert_eq!(edit.kind(), EditKind::Undo);
         assert!(editor.busy());
         assert!(
             editor
@@ -1795,85 +1453,6 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
-    }
-
-    #[test]
-    fn replies_become_results_or_the_cli_refusal() {
-        let moved = br#"{"element":{"element_id":"A"},"outcome":"element_updated","revision":{"manifest_digest":"abc","sequence":"2"}}"#;
-        let edited = parse_edited(EditKind::Move, Some(0), moved).unwrap();
-        assert_eq!(
-            (
-                edited.element_id.as_deref(),
-                edited.sequence,
-                edited.replayed
-            ),
-            (Some("A"), 2, false)
-        );
-        let copied = br#"{"element":{"element_id":"N"},"outcome":"element_copied","revision":{"manifest_digest":"abc","sequence":"3"},"source_id":"A"}"#;
-        assert_eq!(
-            parse_edited(EditKind::Copy, Some(0), copied)
-                .unwrap()
-                .element_id
-                .as_deref(),
-            Some("N")
-        );
-        let deleted = br#"{"element_id":"A","kind":"plate","outcome":"element_deleted","revision":{"manifest_digest":"abc","sequence":"4"}}"#;
-        assert_eq!(
-            parse_edited(EditKind::Delete, Some(0), deleted)
-                .unwrap()
-                .element_id
-                .as_deref(),
-            Some("A")
-        );
-        let undone = br#"{"outcome":"workspace_undone","redo_units":"1","restored_sequence":"1","revision":{"manifest_digest":"abc","sequence":"5"},"undo_units":"0"}"#;
-        assert_eq!(
-            parse_edited(EditKind::Undo, Some(0), undone)
-                .unwrap()
-                .sequence,
-            5
-        );
-        // A reply of another command is not accepted for this action.
-        assert_eq!(
-            parse_edited(EditKind::Redo, Some(0), undone)
-                .unwrap_err()
-                .code,
-            "UNREADABLE_REPLY"
-        );
-        let refused = br#"{"code":"DEPENDENCY_CONFLICT","message":"a weld connects it","outcome":"rejected"}"#;
-        let error = parse_edited(EditKind::Delete, Some(2), refused).unwrap_err();
-        assert_eq!(
-            (error.code.as_str(), error.message.as_str()),
-            ("DEPENDENCY_CONFLICT", "a weld connects it")
-        );
-        // A zero exit cannot hide a rejection; a crash without JSON is CLI_FAILED.
-        assert_eq!(
-            parse_edited(EditKind::Delete, Some(0), refused)
-                .unwrap_err()
-                .code,
-            "DEPENDENCY_CONFLICT"
-        );
-        assert_eq!(
-            parse_edited(EditKind::Delete, Some(1), b"")
-                .unwrap_err()
-                .code,
-            "CLI_FAILED"
-        );
-        assert_eq!(
-            parse_edited(EditKind::Delete, Some(0), b"")
-                .unwrap_err()
-                .code,
-            "UNREADABLE_REPLY"
-        );
-    }
-
-    #[test]
-    fn the_displayed_argument_list_is_one_json_string_per_line() {
-        let mut editor = Editor::default();
-        let mut quoted = info();
-        quoted.id = "a\"b".into();
-        editor.select(quoted);
-        let edit = editor.prepare(EditKind::Delete, target()).unwrap();
-        assert_eq!(edit.argument_list().lines().last(), Some("\"a\\\"b\""));
     }
 
     #[test]

@@ -26,6 +26,43 @@ pub fn cli(ui: &Path) -> Option<PathBuf> {
     Some(cli)
 }
 
+/// Resolves the model worker beside either test client.
+pub fn worker_for(client: &Path) -> PathBuf {
+    let name = format!("beamcraft-usd-worker{}", std::env::consts::EXE_SUFFIX);
+    let worker = client.with_file_name(name);
+    assert!(
+        worker.is_file(),
+        "build beamcraft-usd-worker before UI acceptance"
+    );
+    worker
+}
+
+pub fn load_store(store: &Path) -> Result<beamcraft_engine::ViewSnapshot, beamcraft_ui::Error> {
+    beamcraft_ui::source::load_store_at(
+        &worker_for(Path::new(env!("CARGO_BIN_EXE_beamcraft-ui"))),
+        store,
+    )
+}
+
+pub fn refresh_store(
+    store: &Path,
+    known: &beamcraft_ui::source::Known,
+    overlay: Option<&beamcraft_ui::colour_sets::Overlay>,
+) -> beamcraft_ui::source::Reloaded {
+    beamcraft_ui::source::refresh_store_at(
+        &worker_for(Path::new(env!("CARGO_BIN_EXE_beamcraft-ui"))),
+        store,
+        known,
+        overlay,
+    )
+}
+
+pub fn definitions(
+    store: &Path,
+) -> Result<beamcraft_ui::tools::Definitions, beamcraft_ui::tools::ToolError> {
+    refresh_store(store, &beamcraft_ui::source::Known::default(), None).definitions
+}
+
 #[test]
 #[should_panic(expected = "required CLI binary is missing")]
 fn a_missing_cli_is_a_failed_check_not_a_successful_skip() {

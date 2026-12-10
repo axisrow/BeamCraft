@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
 // SPDX-FileCopyrightText: 2026 Apibim
 
-//! The levels form: it prepares `create-levels`, `update-level` and `delete-element` as the same
-//! commands the CLI runs. One gesture is one command, hence one revision and one undo unit.
+//! Level forms and section guides. Each accepted form is a typed edit and one undo unit.
 
 use crate::camera::View;
-use crate::stats::Stats;
-use crate::tools::{FormError, LevelChoice, ToolError, decode, push_actor, rejection};
+use crate::tools::{FormError, LevelChoice, ToolError};
 use crate::{command, theme};
-use beamcraft_json::Json;
+use beamcraft_commands::worker::{EditLevel, LevelEdit, edit_level_at};
+use beamcraft_host::control::Cancellation;
 use beamcraft_model::id::ElementId;
 use beamcraft_model::level::{level_elevations, level_names};
 use std::path::Path;
@@ -55,22 +54,17 @@ impl NewLevelsForm {
         Ok(names.into_iter().zip(elevations).collect())
     }
 
-    /// The arguments of `create-levels`.
-    pub fn prepare(&self, store: &Path, actor: Option<&str>) -> Result<Vec<String>, FormError> {
+    /// Prepares a level series from the form's spacing expression.
+    pub fn prepare(&self, store: &Path, actor: Option<&str>) -> Result<EditLevel, FormError> {
         self.preview(&[])?;
-        let mut args = vec![
-            "create-levels".to_owned(),
-            "--store".into(),
-            store_text(store)?.into(),
-            "--elevations".into(),
-            self.elevations.trim().to_owned(),
-        ];
-        let names = self.names.trim();
-        if !names.is_empty() {
-            args.extend(["--names".into(), names.to_owned()]);
-        }
-        push_actor(&mut args, actor);
-        Ok(args)
+        model_edit(
+            store,
+            actor,
+            LevelEdit::Create {
+                elevations: self.elevations.trim().to_owned(),
+                names: self.names.trim().to_owned(),
+            },
+        )
     }
 }
 
@@ -81,10 +75,19 @@ fn form_error(field: &'static str, message: &str) -> FormError {
     }
 }
 
-fn store_text(store: &Path) -> Result<&str, FormError> {
-    store
-        .to_str()
-        .ok_or_else(|| form_error("Model", "The model path must be UTF-8."))
+fn model_edit(store: &Path, actor: Option<&str>, edit: LevelEdit) -> Result<EditLevel, FormError> {
+    if store.to_str().is_none() {
+        return Err(form_error("Model", "The model path must be UTF-8."));
+    }
+    Ok(EditLevel {
+        store: store.to_owned(),
+        actor: actor.map(str::to_owned),
+        edit,
+    })
+}
+
+fn level_id(level: &LevelChoice) -> Result<ElementId, FormError> {
+    ElementId::parse(&level.id).map_err(|_| form_error("Level", "Select a level."))
 }
 
 impl LevelForm {
@@ -125,78 +128,55 @@ impl LevelForm {
                 .is_ok_and(|value| value == level.elevation_mm)
     }
 
-    /// The arguments of `update-level`, naming only the values that changed.
+    /// Prepares only the fields that changed in the level form.
     pub fn prepare_update(
         &self,
         level: &LevelChoice,
         store: &Path,
         actor: Option<&str>,
-    ) -> Result<Vec<String>, FormError> {
+    ) -> Result<EditLevel, FormError> {
         let name = self.name()?;
         let elevation = self.elevation()?;
-        ElementId::parse(&level.id).map_err(|_| form_error("Level", "Select a level."))?;
-        let mut args = vec![
-            "update-level".to_owned(),
-            "--store".into(),
-            store_text(store)?.into(),
-            "--id".into(),
-            level.id.clone(),
-        ];
-        if name != level.name {
-            args.extend(["--name".into(), name.into()]);
-        }
-        if elevation != level.elevation_mm {
-            args.extend(["--elevation".into(), elevation.to_string()]);
-            if self.move_elements {
-                args.extend(["--move-elements".into(), "true".into()]);
-            }
-        }
-        push_actor(&mut args, actor);
-        Ok(args)
+        let elevation_mm = (elevation != level.elevation_mm).then_some(elevation);
+        model_edit(
+            store,
+            actor,
+            LevelEdit::Update {
+                id: level_id(level)?,
+                name: (name != level.name).then(|| name.to_owned()),
+                elevation_mm,
+                move_elements: elevation_mm.is_some() && self.move_elements,
+            },
+        )
     }
 }
 
-/// The arguments of `delete-element` for a level.
+/// Prepares removal of the selected level.
 pub fn prepare_delete(
     level: &LevelChoice,
     store: &Path,
     actor: Option<&str>,
-) -> Result<Vec<String>, FormError> {
-    ElementId::parse(&level.id).map_err(|_| form_error("Level", "Select a level."))?;
-    let mut args = vec![
-        "delete-element".to_owned(),
-        "--store".into(),
-        store_text(store)?.into(),
-        "--id".into(),
-        level.id.clone(),
-    ];
-    push_actor(&mut args, actor);
-    Ok(args)
+) -> Result<EditLevel, FormError> {
+    model_edit(
+        store,
+        actor,
+        LevelEdit::Delete {
+            id: level_id(level)?,
+        },
+    )
 }
 
-/// Reads a command's reply: the number of beams and columns that followed the level. A level
-/// still in use gets a message that says what to do.
-pub fn parse_reply(exit: Option<i32>, bytes: &[u8]) -> Result<usize, ToolError> {
-    let reply = decode(bytes)?;
-    match rejection(&reply, exit) {
-        Some(mut error) => {
-            if error.code == "DEPENDENCY_CONFLICT" {
-                "Elements still use this level. Assign them to another level first."
-                    .clone_into(&mut error.message);
-            }
-            Err(error)
+/// Runs a level edit and reports the number of members moved.
+pub fn commit(worker: &Path, request: EditLevel) -> Result<usize, ToolError> {
+    let control = command::control_for(Cancellation::default())?;
+    edit_level_at(worker, request, &control).map_err(|error| {
+        let mut error = ToolError::from(error);
+        if error.code == "DEPENDENCY_CONFLICT" {
+            "Elements still use this level. Assign them to another level first."
+                .clone_into(&mut error.message);
         }
-        None => Ok(reply
-            .get("moved_elements")
-            .and_then(Json::array)
-            .map_or(0, <[Json]>::len)),
-    }
-}
-
-/// Runs one prepared level command; the result counts the beams and columns that followed.
-pub fn commit(cli: &Path, args: &[String], stats: &Stats) -> Result<usize, ToolError> {
-    let out = command::run(cli, args, command::DEADLINE, stats)?;
-    parse_reply(out.code, &out.stdout)
+        error
+    })
 }
 
 /// The levels from the highest down; equal elevations keep the order of their names.
@@ -305,8 +285,8 @@ fn caption(level: &LevelChoice) -> String {
 /// What a section's level captions must know about the rest of the pane.
 #[derive(Clone, Copy, Default)]
 pub struct SectionMarks<'a> {
-    /// The id of the level selected in the Levels panel, drawn in the brand colour.
-    pub selected: Option<&'a str>,
+    /// The levels selected in the Levels panel, drawn in the brand colour.
+    pub selected: Option<&'a std::collections::BTreeSet<String>>,
     /// Screen rectangles a caption keeps clear of: the grid bubbles drawn before it.
     pub avoid: &'a [egui::Rect],
 }
@@ -335,7 +315,7 @@ pub fn paint_sections(
         let Some(row) = section_row(view, rect, origin_z, level.elevation_mm) else {
             continue;
         };
-        let active = selected == Some(level.id.as_str());
+        let active = selected.is_some_and(|ids| ids.contains(&level.id));
         let color = if active {
             theme::BRAND
         } else {
@@ -554,24 +534,22 @@ mod tests {
             ]
         );
         assert_eq!(
-            batch.prepare(store, None).unwrap(),
-            [
-                "create-levels",
-                "--store",
-                "model",
-                "--elevations",
-                "-1000 1000 2*3500",
-                "--names",
-                "B1"
-            ]
+            batch.prepare(store, None).unwrap().edit,
+            LevelEdit::Create {
+                elevations: "-1000 1000 2*3500".into(),
+                names: "B1".into(),
+            },
         );
         let generated = NewLevelsForm {
             elevations: "0".into(),
             names: "  ".into(),
         };
         assert_eq!(
-            generated.prepare(store, None).unwrap(),
-            ["create-levels", "--store", "model", "--elevations", "0"]
+            generated.prepare(store, None).unwrap().edit,
+            LevelEdit::Create {
+                elevations: "0".into(),
+                names: String::new()
+            },
         );
         for (elevations, names, field) in [
             ("", "", "Elevations"),
@@ -626,20 +604,17 @@ mod tests {
     #[test]
     fn update_names_only_what_changed() {
         let store = Path::new("model");
-        let args = form("L1", "3300")
+        let prepared = form("L1", "3300")
             .prepare_update(&level(), store, None)
             .unwrap();
         assert_eq!(
-            args,
-            [
-                "update-level",
-                "--store",
-                "model",
-                "--id",
-                ID,
-                "--elevation",
-                "3300"
-            ]
+            prepared.edit,
+            LevelEdit::Update {
+                id: ElementId::parse(ID).unwrap(),
+                name: None,
+                elevation_mm: Some(3300.0),
+                move_elements: false,
+            }
         );
         assert!(!form("L1", "3000.0").differs(&level()));
         assert!(form("L2", "3000").differs(&level()));
@@ -648,31 +623,32 @@ mod tests {
         // alone moves nothing and sends no flag.
         let mut moving = form("L2", "3300");
         moving.move_elements = true;
-        let args = moving.prepare_update(&level(), store, None).unwrap();
-        assert!(args.windows(2).any(|p| p == ["--move-elements", "true"]));
+        let prepared = moving.prepare_update(&level(), store, None).unwrap();
+        assert!(matches!(
+            prepared.edit,
+            LevelEdit::Update {
+                move_elements: true,
+                ..
+            }
+        ));
         let renamed = LevelForm {
             elevation: "3000".into(),
             ..moving
         };
-        let args = renamed.prepare_update(&level(), store, None).unwrap();
-        assert!(!args.iter().any(|a| a == "--move-elements"));
+        let prepared = renamed.prepare_update(&level(), store, None).unwrap();
+        assert!(matches!(
+            prepared.edit,
+            LevelEdit::Update {
+                elevation_mm: None,
+                move_elements: false,
+                ..
+            }
+        ));
         assert!(LevelForm::of(&level()).move_elements, "on by default");
-        assert_eq!(
-            parse_reply(
-                Some(0),
-                br#"{"outcome":"level_updated","moved_elements":["a","b"]}"#
-            )
-            .unwrap(),
-            2
-        );
     }
 
     #[test]
-    fn a_used_level_is_explained_and_the_rows_run_from_the_top() {
-        let reply = br#"{"outcome":"rejected","code":"DEPENDENCY_CONFLICT","message":"m"}"#;
-        let error = parse_reply(Some(1), reply).unwrap_err();
-        assert_eq!(error.code, "DEPENDENCY_CONFLICT");
-        assert!(error.message.contains("another level"));
+    fn the_rows_run_from_the_top() {
         let mut low = level();
         low.elevation_mm = -1.0;
         let levels = [low, level()];

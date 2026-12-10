@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Q02: build one unsigned release package. Run from the repository root after
 #
-#   cargo build --profile dist --locked --target <target> -p beamcraft-cli -p beamcraft-ui
+#   cargo build --profile dist --locked --target <target> -p beamcraft-cli -p beamcraft-ui -p beamcraft-usd-worker
 #
 # Usage: packaging/package.sh <target-triple> <win|linux|macos> <tag>
 #
-# Prints the archive path. Every package carries the two executables, the admitted
+# Prints the archive path. Every package carries the CLI, UI, model worker, admitted
 # Inter font with its OFL-1.1 licence, the shipped libraries, and the project
 # documents. Signing and notarization are out of scope (owner decision).
 
@@ -47,7 +47,7 @@ if [ "$kind" = macos ]; then
     cp assets/icons/beamcraft-icon-macos.png "$app/Contents/Resources/beamcraft-icon.png"
     mkdir -p "$app/Contents/Resources/assets/icons"
     cp assets/icons/beamcraft-1024.png "$app/Contents/Resources/assets/icons/"
-    cp "$release/beamcraft" "$release/beamcraft-ui" "$app/Contents/MacOS/"
+    cp "$release/beamcraft" "$release/beamcraft-ui" "$release/beamcraft-usd-worker" "$app/Contents/MacOS/"
     cp assets/fonts/inter/Inter-Regular.ttf assets/fonts/inter/Inter-Bold.ttf \
         "$app/Contents/Resources/assets/fonts/inter/"
     cp licenses/OFL-1.1-Inter.txt licenses/TOST-1.0-openusd.txt \
@@ -62,7 +62,7 @@ else
     mkdir -p "$name/assets/fonts/inter" "$name/assets/icons" "$name/assets/libraries" \
         "$name/licenses"
     cp assets/icons/beamcraft-1024.png assets/icons/beamcraft-icon.png "$name/assets/icons/"
-    cp "$release/beamcraft$ext" "$release/beamcraft-ui$ext" "$name/"
+    cp "$release/beamcraft$ext" "$release/beamcraft-ui$ext" "$release/beamcraft-usd-worker$ext" "$name/"
     cp assets/fonts/inter/Inter-Regular.ttf assets/fonts/inter/Inter-Bold.ttf \
         "$name/assets/fonts/inter/"
     cp licenses/OFL-1.1-Inter.txt licenses/TOST-1.0-openusd.txt "$name/licenses/"

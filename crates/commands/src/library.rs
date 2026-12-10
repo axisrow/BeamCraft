@@ -67,13 +67,18 @@
 //! weaker libraries declare under it and the lost environment the chain reports, so a command
 //! reports and warns instead of silently substituting ([`Resolved`]).
 
-use crate::definition::{DefinitionRecord, field};
-use crate::plate::{decode_polygon, decode_polygons, number, text};
+use crate::definition::{DefineRequest, DefinitionRecord, define, field, head_definitions};
+use crate::plate::{AcceptedBinding, decode_polygon, decode_polygons, number, text};
 use crate::source_file::read_file;
+use beamcraft_host::{
+    ids::IdSource,
+    revision::{NoFault, RevisionStore, Uuid7},
+};
 use beamcraft_layer_engine::{Prim, Reader, Value};
 use beamcraft_model::command::{CommandError, label_is_valid};
 use beamcraft_model::digest::ContentDigest;
 use beamcraft_model::error::ErrorCode;
+use beamcraft_model::id::{OpId, ProjectId, RevisionId, WorkspaceId};
 use beamcraft_model::reference::check_source_path;
 use session::Refusal;
 use session::environment::{EnvironmentInfo, MAX_ENVIRONMENT_BYTES, parse_environment};
@@ -430,6 +435,15 @@ pub fn load_bytes(bytes: Vec<u8>) -> Result<Library, Refusal> {
 pub fn load_fastener(path: &str) -> Result<Library, Refusal> {
     check_source_path(path).map_err(command)?;
     load_fastener_bytes(read_file(path, MAX_LIBRARY_BYTES).map_err(io_error)?)
+}
+
+/// Uses one named fastener library as the entire lookup.
+pub fn open_fastener_lookup(path: &str) -> Result<Lookup, Refusal> {
+    Ok(Lookup::new(vec![Source {
+        path: path.to_owned(),
+        library: load_fastener(path)?,
+        layer: LAYER_LIBRARY,
+    }]))
 }
 
 /// [`load_bytes`] for the bytes of a fastener library.
@@ -1507,6 +1521,97 @@ pub enum Resolution {
     /// The model holds more than one definition of the name; none is chosen. Every candidate
     /// travels with the refusal, so a command can name the digests and its digest option.
     Ambiguous(Vec<(ContentDigest, DefinitionRecord)>),
+}
+
+/// The definition a named creation or edit will use.
+#[derive(Debug)]
+pub enum CreationResolution {
+    /// A matching binding of an already committed operation.
+    Accepted(ContentDigest),
+    /// The result of a fresh layered lookup.
+    Lookup(Resolution),
+}
+
+/// Resolves the creation name with the accepted binding taking precedence on a retry.
+/// A changed name is looked up normally, so the operation fingerprint can reject changed content.
+pub fn resolve_for_creation(
+    store: &RevisionStore,
+    namespace: Namespace,
+    name: &str,
+    replay: Option<&AcceptedBinding>,
+    chain: impl FnOnce() -> Result<ProjectChain, Refusal>,
+) -> Result<CreationResolution, Refusal> {
+    let accepted = replay.and_then(|binding| {
+        let digest = match namespace {
+            Namespace::Profile => binding.profile,
+            Namespace::Material => binding.material,
+            Namespace::Fastener => None,
+        }?;
+        binding.definitions.get(&digest).and_then(|record| {
+            (record.namespace() == namespace && record.selectable_names().contains(&name))
+                .then_some(digest)
+        })
+    });
+    if let Some(digest) = accepted {
+        return Ok(CreationResolution::Accepted(digest));
+    }
+    let definitions = head_definitions(store)?;
+    resolve(Some(&definitions), chain, namespace, name).map(CreationResolution::Lookup)
+}
+
+/// Selects and pins a named definition for a part creation or edit.
+pub fn bind_for_creation(
+    store: &RevisionStore,
+    namespace: Namespace,
+    name: &str,
+    replay: Option<&AcceptedBinding>,
+    chain: impl FnOnce() -> Result<ProjectChain, Refusal>,
+    actor: impl FnOnce() -> Result<Option<Uuid7>, Refusal>,
+) -> Result<CreationResolution, Refusal> {
+    let mut selection = resolve_for_creation(store, namespace, name, replay, chain)?;
+    if let CreationResolution::Lookup(Resolution::Found(found)) = &mut selection {
+        found.digest = pin_resolved_definition(store, found, actor)?;
+    }
+    Ok(selection)
+}
+
+/// Pins the definition a chain answered into the model and answers its digest: a profile
+/// designation or a material grade is defined in the model when it is first used. Definitions
+/// are content-addressed, so one that is already there is not written again. The model layer is
+/// pinned already and answers by its digest, so nothing is written for it.
+pub fn pin_resolved_definition(
+    store: &RevisionStore,
+    found: &Resolved,
+    actor: impl FnOnce() -> Result<Option<Uuid7>, Refusal>,
+) -> Result<ContentDigest, Refusal> {
+    if found.layer == LAYER_MODEL {
+        return Ok(found.digest);
+    }
+    let mut source = IdSource::system();
+    let mut fresh = || {
+        source.next_id().map_err(|_| Refusal {
+            rule_id: None,
+            code: ErrorCode::BackendUnavailable,
+            message: "no identity could be generated",
+        })
+    };
+    let actor = match actor()? {
+        Some(actor) => actor,
+        None => Uuid7::parse(&fresh()?.to_string()).map_err(Refusal::from)?,
+    };
+    Ok(define(
+        store,
+        &DefineRequest {
+            revision_id: RevisionId::from_uuid(fresh()?),
+            op_id: OpId::from_uuid(fresh()?),
+            actor,
+            project: ProjectId::from_uuid(fresh()?),
+            workspace: WorkspaceId::from_uuid(fresh()?),
+            definition: found.record.clone(),
+        },
+        &mut NoFault,
+    )?
+    .digest)
 }
 
 /// Resolves the name of a creation command in one `namespace`, strongest layer first (#628): the

@@ -8,10 +8,11 @@
 
 use super::App;
 use crate::levels::{self, LevelForm, NewLevelsForm};
-use crate::theme;
 use crate::tools::{FormError, LevelChoice, ToolError};
+use crate::{command, theme};
+use beamcraft_commands::worker::EditLevel;
 use egui::Ui;
-use std::sync::Arc;
+use std::collections::BTreeSet;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 /// What a running command will report when it succeeds.
@@ -42,34 +43,56 @@ pub(super) struct LevelPanel {
     batch: NewLevelsForm,
     /// The identity of the level being edited; new levels otherwise.
     selected: Option<String>,
+    selection: BTreeSet<String>,
+    multiple: Option<MultipleLevels>,
     job: Option<(Gesture, Job)>,
     pub(super) note: Option<Result<String, String>>,
 }
 
+struct MultipleLevels {
+    base: crate::props::RevisionStamp,
+    original: Vec<LevelChoice>,
+    form: LevelForm,
+    baseline: LevelForm,
+}
+
 impl LevelPanel {
+    pub(super) fn finish_bulk_edit(&mut self) {
+        self.multiple = None;
+    }
+
     pub(super) const fn running(&self) -> bool {
         self.job.is_some()
     }
 
-    pub(super) fn selected_id(&self) -> Option<&str> {
-        self.selected.as_deref()
+    pub(super) fn selected_ids(&self) -> &BTreeSet<String> {
+        &self.selection
     }
 
     fn select(&mut self, level: &LevelChoice) {
         self.form = LevelForm::of(level);
         self.selected = Some(level.id.clone());
+        self.selection.clear();
+        self.selection.insert(level.id.clone());
+        self.multiple = None;
         self.note = None;
     }
 
     fn clear(&mut self) {
         self.form = LevelForm::default();
         self.selected = None;
+        self.selection.clear();
+        self.multiple = None;
     }
 }
 
 impl App {
     /// A click on a level's line in a section: the Levels panel opens on that level.
     pub(super) fn select_level(&mut self, id: &str) {
+        self.select_level_with_modifier(id, false);
+    }
+
+    pub(super) fn select_level_with_modifier(&mut self, id: &str, toggle: bool) {
         let Some(level) = self
             .tools
             .definitions
@@ -81,7 +104,30 @@ impl App {
             return;
         };
         self.set_bench(super::workbench::Bench::Levels);
-        self.level_panel.select(&level);
+        if toggle {
+            let panel = &mut self.level_panel;
+            if !panel.selection.remove(id) {
+                panel.selection.insert(id.to_owned());
+            }
+            panel.selected = panel
+                .selection
+                .get(id)
+                .or_else(|| panel.selection.first())
+                .cloned();
+            if let Some(selected) = panel.selected.as_ref().and_then(|id| {
+                self.tools
+                    .definitions
+                    .levels
+                    .iter()
+                    .find(|level| level.id == *id)
+            }) {
+                panel.form = LevelForm::of(selected);
+            }
+            panel.multiple = None;
+            panel.note = None;
+        } else {
+            self.level_panel.select(&level);
+        }
     }
 
     fn selected_level(&self) -> Option<LevelChoice> {
@@ -115,40 +161,152 @@ impl App {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 for level in levels::sorted(&all) {
-                    let chosen = selected.as_ref().is_some_and(|s| s.id == level.id);
+                    let chosen = self.level_panel.selection.contains(&level.id);
                     let row = format!("{}   {:+} mm", level.name, level.elevation_mm);
                     if ui.selectable_label(chosen, row).clicked() {
-                        picked = Some(level.clone());
+                        picked = Some((level.id.clone(), ui.input(|input| input.modifiers.ctrl)));
                     }
                 }
             });
-        if let Some(level) = picked {
-            self.level_panel.select(&level);
+        if let Some((id, toggle)) = picked {
+            self.select_level_with_modifier(&id, toggle);
         }
         ui.separator();
+        if self.level_panel.selection.len() > 1 {
+            self.multiple_level_properties(ui, &all, busy);
+            return;
+        }
+        let selected = self.selected_level();
         match &selected {
             Some(level) => self.level_edit_form(ui, level, busy),
             None => self.new_levels_form(ui, &all, busy),
         }
     }
 
+    fn multiple_level_properties(&mut self, ui: &mut Ui, all: &[LevelChoice], busy: bool) {
+        if self.level_panel.multiple.is_none()
+            && self.reload_job.is_none()
+            && let Some(base) = self.props.head_stamp().cloned()
+        {
+            let original: Vec<_> = all
+                .iter()
+                .filter(|level| self.level_panel.selection.contains(&level.id))
+                .cloned()
+                .collect();
+            if original.len() != self.level_panel.selection.len() {
+                return;
+            }
+            if let Some(first) = original.first() {
+                let mut form = LevelForm::of(first);
+                if original.iter().any(|level| level.name != first.name) {
+                    form.name.clear();
+                }
+                if original
+                    .iter()
+                    .any(|level| level.elevation_mm != first.elevation_mm)
+                {
+                    form.elevation.clear();
+                }
+                self.level_panel.multiple = Some(MultipleLevels {
+                    base,
+                    original,
+                    baseline: form.clone(),
+                    form,
+                });
+            }
+        }
+        let Some(edit) = &mut self.level_panel.multiple else {
+            return;
+        };
+        let current = self.props.head_stamp() == Some(&edit.base);
+        crate::kit::type_box(
+            ui,
+            theme::Icon::Table,
+            &format!("{} levels selected", edit.original.len()),
+        );
+        let changed =
+            edit.form.name != edit.baseline.name || edit.form.elevation != edit.baseline.elevation;
+        ui.add_enabled_ui(current && !busy, |ui| {
+            for (label, value, mixed) in [
+                ("Name", &mut edit.form.name, edit.baseline.name.is_empty()),
+                (
+                    "Elevation (mm)",
+                    &mut edit.form.elevation,
+                    edit.baseline.elevation.is_empty(),
+                ),
+            ] {
+                crate::kit::prop_text_edit(
+                    ui,
+                    label,
+                    egui::TextEdit::singleline(value)
+                        .hint_text(if mixed { "Mixed" } else { "" })
+                        .char_limit(256),
+                );
+            }
+            crate::kit::prop_check(ui, "Move attached parts", &mut edit.form.move_elements);
+        });
+        if !current && !busy && ui.button("Reload properties").clicked() {
+            self.level_panel.multiple = None;
+            self.reread();
+            return;
+        }
+        let done = crate::kit::actions(ui, "Apply", changed && current, "Reset", busy);
+        if done.cancel {
+            edit.form = edit.baseline.clone();
+        }
+        if done.primary {
+            let mut commands = Vec::new();
+            for level in &edit.original {
+                let mut form = LevelForm::of(level);
+                form.move_elements = edit.form.move_elements;
+                if edit.form.name != edit.baseline.name {
+                    form.name.clone_from(&edit.form.name);
+                }
+                if edit.form.elevation != edit.baseline.elevation {
+                    form.elevation.clone_from(&edit.form.elevation);
+                }
+                if form.differs(level) {
+                    match form.prepare_update(
+                        level,
+                        &self.source.store,
+                        self.source.actor.as_deref(),
+                    ) {
+                        Ok(edit) => {
+                            commands.push(beamcraft_commands::worker::PropertyChange::Level(edit))
+                        }
+                        Err(error) => {
+                            self.level_panel.note = Some(Err(error.to_string()));
+                            return;
+                        }
+                    }
+                }
+            }
+            let base = edit.base.manifest_digest.clone();
+            let store = self.source.store.clone();
+            self.level_panel.note = None;
+            self.spawn_property_job(move |worker| {
+                crate::command::commit_properties(worker, &store, base, commands)
+            });
+        }
+    }
+
     /// The form of the selected level: its name and elevation, and Delete.
     fn level_edit_form(&mut self, ui: &mut Ui, level: &LevelChoice, busy: bool) {
         ui.add_enabled_ui(!busy, |ui| {
-            crate::kit::prop_row(ui, "Name", |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.level_panel.form.name)
-                        .hint_text("Level name")
-                        .char_limit(256),
-                );
-            });
-            crate::kit::prop_row(ui, "Elevation (mm)", |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.level_panel.form.elevation)
-                        .hint_text("0")
-                        .char_limit(64),
-                );
-            });
+            crate::kit::prop_text_edit(
+                ui,
+                "Name",
+                egui::TextEdit::singleline(&mut self.level_panel.form.name)
+                    .hint_text("Level name")
+                    .char_limit(256),
+            );
+            crate::kit::prop_text_edit(
+                ui,
+                "Elevation (mm)",
+                egui::TextEdit::singleline(&mut self.level_panel.form.elevation)
+                    .hint_text("0")
+                    .char_limit(64),
+            );
             ui.checkbox(
                 &mut self.level_panel.form.move_elements,
                 "Beams and columns on the level follow it",
@@ -183,21 +341,21 @@ impl App {
     /// of what Create makes.
     fn new_levels_form(&mut self, ui: &mut Ui, existing: &[LevelChoice], busy: bool) {
         ui.add_enabled_ui(!busy, |ui| {
-            crate::kit::prop_row(ui, "Elevations (mm)", |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.level_panel.batch.elevations)
-                        .hint_text("0 4*3000")
-                        .char_limit(4096),
-                );
-            });
+            crate::kit::prop_text_edit(
+                ui,
+                "Elevations (mm)",
+                egui::TextEdit::singleline(&mut self.level_panel.batch.elevations)
+                    .hint_text("0 4*3000")
+                    .char_limit(4096),
+            );
             ui.small("The first elevation, then spacings: -1000 1000 6*3500.");
-            crate::kit::prop_row(ui, "Names", |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.level_panel.batch.names)
-                        .hint_text("Generated: Level 1, Level 2, …")
-                        .char_limit(4096),
-                );
-            });
+            crate::kit::prop_text_edit(
+                ui,
+                "Names",
+                egui::TextEdit::singleline(&mut self.level_panel.batch.names)
+                    .hint_text("Generated: Level 1, Level 2, …")
+                    .char_limit(4096),
+            );
             ui.small("Names separated by commas; the rest continue from the last one.");
         });
         let preview = if self.level_panel.batch.elevations.trim().is_empty() {
@@ -245,24 +403,24 @@ impl App {
             self.set_bench(super::workbench::Bench::Select);
         }
     }
-    fn start_level(&mut self, gesture: Gesture, prepared: Result<Vec<String>, FormError>) {
+    fn start_level(&mut self, gesture: Gesture, prepared: Result<EditLevel, FormError>) {
         if self.other_command_running() {
             return;
         }
-        let args = match prepared {
-            Ok(args) => args,
+        let request = match prepared {
+            Ok(request) => request,
             Err(error) => {
                 self.level_panel.note = Some(Err(error.to_string()));
                 return;
             }
         };
-        let cli = self.source.cli.clone();
-        let stats = Arc::clone(&self.stats);
         let (tx, rx) = mpsc::channel();
         match std::thread::Builder::new()
             .name("beamcraft-level".into())
             .spawn(move || {
-                let _ = tx.send(levels::commit(&cli, &args, &stats));
+                let _ = tx.send(
+                    command::model_worker().and_then(|worker| levels::commit(&worker, request)),
+                );
             }) {
             Ok(_) => {
                 self.level_panel.job = Some((gesture, rx));
@@ -283,8 +441,8 @@ impl App {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => Err(ToolError::local(
-                "CLI_FAILED",
-                "The level command ended without a result.",
+                "OUTCOME_UNKNOWN",
+                "The level edit ended without a result.",
             )),
         };
         self.level_panel.job = None;

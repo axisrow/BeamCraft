@@ -11,7 +11,7 @@ baseline GPU metrics.
 
 ```text
 beamcraft export-view --store ROOT --out FILE|-
-beamcraft-ui --store ROOT [--cli PATH]
+beamcraft-ui --store ROOT
 beamcraft-ui --store ROOT --metrics FRAMES [--width W] [--height H]
 beamcraft-ui --synthetic COUNT --metrics FRAMES [--width W] [--height H]
 ```
@@ -20,7 +20,7 @@ beamcraft-ui --synthetic COUNT --metrics FRAMES [--width W] [--height H]
 |---|---|
 | `beamcraft_engine::query::bundle` | `ViewSnapshot::to_bundle` and `from_bundle`: the pinned snapshot as one bounded byte bundle (pin, token, elements, mesh blobs). Import re-inspects every blob, recomputes every digest, rebuilds with `ViewSnapshot::build` and requires the rebuilt token to equal the bundled one. |
 | `beamcraft-cli` | `export-view`: the verified head's snapshot (the same one `inspect-elements` reports) as a bundle on standard output or in a new file. |
-| `apps/beamcraft-ui` (new, F08 row now `now`) | `source` (runs the CLI, bounded read, engine rebuild), `scene` (one vertex buffer per distinct mesh, one instance per element, f64 re-centring), `camera` (orbit/pan/zoom/fit, Z up, mm), `render` (wgpu offscreen target, depth, 4x MSAA when supported, one draw call per distinct mesh), `metrics` (headless baseline), `app` (eframe window, info panel, controls, original window icon). |
+| `apps/beamcraft-ui` (new, F08 row now `now`) | `source` (reads from the supervised model worker and validates the returned snapshot), `scene` (one vertex buffer per distinct mesh, one instance per element, f64 re-centring), `camera` (orbit/pan/zoom/fit, Z up, mm), `render` (wgpu offscreen target, depth, 4x MSAA when supported, one draw call per distinct mesh), `metrics` (headless baseline), `app` (eframe window, info panel, controls, original window icon). |
 
 ## Decisions
 

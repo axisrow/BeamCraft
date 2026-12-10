@@ -1,22 +1,19 @@
 // SPDX-License-Identifier: MPL-2.0
 // SPDX-FileCopyrightText: 2026 Apibim
 
-//! The Assemblies bench (#844): list the model's assemblies (`assemblies`), create a new
-//! assembly (`create-assembly`), set its main part (`set-main-part`), attach or detach parts
-//! (`attach-to-assembly`, `detach-from-assembly`) and dissolve an assembly into loose parts
-//! (`explode-assembly`). Every action runs the CLI command on a worker thread and reloads the
-//! scene when it finishes.
+//! The Assemblies bench lists and edits assemblies through the model worker.
 
 use super::App;
 use crate::command;
 use crate::edit::{Ray, pick_in};
-use crate::tools::{MAX_TEXT, ToolError, decode, rejection, text};
-use beamcraft_json::Json;
-use std::path::Path;
-use std::sync::Arc;
+use crate::tools::{MAX_TEXT, ToolError};
+use beamcraft_commands::assembly::{AssemblyView, Edit};
+use beamcraft_commands::worker::EditAssembly;
+use beamcraft_host::control::Cancellation;
+use beamcraft_model::id::ElementId;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
-/// One assembly reported by `assemblies --store ROOT`.
+/// One assembly displayed by the bench.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AssemblyRow {
     /// Assembly identity (UUIDv7).
@@ -31,9 +28,21 @@ pub(crate) struct AssemblyRow {
     pub(crate) parts: Vec<String>,
 }
 
+impl From<AssemblyView> for AssemblyRow {
+    fn from(row: AssemblyView) -> Self {
+        Self {
+            id: row.id.to_string(),
+            name: row.name,
+            parent: row.parent.map(|id| id.to_string()),
+            main: row.main.map(|id| id.to_string()),
+            parts: row.parts.into_iter().map(|id| id.to_string()).collect(),
+        }
+    }
+}
+
 /// State of the Assemblies bench between frames.
 pub(crate) struct Panel {
-    /// Name for a newly created assembly (`--name`).
+    /// Name for a newly created assembly.
     pub(crate) name: String,
     /// Main part picked for a new assembly or for `set-main-part`.
     pub(crate) main_part: Option<String>,
@@ -77,193 +86,28 @@ impl Panel {
     }
 }
 
-/// Builds the CLI arguments for `create-assembly`.
-pub(crate) fn create_args(
-    store: &Path,
-    actor: Option<&str>,
-    name: &str,
-    new_id: Option<&str>,
-) -> Result<Vec<String>, String> {
-    let name = name.trim();
-    if name.is_empty() {
-        return Err("Name: enter a label for the assembly.".into());
-    }
-    if name.len() > MAX_TEXT {
-        return Err(format!("Name: at most {MAX_TEXT} bytes."));
-    }
-    let mut args = vec![
-        "create-assembly".into(),
-        "--store".into(),
-        store.to_string_lossy().into_owned(),
-        "--name".into(),
-        name.to_owned(),
-    ];
-    if let Some(id) = new_id.map(str::trim).filter(|s| !s.is_empty()) {
-        args.extend(["--new-id".into(), id.to_owned()]);
-    }
-    if let Some(actor) = actor {
-        args.extend(["--actor-id".into(), actor.to_owned()]);
-    }
-    Ok(args)
-}
-
-/// Builds the CLI arguments for `attach-to-assembly`.
-pub(crate) fn attach_args(
-    store: &Path,
-    actor: Option<&str>,
-    assembly_id: &str,
-    part_id: &str,
-) -> Result<Vec<String>, String> {
-    let assembly_id = assembly_id.trim();
-    let part_id = part_id.trim();
-    if assembly_id.is_empty() || part_id.is_empty() {
-        return Err("Select an assembly and pick a part in the view.".into());
-    }
-    let mut args = vec![
-        "attach-to-assembly".into(),
-        "--store".into(),
-        store.to_string_lossy().into_owned(),
-        "--assembly-id".into(),
-        assembly_id.to_owned(),
-        "--id".into(),
-        part_id.to_owned(),
-    ];
-    if let Some(actor) = actor {
-        args.extend(["--actor-id".into(), actor.to_owned()]);
-    }
-    Ok(args)
-}
-
-/// Builds the CLI arguments for `detach-from-assembly`.
-pub(crate) fn detach_args(
-    store: &Path,
-    actor: Option<&str>,
-    part_id: &str,
-) -> Result<Vec<String>, String> {
-    let part_id = part_id.trim();
-    if part_id.is_empty() {
-        return Err("Pick or select the part to detach.".into());
-    }
-    let mut args = vec![
-        "detach-from-assembly".into(),
-        "--store".into(),
-        store.to_string_lossy().into_owned(),
-        "--id".into(),
-        part_id.to_owned(),
-    ];
-    if let Some(actor) = actor {
-        args.extend(["--actor-id".into(), actor.to_owned()]);
-    }
-    Ok(args)
-}
-
-/// Builds the CLI arguments for `set-main-part`.
-pub(crate) fn set_main_args(
-    store: &Path,
-    actor: Option<&str>,
-    assembly_id: &str,
-    part_id: &str,
-) -> Result<Vec<String>, String> {
-    let assembly_id = assembly_id.trim();
-    let part_id = part_id.trim();
-    if assembly_id.is_empty() || part_id.is_empty() {
-        return Err("Select an assembly and pick the main part.".into());
-    }
-    let mut args = vec![
-        "set-main-part".into(),
-        "--store".into(),
-        store.to_string_lossy().into_owned(),
-        "--assembly-id".into(),
-        assembly_id.to_owned(),
-        "--id".into(),
-        part_id.to_owned(),
-    ];
-    if let Some(actor) = actor {
-        args.extend(["--actor-id".into(), actor.to_owned()]);
-    }
-    Ok(args)
-}
-
-/// Builds the CLI arguments for `explode-assembly`.
-pub(crate) fn explode_args(
-    store: &Path,
-    actor: Option<&str>,
-    assembly_id: &str,
-) -> Result<Vec<String>, String> {
-    let assembly_id = assembly_id.trim();
-    if assembly_id.is_empty() {
-        return Err("Select an assembly to explode.".into());
-    }
-    let mut args = vec![
-        "explode-assembly".into(),
-        "--store".into(),
-        store.to_string_lossy().into_owned(),
-        "--id".into(),
-        assembly_id.to_owned(),
-    ];
-    if let Some(actor) = actor {
-        args.extend(["--actor-id".into(), actor.to_owned()]);
-    }
-    Ok(args)
-}
-
-/// Parses the JSON output of `assemblies --store ROOT`.
-pub(crate) fn parse_assemblies(
-    exit_code: Option<i32>,
-    stdout: &[u8],
-) -> Result<Vec<AssemblyRow>, ToolError> {
-    let reply = decode(stdout)?;
-    if let Some(error) = rejection(&reply, exit_code) {
-        return Err(error);
-    }
-    let items = reply
-        .get("assemblies")
-        .and_then(Json::array)
-        .map_err(|_| ToolError::local("UNREADABLE_REPLY", "missing assemblies array"))?;
-    let mut out = Vec::with_capacity(items.len());
-    for item in items {
-        let id = text(item, "id")
-            .ok_or_else(|| ToolError::local("UNREADABLE_REPLY", "assembly lacks id"))?;
-        let name = text(item, "name").unwrap_or_default();
-        let parent = text(item, "part_of");
-        let main = text(item, "main");
-        let parts = item
-            .get("parts")
-            .and_then(Json::array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.string().ok().map(str::to_owned))
-                    .collect()
-            })
-            .unwrap_or_default();
-        out.push(AssemblyRow {
-            id,
-            name,
-            parent,
-            main,
-            parts,
-        });
-    }
-    Ok(out)
+fn assembly_id(text: &str) -> Result<ElementId, String> {
+    ElementId::parse(text.trim()).map_err(|error| error.to_string())
 }
 
 impl App {
-    /// Starts a read-only `assemblies --store ROOT` query on a worker thread.
+    /// Starts a read of the verified assembly hierarchy.
     pub(crate) fn assembly_load(&mut self) {
         if self.source.read_only() || self.assembly.list_job.is_some() {
             return;
         }
-        let cli = self.source.cli.clone();
-        let store = self.source.store.to_string_lossy().into_owned();
-        let stats = Arc::clone(&self.stats);
+        let store = self.source.store.clone();
         let (tx, rx) = channel();
         let spawned = std::thread::Builder::new()
             .name("beamcraft-assemblies-list".into())
             .spawn(move || {
-                let args = vec!["assemblies".to_owned(), "--store".into(), store];
-                let res = command::run(&cli, &args, command::DEADLINE, &stats)
-                    .and_then(|out| parse_assemblies(out.code, &out.stdout));
-                let _ = tx.send(res);
+                let result = (|| {
+                    let worker = command::model_worker()?;
+                    let control = command::control_for(Cancellation::default())?;
+                    let rows = beamcraft_commands::worker::assemblies_at(&worker, store, &control)?;
+                    Ok(rows.into_iter().map(AssemblyRow::from).collect())
+                })();
+                let _ = tx.send(result);
             });
         if spawned.is_ok() {
             self.assembly.list_job = Some(rx);
@@ -302,8 +146,8 @@ impl App {
             Ok(res) => res,
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => Err(ToolError::local(
-                "CLI_FAILED",
-                "The assembly command ended without a result.",
+                "OUTCOME_UNKNOWN",
+                "The assembly edit ended without a result.",
             )),
         };
         self.assembly.commit_job = None;
@@ -314,10 +158,9 @@ impl App {
                 self.reload();
             }
             Err(error) => {
-                if error.code == "OUTCOME_UNKNOWN" {
-                    self.assembly_load();
-                    self.reload();
-                }
+                // A later edit in a sequence can be refused after earlier edits commit.
+                self.assembly_load();
+                self.reload();
                 self.assembly.note = Some(Err(error.to_string()));
             }
         }
@@ -372,29 +215,34 @@ impl App {
         }
     }
 
-    fn run_assembly_batch(&mut self, steps: Vec<Vec<String>>, summary: String) {
+    fn run_assembly_batch(&mut self, steps: Vec<Edit>, summary: String) {
         if self.other_command_running() || self.assembly.busy() {
             self.assembly.note = Some(Err("Another command is running; wait for it.".into()));
             return;
         }
-        let cli = self.source.cli.clone();
-        let stats = Arc::clone(&self.stats);
+        let store = self.source.store.clone();
+        let actor = self.source.actor.clone();
         let (tx, rx) = channel();
         let spawned = std::thread::Builder::new()
-            .name("beamcraft-assembly-cmd".into())
+            .name("beamcraft-assembly-edit".into())
             .spawn(move || {
-                for args in steps {
-                    let result =
-                        command::run(&cli, &args, command::DEADLINE, &stats).and_then(|out| {
-                            let reply = decode(&out.stdout)?;
-                            rejection(&reply, out.code).map_or(Ok(()), Err)
-                        });
-                    if let Err(err) = result {
-                        let _ = tx.send(Err(err));
-                        return;
+                let result = (|| {
+                    let worker = command::model_worker()?;
+                    for edit in steps {
+                        let control = command::control_for(Cancellation::default())?;
+                        beamcraft_commands::worker::edit_assembly_at(
+                            &worker,
+                            EditAssembly {
+                                store: store.clone(),
+                                actor: actor.clone(),
+                                edit,
+                            },
+                            &control,
+                        )?;
                     }
-                }
-                let _ = tx.send(Ok(summary));
+                    Ok(summary)
+                })();
+                let _ = tx.send(result);
             });
         match spawned {
             Ok(_) => {
@@ -421,51 +269,48 @@ impl App {
     }
 
     fn start_create_assembly(&mut self) {
-        let new_id = crate::sheet::fresh_id();
-        match create_args(
-            &self.source.store,
-            self.source.actor.as_deref(),
-            &self.assembly.name,
-            new_id.as_deref(),
-        ) {
-            Ok(create) => {
-                let mut steps = vec![create];
-                if let Some(asm_id) = new_id.as_deref() {
-                    if let Some(main) = self.assembly.main_part.clone() {
-                        if let Ok(att) = attach_args(
-                            &self.source.store,
-                            self.source.actor.as_deref(),
-                            asm_id,
-                            &main,
-                        ) {
-                            steps.push(att);
-                        }
-                        if let Ok(set_m) = set_main_args(
-                            &self.source.store,
-                            self.source.actor.as_deref(),
-                            asm_id,
-                            &main,
-                        ) {
-                            steps.push(set_m);
-                        }
-                    }
-                    for sec in &self.assembly.parts {
-                        if let Ok(att) = attach_args(
-                            &self.source.store,
-                            self.source.actor.as_deref(),
-                            asm_id,
-                            sec,
-                        ) {
-                            steps.push(att);
-                        }
-                    }
-                    self.assembly.selected_assembly = Some(asm_id.to_owned());
-                }
-                let label = self.assembly.name.trim().to_owned();
-                self.assembly.clear_picks();
-                self.run_assembly_batch(steps, format!("Assembly \"{label}\" created."));
+        let mut prepare = || -> Result<(Vec<Edit>, String), String> {
+            let label = self.assembly.name.trim().to_owned();
+            if label.is_empty() {
+                return Err("Name: enter a label for the assembly.".into());
             }
-            Err(msg) => self.assembly.note = Some(Err(msg)),
+            if label.len() > MAX_TEXT {
+                return Err(format!("Name: at most {MAX_TEXT} bytes."));
+            }
+            let id = beamcraft_host::ids::IdSource::system()
+                .next_id()
+                .map_err(|_| "No assembly identity could be made.")?;
+            let raw = id.to_string();
+            let assembly = assembly_id(&raw)?;
+            let mut steps = vec![Edit::Create {
+                id: assembly,
+                name: label.clone(),
+            }];
+            if let Some(main) = self.assembly.main_part.as_deref() {
+                let part = assembly_id(main)?;
+                steps.push(Edit::Attach { assembly, part });
+                steps.push(Edit::SetMain { assembly, part });
+            }
+            for secondary in &self.assembly.parts {
+                steps.push(Edit::Attach {
+                    assembly,
+                    part: assembly_id(secondary)?,
+                });
+            }
+            self.assembly.selected_assembly = Some(raw);
+            self.assembly.clear_picks();
+            Ok((steps, format!("Assembly \"{label}\" created.")))
+        };
+        match prepare() {
+            Ok((steps, summary)) => self.run_assembly_batch(steps, summary),
+            Err(error) => self.assembly.note = Some(Err(error)),
+        }
+    }
+
+    fn run_assembly_edit(&mut self, result: Result<Edit, String>, summary: String) {
+        match result {
+            Ok(edit) => self.run_assembly_batch(vec![edit], summary),
+            Err(error) => self.assembly.note = Some(Err(error)),
         }
     }
 
@@ -494,7 +339,7 @@ impl App {
         let selected_element = self.editor.selected().map(|s| s.id.clone());
 
         kit::section(ui, "asm", "Create assembly", true, |ui| {
-            super::field(ui, "Name", &mut self.assembly.name, 140.0);
+            super::field(ui, "Name", &mut self.assembly.name);
             kit::prop_info(
                 ui,
                 "1. Main part",
@@ -538,13 +383,8 @@ impl App {
         });
 
         kit::section(ui, "asm", "Numbering series", true, |ui| {
-            super::field(
-                ui,
-                "Assembly prefix",
-                &mut self.numbering.assembly_prefix,
-                80.0,
-            );
-            super::field(ui, "Start number", &mut self.numbering.assembly_start, 80.0);
+            super::field(ui, "Assembly prefix", &mut self.numbering.assembly_prefix);
+            super::field(ui, "Start number", &mut self.numbering.assembly_start);
         });
 
         kit::section(ui, "asm", "Assemblies in model", true, |ui| {
@@ -608,7 +448,7 @@ impl App {
                     {
                         self.assembly.target_part = sel.to_owned();
                     }
-                    super::field(ui, "Part ID", &mut self.assembly.target_part, 140.0);
+                    super::field(ui, "Part ID", &mut self.assembly.target_part);
 
                     kit::prop_row(ui, "Membership", |ui| {
                         ui.horizontal(|ui| {
@@ -619,18 +459,13 @@ impl App {
                                 )
                                 .clicked()
                             {
-                                match attach_args(
-                                    &self.source.store,
-                                    self.source.actor.as_deref(),
-                                    &active.id,
-                                    &self.assembly.target_part,
-                                ) {
-                                    Ok(args) => self.run_assembly_batch(
-                                        vec![args],
-                                        "Part attached to assembly.".into(),
-                                    ),
-                                    Err(msg) => self.assembly.note = Some(Err(msg)),
-                                }
+                                let edit = (|| {
+                                    Ok(Edit::Attach {
+                                        assembly: assembly_id(&active.id)?,
+                                        part: assembly_id(&self.assembly.target_part)?,
+                                    })
+                                })();
+                                self.run_assembly_edit(edit, "Part attached to assembly.".into());
                             }
                             if ui
                                 .add_enabled(
@@ -639,18 +474,13 @@ impl App {
                                 )
                                 .clicked()
                             {
-                                match set_main_args(
-                                    &self.source.store,
-                                    self.source.actor.as_deref(),
-                                    &active.id,
-                                    &self.assembly.target_part,
-                                ) {
-                                    Ok(args) => self.run_assembly_batch(
-                                        vec![args],
-                                        "Assembly main part updated.".into(),
-                                    ),
-                                    Err(msg) => self.assembly.note = Some(Err(msg)),
-                                }
+                                let edit = (|| {
+                                    Ok(Edit::SetMain {
+                                        assembly: assembly_id(&active.id)?,
+                                        part: assembly_id(&self.assembly.target_part)?,
+                                    })
+                                })();
+                                self.run_assembly_edit(edit, "Assembly main part updated.".into());
                             }
                             if ui
                                 .add_enabled(
@@ -659,109 +489,24 @@ impl App {
                                 )
                                 .clicked()
                             {
-                                match detach_args(
-                                    &self.source.store,
-                                    self.source.actor.as_deref(),
-                                    &self.assembly.target_part,
-                                ) {
-                                    Ok(args) => self.run_assembly_batch(
-                                        vec![args],
-                                        "Part detached from assembly.".into(),
-                                    ),
-                                    Err(msg) => self.assembly.note = Some(Err(msg)),
-                                }
+                                let edit = assembly_id(&self.assembly.target_part)
+                                    .map(|part| Edit::Detach { part });
+                                self.run_assembly_edit(edit, "Part detached from assembly.".into());
                             }
                         });
                     });
 
                     kit::prop_row(ui, "Dissolve", |ui| {
                         if theme::button(ui, Kind::Secondary, "Explode assembly", !busy).clicked() {
-                            match explode_args(
-                                &self.source.store,
-                                self.source.actor.as_deref(),
-                                &active.id,
-                            ) {
-                                Ok(args) => self.run_assembly_batch(
-                                    vec![args],
-                                    format!("Assembly \"{}\" exploded.", active.name),
-                                ),
-                                Err(msg) => self.assembly.note = Some(Err(msg)),
-                            }
+                            let edit = assembly_id(&active.id).map(|id| Edit::Explode { id });
+                            self.run_assembly_edit(
+                                edit,
+                                format!("Assembly \"{}\" exploded.", active.name),
+                            );
                         }
                     });
                 }
             }
         });
-    }
-}
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
-mod tests {
-    use super::*;
-    use std::path::Path;
-
-    #[test]
-    fn assembly_command_builders_match_cli_contract() {
-        let store = Path::new("model");
-        assert_eq!(
-            create_args(store, Some("act"), " Truss 1 ", Some("id-1")).unwrap(),
-            [
-                "create-assembly",
-                "--store",
-                "model",
-                "--name",
-                "Truss 1",
-                "--new-id",
-                "id-1",
-                "--actor-id",
-                "act"
-            ]
-        );
-        assert_eq!(
-            attach_args(store, None, "asm-1", "prt-1").unwrap(),
-            [
-                "attach-to-assembly",
-                "--store",
-                "model",
-                "--assembly-id",
-                "asm-1",
-                "--id",
-                "prt-1"
-            ]
-        );
-        assert_eq!(
-            set_main_args(store, None, "asm-1", "prt-1").unwrap(),
-            [
-                "set-main-part",
-                "--store",
-                "model",
-                "--assembly-id",
-                "asm-1",
-                "--id",
-                "prt-1"
-            ]
-        );
-        assert_eq!(
-            detach_args(store, None, "prt-1").unwrap(),
-            ["detach-from-assembly", "--store", "model", "--id", "prt-1"]
-        );
-        assert_eq!(
-            explode_args(store, None, "asm-1").unwrap(),
-            ["explode-assembly", "--store", "model", "--id", "asm-1"]
-        );
-    }
-
-    #[test]
-    fn parse_assemblies_reads_views_array() {
-        let json = br#"{"outcome":"assemblies","assemblies":[{"id":"019a7bf0-0000-7000-8000-000000000001","name":"A1","part_of":null,"parts":["019a7bf0-0000-7000-8000-000000000002"],"main":"019a7bf0-0000-7000-8000-000000000002"}]}"#;
-        let rows = parse_assemblies(Some(0), json).unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].name, "A1");
-        assert_eq!(rows[0].parts.len(), 1);
-        assert_eq!(
-            rows[0].main.as_deref(),
-            Some("019a7bf0-0000-7000-8000-000000000002")
-        );
     }
 }

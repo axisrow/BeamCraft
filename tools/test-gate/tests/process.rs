@@ -415,6 +415,19 @@ fn the_ui_artifact_walk_finds_a_buried_name_and_a_clean_tree_stays_clean() {
     );
 }
 
+fn write_worker_fixture(root: &Path) {
+    write(
+        root,
+        "apps/beamcraft-usd-worker/Cargo.toml",
+        "[package]\nname=\"beamcraft-usd-worker\"\nversion=\"0.1.0\"\nedition=\"2024\"\n",
+    );
+    write(
+        root,
+        "apps/beamcraft-usd-worker/src/main.rs",
+        "fn main() {}\n",
+    );
+}
+
 #[test]
 fn cli_gate_runs_real_tests_and_doctests_without_building_the_ui() {
     let temp = Temp::new();
@@ -423,8 +436,9 @@ fn cli_gate_runs_real_tests_and_doctests_without_building_the_ui() {
     write(
         &root,
         "Cargo.toml",
-        "[workspace]\nresolver=\"3\"\nmembers=[\"apps/beamcraft-cli\",\"apps/beamcraft-ui\"]\n",
+        "[workspace]\nresolver=\"3\"\nmembers=[\"apps/beamcraft-cli\",\"apps/beamcraft-usd-worker\",\"apps/beamcraft-ui\"]\n",
     );
+    write_worker_fixture(&root);
     write(&root, ".gitignore", "/target\n");
     write(&root, "README.md", "source snapshot fixture\n");
     write(
@@ -612,8 +626,9 @@ fn a_cli_gate_passes_vacuously_when_the_package_has_no_library_target() {
     write(
         &root,
         "Cargo.toml",
-        "[workspace]\nresolver=\"3\"\nmembers=[\"apps/beamcraft-cli\"]\n",
+        "[workspace]\nresolver=\"3\"\nmembers=[\"apps/beamcraft-cli\",\"apps/beamcraft-usd-worker\"]\n",
     );
+    write_worker_fixture(&root);
     write(&root, ".gitignore", "/target\n");
     write(&root, "README.md", "source snapshot fixture\n");
     write(

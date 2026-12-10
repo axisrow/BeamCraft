@@ -3,23 +3,18 @@
 
 //! V03: the native BeamCraft window and viewport.
 //!
-//! V05.1 adds create tools (a plate, a straight member): the window is a command client that
-//! runs the CLI's `create-plate` / `create-member` in a separate process and then reloads the
-//! accepted revision; see [`tools`] (pure parameter mapping and reply parsing) and [`command`].
+//! The plate and member forms submit typed commands to the model worker and reload the accepted
+//! revision. See [`tools`] for input handling and [`command`] for execution.
 //!
-//! V06.1 adds a properties panel for the selected plate or straight member (what the engine
-//! reports, labelled current, stale or unknown; edits are the CLI's `update-element`) and a
-//! Publish action (`publish-workspace`); see [`props`] and [`publish`].
+//! The properties panel displays verified readings for selected parts with current, stale or
+//! unknown status. A personal workspace can be published after confirmation. See [`props`] and
+//! [`publish`].
 //!
-//! A launch without arguments opens a per-user default workspace created on demand
-//! ([`source::default_workspace_at`]), so a double-clicked app bundle launches.
+//! The model library opens when the window is launched without a model argument.
 //!
-//! The viewport shows the accepted (published) revision of a store. Its input is the engine's
-//! pinned view snapshot, produced by the headless CLI (`beamcraft export-view --out -`) in a
-//! separate process and rebuilt here with [`beamcraft_engine::ViewSnapshot::from_bundle`], which
-//! re-validates every blob, digest and the token. The renderer computes no engineering geometry:
-//! it decodes the engine's element-local meshes, derives display-only flat normals, and draws
-//! each distinct mesh once with one instance per element placement.
+//! The viewport displays the verified store revision supplied by the model worker. It revalidates
+//! the view snapshot with [`beamcraft_engine::ViewSnapshot::from_bundle`], derives display-only
+//! flat normals and draws each distinct mesh once with an instance per element placement.
 //!
 //! Units: the model is in millimetres (right-handed, Z up). The scene is re-centred on the
 //! engineering bounds in f64 before conversion to f32, so large world coordinates keep their
@@ -65,16 +60,15 @@ pub mod view_overlay;
 pub mod views;
 pub mod work_plane;
 
-/// A CLI rejection as the CLI reported it: the stable F04 code, its message and its
-/// diagnostics array (encoded JSON), each bounded by the reply cap of the caller.
+/// A model rejection with its stable code, message and rule identity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rejection {
     /// The stable F04 code (`UNSUPPORTED_VERSION`, ...).
     pub code: String,
-    /// The CLI's message.
+    /// The operation diagnostic.
     pub message: String,
-    /// The encoded `diagnostics` array; `[]` when the reply carried none.
-    pub diagnostics: String,
+    /// Domain rule that refused the operation, when available.
+    pub rule_id: Option<String>,
 }
 
 /// A bounded viewport failure; adapter absence is reported, never replaced by a fake result.
@@ -84,9 +78,7 @@ pub enum Error {
     Input(&'static str),
     /// The engine refused the snapshot or one of its meshes.
     View(beamcraft_engine::ViewError),
-    /// The CLI process failed or answered without a readable rejection.
-    Cli(String),
-    /// The CLI answered with a rejection: its stable code, message and diagnostics, kept as
+    /// A model operation returned a rejection: its stable code, message and diagnostics, kept as
     /// they were so a caller of the window (`screenshot-view`) can relay them unchanged
     /// (issue 555 finding 6).
     Rejected(Rejection),
@@ -107,8 +99,7 @@ impl std::fmt::Display for Error {
         match self {
             Self::Input(what) => write!(f, "invalid input: {what}"),
             Self::View(e) => write!(f, "view snapshot refused: {}", e.code().as_str()),
-            Self::Cli(message) => write!(f, "beamcraft CLI: {message}"),
-            Self::Rejected(r) => write!(f, "beamcraft CLI: {}: {}", r.code, r.message),
+            Self::Rejected(r) => write!(f, "{}: {}", r.code, r.message),
             Self::NoRevision => f.write_str("the store has no revision yet"),
             Self::NoAdapter => f.write_str("no native graphics adapter"),
             Self::Graphics(message) => write!(f, "graphics: {message}"),

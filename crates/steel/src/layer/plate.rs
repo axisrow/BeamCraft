@@ -9,7 +9,7 @@
 use super::read::{MAX_HOLE_POINTS, MAX_HOLES, cut_values};
 use super::write::{CUT_FIELDS, author_bends, author_corners, author_cuts};
 use crate::model::command::{
-    BendRecord, BendSpec, CornerTreatment, CutRecord, HoleRecord, MAX_BENDS, PlateCorner, PlateSide,
+    BendRecord, BendSpec, CutRecord, HoleRecord, MAX_BENDS, PlateCorner, PlateSide,
 };
 use beamcraft_layer_engine::authored::seam::author::{attr, author_record_history, points};
 use beamcraft_layer_engine::authored::seam::read::{cap, count_points, finite};
@@ -140,7 +140,7 @@ impl ShapeHook for PlateShape {
             )?;
         }
         if !corners.is_empty() {
-            author_corners(data, &p, corners)?;
+            author_corners(data, &p, corners, false)?;
         }
         if !bends.is_empty() {
             author_bends(data, &p, bends)?;
@@ -318,14 +318,9 @@ impl ShapeHook for PlateShape {
                 return Err(invalid());
             }
             seen.push(corner.vertex);
-            let values = match corner.treatment {
-                CornerTreatment::Chamfer { d1_mm, d2_mm } => [d1_mm, d2_mm],
-                CornerTreatment::Round { radius_mm } => [radius_mm, radius_mm],
-            };
-            if values.iter().any(|v| *v <= 0.0) {
-                return Err(invalid());
-            }
-            cap(values, 1e9)?;
+            let (_, dimensions, offsets) = corner.treatment.components();
+            cap(dimensions.into_iter().chain(offsets), 1e9)?;
+            corner.validate().map_err(|_| invalid())?;
         }
         if holes.len() + hole_records.len() > MAX_HOLES {
             return Err(limit());
@@ -430,9 +425,9 @@ impl ShapeHook for PlateShape {
                     cuts.iter()
                         .flat_map(|c| c.point_mm.into_iter().chain(c.normal)),
                 )
-                .chain(corners.iter().flat_map(|c| match c.treatment {
-                    CornerTreatment::Chamfer { d1_mm, d2_mm } => [d1_mm, d2_mm],
-                    CornerTreatment::Round { radius_mm } => [radius_mm, radius_mm],
+                .chain(corners.iter().flat_map(|c| {
+                    let (_, dimensions, offsets) = c.treatment.components();
+                    dimensions.into_iter().chain(offsets)
                 }))
                 .chain(bends.iter().flat_map(|b| {
                     match b.spec {

@@ -55,7 +55,6 @@ pub struct Shell {
     /// its textures, so it is released and dropped at the start of the next pass, whose output
     /// replaces it (egui paints only the last pass of a frame).
     retired: Option<App>,
-    cli: PathBuf,
     samples: Option<u32>,
     stats: Arc<Stats>,
     error: Option<String>,
@@ -69,7 +68,6 @@ impl Shell {
     /// directory for every start command.
     pub fn new(
         cc: &eframe::CreationContext<'_>,
-        cli: PathBuf,
         config_dir: Option<PathBuf>,
         samples: Option<u32>,
         stats: Arc<Stats>,
@@ -78,10 +76,9 @@ impl Shell {
         crate::theme::install(&cc.egui_ctx);
         Self {
             appearance: Some(crate::appearance::Appearance::new(config_dir.clone())),
-            start: StartPage::new(cli.clone(), config_dir, Arc::clone(&stats)),
+            start: StartPage::new(config_dir),
             app: None,
             retired: None,
-            cli,
             samples,
             stats,
             error: None,
@@ -270,7 +267,6 @@ impl eframe::App for Shell {
                 let source = Source {
                     store: file.clone(),
                     ifc_source: Some(file),
-                    cli: self.cli.clone(),
                     workspace: None,
                     published: None,
                     samples: self.samples,
@@ -303,7 +299,6 @@ impl eframe::App for Shell {
         let source = Source {
             store,
             ifc_source: None,
-            cli: self.cli.clone(),
             workspace: None,
             published: None,
             samples: self.samples,
@@ -358,10 +353,8 @@ mod tests {
         ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::MIN);
         crate::theme::install(ctx);
         assert!(crate::app::inter(ctx));
-        let missing = std::env::temp_dir().join("beamcraft-window-test-no-cli");
         Shell::new(
             &eframe::CreationContext::_new_kittest(ctx.clone()),
-            missing,
             Some(config.to_path_buf()),
             None,
             Arc::new(crate::stats::Stats::default()),

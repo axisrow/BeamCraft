@@ -110,6 +110,71 @@ fn sets_file(sets: &[(&str, [u8; 3])]) -> Vec<u8> {
 }
 
 #[test]
+fn standalone_viewport_opens_a_model_without_the_cli() {
+    use beamcraft_commands::part_creation::{NewPart, Outline, Shape};
+    use beamcraft_commands::worker::create_part_at;
+    use beamcraft_host::control::{Cancellation, Control};
+
+    let ui = Path::new(env!("CARGO_BIN_EXE_beamcraft-ui"));
+    let worker = support::worker_for(ui);
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("screenshot-tests")
+        .join(format!("standalone-{}", support::boot_nonce()));
+    let bin = root.join("bin");
+    let store = root.join("store");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(&store).unwrap();
+    let installed_ui = bin.join(ui.file_name().unwrap());
+    let installed_worker = bin.join(worker.file_name().unwrap());
+    std::fs::copy(ui, &installed_ui).unwrap();
+    std::fs::copy(worker, &installed_worker).unwrap();
+    assert_eq!(std::fs::read_dir(&bin).unwrap().count(), 2);
+
+    let control = Control::new(None, Cancellation::default()).unwrap();
+    create_part_at(
+        &installed_worker,
+        NewPart {
+            store: store.clone(),
+            actor: None,
+            name: Some("Standalone plate".to_owned()),
+            class: 0,
+            material: None,
+            plane: None,
+            shape: Shape::Plate {
+                outline: Outline::Rectangle {
+                    width_mm: 300.0,
+                    length_mm: 600.0,
+                },
+                thickness_mm: 20.0,
+                thickness_side: None,
+            },
+        },
+        &control,
+    )
+    .unwrap();
+    let image = root.join("standalone.png");
+    let output = Command::new(installed_ui)
+        .env("PATH", &bin)
+        .arg("--store")
+        .arg(store)
+        .arg("--screenshot")
+        .arg(&image)
+        .args(["--width", "320", "--height", "240"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let image = image::open(image).unwrap().to_rgba8();
+    assert_eq!(image.dimensions(), (320, 240));
+    assert!(image.pixels().any(|pixel| !is_background(pixel.0)));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn screenshot_view_renders_a_received_ifc_with_a_see_through_hole() {
     // The display issue: BeamCraft could write an IFC but nothing could render it back.
     // `screenshot-view --source` reads the committed export path end to end: the CLI reads
@@ -1073,4 +1138,172 @@ fn screenshot_view_flags_an_empty_frame_and_names_the_zoom_range() {
     assert!(message.contains("-10 to 10"), "{message}");
     assert!(!message.contains("usage:"), "{message}");
     assert!(!refused.exists());
+}
+
+#[test]
+fn native_offscreen_views_run_without_a_cli_binary() {
+    let ui = Path::new(env!("CARGO_BIN_EXE_beamcraft-ui"));
+    let worker_name = format!("beamcraft-usd-worker{}", std::env::consts::EXE_SUFFIX);
+    let worker = ui.parent().unwrap().join(&worker_name);
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("screenshot-tests")
+        .join(format!("standalone-ifc-{}", support::boot_nonce()));
+    std::fs::create_dir_all(&root).unwrap();
+    let installed = root.join(ui.file_name().unwrap());
+    let installed_worker = root.join(&worker_name);
+    std::fs::copy(ui, &installed).unwrap();
+    std::fs::copy(worker, &installed_worker).unwrap();
+    let source = root.join("plate-hole.ifc");
+    std::fs::copy(workspace.join("tests/fixtures/ifc/plate-hole.ifc"), &source).unwrap();
+    let screenshot = root.join("view.png");
+    assert!(
+        !root
+            .join(format!("beamcraft{}", std::env::consts::EXE_SUFFIX))
+            .exists()
+    );
+    let output = Command::new(&installed)
+        .current_dir(&root)
+        .env("PATH", &root)
+        .arg("--source")
+        .arg(source)
+        .arg("--screenshot")
+        .arg(&screenshot)
+        .args(["--width", "320", "--height", "240"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(image::open(screenshot).unwrap().dimensions(), (320, 240));
+    use beamcraft_commands::plate::{CreateRequest, create_plate};
+    use beamcraft_host::revision::{NoFault, RevisionStore, Uuid7};
+    use beamcraft_host::storage::BlobStore;
+    use beamcraft_model::command::Placement;
+    use beamcraft_model::id::{ElementId, OpId, ProjectId, RevisionId, WorkspaceId};
+    use steel::engine::command::origin_rectangle_contour;
+    use steel::model::command::CreatePlate;
+
+    let store_path = root.join("store");
+    std::fs::create_dir(&store_path).unwrap();
+    steel::layer::install();
+    let store = RevisionStore::new(BlobStore::new(&store_path).unwrap());
+    let id = "019a7bf0-0000-7000-8000-00000000a001";
+    create_plate(
+        &store,
+        &CreateRequest {
+            op_id: OpId::parse(id).unwrap(),
+            revision_id: RevisionId::parse(id).unwrap(),
+            actor: Uuid7::parse(id).unwrap(),
+            project: ProjectId::parse(id).unwrap(),
+            workspace: WorkspaceId::parse(id).unwrap(),
+            command: CreatePlate {
+                new_id: ElementId::parse(id).unwrap(),
+                name: "Plate".to_owned(),
+                class: 0,
+                contour_points_mm: origin_rectangle_contour(120.0, 80.0).unwrap(),
+                thickness_mm: 10.0,
+                thickness_side: None,
+                corners: Vec::new(),
+                placement: Placement::IDENTITY,
+                material_digest: None,
+                holes_mm: Vec::new(),
+            },
+        },
+        &mut NoFault,
+    )
+    .unwrap();
+    let output = Command::new(&installed)
+        .current_dir(&root)
+        .env("PATH", &root)
+        .arg("--store")
+        .arg(&store_path)
+        .args(["--metrics", "1", "--width", "320", "--height", "240"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let metrics = beamcraft_json::decode(&output.stdout, &beamcraft_json::Limits::DEFAULT).unwrap();
+    assert_eq!(metrics.get("elements").unwrap().float().unwrap(), 1.0);
+
+    use beamcraft_commands::annotation::{CreatePlacement, Placement as AnnotationPlacement};
+    use beamcraft_commands::worker::{self, DeleteElement};
+    use beamcraft_host::control::{Cancellation, Control};
+    let control = Control::new(None, Cancellation::default()).unwrap();
+    let store = store_path.to_str().unwrap();
+    let snapshot = worker::refresh_store_at(&installed_worker, store, &control)
+        .unwrap()
+        .unwrap()
+        .snapshot
+        .unwrap();
+    let (anchor, _) = beamcraft_ui::edit::feature_pick(
+        &snapshot,
+        &beamcraft_ui::edit::Ray {
+            origin: [45.0, 35.0, 100.0],
+            direction: [0.0, 0.0, -1.0],
+        },
+    )
+    .unwrap()
+    .unwrap();
+    worker::create_annotation_at(
+        &installed_worker,
+        CreatePlacement {
+            store: store_path.clone(),
+            name: "Leader".into(),
+            placement: AnnotationPlacement::Leader {
+                anchor,
+                text: "Plate edge".into(),
+                end_mm: [85.0, 68.0, 10.0],
+            },
+        },
+        &control,
+    )
+    .unwrap();
+    let overlay = worker::annotations_at(&installed_worker, store, &control).unwrap();
+    let [record] = overlay.rows.as_slice() else {
+        panic!("one placed annotation expected")
+    };
+    assert_eq!(record.status, "current");
+    assert_eq!(record.hosts, [id]);
+    assert_eq!(record.text.as_deref(), Some("Plate edge"));
+    let render_store = |name| {
+        let path = root.join(name);
+        let output = Command::new(&installed)
+            .current_dir(&root)
+            .env("PATH", &root)
+            .args(["--store", store, "--screenshot", path.to_str().unwrap()])
+            .args(["--width", "320", "--height", "240"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        image::open(path).unwrap().to_rgba8()
+    };
+    let with_annotation = render_store("with-annotation.png");
+    worker::delete_element_at(
+        &installed_worker,
+        DeleteElement {
+            store: store_path.clone(),
+            id: ElementId::parse(&record.id).unwrap(),
+            actor: None,
+        },
+        &control,
+    )
+    .unwrap();
+    assert!(
+        worker::annotations_at(&installed_worker, store, &control)
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+    assert_ne!(with_annotation, render_store("without-annotation.png"));
+    std::fs::remove_dir_all(root).unwrap();
 }

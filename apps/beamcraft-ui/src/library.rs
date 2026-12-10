@@ -6,8 +6,8 @@
 //! `NewModelForm` is the new-model form: the name, the location, the template and the
 //! `create-project` command. It owns its fields, its worker and its note, so any window can host
 //! it; the host draws the frame and the header around it. The next free name in the location is
-//! read with `session::project::next_project_name` on a worker thread; creating a project runs
-//! `create-project` in a separate process, read with `crate::start::parse_project`.
+//! read with `session::project::next_project_name` on a worker thread. Project creation and
+//! environment seeding run in the model worker.
 //!
 //! `ModelPicker` is the menu's Open page: the recent models and "Browse…". The recent list is
 //! read, and a chosen model remembered as opened, with the `session` crate on a worker thread.
@@ -18,17 +18,16 @@
 //! `project_facts` reads what the store's head says about the open model's project, for the
 //! menu's read-only Project page; the host runs it on a worker thread.
 
-use crate::command;
+use crate::dialog::{FileChoice, Picker};
 use crate::start::{
-    DEADLINE, MAX_FIELD, ProjectView, format_when, load_recent, now_ms, parse_project,
-    project_create_args, refusal, remember,
+    MAX_FIELD, ProjectView, create_project, format_when, load_recent, now_ms, refusal, remember,
 };
-use crate::stats::Stats;
 use crate::theme::{self, Icon, Kind, Palette};
 use crate::tools::ToolError;
+use beamcraft_commands::worker::NewProject;
+use beamcraft_model::id::Uuid7;
 use session::project::{ProjectState, next_project_name, project_info};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Duration;
 
@@ -47,31 +46,26 @@ pub(crate) fn field(ui: &mut egui::Ui, text: &mut String, limit: usize) -> egui:
     )
 }
 
-/// Shows the system's folder dialog titled `title`, starting at `start`: the chosen folder,
-/// `None` when it was cancelled, or the reason it could not be shown or used.
-pub(crate) fn browse_folder(title: &str, start: &str) -> Result<Option<String>, String> {
-    match crate::dialog::pick_folder(title, Some(Path::new(start))) {
-        Ok(Some(dir)) => match dir.to_str() {
-            Some(text) => Ok(Some(text.to_owned())),
-            None => Err("the chosen folder's path is not UTF-8 text".into()),
-        },
-        Ok(None) => Ok(None),
-        Err(e) => Err(e.to_string()),
-    }
+/// Converts a system folder selection to the text used by the model library.
+pub(crate) fn folder_text(result: crate::dialog::Selection) -> Result<Option<String>, String> {
+    result
+        .map_err(|error| error.to_string())?
+        .map(|path| {
+            path.into_os_string()
+                .into_string()
+                .map_err(|_| "the chosen folder's path is not UTF-8 text".into())
+        })
+        .transpose()
 }
 
 /// What the form needs from its host window.
 pub(crate) struct Host<'a> {
-    /// The CLI that runs `create-project`.
-    pub(crate) cli: &'a Path,
     /// The configuration directory replacing the user's, if any.
     pub(crate) config_dir: Option<&'a Path>,
     /// The author identity recorded as the creator.
     pub(crate) actor: Option<&'a str>,
     /// The environment the new model is seeded from.
     pub(crate) environment: Option<&'a str>,
-    /// The window's process statistics.
-    pub(crate) stats: &'a Arc<Stats>,
 }
 
 /// What the user did with the form.
@@ -108,6 +102,7 @@ pub(crate) struct NewModelForm {
     parent: String,
     note: Option<Result<String, String>>,
     job: Option<(FormKind, Receiver<FormReply>)>,
+    picker: Picker<()>,
     /// The sending end of a job a test installed with `hold_job` or `hold_create`.
     #[cfg(test)]
     sender: Option<std::sync::mpsc::Sender<FormReply>>,
@@ -122,6 +117,7 @@ impl NewModelForm {
             parent: String::new(),
             note: None,
             job: None,
+            picker: Picker::default(),
             #[cfg(test)]
             sender: None,
         }
@@ -139,9 +135,14 @@ impl NewModelForm {
         &self.parent
     }
 
-    /// Whether a suggestion or a create command is running.
+    /// Whether a suggestion, create command, or folder picker is running.
     pub(crate) fn busy(&self) -> bool {
-        self.job.is_some()
+        self.job.is_some() || self.browsing()
+    }
+
+    /// Whether the system folder dialog is open.
+    pub(crate) fn browsing(&self) -> bool {
+        self.picker.pending()
     }
 
     /// Whether a create command is running; a name suggestion does not count.
@@ -158,7 +159,7 @@ impl NewModelForm {
     /// Asks for the next free model name in the location, unless the name was edited, no
     /// location is set or a job is running.
     pub(crate) fn suggest(&mut self) {
-        if self.job.is_some() || self.name != self.suggested || self.parent.trim().is_empty() {
+        if self.busy() || self.name != self.suggested || self.parent.trim().is_empty() {
             return;
         }
         let parent = self.parent.trim().to_owned();
@@ -184,30 +185,58 @@ impl NewModelForm {
             return;
         }
 
-        let args = project_create_args(
-            host.config_dir,
-            self.parent.trim(),
-            if self.name == self.suggested {
-                DEFAULT_MODEL_NAME
-            } else {
-                self.name.trim()
-            },
-            host.actor,
-            host.environment,
-        );
-        let cli = host.cli.to_path_buf();
-        let stats = Arc::clone(host.stats);
+        let name = if self.name == self.suggested {
+            DEFAULT_MODEL_NAME
+        } else {
+            self.name.trim()
+        };
+        let actor = host
+            .actor
+            .map(|text| {
+                Uuid7::parse(text).map_err(|error| {
+                    ToolError::local(
+                        error.code().as_str(),
+                        "identity is not a full canonical UUIDv7",
+                    )
+                })
+            })
+            .transpose();
+        let actor = match actor {
+            Ok(actor) => actor,
+            Err(error) => {
+                self.note = Some(Err(error.to_string()));
+                return;
+            }
+        };
+        let request = NewProject {
+            parent: PathBuf::from(parent),
+            name: name.to_owned(),
+            unique: name == DEFAULT_MODEL_NAME,
+            config_dir: host.config_dir.map(Path::to_path_buf),
+            actor,
+            environment: host.environment.map(str::to_owned),
+        };
         self.run_worker(FormKind::Creating, move || {
-            FormReply::Created(
-                command::run(&cli, &args, DEADLINE, &stats)
-                    .and_then(|out| parse_project(out.code, &out.stdout, "project_created")),
-            )
+            let project =
+                crate::command::model_worker().and_then(|worker| create_project(&worker, request));
+            FormReply::Created(project)
         });
     }
 
     /// Reads the reply of the running job, if it has arrived: a created project is the event,
     /// a suggestion or a failure only changes the form.
     pub(crate) fn poll(&mut self) -> Option<FormEvent> {
+        if let Some(((), result)) = self.picker.poll() {
+            match folder_text(result) {
+                Ok(Some(dir)) => {
+                    self.parent = dir;
+                    self.note = None;
+                    self.suggest();
+                }
+                Ok(None) => {}
+                Err(error) => self.note = Some(Err(error)),
+            }
+        }
         let (_, rx) = self.job.as_ref()?;
         let reply = match rx.try_recv() {
             Ok(reply) => reply,
@@ -251,7 +280,7 @@ impl NewModelForm {
         outer_busy: bool,
     ) -> Option<FormEvent> {
         let mut event = self.poll();
-        if self.busy() {
+        if self.job.is_some() {
             ui.ctx().request_repaint_after(Duration::from_millis(50));
         }
         let busy = self.busy() || outer_busy;
@@ -276,18 +305,18 @@ impl NewModelForm {
                     .char_limit(MAX_FIELD),
             );
             let changed = response.changed();
-            if response.lost_focus() && !outer_busy {
-                self.suggest();
-            }
             if theme::button(ui, Kind::Secondary, "Browse…", !busy).clicked() {
-                match browse_folder("Where to create the model", self.parent.trim()) {
-                    Ok(Some(dir)) => {
-                        self.parent = dir;
-                        self.suggest();
-                    }
-                    Ok(None) => {}
-                    Err(e) => self.note = Some(Err(e)),
+                if let Err(e) = self.picker.start(
+                    ui.ctx(),
+                    (),
+                    FileChoice::Folder,
+                    "Where to create the model",
+                    Some(Path::new(self.parent.trim())),
+                ) {
+                    self.note = Some(Err(e.to_string()));
                 }
+            } else if response.lost_focus() && !outer_busy {
+                self.suggest();
             }
             changed
         };
@@ -437,6 +466,7 @@ pub(crate) struct ModelPicker {
     recent: Option<Result<Vec<ProjectView>, String>>,
     note: Option<String>,
     job: Option<(PickKind, Receiver<PickReply>)>,
+    picker: Picker<()>,
     /// The sending end of a job a test installed with `hold_open`.
     #[cfg(test)]
     sender: Option<std::sync::mpsc::Sender<PickReply>>,
@@ -449,14 +479,20 @@ impl ModelPicker {
             recent: None,
             note: None,
             job: None,
+            picker: Picker::default(),
             #[cfg(test)]
             sender: None,
         }
     }
 
-    /// Whether the recent list is being read or a model is being remembered.
+    /// Whether a recent-list, open, or folder picker job is running.
     pub(crate) fn busy(&self) -> bool {
-        self.job.is_some()
+        self.job.is_some() || self.browsing()
+    }
+
+    /// Whether the system folder dialog is open.
+    pub(crate) fn browsing(&self) -> bool {
+        self.picker.pending()
     }
 
     /// Whether a chosen model is being remembered; reading the recent list does not count.
@@ -468,7 +504,7 @@ impl ModelPicker {
     /// so a pending remember is never replaced. Reading the list may rewrite the settings file:
     /// it drops models whose folder has gone.
     pub(crate) fn refresh(&mut self, config_dir: Option<&Path>) {
-        if self.job.is_some() {
+        if self.busy() {
             return;
         }
         let config = config_dir.map(Path::to_path_buf);
@@ -479,7 +515,7 @@ impl ModelPicker {
 
     /// Remembers the model at `path` as opened now; its reply is the event.
     fn open(&mut self, config_dir: Option<&Path>, path: String) {
-        if self.job.is_some() {
+        if self.busy() {
             return;
         }
         let config = config_dir.map(Path::to_path_buf);
@@ -525,7 +561,14 @@ impl ModelPicker {
         outer_busy: bool,
     ) -> Option<PickEvent> {
         let mut event = self.poll();
-        if self.busy() {
+        if let Some(((), result)) = self.picker.poll() {
+            match folder_text(result) {
+                Ok(Some(dir)) => self.open(config_dir, dir),
+                Ok(None) => {}
+                Err(error) => self.note = Some(error),
+            }
+        }
+        if self.job.is_some() {
             ui.ctx().request_repaint_after(Duration::from_millis(50));
         }
         let busy = self.busy() || outer_busy;
@@ -564,17 +607,16 @@ impl ModelPicker {
         }
         ui.add_space(12.0);
         ui.horizontal(|ui| {
-            if theme::icon_text_button(ui, Icon::Folder, "Browse…", !busy, 140.0).clicked() {
-                let start = current
-                    .parent()
-                    .and_then(Path::to_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                match browse_folder("Open a BeamCraft model folder", &start) {
-                    Ok(Some(dir)) => self.open(config_dir, dir),
-                    Ok(None) => {}
-                    Err(e) => self.note = Some(e),
-                }
+            if theme::icon_text_button(ui, Icon::Folder, "Browse…", !busy, 140.0).clicked()
+                && let Err(e) = self.picker.start(
+                    ui.ctx(),
+                    (),
+                    FileChoice::Folder,
+                    "Open a BeamCraft model folder",
+                    current.parent(),
+                )
+            {
+                self.note = Some(e.to_string());
             }
             if theme::button(ui, Kind::Secondary, "Cancel", !busy).clicked() && event.is_none() {
                 event = Some(PickEvent::Cancelled);
@@ -799,13 +841,6 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    fn host_parts() -> (PathBuf, Arc<Stats>) {
-        (
-            PathBuf::from("missing-test-cli"),
-            Arc::new(Stats::default()),
-        )
-    }
-
     #[test]
     fn new_model_entry_suggests_a_name_and_keeps_user_edits_during_the_reply() {
         let mut form = NewModelForm::new();
@@ -836,13 +871,10 @@ mod tests {
 
     #[test]
     fn a_missing_location_is_refused_without_a_command() {
-        let (cli, stats) = host_parts();
         let host = Host {
-            cli: &cli,
             config_dir: None,
             actor: None,
             environment: None,
-            stats: &stats,
         };
         let mut form = NewModelForm::new();
         form.parent = std::env::temp_dir()
@@ -857,31 +889,33 @@ mod tests {
 
     #[test]
     fn create_marks_the_form_as_creating() {
-        let (cli, stats) = host_parts();
-        let host = Host {
-            cli: &cli,
-            config_dir: None,
-            actor: None,
-            environment: None,
-            stats: &stats,
-        };
         let parent =
             std::env::temp_dir().join(format!("beamcraft-library-creating-{}", std::process::id()));
         std::fs::create_dir_all(&parent).unwrap();
+        let config = parent.join("config");
+        let host = Host {
+            config_dir: Some(&config),
+            actor: None,
+            environment: None,
+        };
         let mut form = NewModelForm::new();
         form.parent = parent.to_string_lossy().into_owned();
         assert!(!form.creating());
         form.create(&host);
-        // The missing CLI fails at once, but the job is installed before any reply is read.
         assert!(form.creating());
-        for _ in 0..250 {
-            if form.poll().is_some() || !form.busy() {
-                break;
+        let created = (0..250).find_map(|_| {
+            let result = form.poll();
+            if result.is_none() && form.busy() {
+                std::thread::sleep(Duration::from_millis(20));
             }
-            std::thread::sleep(Duration::from_millis(20));
-        }
+            result
+        });
         assert!(!form.creating());
-        assert!(matches!(form.note, Some(Err(_))), "{:?}", form.note);
+        let Some(FormEvent::Created(project)) = created else {
+            panic!("the form did not create a project: {:?}", form.note);
+        };
+        assert!(project.ready());
+        assert!(Path::new(&project.path).join("revisions").is_dir());
         let _ = std::fs::remove_dir_all(&parent);
     }
 
@@ -1017,13 +1051,10 @@ mod tests {
         let ctx = egui::Context::default();
         assert!(crate::app::inter(&ctx));
         theme::install(&ctx);
-        let (cli, stats) = host_parts();
         let host = Host {
-            cli: &cli,
             config_dir: None,
             actor: None,
             environment: None,
-            stats: &stats,
         };
         let mut form = NewModelForm::new();
         let output = ctx.run_ui(
@@ -1068,13 +1099,10 @@ mod tests {
         let ctx = egui::Context::default();
         assert!(crate::app::inter(&ctx));
         theme::install(&ctx);
-        let (cli, stats) = host_parts();
         let host = Host {
-            cli: &cli,
             config_dir: None,
             actor: None,
             environment: None,
-            stats: &stats,
         };
         let mut form = NewModelForm::new();
         form.note = Some(Err("The folder \"/gone\" does not exist.".into()));
@@ -1132,13 +1160,10 @@ mod tests {
         let ctx = egui::Context::default();
         assert!(crate::app::inter(&ctx));
         theme::install(&ctx);
-        let (cli, stats) = host_parts();
         let host = Host {
-            cli: &cli,
             config_dir: None,
             actor: None,
             environment: None,
-            stats: &stats,
         };
         let mut form = NewModelForm::new();
         let mut frame = |events: Vec<egui::Event>| {

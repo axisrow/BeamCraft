@@ -36,6 +36,7 @@ use beamcraft_model::definition::MaterialSpec;
 use beamcraft_model::digest::ContentDigest;
 use beamcraft_model::error::ErrorCode;
 use beamcraft_model::id::{OpId, ProjectId, RevisionId, WorkspaceId};
+use serde::{Deserialize, Serialize};
 use session::Refusal;
 use session::pipeline::{
     Base, RevisionSummary, base_of, control, host_uuid, integrity, load_base, open_base, summarize,
@@ -55,6 +56,71 @@ use steel::model::section::{
 /// Path prefix used by the synthetic profile fixtures.
 #[cfg(test)]
 const DEFINITION_PREFIX: &str = "/World/Definitions/Profiles/PRF_";
+
+/// Geometry of an explicitly defined section.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ProfileGeometry {
+    /// Centred rectangle.
+    Rectangle {
+        /// Width in millimetres.
+        width_mm: f64,
+        /// Height in millimetres.
+        height_mm: f64,
+    },
+    /// Dimensions in the family's parameter order.
+    Parametric {
+        /// Selected section family.
+        #[serde(with = "family_token")]
+        family: SectionFamily,
+        /// Values in the order specified by the family.
+        dimensions: Vec<f64>,
+    },
+    /// Custom section outline and its cavities.
+    Custom {
+        /// Counter-clockwise outer polygon.
+        outer: Vec<[f64; 2]>,
+        /// Clockwise interior polygons.
+        cavities: Vec<Vec<[f64; 2]>>,
+    },
+}
+
+impl ProfileGeometry {
+    /// Admits section parameters and combines them with the declared properties.
+    pub fn record(self, section: SectionProperties) -> Result<DefinitionRecord, Refusal> {
+        Ok(match self {
+            Self::Rectangle {
+                width_mm,
+                height_mm,
+            } => DefinitionRecord::RectangleProfile {
+                width_mm,
+                height_mm,
+                section,
+            },
+            Self::Parametric { family, dimensions } => DefinitionRecord::SectionProfile {
+                shape: SectionShape::Parametric(ParametricSection::new(family, dimensions)?),
+                section,
+            },
+            Self::Custom { outer, cavities } => DefinitionRecord::SectionProfile {
+                shape: SectionShape::Custom(CustomSection { outer, cavities }),
+                section,
+            },
+        })
+    }
+}
+
+mod family_token {
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+    use steel::model::section::SectionFamily;
+
+    pub(super) fn serialize<S: Serializer>(value: &SectionFamily, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(value.token())
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<SectionFamily, D::Error> {
+        let token = String::deserialize(d)?;
+        SectionFamily::from_token(&token).ok_or_else(|| D::Error::custom("unknown section family"))
+    }
+}
 
 /// The logical content of one published definition.
 #[derive(Debug, Clone, PartialEq)]
@@ -656,6 +722,20 @@ pub struct DefineRequest {
     pub workspace: WorkspaceId,
     /// The definition to publish.
     pub definition: DefinitionRecord,
+}
+
+impl DefineRequest {
+    /// Applies the authored revision context to a definition.
+    pub fn new(context: crate::CommandContext, definition: DefinitionRecord) -> Self {
+        Self {
+            revision_id: context.revision_id,
+            op_id: context.op_id,
+            actor: context.actor,
+            project: context.project,
+            workspace: context.workspace,
+            definition,
+        }
+    }
 }
 
 /// Result of `define`.

@@ -1,16 +1,14 @@
 // SPDX-License-Identifier: MPL-2.0
 // SPDX-FileCopyrightText: 2026 Apibim
 
-//! The menu's Export page (V10): the IFC row commits through the same `export-ifc` command a
-//! user types. The reply is the CLI's; a refusal writes nothing and is shown on the page, a
-//! success reports what the command's own report says.
+//! The native IFC export form. The worker writes the file and reports the result.
 
 use super::{App, field};
 use crate::command;
-use crate::tools::{decode, rejection};
-use beamcraft_json::Json;
+use crate::tools::ToolError;
+use beamcraft_commands::worker::{ExportedIfc, IfcExport, export_ifc_at};
+use beamcraft_host::control::Cancellation;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 /// The longest an output path may be, in bytes; the command itself refuses longer arguments.
@@ -65,36 +63,40 @@ impl Form {
         let result = match rx.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => Err(
-                "The export command ended without a result; the file may not have been written."
-                    .into(),
-            ),
+            Err(TryRecvError::Disconnected) => {
+                Err("The export outcome is unknown. Check the output file before retrying.".into())
+            }
         };
         self.job = None;
         self.note = Some(result);
     }
 
-    /// Starts the committed `export-ifc` on a worker: the same command a user types.
-    fn start(&mut self, cli: &Path, store: &Path, stats: &Arc<crate::stats::Stats>) {
-        let args = match export_args(store, &self.path, self.overwrite) {
-            Ok(args) => args,
+    /// Exports the accepted revision on the model worker.
+    fn start(&mut self, store: &Path) {
+        let request = match prepare(store, &self.path, self.overwrite) {
+            Ok(request) => request,
             Err(message) => {
                 self.note = Some(Err(message));
                 return;
             }
         };
-        let cli = cli.to_path_buf();
-        let stats = Arc::clone(stats);
         let (tx, rx) = channel();
         let spawned = std::thread::Builder::new()
             .name("beamcraft-export-ifc".into())
             .spawn(move || {
-                let result = command::run(&cli, &args, command::DEADLINE, &stats)
-                    .map_err(|e| e.to_string())
-                    .and_then(|out| {
-                        let reply = decode(&out.stdout).map_err(|e| e.to_string())?;
-                        rejection(&reply, out.code)
-                            .map_or_else(|| Ok(summary(&reply)), |e| Err(e.to_string()))
+                let result = command::model_worker()
+                    .and_then(|worker| {
+                        let control = command::control_for(Cancellation::default())?;
+                        export_ifc_at(&worker, request, &control).map_err(ToolError::from)
+                    })
+                    .map(|report| summary(&report))
+                    .map_err(|error| {
+                        if error.code == "OUTCOME_UNKNOWN" {
+                            "The export outcome is unknown. Check the output file before retrying."
+                                .into()
+                        } else {
+                            error.to_string()
+                        }
                     });
                 let _ = tx.send(result);
             });
@@ -111,15 +113,7 @@ impl Form {
     /// the window runs a command of its own. `read_only` is a window on a received IFC file:
     /// there is no store to export, so the form only offers the pair's other half, «Open
     /// IFC…» (issue 614). Returns true when «Open IFC…» was clicked.
-    fn ui(
-        &mut self,
-        ui: &mut egui::Ui,
-        cli: &Path,
-        store: &Path,
-        stats: &Arc<crate::stats::Stats>,
-        outer_busy: bool,
-        read_only: bool,
-    ) -> bool {
+    fn ui(&mut self, ui: &mut egui::Ui, store: &Path, outer_busy: bool, read_only: bool) -> bool {
         let mut open_clicked = false;
         self.poll();
         if self.busy() {
@@ -141,7 +135,7 @@ impl Form {
             .color(palette.muted),
         );
         if !read_only {
-            field(ui, "Output file", &mut self.path, 420.0);
+            field(ui, "Output file", &mut self.path);
             ui.add(egui::Checkbox::new(
                 &mut self.overwrite,
                 "Replace an existing file",
@@ -157,7 +151,7 @@ impl Form {
                 && crate::theme::button(ui, crate::theme::Kind::Primary, "Export IFC", !busy)
                     .clicked()
             {
-                self.start(cli, store, stats);
+                self.start(store);
             }
             if crate::theme::button(ui, crate::theme::Kind::Secondary, "Close", true).clicked() {
                 self.open = false;
@@ -195,54 +189,36 @@ fn suggested(store: &Path) -> Option<String> {
     )
 }
 
-/// The `export-ifc` arguments of the form, exactly as the command takes them.
-pub(crate) fn export_args(store: &Path, out: &str, overwrite: bool) -> Result<Vec<String>, String> {
-    let out = out.trim();
-    if out.is_empty() {
+fn prepare(store: &Path, output: &str, overwrite: bool) -> Result<IfcExport, String> {
+    let output = output.trim();
+    if output.is_empty() {
         return Err("Output file: enter where the IFC file is written".into());
     }
-    if out.len() > MAX_PATH {
+    if output.len() > MAX_PATH {
         return Err(format!("Output file: at most {MAX_PATH} bytes"));
     }
-    let mut args = vec![
-        "export-ifc".into(),
-        "--store".into(),
-        store.to_string_lossy().into_owned(),
-        "--out".into(),
-        out.to_owned(),
-    ];
-    if overwrite {
-        args.push("--overwrite".into());
-    }
-    Ok(args)
+    Ok(IfcExport {
+        store: store.to_path_buf(),
+        output: output.into(),
+        overwrite,
+    })
 }
 
-/// What the form reports from the command's own report: the status, what was exported and
-/// where the bytes went. A reply without the expected fields still says that the file was
-/// written, because the command answered success.
-fn summary(reply: &Json) -> String {
-    let at = |path: &[&str]| path.iter().try_fold(reply, |json, key| json.get(key)).ok();
-    let status = at(&["status"]).and_then(|j| j.string().ok());
-    let exported = at(&["counts", "exported"]).and_then(|j| j.unsigned().ok());
-    let total = at(&["counts", "elements_total"]).and_then(|j| j.unsigned().ok());
-    let findings = at(&["total_findings"]).and_then(|j| j.unsigned().ok());
-    let bytes = at(&["output", "bytes"]).and_then(|j| j.unsigned().ok());
-    let sha = at(&["output", "sha256"])
-        .and_then(|j| j.string().ok())
-        .map(|sha| sha.chars().take(12).collect::<String>());
-    match (exported, total, bytes) {
-        (Some(exported), Some(total), Some(bytes)) => {
-            let findings = findings.unwrap_or(0);
-            let status = status.unwrap_or("complete");
-            let sha = sha.map_or_else(String::new, |sha| format!(", sha256 {sha}…"));
-            let noun = if findings == 1 { "finding" } else { "findings" };
-            format!(
-                "Exported {exported} of {total} elements with {findings} {noun} ({status}); \
-                 {bytes} bytes{sha}."
-            )
-        }
-        _ => "The model was exported.".to_owned(),
-    }
+fn summary(report: &ExportedIfc) -> String {
+    let noun = if report.total_findings == 1 {
+        "finding"
+    } else {
+        "findings"
+    };
+    let sha = report.sha256.chars().take(12).collect::<String>();
+    format!(
+        "Exported {} of {} elements with {} {noun} ({}), {} bytes, sha256 {sha}….",
+        report.exported,
+        report.elements_total,
+        report.total_findings,
+        report.status.as_str(),
+        report.bytes
+    )
 }
 
 impl App {
@@ -258,27 +234,11 @@ impl App {
 
     /// The Export page's IFC form; the page calls this while the section is shown.
     pub(crate) fn menu_export_ui(&mut self, ui: &mut egui::Ui, outer_busy: bool) {
-        let cli = self.source.cli.clone();
         let store = self.source.store.clone();
-        let stats = Arc::clone(&self.stats);
         let read_only = self.source.read_only();
-        if self
-            .menu_export
-            .ui(ui, &cli, &store, &stats, outer_busy, read_only)
-            && let Some(start) = self
-                .source
-                .ifc_source
-                .clone()
-                .or_else(|| self.source.store.parent().map(Path::to_path_buf))
-        {
+        if self.menu_export.ui(ui, &store, outer_busy, read_only) {
             // «Open IFC…» (issue 614): the visible entry of the pair next to «Export IFC».
-            // The dialog is modal like the start page's folder dialog; a cancelled dialog
-            // changes nothing.
-            match crate::dialog::pick_file("Open an IFC file", Some(&start)) {
-                Ok(Some(file)) => self.open_source_request = Some(file),
-                Ok(None) => {}
-                Err(e) => self.menu_note = Some(Err(e.to_string())),
-            }
+            self.browse(ui.ctx(), super::Browse::OpenIfc);
         }
     }
 }
@@ -288,64 +248,51 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_form_builds_the_exact_export_ifc_command() {
-        assert_eq!(
-            export_args(Path::new("S"), " /m/model.ifc ", false).unwrap(),
-            vec!["export-ifc", "--store", "S", "--out", "/m/model.ifc",]
-        );
-        assert_eq!(
-            export_args(Path::new("S"), "/m/model.ifc", true).unwrap()[5..],
-            ["--overwrite".to_owned()]
-        );
+    fn the_form_prepares_the_output_and_replacement_choice() {
+        for overwrite in [true, false] {
+            assert_eq!(
+                prepare(Path::new("S"), " /m/model.ifc ", overwrite).unwrap(),
+                IfcExport {
+                    store: "S".into(),
+                    output: "/m/model.ifc".into(),
+                    overwrite
+                }
+            );
+        }
     }
 
     #[test]
     fn an_empty_or_oversized_path_refuses_without_a_command() {
         assert!(
-            export_args(Path::new("S"), "", false)
+            prepare(Path::new("S"), "", false)
                 .unwrap_err()
                 .contains("Output file")
         );
         assert!(
-            export_args(Path::new("S"), "   ", false)
+            prepare(Path::new("S"), "   ", false)
                 .unwrap_err()
                 .contains("Output file")
         );
         assert!(
-            export_args(Path::new("S"), &"x".repeat(MAX_PATH + 1), false)
+            prepare(Path::new("S"), &"x".repeat(MAX_PATH + 1), false)
                 .unwrap_err()
                 .contains("at most")
         );
     }
 
     #[test]
-    fn the_summary_reports_the_command_s_own_facts() {
-        let reply = Json::object([
-            (
-                "counts",
-                Json::object([
-                    ("exported", Json::uint(2)),
-                    ("elements_total", Json::uint(3)),
-                ]),
-            ),
-            ("total_findings", Json::uint(1)),
-            ("status", Json::text("incomplete")),
-            (
-                "output",
-                Json::object([
-                    ("bytes", Json::uint(4321)),
-                    ("sha256", Json::text("0123456789abcdef")),
-                ]),
-            ),
-        ]);
+    fn the_summary_reports_the_installed_file_and_findings() {
+        let report = ExportedIfc {
+            status: beamcraft_commands::export::Status::OkWithLosses,
+            exported: 2,
+            elements_total: 3,
+            total_findings: 1,
+            bytes: 4321,
+            sha256: "0123456789abcdef".into(),
+        };
         assert_eq!(
-            summary(&reply),
-            "Exported 2 of 3 elements with 1 finding (incomplete); 4321 bytes, \
-             sha256 0123456789ab…."
-        );
-        assert_eq!(
-            summary(&Json::object([("outcome", Json::text("exported"))])),
-            "The model was exported."
+            summary(&report),
+            "Exported 2 of 3 elements with 1 finding (ok_with_losses), 4321 bytes, sha256 0123456789ab…."
         );
     }
 }

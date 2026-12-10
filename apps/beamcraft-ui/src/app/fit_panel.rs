@@ -11,10 +11,14 @@
 use super::App;
 use crate::command;
 use crate::edit::{Ray, pick_point_in};
-use crate::tools::{ToolError, decode, rejection};
-use std::path::Path;
-use std::sync::Arc;
+use crate::tools::ToolError;
+use beamcraft_commands::worker::{
+    CuttingPlane, FabricatePart, FabricationEdit, HoleInput, PartFabrication, fabricate_part_at,
+};
+use beamcraft_host::control::Cancellation;
+use beamcraft_model::id::{ElementId, OpId};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use steel::model::command::KeepSide;
 
 /// Sub-mode of the Cut bench (`Bench::Cut`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -125,7 +129,7 @@ impl Panel {
     }
 }
 
-fn triple(label: &str, coords: &[String; 3]) -> Result<String, String> {
+fn triple(label: &str, coords: &[String; 3]) -> Result<[f64; 3], String> {
     let mut out = [0.0f64; 3];
     for (slot, s) in out.iter_mut().zip(coords) {
         let t = s.trim();
@@ -137,8 +141,7 @@ fn triple(label: &str, coords: &[String; 3]) -> Result<String, String> {
         }
         *slot = v;
     }
-    let [x, y, z] = out;
-    Ok(format!("{x},{y},{z}"))
+    Ok(out)
 }
 
 fn positive_num(label: &str, text: &str) -> Result<f64, String> {
@@ -152,270 +155,91 @@ fn positive_num(label: &str, text: &str) -> Result<f64, String> {
     Ok(v)
 }
 
-/// The `fit-end-to-part` arguments, exactly as the command takes them. `operation` is the fresh
-/// identity of the fitting, which later edits and removals address.
-pub(crate) fn fit_args(
-    store: &Path,
-    actor: Option<&str>,
-    part: &str,
-    tool: &str,
-    operation: &str,
-) -> Result<Vec<String>, String> {
-    let (part, tool) = (part.trim(), tool.trim());
-    if part.is_empty() || tool.is_empty() {
-        return Err("Pick the part to trim, then the plate it fits to.".into());
+impl Panel {
+    fn target(&self, missing: &str) -> Result<ElementId, String> {
+        let id = self
+            .part
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| missing.to_owned())?;
+        ElementId::parse(id).map_err(|error| error.to_string())
     }
-    if part == tool {
-        return Err("A part cannot be fitted to itself; pick the plate.".into());
-    }
-    let mut args = vec![
-        "fit-end-to-part".into(),
-        "--store".into(),
-        store.to_string_lossy().into_owned(),
-        "--id".into(),
-        part.to_owned(),
-        "--operation-id".into(),
-        operation.to_owned(),
-        "--tool".into(),
-        tool.to_owned(),
-    ];
-    if let Some(actor) = actor {
-        args.extend(["--actor-id".into(), actor.to_owned()]);
-    }
-    Ok(args)
-}
 
-/// Builds the CLI arguments for `cut-by-part`.
-pub(crate) fn cut_by_part_args(
-    store: &Path,
-    actor: Option<&str>,
-    part: &str,
-    tool: &str,
-    operation: &str,
-) -> Result<Vec<String>, String> {
-    let (part, tool) = (part.trim(), tool.trim());
-    if part.is_empty() || tool.is_empty() {
-        return Err("Pick the part to cut, then the cutting part.".into());
-    }
-    if part == tool {
-        return Err("A part cannot cut itself; pick a different cutting part.".into());
-    }
-    let mut args = vec![
-        "cut-by-part".into(),
-        "--store".into(),
-        store.to_string_lossy().into_owned(),
-        "--id".into(),
-        part.to_owned(),
-        "--operation-id".into(),
-        operation.to_owned(),
-        "--tool".into(),
-        tool.to_owned(),
-    ];
-    if let Some(actor) = actor {
-        args.extend(["--actor-id".into(), actor.to_owned()]);
-    }
-    Ok(args)
-}
-
-/// Builds the CLI arguments for `cut-by-plane`.
-pub(crate) fn cut_by_plane_args(
-    store: &Path,
-    actor: Option<&str>,
-    part: &str,
-    operation: &str,
-    point: &[String; 3],
-    normal: &[String; 3],
-    keep: &str,
-) -> Result<Vec<String>, String> {
-    let part = part.trim();
-    if part.is_empty() {
-        return Err("Pick the part to cut in the view.".into());
-    }
-    let pt = triple("Point", point)?;
-    let nrm = triple("Normal", normal)?;
-    let keep = match keep.trim() {
-        "negative" => "negative",
-        _ => "positive",
-    };
-    let mut args = vec![
-        "cut-by-plane".into(),
-        "--store".into(),
-        store.to_string_lossy().into_owned(),
-        "--id".into(),
-        part.to_owned(),
-        "--operation-id".into(),
-        operation.to_owned(),
-        "--point".into(),
-        pt,
-        "--normal".into(),
-        nrm,
-        "--keep".into(),
-        keep.into(),
-    ];
-    if let Some(actor) = actor {
-        args.extend(["--actor-id".into(), actor.to_owned()]);
-    }
-    Ok(args)
-}
-
-/// Builds the CLI arguments for `split-part`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn split_part_args(
-    store: &Path,
-    actor: Option<&str>,
-    part: &str,
-    new_id: &str,
-    new_name: &str,
-    operation: &str,
-    point: &[String; 3],
-    normal: &[String; 3],
-    keep: &str,
-) -> Result<Vec<String>, String> {
-    let part = part.trim();
-    if part.is_empty() {
-        return Err("Pick the part to split in the view.".into());
-    }
-    let new_name = new_name.trim();
-    if new_name.is_empty() {
-        return Err("New name: enter a name for the second part.".into());
-    }
-    let pt = triple("Point", point)?;
-    let nrm = triple("Normal", normal)?;
-    let keep = match keep.trim() {
-        "negative" => "negative",
-        _ => "positive",
-    };
-    let mut args = vec![
-        "split-part".into(),
-        "--store".into(),
-        store.to_string_lossy().into_owned(),
-        "--id".into(),
-        part.to_owned(),
-        "--new-id".into(),
-        new_id.trim().to_owned(),
-        "--new-name".into(),
-        new_name.to_owned(),
-        "--operation-id".into(),
-        operation.to_owned(),
-        "--point".into(),
-        pt,
-        "--normal".into(),
-        nrm,
-        "--keep".into(),
-        keep.into(),
-    ];
-    if let Some(actor) = actor {
-        args.extend(["--actor-id".into(), actor.to_owned()]);
-    }
-    Ok(args)
-}
-
-/// Builds the CLI arguments for `combine-parts`.
-pub(crate) fn combine_parts_args(
-    store: &Path,
-    actor: Option<&str>,
-    survivor: &str,
-    consumed: &str,
-    operation: &str,
-) -> Result<Vec<String>, String> {
-    let (survivor, consumed) = (survivor.trim(), consumed.trim());
-    if survivor.is_empty() || consumed.is_empty() {
-        return Err("Pick the main (survivor) part, then the part to combine into it.".into());
-    }
-    if survivor == consumed {
-        return Err("Pick two distinct parts to combine.".into());
-    }
-    let mut args = vec![
-        "combine-parts".into(),
-        "--store".into(),
-        store.to_string_lossy().into_owned(),
-        "--survivor".into(),
-        survivor.to_owned(),
-        "--consumed".into(),
-        consumed.to_owned(),
-        "--operation-id".into(),
-        operation.to_owned(),
-    ];
-    if let Some(actor) = actor {
-        args.extend(["--actor-id".into(), actor.to_owned()]);
-    }
-    Ok(args)
-}
-
-/// Builds the CLI arguments for `add-hole`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn add_hole_args(
-    store: &Path,
-    actor: Option<&str>,
-    part: &str,
-    operation: &str,
-    kind: HoleKind,
-    point: &[String; 3],
-    normal: &[String; 3],
-    local_xy: &[String; 2],
-    diameter: &str,
-    rect_wh: &[String; 2],
-) -> Result<Vec<String>, String> {
-    let part = part.trim();
-    if part.is_empty() {
-        return Err("Pick the part to drill in the view.".into());
-    }
-    let mut args = vec![
-        "add-hole".into(),
-        "--store".into(),
-        store.to_string_lossy().into_owned(),
-        "--id".into(),
-        part.to_owned(),
-        "--operation-id".into(),
-        operation.to_owned(),
-    ];
-    match kind {
-        HoleKind::AxisRound => {
-            let pt = triple("Hole point", point)?;
-            let dir = triple("Axis direction", normal)?;
-            let d = positive_num("Diameter", diameter)?;
-            args.extend([
-                "--axis-point".into(),
-                pt,
-                "--axis-direction".into(),
-                dir,
-                "--diameter".into(),
-                d.to_string(),
-            ]);
+    fn with_tool(
+        &self,
+        missing: &str,
+        same: &str,
+        operation: impl FnOnce(ElementId) -> PartFabrication,
+    ) -> Result<(ElementId, FabricationEdit), String> {
+        let target = self.target(missing)?;
+        let tool = self
+            .tool
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| missing.to_owned())?;
+        let tool = ElementId::parse(tool).map_err(|error| error.to_string())?;
+        if target == tool {
+            return Err(same.to_owned());
         }
-        HoleKind::PlateRound => {
-            let [lx, ly] = local_xy;
-            let x = lx
-                .trim()
-                .parse::<f64>()
-                .map_err(|_| "Local X: enter a number.".to_owned())?;
-            let y = ly
-                .trim()
-                .parse::<f64>()
-                .map_err(|_| "Local Y: enter a number.".to_owned())?;
-            let d = positive_num("Diameter", diameter)?;
-            args.extend(["--hole-round".into(), format!("{x},{y},{d}")]);
-        }
-        HoleKind::PlateRect => {
-            let [lx, ly] = local_xy;
-            let [rw, rh] = rect_wh;
-            let x = lx
-                .trim()
-                .parse::<f64>()
-                .map_err(|_| "Local X: enter a number.".to_owned())?;
-            let y = ly
-                .trim()
-                .parse::<f64>()
-                .map_err(|_| "Local Y: enter a number.".to_owned())?;
-            let w = positive_num("Width", rw)?;
-            let h = positive_num("Height", rh)?;
-            args.extend(["--hole-rect".into(), format!("{x},{y},{w},{h}")]);
-        }
+        Ok((target, FabricationEdit::Part(operation(tool))))
     }
-    if let Some(actor) = actor {
-        args.extend(["--actor-id".into(), actor.to_owned()]);
+
+    fn cutting_plane(&self) -> Result<CuttingPlane, String> {
+        Ok(CuttingPlane {
+            point_mm: triple("Point", &self.point)?,
+            normal: triple("Normal", &self.normal)?,
+            keep: if self.keep.trim() == "negative" {
+                KeepSide::Negative
+            } else {
+                KeepSide::Positive
+            },
+        })
     }
-    Ok(args)
+
+    fn make_hole(&self) -> Result<(ElementId, FabricationEdit), String> {
+        let target = self.target("Pick the part to drill in the view.")?;
+        let local = || -> Result<[f64; 2], String> {
+            let [lx, ly] = &self.local_xy;
+            let number = |label: &str, text: &str| {
+                text.trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|value| value.is_finite())
+                    .ok_or_else(|| format!("{label}: enter a number."))
+            };
+            Ok([number("Local X", lx)?, number("Local Y", ly)?])
+        };
+        let input = match self.hole_kind {
+            HoleKind::AxisRound => HoleInput::MemberRound {
+                point_mm: triple("Hole point", &self.point)?,
+                direction: triple("Axis direction", &self.normal)?,
+                diameter_mm: positive_num("Diameter", &self.diameter)?,
+            },
+            HoleKind::PlateRound => HoleInput::PlateRound {
+                centre_mm: local()?,
+                diameter_mm: positive_num("Diameter", &self.diameter)?,
+            },
+            HoleKind::PlateRect => {
+                let [width, height] = &self.rect_wh;
+                HoleInput::PlateRectangle {
+                    corner_mm: local()?,
+                    dimensions_mm: [
+                        positive_num("Width", width)?,
+                        positive_num("Height", height)?,
+                    ],
+                }
+            }
+        };
+        Ok((target, FabricationEdit::AddHole(input)))
+    }
+
+    fn remove_hole(&self) -> Result<(ElementId, FabricationEdit), String> {
+        let target = self.target("Pick the part with the hole to remove.")?;
+        let operation = OpId::parse(self.remove_op_id.trim()).map_err(|error| error.to_string())?;
+        Ok((target, FabricationEdit::RemoveHole(operation)))
+    }
 }
 
 impl App {
@@ -486,23 +310,40 @@ impl App {
         }
     }
 
-    fn run_fit_job(&mut self, args: Vec<String>, ok_message: String) {
+    fn run_fit_job(
+        &mut self,
+        prepared: Result<(ElementId, FabricationEdit), String>,
+        ok_message: &'static str,
+    ) {
         if self.other_command_running() {
             self.fit.note = Some(Err(
                 "another command is running; wait for it to finish.".into()
             ));
             return;
         }
-        let cli = self.source.cli.clone();
-        let stats = Arc::clone(&self.stats);
+        let (target, edit) = match prepared {
+            Ok(values) => values,
+            Err(message) => {
+                self.fit.note = Some(Err(message));
+                return;
+            }
+        };
+        let request = FabricatePart {
+            store: self.source.store.clone(),
+            actor: self.source.actor.clone(),
+            target,
+            edit,
+        };
         let (tx, rx) = channel();
         let spawned = std::thread::Builder::new()
             .name("beamcraft-fit-cut-hole".into())
             .spawn(move || {
-                let result = command::run(&cli, &args, command::DEADLINE, &stats).and_then(|out| {
-                    let reply = decode(&out.stdout)?;
-                    rejection(&reply, out.code).map_or(Ok(ok_message), Err)
-                });
+                let result = (|| {
+                    let worker = command::model_worker()?;
+                    let control = command::control_for(Cancellation::default())?;
+                    fabricate_part_at(&worker, request, &control)?;
+                    Ok(ok_message.to_owned())
+                })();
                 let _ = tx.send(result);
             });
         match spawned {
@@ -514,106 +355,72 @@ impl App {
         }
     }
 
-    /// Starts the committed `fit-end-to-part` on a worker.
+    /// Fits the selected part to the picked plate.
     pub(crate) fn start_fit_commit(&mut self) {
-        let Some(operation) = crate::sheet::fresh_id() else {
-            self.fit.note = Some(Err("No identity could be made for the fitting.".into()));
-            return;
-        };
-        match fit_args(
-            &self.source.store,
-            self.source.actor.as_deref(),
-            self.fit.part.as_deref().unwrap_or(""),
-            self.fit.tool.as_deref().unwrap_or(""),
-            &operation,
-        ) {
-            Ok(args) => self.run_fit_job(
-                args,
-                "End fitted. Pick the next part, or press Esc to finish.".into(),
-            ),
-            Err(message) => self.fit.note = Some(Err(message)),
-        }
+        let request = self.fit.with_tool(
+            "Pick the part to trim, then the plate it fits to.",
+            "A part cannot be fitted to itself; pick the plate.",
+            PartFabrication::Fit,
+        );
+        self.run_fit_job(
+            request,
+            "End fitted. Pick the next part, or press Esc to finish.",
+        );
     }
 
-    /// Starts the active `Bench::Cut` operation on a worker.
+    /// Starts the active operation on the Cut bench.
     pub(crate) fn start_cut_commit(&mut self) {
-        let Some(operation) = crate::sheet::fresh_id() else {
-            self.fit.note = Some(Err("No identity could be made for the operation.".into()));
-            return;
+        let fit = &self.fit;
+        let (request, message) = match fit.cut_mode {
+            CutMode::ByPart => (
+                fit.with_tool(
+                    "Pick the part to cut, then the cutting part.",
+                    "A part cannot cut itself; pick a different cutting part.",
+                    PartFabrication::Cut,
+                ),
+                "Part cut applied.",
+            ),
+            CutMode::ByPlane => (
+                (|| {
+                    Ok((
+                        fit.target("Pick the part to cut in the view.")?,
+                        FabricationEdit::CutPlane(fit.cutting_plane()?),
+                    ))
+                })(),
+                "Plane cut applied.",
+            ),
+            CutMode::Split => (
+                (|| {
+                    let target = fit.target("Pick the part to split in the view.")?;
+                    let name = fit.split_name.trim();
+                    if name.is_empty() {
+                        return Err("New name: enter a name for the second part.".into());
+                    }
+                    Ok((
+                        target,
+                        FabricationEdit::Part(PartFabrication::Split {
+                            name: name.to_owned(),
+                            plane: fit.cutting_plane()?,
+                        }),
+                    ))
+                })(),
+                "Part split into two parts.",
+            ),
+            CutMode::Combine => (
+                fit.with_tool(
+                    "Pick the main (survivor) part, then the part to combine into it.",
+                    "Pick two distinct parts to combine.",
+                    PartFabrication::Combine,
+                ),
+                "Parts combined.",
+            ),
         };
-        let built = match self.fit.cut_mode {
-            CutMode::ByPart => cut_by_part_args(
-                &self.source.store,
-                self.source.actor.as_deref(),
-                self.fit.part.as_deref().unwrap_or(""),
-                self.fit.tool.as_deref().unwrap_or(""),
-                &operation,
-            )
-            .map(|a| (a, "Part cut applied.".to_owned())),
-            CutMode::ByPlane => cut_by_plane_args(
-                &self.source.store,
-                self.source.actor.as_deref(),
-                self.fit.part.as_deref().unwrap_or(""),
-                &operation,
-                &self.fit.point,
-                &self.fit.normal,
-                &self.fit.keep,
-            )
-            .map(|a| (a, "Plane cut applied.".to_owned())),
-            CutMode::Split => {
-                let Some(new_id) = crate::sheet::fresh_id() else {
-                    self.fit.note = Some(Err("No identity could be made for the split.".into()));
-                    return;
-                };
-                split_part_args(
-                    &self.source.store,
-                    self.source.actor.as_deref(),
-                    self.fit.part.as_deref().unwrap_or(""),
-                    &new_id,
-                    &self.fit.split_name,
-                    &operation,
-                    &self.fit.point,
-                    &self.fit.normal,
-                    &self.fit.keep,
-                )
-                .map(|a| (a, "Part split into two parts.".to_owned()))
-            }
-            CutMode::Combine => combine_parts_args(
-                &self.source.store,
-                self.source.actor.as_deref(),
-                self.fit.part.as_deref().unwrap_or(""),
-                self.fit.tool.as_deref().unwrap_or(""),
-                &operation,
-            )
-            .map(|a| (a, "Parts combined.".to_owned())),
-        };
-        match built {
-            Ok((args, msg)) => self.run_fit_job(args, msg),
-            Err(msg) => self.fit.note = Some(Err(msg)),
-        }
+        self.run_fit_job(request, message);
     }
 
-    /// Starts the active `Bench::Hole` operation on a worker.
+    /// Adds the hole configured on the Hole bench.
     pub(crate) fn start_hole_commit(&mut self) {
-        let Some(operation) = crate::sheet::fresh_id() else {
-            self.fit.note = Some(Err("No identity could be made for the hole.".into()));
-            return;
-        };
-        match add_hole_args(
-            &self.source.store,
-            self.source.actor.as_deref(),
-            self.fit.part.as_deref().unwrap_or(""),
-            &operation,
-            self.fit.hole_kind,
-            &self.fit.point,
-            &self.fit.normal,
-            &self.fit.local_xy,
-            &self.fit.diameter,
-            &self.fit.rect_wh,
-        ) {
-            Ok(args) => self.run_fit_job(args, "Hole created.".into()),
-            Err(msg) => self.fit.note = Some(Err(msg)),
-        }
+        self.run_fit_job(self.fit.make_hole(), "Hole created.");
     }
 
     /// Drains the fit/cut/hole commit; a success reloads the model and readies the next pair.
@@ -625,8 +432,8 @@ impl App {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => Err(ToolError::local(
-                "CLI_FAILED",
-                "The command ended without a result.",
+                "OUTCOME_UNKNOWN",
+                "The edit ended without a result.",
             )),
         };
         self.fit.commit_job = None;
@@ -789,19 +596,19 @@ impl App {
                 }
                 CutMode::ByPlane | CutMode::Split => {
                     if self.fit.cut_mode == CutMode::Split {
-                        super::field(ui, "New part name", &mut self.fit.split_name, 130.0);
+                        super::field(ui, "New part name", &mut self.fit.split_name);
                     }
                     for (label, val) in ["Point X, mm", "Point Y, mm", "Point Z, mm"]
                         .into_iter()
                         .zip(&mut self.fit.point)
                     {
-                        super::field(ui, label, val, 110.0);
+                        super::field(ui, label, val);
                     }
                     for (label, val) in ["Normal X", "Normal Y", "Normal Z"]
                         .into_iter()
                         .zip(&mut self.fit.normal)
                     {
-                        super::field(ui, label, val, 110.0);
+                        super::field(ui, label, val);
                     }
                     super::creation_panel::token_combo(
                         ui,
@@ -854,52 +661,40 @@ impl App {
                         .into_iter()
                         .zip(&mut self.fit.point)
                     {
-                        super::field(ui, label, val, 110.0);
+                        super::field(ui, label, val);
                     }
                     for (label, val) in ["Axis X", "Axis Y", "Axis Z"]
                         .into_iter()
                         .zip(&mut self.fit.normal)
                     {
-                        super::field(ui, label, val, 110.0);
+                        super::field(ui, label, val);
                     }
-                    super::field(ui, "Diameter, mm", &mut self.fit.diameter, 110.0);
+                    super::field(ui, "Diameter, mm", &mut self.fit.diameter);
                 }
                 HoleKind::PlateRound => {
                     let [lx, ly] = &mut self.fit.local_xy;
-                    super::field(ui, "Local X, mm", lx, 110.0);
-                    super::field(ui, "Local Y, mm", ly, 110.0);
-                    super::field(ui, "Diameter, mm", &mut self.fit.diameter, 110.0);
+                    super::field(ui, "Local X, mm", lx);
+                    super::field(ui, "Local Y, mm", ly);
+                    super::field(ui, "Diameter, mm", &mut self.fit.diameter);
                 }
                 HoleKind::PlateRect => {
                     let [lx, ly] = &mut self.fit.local_xy;
                     let [rw, rh] = &mut self.fit.rect_wh;
-                    super::field(ui, "Local X, mm", lx, 110.0);
-                    super::field(ui, "Local Y, mm", ly, 110.0);
-                    super::field(ui, "Width, mm", rw, 110.0);
-                    super::field(ui, "Height, mm", rh, 110.0);
+                    super::field(ui, "Local X, mm", lx);
+                    super::field(ui, "Local Y, mm", ly);
+                    super::field(ui, "Width, mm", rw);
+                    super::field(ui, "Height, mm", rh);
                 }
             }
         });
 
         kit::section(ui, "hole", "Remove hole", false, |ui| {
-            super::field(ui, "Operation ID", &mut self.fit.remove_op_id, 130.0);
+            super::field(ui, "Operation ID", &mut self.fit.remove_op_id);
             kit::prop_row(ui, "", |ui| {
                 let can_remove =
                     !busy && self.fit.part.is_some() && !self.fit.remove_op_id.trim().is_empty();
                 if theme::button(ui, Kind::Secondary, "Remove hole", can_remove).clicked() {
-                    let mut args = vec![
-                        "remove-hole".to_owned(),
-                        "--store".into(),
-                        self.source.store.to_string_lossy().into_owned(),
-                        "--id".into(),
-                        self.fit.part.clone().unwrap_or_default(),
-                        "--operation-id".into(),
-                        self.fit.remove_op_id.trim().to_owned(),
-                    ];
-                    if let Some(actor) = self.source.actor.as_deref() {
-                        args.extend(["--actor-id".into(), actor.to_owned()]);
-                    }
-                    self.run_fit_job(args, "Hole removed.".into());
+                    self.run_fit_job(self.fit.remove_hole(), "Hole removed.");
                 }
             });
         });
@@ -907,98 +702,58 @@ impl App {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use std::path::Path;
+
+    const A: &str = "019a7bf0-0000-7000-8000-000000000001";
+    const B: &str = "019a7bf0-0000-7000-8000-000000000002";
 
     #[test]
-    fn the_fit_runs_the_cli_command_with_both_parts_and_a_fresh_operation() {
-        let args = fit_args(Path::new("m"), Some("actor"), " a ", "b", "op").unwrap();
+    fn fitting_prepares_two_distinct_typed_parts() {
+        let mut panel = Panel::empty();
+        panel.part = Some(format!(" {A} "));
+        panel.tool = Some(B.to_owned());
         assert_eq!(
-            args,
-            [
-                "fit-end-to-part",
-                "--store",
-                "m",
-                "--id",
-                "a",
-                "--operation-id",
-                "op",
-                "--tool",
-                "b",
-                "--actor-id",
-                "actor"
-            ]
+            panel
+                .with_tool("select", "distinct", PartFabrication::Fit)
+                .unwrap(),
+            (
+                ElementId::parse(A).unwrap(),
+                FabricationEdit::Part(PartFabrication::Fit(ElementId::parse(B).unwrap()))
+            ),
         );
-        assert!(fit_args(Path::new("m"), None, "", "b", "op").is_err());
-        assert!(fit_args(Path::new("m"), None, "a", "a", "op").is_err());
+        panel.tool = Some(A.to_owned());
+        assert_eq!(
+            panel
+                .with_tool("select", "distinct", PartFabrication::Fit)
+                .unwrap_err(),
+            "distinct"
+        );
     }
 
     #[test]
-    fn cut_and_hole_builders_match_cli_contract() {
-        let store = Path::new("m");
-        let pt = ["100".to_owned(), "200".to_owned(), "0".to_owned()];
-        let nrm = ["0".to_owned(), "0".to_owned(), "1".to_owned()];
+    fn cutting_planes_and_holes_keep_the_typed_dimensions() {
+        let mut panel = Panel::empty();
+        panel.part = Some(A.to_owned());
+        panel.point = ["100".into(), "200".into(), "0".into()];
+        panel.keep = "negative".into();
         assert_eq!(
-            cut_by_part_args(store, None, "p1", "p2", "op1").unwrap(),
-            [
-                "cut-by-part",
-                "--store",
-                "m",
-                "--id",
-                "p1",
-                "--operation-id",
-                "op1",
-                "--tool",
-                "p2"
-            ]
+            panel.cutting_plane().unwrap(),
+            CuttingPlane {
+                point_mm: [100.0, 200.0, 0.0],
+                normal: [0.0, 0.0, 1.0],
+                keep: KeepSide::Negative
+            }
         );
+        panel.hole_kind = HoleKind::PlateRound;
+        panel.local_xy = ["50".into(), "60".into()];
         assert_eq!(
-            cut_by_plane_args(store, None, "p1", "op2", &pt, &nrm, "positive").unwrap(),
-            [
-                "cut-by-plane",
-                "--store",
-                "m",
-                "--id",
-                "p1",
-                "--operation-id",
-                "op2",
-                "--point",
-                "100,200,0",
-                "--normal",
-                "0,0,1",
-                "--keep",
-                "positive"
-            ]
-        );
-        let xy = ["50".to_owned(), "60".to_owned()];
-        let wh = ["40".to_owned(), "30".to_owned()];
-        assert_eq!(
-            add_hole_args(
-                store,
-                None,
-                "p1",
-                "op3",
-                HoleKind::PlateRound,
-                &pt,
-                &nrm,
-                &xy,
-                "22",
-                &wh
-            )
-            .unwrap(),
-            [
-                "add-hole",
-                "--store",
-                "m",
-                "--id",
-                "p1",
-                "--operation-id",
-                "op3",
-                "--hole-round",
-                "50,60,22"
-            ]
+            panel.make_hole().unwrap().1,
+            FabricationEdit::AddHole(HoleInput::PlateRound {
+                centre_mm: [50.0, 60.0],
+                diameter_mm: 22.0
+            })
         );
     }
 }

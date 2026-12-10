@@ -1,11 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // SPDX-FileCopyrightText: 2026 Apibim
 
-//! The sheet editor against a real document and the real CLI: applying placements puts every
-//! view kind and title back, and the preview draws the export's own title block, so a marker
-//! the preview shows inside the block is a marker the export refuses. The gestures follow the
-//! `contour_grips` idiom: the editor's own command builder runs against the real CLI, and the
-//! real widget render pins the preview to the export.
+//! Verify the sheet editor and drawing workflows against real archived documents.
 
 #![allow(
     clippy::unwrap_used,
@@ -15,12 +11,14 @@
 )]
 
 use crate::support;
+use beamcraft_commands::drawing::operations::{Format, ViewOrigin};
+use beamcraft_commands::worker::{self, DrawingChange, DrawingExport, EditDrawing};
+use beamcraft_host::control::{Cancellation, Control};
 use beamcraft_json::Json;
-use beamcraft_ui::sheet::{SheetEditor, apply_args, parse_doc};
-use beamcraft_ui::stats::Stats;
+use beamcraft_model::{ErrorCode, drawing::Freshness, sheet::Sheet};
+use beamcraft_ui::sheet::SheetEditor;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const VIEW: &str = "01900000-0000-7000-8000-000000000401";
@@ -319,8 +317,6 @@ fn stroked_rects(output: &egui::FullOutput) -> Vec<egui::Rect> {
 fn frame(
     ctx: &egui::Context,
     editor: &mut SheetEditor,
-    cli: &Path,
-    stats: &Arc<Stats>,
     events: Vec<egui::Event>,
 ) -> egui::FullOutput {
     let input = egui::RawInput {
@@ -332,7 +328,7 @@ fn frame(
         ..Default::default()
     };
     let editor = &mut *editor;
-    ctx.run_ui(input, move |_ui| editor.window(ctx, cli, None, stats))
+    ctx.run_ui(input, move |_ui| editor.window(ctx, None))
 }
 
 /// The current pointer event stream: nothing but a hover at the given position.
@@ -341,27 +337,19 @@ fn hover(pos: egui::Pos2) -> Vec<egui::Event> {
 }
 
 /// One idle frame at the given pointer position, keeping the editor's background jobs moving.
-fn idle(
-    ctx: &egui::Context,
-    editor: &mut SheetEditor,
-    cli: &Path,
-    stats: &Arc<Stats>,
-    pos: egui::Pos2,
-) -> egui::FullOutput {
-    frame(ctx, editor, cli, stats, hover(pos))
+fn idle(ctx: &egui::Context, editor: &mut SheetEditor, pos: egui::Pos2) -> egui::FullOutput {
+    frame(ctx, editor, hover(pos))
 }
 
 /// Frames the editor until the given text renders, keeping background jobs moving.
 fn settle_until_text(
     ctx: &egui::Context,
     editor: &mut SheetEditor,
-    cli: &Path,
-    stats: &Arc<Stats>,
     needle: &str,
     timeout: Duration,
 ) -> egui::FullOutput {
     let deadline = Instant::now() + timeout;
-    let mut output = idle(ctx, editor, cli, stats, egui::Pos2::ZERO);
+    let mut output = idle(ctx, editor, egui::Pos2::ZERO);
     loop {
         if text_contains(&output, needle).is_some() {
             return output;
@@ -373,28 +361,20 @@ fn settle_until_text(
         );
         output.drop_without_applying_deltas();
         std::thread::sleep(Duration::from_millis(25));
-        output = idle(ctx, editor, cli, stats, egui::Pos2::ZERO);
+        output = idle(ctx, editor, egui::Pos2::ZERO);
     }
 }
 
 /// The click gesture at the given position. The pointer parks on the position for two frames
 /// first: the hit-test reads the pointer with a frame of delay, so an early press lands
 /// nowhere.
-fn click(
-    ctx: &egui::Context,
-    editor: &mut SheetEditor,
-    cli: &Path,
-    stats: &Arc<Stats>,
-    pos: egui::Pos2,
-) {
+fn click(ctx: &egui::Context, editor: &mut SheetEditor, pos: egui::Pos2) {
     for _ in 0..2 {
-        frame(ctx, editor, cli, stats, hover(pos)).drop_without_applying_deltas();
+        frame(ctx, editor, hover(pos)).drop_without_applying_deltas();
     }
     frame(
         ctx,
         editor,
-        cli,
-        stats,
         vec![egui::Event::PointerButton {
             pos,
             button: egui::PointerButton::Primary,
@@ -403,12 +383,10 @@ fn click(
         }],
     )
     .drop_without_applying_deltas();
-    frame(ctx, editor, cli, stats, hover(pos)).drop_without_applying_deltas();
+    frame(ctx, editor, hover(pos)).drop_without_applying_deltas();
     frame(
         ctx,
         editor,
-        cli,
-        stats,
         vec![egui::Event::PointerButton {
             pos,
             button: egui::PointerButton::Primary,
@@ -453,6 +431,7 @@ fn render_png(
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let view = target.create_view(&wgpu::TextureViewDescriptor::default());
     let mut encoder = gpu
@@ -550,73 +529,103 @@ fn render_png(
         .expect("the evidence PNG could not be written");
 }
 
-/// The editor loads a real document through the real `inspect-drawing`, and its own command
-/// builder puts every placed family back through the real `edit-views`: the apply of one
-/// moved origin survives the section, the detail and all three titles.
 #[test]
-fn apply_args_sends_every_view_kind_back_through_the_real_cli() {
-    let Some(cli) = support::cli(Path::new(env!("CARGO_BIN_EXE_beamcraft-ui"))) else {
-        panic!("the beamcraft CLI is required next to the beamcraft-ui binary");
-    };
+fn the_worker_edits_and_exports_a_document_with_the_cli_absent() {
+    let ui = Path::new(env!("CARGO_BIN_EXE_beamcraft-ui"));
+    let cli = support::cli(ui).unwrap();
     let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join("sheet-editor")
         .join(format!("apply-{}", support::boot_nonce()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     let document = document(&cli, &root, "30,250");
-    // The document mirror the editor itself builds from the real inspect reply.
-    let reply = run(&cli, &["inspect-drawing", "--document-dir", &document]);
-    let doc = parse_doc(&reply).expect("the sheet editor mirror reads the real reply");
-    assert_eq!(doc.placed.len(), 1, "the plan");
-    assert_eq!(doc.sections.len(), 1, "the section");
-    assert_eq!(doc.details.len(), 1, "the detail");
-    assert_eq!(doc.placed[0].title.as_deref(), Some("PLAN"));
-    assert_eq!(doc.sections[0].title.as_deref(), Some("SECTION A-A"));
-    assert_eq!(doc.details[0].title.as_deref(), Some("DETAIL B"));
-    // The drag changed only the plan's pending origin; the apply must put every family back,
-    // moved or not, or edit-views deletes the families it was not given.
-    let mut pending = vec![
-        doc.placed[0].origin,
-        doc.sections[0].origin,
-        doc.details[0].origin,
-    ];
-    pending[0][0] += 10.0;
-    let args = apply_args(
-        &document,
-        &doc.revision_id,
-        "01900000-0000-7000-8000-000000000421",
-        "01900000-0000-7000-8000-000000000422",
-        "01900000-0000-7000-8000-000000000423",
-        &doc,
-        &pending,
-    );
-    assert_eq!(
-        args.iter()
-            .filter(|arg| arg.as_str() == "--placed-view")
-            .count(),
-        1,
-        "one placed view"
-    );
-    assert_eq!(
-        args.iter()
-            .filter(|arg| arg.as_str() == "--placed-section")
-            .count(),
-        1,
-        "one placed section rides along"
-    );
-    assert_eq!(
-        args.iter()
-            .filter(|arg| arg.as_str() == "--placed-detail")
-            .count(),
-        1,
-        "one placed detail rides along"
-    );
-    let output = Command::new(&cli).args(&args).output().unwrap();
-    assert!(
-        output.status.success(),
-        "{:?}",
-        String::from_utf8_lossy(&output.stdout)
-    );
+    let directory = PathBuf::from(&document);
+    let installation = root.join("installation");
+    std::fs::create_dir(&installation).unwrap();
+    let worker_name = format!("beamcraft-usd-worker{}", std::env::consts::EXE_SUFFIX);
+    let worker = installation.join(worker_name);
+    assert!(!installation.join(cli.file_name().unwrap()).exists());
+    std::fs::copy(support::worker_for(ui), &worker).unwrap();
+    let control = Control::new(Some(120_000), Cancellation::default()).unwrap();
+    let read = || worker::drawing_at(&worker, directory.clone(), Some(root.join("m")), &control);
+    let initial = read().unwrap();
+    assert_eq!(initial.freshness, Freshness::Current);
+    let original = initial.placed.first().unwrap();
+    let change = |expected, change| {
+        worker::edit_drawing_at(
+            &worker,
+            EditDrawing {
+                directory: directory.clone(),
+                expected,
+                actor: None,
+                change,
+            },
+            &control,
+        )
+    };
+    let moved = change(
+        initial.revision_id,
+        DrawingChange::MoveViews(vec![ViewOrigin {
+            id: original.id,
+            paper_origin_mm: [40.0, 250.0],
+        }]),
+    )
+    .unwrap();
+    assert_eq!(moved.sections, initial.sections);
+    assert_eq!(moved.details, initial.details);
+    let mut paper = moved.furniture.clone().unwrap();
+    assert_eq!(paper.size, Sheet::A3);
+    let stale = change(initial.revision_id, DrawingChange::Sheet(None)).unwrap_err();
+    assert_eq!(stale.code, ErrorCode::BaseRevisionMismatch);
+    assert_eq!(read().unwrap().revision_id, moved.revision_id);
+
+    let removed = change(moved.revision_id, DrawingChange::Sheet(None)).unwrap();
+    assert!(removed.furniture.is_none());
+    paper.project = "Workshop".into();
+    let laid = change(
+        removed.revision_id,
+        DrawingChange::Sheet(Some(paper.clone())),
+    )
+    .unwrap();
+    assert_eq!(laid.furniture, Some(paper));
+    let published = change(laid.revision_id, DrawingChange::Publish).unwrap();
+    let version = published.version.unwrap();
+    let versions = worker::drawing_versions_at(&worker, directory.clone(), &control).unwrap();
+    assert_eq!(versions.last().unwrap().id, version);
+    for format in [Format::Svg, Format::Pdf] {
+        let destination = root.join(format!("drawing.{}", format.as_str()));
+        let baseline = root.join(format!("baseline.{}", format.as_str()));
+        let request = DrawingExport {
+            directory: directory.clone(),
+            version,
+            format,
+            destination: destination.clone(),
+        };
+        let bytes = worker::export_drawing_at(&worker, request.clone(), &control).unwrap();
+        let actual = std::fs::read(destination).unwrap();
+        assert_eq!(bytes, actual.len());
+        run(
+            &cli,
+            &[
+                "export-drawing",
+                "--document-dir",
+                &document,
+                "--version-id",
+                &version.to_string(),
+                "--format",
+                format.as_str(),
+                "--out",
+                baseline.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(actual, std::fs::read(baseline).unwrap());
+        assert_eq!(
+            worker::export_drawing_at(&worker, request, &control)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidArgument
+        );
+    }
     let applied = run(&cli, &["inspect-drawing", "--document-dir", &document]);
     let views = applied.get("placed_views").unwrap().array().unwrap();
     let sections = applied.get("placed_sections").unwrap().array().unwrap();
@@ -673,33 +682,27 @@ fn the_preview_draws_the_export_title_block() {
     std::fs::create_dir_all(&root).unwrap();
     let document = document(&cli, &root, "135,35");
     let ctx = context();
-    let stats = Arc::new(Stats::default());
-    let mut editor = SheetEditor::default();
+    let mut editor = SheetEditor::with_worker(support::worker_for(Path::new(env!(
+        "CARGO_BIN_EXE_beamcraft-ui"
+    ))));
     editor.open = true;
     editor.document_dir = document.clone();
     // The first frame lays the fonts out: its texture delta carries the atlas every later
     // mesh paints with, so it is kept for the evidence render; the second paints with them.
     let mut textures: Vec<(egui::TextureId, Vec<egui::epaint::ImageDelta>)> = Vec::new();
-    let fonts = idle(&ctx, &mut editor, &cli, &stats, egui::Pos2::ZERO);
+    let fonts = idle(&ctx, &mut editor, egui::Pos2::ZERO);
     for (id, steps) in &fonts.textures_delta.set {
         textures.push((*id, steps.to_vec()));
     }
     fonts.drop_without_applying_deltas();
-    let first = idle(&ctx, &mut editor, &cli, &stats, egui::Pos2::ZERO);
+    let first = idle(&ctx, &mut editor, egui::Pos2::ZERO);
     let load = text_at(&first, "Load");
     first.drop_without_applying_deltas();
-    click(&ctx, &mut editor, &cli, &stats, load);
-    let output = settle_until_text(
-        &ctx,
-        &mut editor,
-        &cli,
-        &stats,
-        "sections and",
-        Duration::from_secs(30),
-    );
+    click(&ctx, &mut editor, load);
+    let output = settle_until_text(&ctx, &mut editor, "sections and", Duration::from_secs(30));
     // The settled frame grew the auto-sized window; one more idle paints at the final layout.
     output.drop_without_applying_deltas();
-    let mut output = idle(&ctx, &mut editor, &cli, &stats, egui::Pos2::ZERO);
+    let mut output = idle(&ctx, &mut editor, egui::Pos2::ZERO);
     let paper = paper_rect(&output);
     let scale = paper.width() / 297.0;
     let rects = stroked_rects(&output);

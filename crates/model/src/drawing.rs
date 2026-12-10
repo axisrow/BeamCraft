@@ -51,6 +51,18 @@ pub enum Freshness {
     Unknown,
 }
 
+impl Freshness {
+    /// The freshness token presented by application clients.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Current => "current",
+            Self::Stale => "stale",
+            Self::Unavailable => "unavailable",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 impl SourceModelPin {
     /// Compares the exact pin without treating missing live context as current.
     pub fn freshness(self, live: LiveSource) -> Freshness {

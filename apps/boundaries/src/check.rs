@@ -137,6 +137,8 @@ pub enum Violation {
         /// Source path.
         file: String,
     },
+    /// Native UI source bypasses its supervised model operations.
+    NativeUiProcess(String),
     /// The CI wasm check names crates by hand.
     CiHardCodedList(String),
     /// A CI job that checks wasm32 never asks the tool for the portable list.
@@ -249,6 +251,10 @@ impl fmt::Display for Violation {
                 f,
                 "domain crate `{package}` loads a module with `#[path]` in `{file}` outside test \
                  code; that module would not be checked"
+            ),
+            Self::NativeUiProcess(file) => write!(
+                f,
+                "native UI source `{file}` launches a process outside the shared model host or OS dialogs"
             ),
             Self::CiHardCodedList(line) => write!(
                 f,
@@ -627,6 +633,18 @@ pub fn forbidden_apis(source: &str) -> Vec<&'static str> {
     found
 }
 
+fn native_ui_process(source: &str) -> bool {
+    let mut code = blank_literals(source);
+    without_test_items(&mut code);
+    let code: String = code.into_iter().collect();
+    let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+    let compact = compact.replace("std::process::ExitCode", "");
+    compact.contains("std::process")
+        || compact.contains("process::Command")
+        || compact.contains("Command::new(")
+        || std_group_heads(&code).iter().any(|head| head == "process")
+}
+
 /// The directory a target table's path must stay inside.
 fn layout_dir(target: &str) -> &'static str {
     match target {
@@ -723,6 +741,14 @@ pub fn check_workspace(workspace: &Workspace, table: &ModuleTable) -> Vec<Violat
                     });
                 }
                 None => {}
+            }
+        }
+        if package.name == "beamcraft-ui" {
+            let dialogs = format!("{}/src/dialog.rs", package.path);
+            for source in &package.sources {
+                if source.path != dialogs && native_ui_process(&source.text) {
+                    out.push(Violation::NativeUiProcess(source.path.clone()));
+                }
             }
         }
         if row.kind.requires_wasm() {
@@ -1312,6 +1338,17 @@ mod tests {
             })
             .collect();
         assert_eq!(apis, ["std::fs", "std::env"]);
+    }
+
+    #[test]
+    fn detects_unsupervised_native_ui_processes_outside_tests() {
+        assert!(native_ui_process(
+            "use std::process::Command; fn read() { Command::new(\"beamcraft\"); }"
+        ));
+        assert!(native_ui_process("use std::{process as child, thread};"));
+        assert!(!native_ui_process(
+            "use std::process::ExitCode; #[cfg(test)] fn fixture() { std::process::Command::new(\"beamcraft\"); }"
+        ));
     }
 
     #[test]

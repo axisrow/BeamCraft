@@ -15,19 +15,17 @@
 //! abandons the batch whole, the session stays alive and ready for a new batch, and nothing
 //! between the brackets ever touches the store.
 
-use beamcraft_commands::batch::{self, BatchCommit};
+use beamcraft_commands::batch::BatchSession;
 use beamcraft_commands::registry::{self, Route};
 use beamcraft_host::control::{Cancellation, Control};
 use beamcraft_host::ids::IdSource;
 use beamcraft_host::revision::RevisionStore;
 use beamcraft_host::storage::BlobStore;
 use beamcraft_json::{Json, Limits};
+use beamcraft_model::digest::ContentDigest;
 use beamcraft_model::error::ErrorCode;
-use beamcraft_model::id::{OpId, ProjectId, RevisionId, WorkspaceId};
+use beamcraft_model::id::{OpId, RevisionId};
 use session::Refusal;
-use session::draft;
-use session::pipeline::load_base;
-use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::io::BufRead;
 
@@ -66,17 +64,12 @@ pub fn execute(args: &[OsString]) -> std::process::ExitCode {
     if print_json(&Json::object([("outcome", Json::text("session_ready"))])).is_err() {
         return std::process::ExitCode::from(3);
     }
-    let mut session = Session {
-        store: &store,
-        root: options.store,
-        batch_ops: BTreeSet::new(),
-        guard: None,
-    };
+    let mut session = Session::new(&store, options.store);
     let stdin = std::io::stdin();
     for line in stdin.lock().lines() {
         let line = match line {
             Ok(line) => line,
-            Err(_) => return exit_after(),
+            Err(_) => return exit_after(&mut session),
         };
         if line.len() > MAX_LINE_BYTES {
             let _ = print_refusal(&Refusal::new(
@@ -97,13 +90,13 @@ pub fn execute(args: &[OsString]) -> std::process::ExitCode {
             }
         }
     }
-    exit_after()
+    exit_after(&mut session)
 }
 
 /// A session that ends while a batch is open abandons the batch: nothing was on disk, so
 /// there is nothing to recover and the JSON line says so before the process exits.
-fn exit_after() -> std::process::ExitCode {
-    if let Some(commands) = draft::take().map(|state| state.commands.len()) {
+fn exit_after(session: &mut Session<'_>) -> std::process::ExitCode {
+    if let Some(commands) = session.abandon_batch() {
         let _ = print_json(&Json::object([
             ("outcome", Json::text("batch_abandoned")),
             ("reason", Json::text("the session ended with an open batch")),
@@ -148,17 +141,24 @@ fn session_options(args: &[OsString]) -> Result<SessionOptions, Refusal> {
 /// The batch guard lives here, so the draft stays open between the bracket lines. Crate
 /// visible: `run-script` runs its script entries through the same struct (`#738`).
 pub(crate) struct Session<'a> {
-    /// The store the session opened; every command line names it or names no store.
-    pub(crate) store: &'a RevisionStore,
-    /// The session's own store path, the one a command line may name.
-    pub(crate) root: String,
-    /// The operation ids the open batch already carried.
-    pub(crate) batch_ops: BTreeSet<String>,
-    /// The open batch's guard; `None` while no batch is open.
-    pub(crate) guard: Option<draft::BatchGuard>,
+    store: &'a RevisionStore,
+    root: String,
+    batch: BatchSession<'a>,
 }
 
 impl<'a> Session<'a> {
+    pub(crate) fn new(store: &'a RevisionStore, root: String) -> Self {
+        Self {
+            store,
+            root,
+            batch: BatchSession::new(store),
+        }
+    }
+
+    pub(crate) fn abandon_batch(&mut self) -> Option<usize> {
+        self.batch.abandon()
+    }
+
     /// Runs one line: a batch word or a command through its own adapter. A command refused
     /// inside an open batch abandons the batch whole after its refusal line, exactly as the
     /// design promises: nothing partial is ever published, and the session stays alive.
@@ -180,10 +180,10 @@ impl<'a> Session<'a> {
         };
         let checked = json.get("outcome").and_then(Json::string) == Ok("model_checked");
         let mut answers = vec![(json, exit)];
-        if exit != 0 && !checked && draft::is_open() {
-            let abandoned = draft::take().map(|state| state.commands.len());
-            self.batch_ops.clear();
-            self.guard = None;
+        if exit != 0
+            && !checked
+            && let Some(abandoned) = self.abandon_batch()
+        {
             answers.push((
                 Json::object([
                     ("outcome", Json::text("batch_abandoned")),
@@ -191,7 +191,7 @@ impl<'a> Session<'a> {
                         "reason",
                         Json::text("a command inside the batch was refused"),
                     ),
-                    ("commands", Json::uint(abandoned.unwrap_or_default() as u64)),
+                    ("commands", Json::uint(abandoned as u64)),
                 ]),
                 0,
             ));
@@ -238,27 +238,12 @@ impl<'a> Session<'a> {
             ));
         }
         // The checker only reads a committed revision, even during a draft batch.
-        if !draft::is_open() || route == Some(Route::Check) {
+        if !self.batch.is_open() || route == Some(Route::Check) {
             return Ok(());
         }
         let word = tokens.first().map(String::as_str).unwrap_or_default();
-        match route {
-            Some(route) if batch::batchable(route, word) => {}
-            _ => {
-                return Err(invalid_session(
-                    "only modelling commands may run inside a batch",
-                ));
-            }
-        }
-        if let Some(op) = option_value(tokens, "--op-id")
-            && !self.batch_ops.insert(op.to_owned())
-        {
-            return Err(Refusal::new(
-                ErrorCode::OpIdReuse,
-                "the operation id was already admitted into this batch",
-            ));
-        }
-        Ok(())
+        let operation = option_value(tokens, "--op-id").and_then(|op| OpId::parse(op).ok());
+        self.batch.admit(route, word, operation)
     }
 
     /// `batch-open`: pins the verified head as the base the whole batch builds on and commits
@@ -266,54 +251,22 @@ impl<'a> Session<'a> {
     /// batch. A refusal carries its own exit, so a script summary counts it; when a batch is
     /// already open, the refusal abandons it through the same rule as any refused command.
     fn batch_open(&mut self, options: &[String]) -> (Json, u8) {
-        match self.batch_open_inner(options) {
+        match batch_word_options(options).and_then(|()| self.batch_open_at(None)) {
             Ok(json) => (json, 0),
             Err(refusal) => (refusal_json(&refusal), refusal_exit(refusal.code)),
         }
     }
 
-    fn batch_open_inner(&mut self, options: &[String]) -> Result<Json, Refusal> {
-        batch_word_options(options)?;
-        if draft::is_open() {
-            return Err(invalid_session("a batch is already open"));
-        }
-        let mut ids = IdSource::system();
-        // The base of a verified head is the head's own; the given ids are only a
-        // first-revision default, which a batch never creates.
-        let mut fresh = |what: &'static str| ids.next_id().map_err(|_| invalid_session(what));
-        let project = fresh("no identity could be generated")?;
-        let workspace = fresh("no identity could be generated")?;
-        // One open serves both the base and the reported sequence: a second open could land
-        // on a different head under a concurrent writer and report a base pair that never
-        // existed (the commit still verifies the pins, this report does not lie).
-        let (head, base) = load_base(
-            self.store,
-            &ProjectId::from_uuid(project),
-            &WorkspaceId::from_uuid(workspace),
-        )?;
-        let head = head.ok_or_else(|| {
-            Refusal::new(
-                ErrorCode::NotFound,
-                "the store has no revision to batch on; create the first revision outside a batch",
-            )
-        })?;
-        let sequence = head.info().sequence();
-        let digest = base.digest.to_string();
-        // Drop a stale guard first: every path that consumes the batch clears the field, so
-        // a guard left here belongs to an already-empty slot and its drop must not run
-        // after the new one is installed.
-        drop(self.guard.take());
-        match draft::hold(base, sequence) {
-            Ok(guard) => {
-                self.guard = Some(guard);
-                Ok(Json::object([
-                    ("outcome", Json::text("batch_opened")),
-                    ("base", Json::text(digest.as_str())),
-                    ("base_sequence", Json::uint(sequence)),
-                ]))
-            }
-            Err(refusal) => Err(refusal),
-        }
+    pub(crate) fn batch_open_at(
+        &mut self,
+        expected: Option<ContentDigest>,
+    ) -> Result<Json, Refusal> {
+        let opened = self.batch.open_at(expected)?;
+        Ok(Json::object([
+            ("outcome", Json::text("batch_opened")),
+            ("base", Json::text(opened.manifest.to_string())),
+            ("base_sequence", Json::uint(opened.sequence)),
+        ]))
     }
 
     /// `batch-commit`: ends the draft and publishes its accumulated state as one revision.
@@ -322,12 +275,12 @@ impl<'a> Session<'a> {
     /// own exit, so a script summary counts a commit that consumed the batch and published
     /// nothing as failed; a refusal never doubles as the abandonment trigger, which stays
     /// the draft being open after the line.
-    fn batch_commit(&mut self, options: &[String]) -> (Json, u8) {
+    pub(crate) fn batch_commit(&mut self, options: &[String]) -> (Json, u8) {
         let parsed = match batch_commit_options(options) {
             Ok(parsed) => parsed,
             Err(refusal) => return (refusal_json(&refusal), refusal_exit(refusal.code)),
         };
-        if !draft::is_open() {
+        if !self.batch.is_open() {
             let refusal = invalid_session("no draft batch is open");
             return (refusal_json(&refusal), refusal_exit(refusal.code));
         }
@@ -335,53 +288,14 @@ impl<'a> Session<'a> {
             Ok(control) => control,
             Err(refusal) => return (refusal_json(&refusal), refusal_exit(refusal.code)),
         };
-        if control.remaining().is_err() {
-            let refusal = Refusal::new(ErrorCode::Cancelled, "the batch commit is cancelled");
-            return (refusal_json(&refusal), refusal_exit(refusal.code));
-        }
-        let (project, workspace, base_generation) = match draft::with(|state| {
-            (
-                state.base.project.clone(),
-                state.base.workspace.clone(),
-                state.base.generation,
-            )
-        }) {
-            Some(fields) => fields,
-            None => {
-                let refusal = invalid_session("no draft batch is open");
-                return (refusal_json(&refusal), refusal_exit(refusal.code));
-            }
-        };
-        let schema = match beamcraft_layer_engine::authored::schema_identity() {
-            Ok(schema) => schema,
-            Err(e) => {
-                let refusal = Refusal::from(e);
-                return (refusal_json(&refusal), refusal_exit(refusal.code));
-            }
-        };
         let revision_id = parsed.revision_id();
-        let op = match beamcraft_host::revision::Uuid7::parse(&parsed.op.to_string()) {
-            Ok(op) => op,
-            Err(_) => {
-                let refusal = invalid_session("the operation identity is invalid");
-                return (refusal_json(&refusal), refusal_exit(refusal.code));
-            }
-        };
-        match batch::commit_batch(
-            BatchCommit {
-                store: self.store,
-                op,
-                revision_id: &revision_id,
-                schema,
-                project: &project,
-                workspace: &workspace,
-                base_generation,
-            },
+        match self.batch.commit(
+            parsed.op,
+            &revision_id,
+            &control,
             &mut beamcraft_host::revision::NoFault,
         ) {
             Ok(done) => {
-                self.batch_ops.clear();
-                self.guard = None;
                 let outcome = if done.committed.outcome
                     == beamcraft_host::revision::CommitOutcome::Replayed
                 {
@@ -410,30 +324,21 @@ impl<'a> Session<'a> {
                 }
                 (fields, 0)
             }
-            Err(refusal) => {
-                // The batch was consumed: commit_batch ends it before it checks anything.
-                self.batch_ops.clear();
-                self.guard = None;
-                (refusal_json(&refusal), refusal_exit(refusal.code))
-            }
+            Err(refusal) => (refusal_json(&refusal), refusal_exit(refusal.code)),
         }
     }
 
     /// `batch-abort`: abandons the open draft. Nothing was published, so there is nothing to
     /// undo and the store keeps the revision the batch was pinned on.
     fn batch_abort(&mut self) -> (Json, u8) {
-        match draft::take() {
-            Some(state) => {
-                self.batch_ops.clear();
-                self.guard = None;
-                (
-                    Json::object([
-                        ("outcome", Json::text("batch_abandoned")),
-                        ("commands", Json::uint(state.commands.len() as u64)),
-                    ]),
-                    0,
-                )
-            }
+        match self.abandon_batch() {
+            Some(commands) => (
+                Json::object([
+                    ("outcome", Json::text("batch_abandoned")),
+                    ("commands", Json::uint(commands as u64)),
+                ]),
+                0,
+            ),
             None => {
                 let refusal = invalid_session("no draft batch is open");
                 (refusal_json(&refusal), refusal_exit(refusal.code))

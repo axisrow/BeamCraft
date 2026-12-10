@@ -18,5 +18,8 @@ beamcraft-ifc = { path = "../ifc", version = "0.0.1" }
 session = { path = "../session", version = "0.0.1" }
 steel = { path = "../steel", version = "0.0.1" }
 
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
+
 [lints]
 workspace = true

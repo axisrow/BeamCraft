@@ -3,10 +3,8 @@
 
 //! V03 headless command `screenshot-view`: one viewport render of the store's published head
 //! as a PNG file. The pixels are drawn by the native viewport renderer, which lives in the
-//! `beamcraft-ui` binary, so this adapter is a thin driver: it finds `beamcraft-ui` next to
-//! its own executable (the same neighbourhood rule by which the window finds this CLI), runs
-//! it with `--screenshot`, and relays its one JSON reply. This process never renders and
-//! never reads the store.
+//! `beamcraft-ui` binary. This command uses its offscreen rendering entry point and relays
+//! the public reply. The renderer reads the pinned model through the typed worker API.
 
 use beamcraft_json::{Json, Limits};
 use beamcraft_model::error::ErrorCode;
@@ -39,8 +37,7 @@ fn backend(message: String) -> Fail {
     }
 }
 
-/// The `beamcraft-ui` binary next to this executable, by the neighbourhood rule the window
-/// applies in reverse when it looks for this CLI.
+/// The installed viewport renderer beside this executable.
 fn ui_binary() -> Result<PathBuf, Fail> {
     let exe = std::env::current_exe().map_err(|_| backend("this executable has no path".into()))?;
     let dir = exe
@@ -224,8 +221,7 @@ fn run(args: &[OsString]) -> Result<(Json, u8), Fail> {
             &stdout,
             "the viewport render failed",
         ))),
-        // A rejection the ui relayed from the CLI carries the CLI's own code, message and
-        // diagnostics: re-issue them unchanged (issue 555 finding 6). Anything else the ui
+        // A model rejection retains its own code, message and diagnostics. Anything else the ui
         // refused is its own input refusal.
         Some(_) => match relayed_rejection(&stdout) {
             Some(rejection) => Ok(rejection),

@@ -74,13 +74,12 @@ definition and element replies into the bundle, but only together with `--out -`
 
 ## 3. Open the native viewport
 
-The desktop app shows the accepted head of a store in a real 3D window. Build the CLI and the
-app from the same checkout - the app finds the CLI next to its own executable unless `--cli`
-names it - and launch the app in the background with a log file:
+The desktop app shows the accepted head of a store in a real 3D window. Build the app and its
+sibling model worker, then launch the app in the background with a log file:
 
 ```sh
 cd <beamcraft-checkout>
-cargo build --offline -p beamcraft-cli -p beamcraft-ui --bins
+cargo build --offline -p beamcraft-ui -p beamcraft-usd-worker --bins
 target/debug/beamcraft-ui --store ROOT > /tmp/bc-ui.log 2>&1 &
 ```
 

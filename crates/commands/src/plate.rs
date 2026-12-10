@@ -45,7 +45,6 @@ use beamcraft_host::revision::{
     CommitHook, CommitOutcome, ContentRejection, ContentVerifier, IndexEvidence, LayerRole,
     Manifest, Revision, RevisionError, RevisionStore, Uuid7, VerifyRequest,
 };
-use beamcraft_layer_engine::Property;
 use beamcraft_layer_engine::authored::{
     Change, Element, Group as LayerGroup, Placement as LayerPlacement, Prepare, Prepared,
     StoredQuantities, project_record, schema_identity,
@@ -76,9 +75,9 @@ use steel::engine::transaction::{Admission, PriorOp, admit_create_plate};
 use steel::layer as steel_layer;
 use steel::layer::PlateShape;
 use steel::model::command::{
-    BendRecord, BendSpec, CornerTreatment, CreatePlate, CutRecord, HoleExtent, HoleKind,
-    HoleRecord, KeepSide, MAX_BENDS, MemberHoleRecord, MemberKind, PlateCorner, PlateSide,
-    SectionDepthPosition, SectionPlacement, SectionPlanePosition,
+    BendRecord, BendSpec, CreatePlate, CutRecord, HoleExtent, HoleKind, HoleRecord, KeepSide,
+    MAX_BENDS, MemberHoleRecord, MemberKind, PlateSide, SectionDepthPosition, SectionPlacement,
+    SectionPlanePosition,
 };
 
 /// Derived mesh as read back from a derived layer.
@@ -525,90 +524,6 @@ fn decode_section_placement(prim: &Prim) -> Result<Option<SectionPlacement>, Ref
     }))
 }
 
-/// The authored corner treatments (A12.2); absence means every corner is sharp, so every plate
-/// authored before the field existed reads as it was authored. The five parallel attributes
-/// always appear together; a malformed opinion is an integrity error, never a default.
-fn decode_corners(prim: &Prim) -> Result<Vec<PlateCorner>, Refusal> {
-    const NAMES: [&str; 5] = [
-        "steel:plate:cornerVertex",
-        "steel:plate:cornerKind",
-        "steel:plate:cornerD1Mm",
-        "steel:plate:cornerD2Mm",
-        "steel:plate:cornerRadiusMm",
-    ];
-    let bad_type = || integrity("corner attributes must have their declared USD types");
-    let found: Vec<Option<&Property>> = NAMES
-        .iter()
-        .map(|name| prim.properties.iter().find(|p| p.name == *name))
-        .collect();
-    if found.iter().all(Option::is_none) {
-        return Ok(Vec::new());
-    }
-    let Some(properties) = found.into_iter().collect::<Option<Vec<&Property>>>() else {
-        return Err(integrity("the corner attributes must be authored together"));
-    };
-    let integers = |property: &Property| -> Option<Vec<usize>> {
-        match &property.value {
-            Some(Value::Array(values)) => values
-                .iter()
-                .map(|v| integer(v).and_then(|n| usize::try_from(n).ok()))
-                .collect(),
-            _ => None,
-        }
-    };
-    let reals = |property: &Property| -> Option<Vec<f64>> {
-        match &property.value {
-            Some(Value::Array(values)) => values.iter().map(number).collect(),
-            _ => None,
-        }
-    };
-    let kind_property = properties.get(1).ok_or_else(bad_type)?;
-    if kind_property.type_name != "token[]" {
-        return Err(bad_type());
-    }
-    let kinds: Vec<String> = match &kind_property.value {
-        Some(Value::Array(values)) => values
-            .iter()
-            .map(|v| match v {
-                Value::Text(token) => Some(token.clone()),
-                _ => None,
-            })
-            .collect::<Option<Vec<_>>>()
-            .ok_or_else(bad_type)?,
-        _ => return Err(bad_type()),
-    };
-    let at = |i: usize| properties.get(i).ok_or_else(bad_type);
-    let vertices = integers(at(0)?).ok_or_else(bad_type)?;
-    let d1s = reals(at(2)?).ok_or_else(bad_type)?;
-    let d2s = reals(at(3)?).ok_or_else(bad_type)?;
-    let radii = reals(at(4)?).ok_or_else(bad_type)?;
-    if vertices.len() != kinds.len()
-        || vertices.len() != d1s.len()
-        || vertices.len() != d2s.len()
-        || vertices.len() != radii.len()
-    {
-        return Err(integrity("the corner attributes must have equal lengths"));
-    }
-    vertices
-        .into_iter()
-        .zip(kinds)
-        .zip(d1s)
-        .zip(d2s)
-        .zip(radii)
-        .map(|((((vertex, kind), d1), d2), radius)| {
-            let treatment = match kind.as_str() {
-                "chamfer" => CornerTreatment::Chamfer {
-                    d1_mm: d1,
-                    d2_mm: d2,
-                },
-                "round" => CornerTreatment::Round { radius_mm: radius },
-                _ => return Err(integrity("corner kind is not chamfer or round")),
-            };
-            Ok(PlateCorner { vertex, treatment })
-        })
-        .collect()
-}
-
 fn decode_plate(prim: &Prim, id: ElementId) -> Result<AuthoredPlate, Refusal> {
     let bad = || integrity("committed plate lacks a required authored input");
     let name = property(prim, "bim:name").and_then(text).ok_or_else(bad)?;
@@ -637,7 +552,8 @@ fn decode_plate(prim: &Prim, id: ElementId) -> Result<AuthoredPlate, Refusal> {
         contour_points_mm: contour,
         thickness_mm: thickness,
         thickness_side: decode_thickness_side(prim)?,
-        corners: decode_corners(prim)?,
+        corners: steel::layer::decode_plate_corners(prim)
+            .map_err(|_| integrity("invalid authored plate corners"))?,
         placement: beamcraft_model::command::Placement {
             translation_mm: translation,
             orientation_xyzw: [x, y, z, w],

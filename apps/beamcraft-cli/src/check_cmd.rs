@@ -552,7 +552,7 @@ fn store_option<'a>(
 
 /// The summary for a store named by root: an operational failure of the
 /// follow-up check reports the checks as unavailable, never green.
-fn summary_for_root(root: &str, reply: &Json) -> Json {
+pub(crate) fn summary_for_root(root: &str, reply: &Json) -> Json {
     match BlobStore::new(root) {
         Ok(blobs) => summary_for_store(&RevisionStore::new(blobs), reply),
         Err(e) => unavailable(&format!(

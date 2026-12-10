@@ -2,11 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Apibim
 // Contributor-original synthetic plates and members, MPL-2.0.
 
-//! V05.1 end to end: the create tools' parameter mapping and reply parsing, driven against the
-//! real `beamcraft` binary, give exactly what running the CLI by hand gives (same volume, same
-//! mesh digest, same world bounds); a cancelled preview publishes nothing; a refusal reaches the
-//! panel with the engine's code and message. Without the CLI binary next to this package's binary
-//! missing prerequisites fail acceptance (`cargo test --workspace` builds it).
+//! Native creation through the model worker, compared with hand-typed CLI commands. The checks
+//! cover volume, mesh digest, world bounds, cancelled previews and stable refusal codes.
 
 #![allow(
     clippy::unwrap_used,
@@ -18,7 +15,6 @@
 use beamcraft_engine::Representation;
 use beamcraft_json::{Json, Limits};
 use beamcraft_ui::scene::Scene;
-use beamcraft_ui::stats::Stats;
 use beamcraft_ui::tools::{BY_NAME, MemberKind, PlateForm, ToolKind, Tools};
 use beamcraft_ui::{Error, command, source};
 use std::path::{Path, PathBuf};
@@ -64,6 +60,19 @@ impl Drop for Stores {
         assert!(self.root.is_absolute() && self.root.file_name().is_some());
         let _ = std::fs::remove_dir_all(&self.root);
     }
+}
+
+fn worker_only(root: &Path) -> PathBuf {
+    let ui = Path::new(env!("CARGO_BIN_EXE_beamcraft-ui"));
+    let name = format!("beamcraft-usd-worker{}", std::env::consts::EXE_SUFFIX);
+    let worker = root.join(&name);
+    std::fs::copy(ui.with_file_name(name), &worker).unwrap();
+    assert!(
+        !root
+            .join(format!("beamcraft{}", std::env::consts::EXE_SUFFIX))
+            .exists()
+    );
+    worker
 }
 
 /// Runs the CLI by hand with literal arguments; returns the exit status and the JSON reply.
@@ -112,19 +121,21 @@ fn bounds(cli: &Path, store: &Path) -> (Json, Json) {
 
 #[test]
 fn a_duplicate_model_name_explains_how_to_recover() {
-    let Some(cli) = cli() else { return };
+    use beamcraft_commands::worker::NewProject;
     let stores = Stores::new();
-    let config = stores.root.join("config");
-    let args = beamcraft_ui::start::project_create_args(
-        Some(&config),
-        stores.root.to_str().unwrap(),
-        "Workshop",
-        Some("0199e7a0-0000-7000-8000-0000000000a1"),
-        None,
-    );
+    let worker = worker_only(&stores.root);
     let run = || {
-        let output = Command::new(&cli).args(&args).output().unwrap();
-        beamcraft_ui::start::parse_project(output.status.code(), &output.stdout, "project_created")
+        beamcraft_ui::start::create_project(
+            &worker,
+            NewProject {
+                parent: stores.root.clone(),
+                name: "Workshop".into(),
+                unique: false,
+                config_dir: Some(stores.root.join("config")),
+                actor: None,
+                environment: None,
+            },
+        )
     };
     let created = run().unwrap();
     assert_eq!(created.name, "Workshop");
@@ -141,27 +152,40 @@ fn a_duplicate_model_name_explains_how_to_recover() {
 
 #[test]
 fn automatic_new_model_names_are_the_ones_the_unique_creation_takes() {
-    let Some(cli) = cli() else { return };
+    use beamcraft_commands::worker::{NewProject, refresh_store_at};
+    use beamcraft_host::control::{Cancellation, Control};
     let stores = Stores::new();
-    let config = stores.root.join("config");
-    let args = beamcraft_ui::start::project_create_args(
-        Some(&config),
-        stores.root.to_str().unwrap(),
-        "New Model",
-        Some("0199e7a0-0000-7000-8000-0000000000a1"),
-        None,
-    );
+    let worker = worker_only(&stores.root);
     for expected in ["New Model", "New Model 1", "New Model 2"] {
         assert_eq!(
             session::project::next_project_name(&stores.root, "New Model").unwrap(),
             expected
         );
-        let out = Command::new(&cli).args(&args).output().unwrap();
-        let created =
-            beamcraft_ui::start::parse_project(out.status.code(), &out.stdout, "project_created")
-                .unwrap();
+        let created = beamcraft_ui::start::create_project(
+            &worker,
+            NewProject {
+                parent: stores.root.clone(),
+                name: "New Model".into(),
+                unique: true,
+                config_dir: Some(stores.root.join("config")),
+                actor: Some(
+                    beamcraft_model::id::Uuid7::parse("0199e7a0-0000-7000-8000-0000000000a1")
+                        .unwrap(),
+                ),
+                environment: Some("blank".into()),
+            },
+        )
+        .unwrap();
         assert_eq!(created.name, expected);
-        assert!(Path::new(&created.path).join("revisions").is_dir());
+        let control = Control::new(None, Cancellation::default()).unwrap();
+        let refresh = refresh_store_at(&worker, &created.path, &control)
+            .unwrap()
+            .unwrap();
+        let catalog = refresh.catalog.unwrap();
+        assert_eq!(catalog.materials.len(), 2);
+        assert_eq!(catalog.levels.len(), 1);
+        assert_eq!(refresh.guides.unwrap().grids.len(), 1);
+        assert!(refresh.snapshot.is_ok());
     }
 }
 
@@ -169,6 +193,7 @@ fn automatic_new_model_names_are_the_ones_the_unique_creation_takes() {
 fn a_plate_from_the_tool_equals_the_plate_made_by_hand() {
     let Some(cli) = cli() else { return };
     let stores = Stores::new();
+    let worker = worker_only(&stores.root);
     let (ui, hand) = (stores.ui(), stores.hand());
 
     let mut tools = Tools::default();
@@ -187,7 +212,7 @@ fn a_plate_from_the_tool_equals_the_plate_made_by_hand() {
     // Preview and cancel publish nothing: the store has no revision at all.
     tools.cancel();
     assert!(tools.begin_commit(&ui).is_none());
-    match source::load(&cli, &ui, &Stats::default()) {
+    match support::load_store(&ui) {
         Err(Error::NoRevision) => (),
         other => panic!("a cancelled preview must publish nothing, got {other:?}"),
     }
@@ -196,7 +221,7 @@ fn a_plate_from_the_tool_equals_the_plate_made_by_hand() {
     assert!(tools.can_commit(&ui));
     let staged = tools.begin_commit(&ui).unwrap();
     assert_eq!(staged, prepared);
-    let created = command::commit(&cli, &staged, &Stats::default()).unwrap();
+    let created = command::commit(&worker, staged).unwrap();
     tools.finish();
 
     let hand_store = hand.to_str().unwrap();
@@ -251,7 +276,7 @@ fn a_plate_from_the_tool_equals_the_plate_made_by_hand() {
     assert_eq!(text(&a, &["element_id"]), created.element_id);
 
     // The viewport reload sees the accepted revision the command reported.
-    let snapshot = source::load(&cli, &ui, &Stats::default()).unwrap();
+    let snapshot = support::load_store(&ui).unwrap();
     assert_eq!(
         snapshot.pin().revision().to_string(),
         created.manifest_digest
@@ -265,6 +290,7 @@ fn a_plate_from_the_tool_equals_the_plate_made_by_hand() {
 fn a_member_from_the_tool_equals_the_member_made_by_hand() {
     let Some(cli) = cli() else { return };
     let stores = Stores::new();
+    let worker = worker_only(&stores.root);
     let (ui, hand) = (stores.ui(), stores.hand());
     for store in [&ui, &hand] {
         let store = store.to_str().unwrap();
@@ -297,7 +323,7 @@ fn a_member_from_the_tool_equals_the_member_made_by_hand() {
     // The choices come from the store's definitions, as the panel lists them: the generated
     // display name (A07.2) leads, the dimensions follow. The store defines no environment, so
     // the neutral fallback of the layered lookup offers the shipped generic sections beside it.
-    let definitions = command::definitions(&cli, &ui, &Stats::default()).unwrap();
+    let definitions = support::definitions(&ui).unwrap();
     let defined = definitions
         .profiles
         .iter()
@@ -333,7 +359,7 @@ fn a_member_from_the_tool_equals_the_member_made_by_hand() {
     tools.member.name = "C1".into();
     tools.preview(&ui).unwrap();
     let staged = tools.begin_commit(&ui).unwrap();
-    let created = command::commit(&cli, &staged, &Stats::default()).unwrap();
+    let created = command::commit(&worker, staged).unwrap();
     tools.finish();
 
     let reply = ok(
@@ -387,7 +413,7 @@ fn a_member_from_the_tool_equals_the_member_made_by_hand() {
         assert_eq!(at(&a, path), at(&b, path), "{path:?}");
     }
     assert_eq!(bounds(&cli, &ui), bounds(&cli, &hand));
-    let snapshot = source::load(&cli, &ui, &Stats::default()).unwrap();
+    let snapshot = support::load_store(&ui).unwrap();
     assert_eq!(
         snapshot.pin().revision().to_string(),
         created.manifest_digest
@@ -415,7 +441,7 @@ fn an_engine_refusal_reaches_the_panel_and_publishes_nothing() {
     };
     tools.preview(&ui).unwrap();
     let staged = tools.begin_commit(&ui).unwrap();
-    let error = command::commit(&cli, &staged, &Stats::default()).unwrap_err();
+    let error = command::commit(&support::worker_for(&cli), staged).unwrap_err();
     tools.finish();
     // The same refusal the CLI prints by hand, code and message.
     let (code, reply) = by_hand(
@@ -436,10 +462,7 @@ fn an_engine_refusal_reaches_the_panel_and_publishes_nothing() {
     assert_eq!(error.code, "INVALID_ARGUMENT");
     assert_eq!(error.code, text(&reply, &["code"]));
     assert_eq!(error.message, text(&reply, &["message"]));
-    assert!(matches!(
-        source::load(&cli, &ui, &Stats::default()),
-        Err(Error::NoRevision)
-    ));
+    assert!(matches!(support::load_store(&ui), Err(Error::NoRevision)));
 
     // A member that names a profile the store does not have.
     let mut member = Tools::default();
@@ -447,13 +470,13 @@ fn an_engine_refusal_reaches_the_panel_and_publishes_nothing() {
     member.member.profile = Some("a".repeat(64));
     member.preview(&ui).unwrap();
     let staged = member.begin_commit(&ui).unwrap();
-    let error = command::commit(&cli, &staged, &Stats::default()).unwrap_err();
+    let error = command::commit(&support::worker_for(&cli), staged).unwrap_err();
     assert_eq!(error.code, "NOT_FOUND", "{error}");
     assert!(!error.message.is_empty());
 }
 
 #[test]
-fn a_missing_cli_is_an_error_not_a_hang() {
+fn missing_model_worker_reports_unavailable_without_writing() {
     let stores = Stores::new();
     let mut tools = Tools::default();
     tools.plate = PlateForm {
@@ -464,13 +487,8 @@ fn a_missing_cli_is_an_error_not_a_hang() {
         ..PlateForm::default()
     };
     let staged = tools.preview(&stores.ui()).unwrap().clone();
-    let error = command::commit(
-        &stores.root.join("no-such-beamcraft"),
-        &staged,
-        &Stats::default(),
-    )
-    .unwrap_err();
-    assert_eq!(error.code, "CLI_UNAVAILABLE");
+    let error = command::commit(&stores.root.join("no-such-worker"), staged).unwrap_err();
+    assert_eq!(error.code, "BACKEND_UNAVAILABLE");
 }
 
 #[test]
@@ -478,26 +496,16 @@ fn a_refresh_runs_off_the_ui_thread_and_keeps_its_two_results_apart() {
     let Some(cli) = cli() else { return };
     let stores = Stores::new();
     let ui = stores.ui();
-    let refresh = |cli: PathBuf, store: PathBuf| {
-        std::thread::spawn(move || {
-            source::reload(
-                &cli,
-                &store,
-                &source::Known::default(),
-                None,
-                &Stats::default(),
-            )
-        })
-        .join()
-        .unwrap()
+    let refresh = |store: PathBuf| {
+        std::thread::spawn(move || support::refresh_store(&store, &source::Known::default(), None))
+            .join()
+            .unwrap()
     };
-    // No revision yet: the scene reports the typed empty state and the definitions listing
-    // answers with the CLI's own NOT_FOUND.
-    let empty = refresh(cli.clone(), ui.clone());
+    // The typed empty scene and catalogue refusal come from one worker read.
+    let empty = refresh(ui.clone());
     assert!(matches!(&empty.scene, Err(Error::NoRevision)));
     assert_eq!(empty.definitions.unwrap_err().code, "NOT_FOUND");
-    // The failed export, then the definitions on their own.
-    assert_eq!(empty.timing.processes, 2);
+    assert_eq!(empty.timing.processes, 1);
 
     let store = ui.to_str().unwrap();
     ok(
@@ -526,7 +534,7 @@ fn a_refresh_runs_off_the_ui_thread_and_keeps_its_two_results_apart() {
             "5",
         ],
     );
-    let full = refresh(cli.clone(), ui.clone());
+    let full = refresh(ui.clone());
     let source::Refreshed::New(new) = full.scene.unwrap() else {
         panic!("a first refresh reads a new snapshot");
     };
@@ -551,8 +559,7 @@ fn a_refresh_runs_off_the_ui_thread_and_keeps_its_two_results_apart() {
         token: Some(snapshot.token().clone()),
         resident: scene.meshes.iter().map(|m| m.digest).collect(),
     };
-    let stats = Stats::default();
-    let again = std::thread::spawn(move || source::reload(&cli, &ui, &known, None, &stats))
+    let again = std::thread::spawn(move || support::refresh_store(&ui, &known, None))
         .join()
         .unwrap();
     assert!(matches!(again.scene, Ok(source::Refreshed::Unchanged)));
@@ -586,21 +593,22 @@ fn a_snapshot_export_that_misses_its_deadline_is_a_typed_error() {
             "5",
         ],
     );
-    // A zero deadline cannot be met by a process that has just started: it is stopped.
-    match source::load_within(&cli, &ui, std::time::Duration::ZERO, &Stats::default()) {
-        Err(Error::Cli(message)) => {
-            assert!(message.contains("did not finish in time"), "{message}")
-        }
-        other => panic!("expected a deadline error, got {other:?}"),
-    }
-    // The same call within the default deadline succeeds.
-    assert!(source::load(&cli, &ui, &Stats::default()).is_ok());
-    let missing = source::load(
-        &stores.root.join("no-such-beamcraft"),
-        &ui,
-        &Stats::default(),
-    );
-    assert!(matches!(missing, Err(Error::Cli(m)) if m.contains("CLI_UNAVAILABLE")));
+    use beamcraft_host::control::{Cancellation, Control};
+    use beamcraft_model::ErrorCode;
+    let expired = Control {
+        deadline: std::time::Instant::now(),
+        cancellation: Cancellation::default(),
+    };
+    let worker = support::worker_for(&cli);
+    let view = |worker: &Path, control| {
+        beamcraft_commands::worker::store_view_at(worker, ui.to_str().unwrap(), false, control)
+    };
+    let error = view(&worker, Some(&expired)).unwrap_err();
+    assert_eq!(error.code, ErrorCode::BackendUnavailable);
+    assert!(error.message.contains("did not finish in time"));
+    assert!(support::load_store(&ui).is_ok());
+    let missing = view(&stores.root.join("no-such-worker"), None).unwrap_err();
+    assert_eq!(missing.code, ErrorCode::BackendUnavailable);
 }
 
 #[test]
@@ -622,7 +630,7 @@ fn a_work_plane_plate_from_the_ui_matches_explicit_cli_plane_input() {
     );
     tools.plane = Some(WorkPlane::parallel("xz", 200.).unwrap());
     let staged = tools.begin_commit(&ui).unwrap();
-    command::commit(&cli, &staged, &Stats::default()).unwrap();
+    command::commit(&support::worker_for(&cli), staged).unwrap();
     tools.finish();
     ok(
         &cli,
@@ -648,7 +656,7 @@ fn a_work_plane_plate_from_the_ui_matches_explicit_cli_plane_input() {
         assert_eq!(a.get(key).unwrap(), b.get(key).unwrap(), "{key}");
     }
     assert_eq!(bounds(&cli, &ui), bounds(&cli, &hand));
-    let snapshot = source::load(&cli, &ui, &Stats::default()).unwrap();
+    let snapshot = support::load_store(&ui).unwrap();
     let token = snapshot.token().clone();
     let plane = pick_work_plane(&snapshot, [100., 0., 50.], [0., 1., 0.])
         .unwrap()
@@ -692,7 +700,7 @@ fn picked_concave_plate_in_a_work_plane_matches_the_cli_and_refusal_keeps_the_dr
     assert_eq!(draft.points(), points);
     tools.preview(&stores.ui()).unwrap();
     let prepared = tools.begin_commit(&stores.ui()).unwrap();
-    let created = command::commit(&cli, &prepared, &Stats::default()).unwrap();
+    let created = command::commit(&support::worker_for(&cli), prepared).unwrap();
     tools.finish();
     assert_eq!(created.volume_mm3, Some(70_000_000.0));
     let direct = ok(
@@ -727,7 +735,7 @@ fn picked_concave_plate_in_a_work_plane_matches_the_cli_and_refusal_keeps_the_dr
     }
     tools.plate.contour = crossed.contour(Some(plane)).unwrap();
     let args = tools.preview(&stores.ui()).unwrap().clone();
-    let degenerate = command::commit(&cli, &args, &Stats::default()).unwrap();
+    let degenerate = command::commit(&support::worker_for(&cli), args).unwrap();
     assert_eq!(degenerate.mesh_digest, None);
     assert_eq!(degenerate.volume_mm3, None);
     assert_eq!(crossed.points().len(), 4);
@@ -742,7 +750,7 @@ fn picked_concave_plate_in_a_work_plane_matches_the_cli_and_refusal_keeps_the_dr
     }
     tools.plate.contour = doubled.contour(Some(plane)).unwrap();
     let args = tools.preview(&stores.ui()).unwrap().clone();
-    assert!(command::commit(&cli, &args, &Stats::default()).is_err());
+    assert!(command::commit(&support::worker_for(&cli), args).is_err());
     assert_eq!(
         before,
         ok(

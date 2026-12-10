@@ -11,9 +11,11 @@
 mod support;
 
 mod appearance;
+mod assemblies;
 mod contour_grips;
 mod create_tools;
 mod edit_tools;
+mod export_ifc;
 mod grids;
 mod levels;
 mod properties;

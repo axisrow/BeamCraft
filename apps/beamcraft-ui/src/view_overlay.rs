@@ -2,23 +2,23 @@
 // SPDX-FileCopyrightText: 2026 Apibim
 
 //! The display of a view's filter overrides: which elements each filter matches on the store
-//! head, found by the CLI's read-only `query-elements` (the V14 evaluator, the same one V17's
-//! colour sets use), and the overlay a view draws with: the first override whose filter matches
+//! head, found by the same shared model evaluator as colour sets, and the overlay a view draws
+//! with: the first override whose filter matches
 //! an element colours it, makes it transparent or hides it.
 //!
 //! Display state only. The matches are kept per store head and dropped when the head changes;
 //! nothing here writes the model, the snapshot or the view file.
 
 use crate::colour_sets::{Overlay, WHITE};
-use crate::stats::Stats;
 use beamcraft_engine::ElementId;
 use beamcraft_engine::views::{FilterOverride, ModelView, ViewBook, ViewFilter};
+use beamcraft_host::control::Cancellation;
 use beamcraft_json::{Json, Limits};
+use beamcraft_model::digest::ContentDigest;
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 
 /// Most rules one evaluation runs, so a long list still answers in parts.
@@ -52,7 +52,7 @@ pub fn tint_of(o: &FilterOverride) -> Option<[f32; 4]> {
 
 struct Job {
     rx: Receiver<Vec<(String, Matched)>>,
-    cancel: Arc<AtomicBool>,
+    cancel: Cancellation,
 }
 
 /// The filters' matches on one store head, evaluated on a worker.
@@ -70,7 +70,7 @@ impl FilterMatches {
     pub fn follow(&mut self, token: &str) {
         if self.token != token {
             if let Some(job) = self.job.take() {
-                job.cancel.store(true, Ordering::Relaxed);
+                job.cancel.cancel();
             }
             self.found.clear();
             token.clone_into(&mut self.token);
@@ -81,7 +81,7 @@ impl FilterMatches {
     /// Forgets every match, so the next frame asks again (after a filter changed).
     pub fn clear(&mut self) {
         if let Some(job) = self.job.take() {
-            job.cancel.store(true, Ordering::Relaxed);
+            job.cancel.cancel();
         }
         self.found.clear();
         self.generation = self.generation.wrapping_add(1);
@@ -110,13 +110,7 @@ impl FilterMatches {
     }
 
     /// Starts evaluating the rules in `wanted` that have no match yet, unless one runs.
-    pub fn request(
-        &mut self,
-        cli: &Path,
-        store: &Path,
-        stats: &Arc<Stats>,
-        wanted: Vec<(String, Json)>,
-    ) {
+    pub fn request(&mut self, store: &Path, manifest: ContentDigest, wanted: Vec<(String, Json)>) {
         if self.job.is_some() {
             return;
         }
@@ -130,22 +124,33 @@ impl FilterMatches {
         if missing.is_empty() {
             return;
         }
-        let (cli, store): (PathBuf, PathBuf) = (cli.to_owned(), store.to_owned());
-        let cancel = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&cancel);
-        let stats = Arc::clone(stats);
+        let store = store.to_owned();
+        let cancel = Cancellation::default();
+        let flag = cancel.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name("beamcraft-view-filters".into())
             .spawn(move || {
+                let worker = crate::command::model_worker();
                 let mut out = Vec::new();
                 for (key, rule) in missing {
-                    if flag.load(Ordering::Relaxed) {
+                    if flag.is_cancelled() {
                         return;
                     }
-                    let matched =
-                        crate::colour_sets::matching_ids(&cli, &store, &rule, &flag, &stats)
-                            .map(|ids| Arc::new(ids.into_iter().collect::<BTreeSet<_>>()));
+                    let matched = worker
+                        .as_ref()
+                        .map_err(Clone::clone)
+                        .and_then(|worker| {
+                            crate::colour_sets::matching_ids(
+                                worker,
+                                &store,
+                                &rule,
+                                Some(manifest),
+                                &flag,
+                            )
+                        })
+                        .map(|ids| Arc::new(ids.into_iter().collect()))
+                        .map_err(|error| format!("{}: {}", error.code, error.message));
                     out.push((key, matched));
                 }
                 let _ = tx.send(out);

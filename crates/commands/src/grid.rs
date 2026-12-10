@@ -24,6 +24,8 @@ use session::pipeline::{
 use std::collections::{BTreeMap, BTreeSet};
 use steel::engine::transaction::PriorOp;
 
+pub mod input;
+
 /// Trusted context for a grid creation, using the same identities as level creation.
 pub type GridContext = crate::level::LevelContext;
 

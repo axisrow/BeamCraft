@@ -25,7 +25,7 @@ use crate::plate::{
 };
 use crate::publication::{PublishRequest, changed_layers, publish_revision};
 use beamcraft_engine::footprint::Footprint;
-use beamcraft_host::revision::{CommitHook, CommitOutcome, RevisionError, RevisionStore, Uuid7};
+use beamcraft_host::revision::{CommitHook, CommitOutcome, RevisionError, RevisionStore};
 use beamcraft_layer_engine::authored::{
     Change, Element, Placement as LayerPlacement, Prepare, schema_identity, validate_layers,
 };
@@ -33,7 +33,7 @@ use beamcraft_layer_engine::{Control, OpenRequest, Prim, Reader, Value};
 use beamcraft_model::command::CommandError;
 use beamcraft_model::digest::Sha256;
 use beamcraft_model::error::ErrorCode;
-use beamcraft_model::id::{ElementId, OpId, ProjectId, RevisionId, WorkspaceId};
+use beamcraft_model::id::ElementId;
 use session::Refusal;
 use session::pipeline::{
     RevisionSummary, base_of, control, digest_of, host_uuid, integrity, load_base, open_base,
@@ -50,19 +50,7 @@ use steel::model::command::{
 };
 
 /// Identities of one A06 call beyond the command itself.
-#[derive(Debug, Clone)]
-pub struct WeldContext {
-    /// The logical operation.
-    pub op_id: OpId,
-    /// Identity of the revision this call creates.
-    pub revision_id: RevisionId,
-    /// The acting user (trusted context).
-    pub actor: Uuid7,
-    /// Project of a store that has no revision yet.
-    pub project: ProjectId,
-    /// Workspace of a store that has no revision yet.
-    pub workspace: WorkspaceId,
-}
+pub type WeldContext = crate::CommandContext;
 
 /// One weld of the head.
 #[derive(Debug, Clone, PartialEq)]

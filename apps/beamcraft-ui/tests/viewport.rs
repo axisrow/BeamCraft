@@ -17,7 +17,7 @@
 use beamcraft_engine::synthetic::plate_scene;
 use beamcraft_engine::view_clipping::{ClipPlane, Clipping, WorkArea};
 use beamcraft_engine::{Limits, RenderMode, Representation, ViewPin, ViewSnapshot};
-use beamcraft_model::digest::Sha256;
+use beamcraft_model::digest::{ContentDigest, Sha256};
 use beamcraft_ui::camera::{Camera, View};
 use beamcraft_ui::colour_sets::WHITE;
 use beamcraft_ui::cut_plane::ClipGpu;
@@ -25,7 +25,7 @@ use beamcraft_ui::render::{DARK_BACKGROUND, Gpu, Renderer, Uploaded, wait};
 use beamcraft_ui::scene::{Scene, SelectedDraw, instance_bytes};
 use beamcraft_ui::stats::Stats;
 use beamcraft_ui::tools::{ToolKind, Tools};
-use beamcraft_ui::{Error, command, source};
+use beamcraft_ui::{Error, command};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -130,6 +130,89 @@ fn an_orthographic_camera_renders_lit_geometry_on_a_background() {
     assert!(lit > 0);
 }
 
+#[test]
+fn zoomed_orthographic_view_keeps_intersecting_faces_in_depth_order() {
+    use beamcraft_ui::scene::VERTEX_BYTES;
+
+    let pin = ViewPin::new(Sha256::digest(b"column and base plate").unwrap(), 1);
+    let snapshot =
+        ViewSnapshot::build(pin, plate_scene(1, false).unwrap(), &Limits::default()).unwrap();
+    let mut scene = Scene::from_snapshot(&snapshot, Representation::Full).unwrap();
+    let template = scene.meshes.pop().unwrap();
+    // Scale the centered synthetic box into a plate and a column, both starting at z = 0.
+    for (name, size, tint) in [
+        ("plate", [300.0, 300.0, 10.0], [1.0, 0.0, 0.0, 1.0]),
+        ("column", [100.0, 100.0, 2500.0], [0.0, 1.0, 0.0, 1.0]),
+    ] {
+        let mut mesh = template.clone();
+        mesh.digest = Sha256::digest(name.as_bytes()).unwrap();
+        for vertex in mesh.vertices.as_chunks_mut::<VERTEX_BYTES>().0 {
+            for (coordinate, (span, original)) in vertex
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(size.into_iter().zip([65.0, 70.0, 6.0]))
+            {
+                *coordinate =
+                    (f32::from_le_bytes(*coordinate) * (span / original) as f32).to_le_bytes();
+            }
+        }
+        mesh.instances = instance_bytes(
+            [0.0, 0.0, size[2] / 2.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [0.0; 3],
+            [0.0; 3],
+            tint,
+            None,
+        )
+        .unwrap()
+        .to_vec();
+        scene.meshes.push(mesh);
+    }
+
+    let gpu = gpu();
+    let stats = Stats::default();
+    let size = 512;
+    let renderer =
+        Renderer::with_samples(&gpu.adapter, &gpu.device, size, size, Some(1), &stats).unwrap();
+    let uploaded = Uploaded::new(&gpu.device, &gpu.queue, &scene, &stats).unwrap();
+    for yaw in [0.35, 0.63, 0.91] {
+        // Fit a large scene, then zoom into the connection. Orthographic zoom keeps the
+        // eye far away so the model bounds still lie within the depth range.
+        let mut camera = Camera::new([0.0, 0.0, 40.0], 12_300.0, 1.0).unwrap();
+        camera
+            .navigate([yaw + 0.8, 0.6 - 0.85], [0.0; 2], 3.6)
+            .unwrap();
+        let view = camera.view(1.0).unwrap();
+        let index = renderer.draw(
+            &gpu.device,
+            &gpu.queue,
+            &uploaded,
+            view,
+            &stats,
+            RenderMode::Shaded,
+            &ClipGpu::none(),
+        );
+        wait(&gpu.device, index).unwrap();
+        let (pixels, row) = renderer.readback(&gpu.device, &gpu.queue).unwrap();
+        for across in [-30.0, -15.0, 0.0, 15.0, 30.0] {
+            for (height, channel) in [(4.0, 0), (16.0, 1)] {
+                for point in [[50.0, across, height], [across, 50.0, height]] {
+                    let [x, y, _] = view.project(point);
+                    let x = ((x + 1.0) * size as f32 / 2.0) as usize;
+                    let y = ((1.0 - y) * size as f32 / 2.0) as usize;
+                    let at = y * row as usize + x * 4;
+                    let pixel = &pixels[at..at + 4];
+                    assert!(
+                        pixel[channel] > 70 && pixel[1 - channel] == 0,
+                        "yaw {yaw}, column point {point:?}, pixel {pixel:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Draws `uploaded` framed on `scene` and returns the lit pixel count.
 fn lit_pixels(gpu: &Gpu, scene: &Scene, uploaded: &Uploaded) -> usize {
     let (target, extent) = scene.framing();
@@ -221,18 +304,16 @@ fn the_five_render_modes_draw_five_different_pictures_of_one_scene() {
     assert_eq!(empty_lit, 0);
     let id = &snapshot.elements()[0].id;
     let selected = SelectedDraw::of(&snapshot, id, scene.origin_mm).unwrap();
-    let index = renderer
-        .draw_one(
-            &gpu.device,
-            &gpu.queue,
-            &uploaded,
-            view,
-            &stats,
-            &selected.digest,
-            &selected.instance,
-            &ClipGpu::none(),
-        )
-        .expect("the selected element's mesh is on the device");
+    let index = renderer.draw_one(
+        &gpu.device,
+        &gpu.queue,
+        &uploaded,
+        view,
+        &stats,
+        &selected.digest,
+        &selected.instance,
+        &ClipGpu::none(),
+    );
     wait(&gpu.device, index).unwrap();
     let (pixels, row) = renderer.readback(&gpu.device, &gpu.queue).unwrap();
     let selected_lit = (0..128usize)
@@ -358,8 +439,7 @@ fn the_accepted_revision_of_a_store_is_the_viewport_scene() {
             "0,2000,0",
         ],
     );
-    let stats = Stats::default();
-    let snapshot = source::load(&cli, &root, &stats).unwrap();
+    let snapshot = support::load_store(&root).unwrap();
     // The viewport sees the engine's snapshot of the head: the same token inspect-elements reports.
     let inspect = run(&cli, &["inspect-elements", "--store", store]);
     assert!(inspect.contains(snapshot.token().as_str()));
@@ -379,7 +459,7 @@ fn the_accepted_revision_of_a_store_is_the_viewport_scene() {
     // A store without a revision is the typed empty state, not a failure.
     let empty = root.join("empty");
     std::fs::create_dir_all(&empty).unwrap();
-    match source::load(&cli, &empty, &stats) {
+    match support::load_store(&empty) {
         Err(Error::NoRevision) => (),
         other => panic!("expected the empty-store state, got {other:?}"),
     }
@@ -393,7 +473,14 @@ fn the_accepted_revision_of_a_store_is_the_viewport_scene() {
 
 #[test]
 fn an_attached_reference_is_uploaded_and_renders_visible_pixels() {
-    let Some(cli) = cli() else { return };
+    use beamcraft_commands::worker::{
+        EditReference, ReferenceEdit, ReferencePosition, ReferenceUnits, edit_reference_at,
+        references_at, store_view_at,
+    };
+    use beamcraft_host::control::{Cancellation, Control};
+    use beamcraft_model::reference::UpAxis;
+
+    let ui = Path::new(env!("CARGO_BIN_EXE_beamcraft-ui"));
     let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join("v03-tests")
         .join(format!("reference-{}", crate::support::boot_nonce()));
@@ -404,23 +491,46 @@ fn an_attached_reference_is_uploaded_and_renders_visible_pixels() {
     // Contributor-original synthetic source, MPL-2.0; no third-party model.
     let bytes = b"#usda 1.0\n(defaultPrim = \"Box\"\nmetersPerUnit = 0.001\nupAxis = \"Z\")\ndef Cube \"Box\" { double size = 2000 }\n";
     std::fs::write(&file, bytes).unwrap();
-    let id = "019a7bf0-0000-7000-8000-000000000137";
-    run(
-        &cli,
-        &[
-            "attach-reference",
-            "--store",
-            store.to_str().unwrap(),
-            "--source",
-            file.to_str().unwrap(),
-            "--new-id",
-            id,
-            "--translation",
-            "5000,1000,2000",
-        ],
+    let installed = crate::support::worker_for(ui);
+    let worker = root.join(installed.file_name().unwrap());
+    std::fs::copy(installed, &worker).unwrap();
+    assert!(
+        !root
+            .join(format!("beamcraft{}", std::env::consts::EXE_SUFFIX))
+            .exists()
     );
-    let snapshot = source::load(&cli, &store, &Stats::default()).unwrap();
-    let scene = Scene::from_snapshot(&snapshot, Representation::Full).unwrap();
+    let control = || Control::new(None, Cancellation::default()).unwrap();
+    let edit = |edit| {
+        edit_reference_at(
+            &worker,
+            EditReference {
+                store: store.clone(),
+                actor: None,
+                edit,
+            },
+            &control(),
+        )
+        .unwrap()
+    };
+    let list = || references_at(&worker, store.clone(), &control()).unwrap();
+    let snapshot = || {
+        let read =
+            store_view_at(&worker, store.to_str().unwrap(), false, Some(&control())).unwrap();
+        ViewSnapshot::from_bundle(&read.bundle, &Limits::default()).unwrap()
+    };
+    let position = |translation_mm| ReferencePosition {
+        translation_mm,
+        rotation_deg: 0.0,
+    };
+    let id = edit(ReferenceEdit::Attach {
+        source: file.to_str().unwrap().to_owned(),
+        name: None,
+        position: position([5000.0, 1000.0, 2000.0]),
+    })
+    .id;
+    assert_eq!(list().first().unwrap().id, id);
+    let initial = snapshot();
+    let scene = Scene::from_snapshot(&initial, Representation::Full).unwrap();
     assert_eq!(
         scene.elements, 1,
         "a reference-only store is not an empty viewport"
@@ -446,31 +556,40 @@ fn an_attached_reference_is_uploaded_and_renders_visible_pixels() {
     .unwrap();
     assert_eq!(scene.meshes[0].instances[..48], identity_instance[..48]);
     assert_eq!(
-        Scene::from_snapshot(&snapshot, Representation::Simplified).unwrap(),
+        Scene::from_snapshot(&initial, Representation::Simplified).unwrap(),
         scene,
         "both display representations include the reference",
     );
-    run(
-        &cli,
-        &[
-            "move-reference",
-            "--store",
-            store.to_str().unwrap(),
-            "--id",
-            id,
-            "--translation",
-            "9000,2000,3000",
-        ],
-    );
-    let moved = source::load(&cli, &store, &Stats::default()).unwrap();
-    assert_ne!(snapshot.token(), moved.token());
+    edit(ReferenceEdit::Move {
+        id,
+        position: position([9000.0, 2000.0, 3000.0]),
+    });
+    let moved = snapshot();
+    assert_ne!(initial.token(), moved.token());
     assert_eq!(
-        snapshot.meshes(),
+        initial.meshes(),
         moved.meshes(),
         "a move reuses the foreign mesh"
     );
     let moved = Scene::from_snapshot(&moved, Representation::Full).unwrap();
     assert_eq!(moved.origin_mm, [9000.0, 2000.0, 3000.0]);
+    edit(ReferenceEdit::Units {
+        id,
+        units: Some(ReferenceUnits {
+            meters_per_unit: 0.002,
+            up_axis: UpAxis::Z,
+        }),
+    });
+    assert_eq!(
+        list().first().unwrap().units_status,
+        "corrected_differs_from_declared"
+    );
+    edit(ReferenceEdit::Units { id, units: None });
+    assert_eq!(list().first().unwrap().units_status, "matches_project");
+    assert_eq!(
+        Scene::from_snapshot(&snapshot(), Representation::Full).unwrap(),
+        moved
+    );
     assert_eq!(std::fs::read(&file).unwrap(), bytes);
     let _ = std::fs::remove_dir_all(&root);
     let gpu = gpu();
@@ -529,11 +648,10 @@ fn an_oriented_beam_created_through_the_ui_renders_a_rotated_silhouette() {
     let base = Path::new(env!("CARGO_TARGET_TMPDIR")).join("v03-tests-oriented");
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).unwrap();
-    let stats = Stats::default();
     // Both stores go through the same path the Commit button runs: form -> preview -> commit.
     let member_of = |store: &Path, roll: &str| {
         let mut tools = Tools::default();
-        let definitions = command::definitions(&cli, store, &stats).unwrap();
+        let definitions = support::definitions(store).unwrap();
         tools.apply_definitions(Ok(definitions));
         let digest = tools.definitions.profiles[0].digest.clone();
         assert!(tools.definitions.profiles[0].rect_mm.is_some());
@@ -566,27 +684,31 @@ fn an_oriented_beam_created_through_the_ui_renders_a_rotated_silhouette() {
     };
 
     let rolled_store = store_of("rolled");
-    // The form is in degrees and the command in radians.
+    // The form is in degrees and the model input in radians.
     let (mut tools, staged) = member_of(&rolled_store, "30");
-    assert!(
-        staged.args.windows(2).any(|w| w[0] == "--roll"
-            && w[1]
-                .parse::<f64>()
-                .is_ok_and(|rad| (rad - 30f64.to_radians()).abs() < 1e-12)),
-        "{staged:?}"
-    );
-    let created =
-        command::commit(&cli, &tools.begin_commit(&rolled_store).unwrap(), &stats).unwrap();
+    let beamcraft_commands::part_creation::Shape::Member(member) = staged.request.shape else {
+        panic!("expected a member");
+    };
+    assert_eq!(member.roll_rad, Some(30f64.to_radians()));
+    let created = command::commit(
+        &crate::support::worker_for(&cli),
+        tools.begin_commit(&rolled_store).unwrap(),
+    )
+    .unwrap();
     assert!(!created.replayed);
 
     let plain_store = store_of("plain");
     let (mut tools, _) = member_of(&plain_store, "");
-    command::commit(&cli, &tools.begin_commit(&plain_store).unwrap(), &stats).unwrap();
+    command::commit(
+        &crate::support::worker_for(&cli),
+        tools.begin_commit(&plain_store).unwrap(),
+    )
+    .unwrap();
 
     // The unrolled section frame, by hand: width 200 along X_m = +Y, height 300 along
     // Y_m = (-1,0,1)/sqrt(2), so the box reaches 100 in Y and 150/sqrt(2) outside the axis.
     let plain = Scene::from_snapshot(
-        &source::load(&cli, &plain_store, &stats).unwrap(),
+        &support::load_store(&plain_store).unwrap(),
         Representation::Full,
     )
     .unwrap();
@@ -604,26 +726,32 @@ fn an_oriented_beam_created_through_the_ui_renders_a_rotated_silhouette() {
 
     let gpu = gpu();
     let rolled = Scene::from_snapshot(
-        &source::load(&cli, &rolled_store, &stats).unwrap(),
+        &support::load_store(&rolled_store).unwrap(),
         Representation::Full,
     )
     .unwrap();
     let plain_pixels = render_pixels(&gpu, &plain, &ClipGpu::none());
     let rolled_pixels = render_pixels(&gpu, &rolled, &ClipGpu::none());
-    let lit = |pixels: &[u8]| {
+    let silhouette = |pixels: &[u8]| {
         pixels
             .as_chunks::<4>()
             .0
             .iter()
-            .filter(|p| is_lit(**p))
-            .count()
+            .map(|&pixel| !is_background(pixel))
+            .collect::<Vec<_>>()
     };
-    assert!(lit(&plain_pixels) > 200, "plain beam must be visible");
-    assert!(lit(&rolled_pixels) > 200, "rolled beam must be visible");
-    assert_ne!(
-        plain_pixels, rolled_pixels,
-        "the roll must move the silhouette"
+    // Dark model edges are part of the silhouette even when they fail the face-lighting test.
+    let plain_mask = silhouette(&plain_pixels);
+    let rolled_mask = silhouette(&rolled_pixels);
+    assert!(
+        plain_mask.iter().filter(|&&pixel| pixel).count() > 200,
+        "plain beam must be visible"
     );
+    assert!(
+        rolled_mask.iter().filter(|&&pixel| pixel).count() > 200,
+        "rolled beam must be visible"
+    );
+    assert_ne!(plain_mask, rolled_mask, "the roll must move the silhouette");
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -709,7 +837,7 @@ fn a_bolt_group_shows_its_fasteners_in_the_viewport() {
             "150",
         ],
     );
-    let snapshot = source::load(&cli, &root.join("store"), &Stats::default()).unwrap();
+    let snapshot = support::load_store(&root.join("store")).unwrap();
     let scene = Scene::from_snapshot(&snapshot, Representation::Full).unwrap();
     // Two plates share one mesh; the group adds its merged fastener mesh.
     assert_eq!(scene.elements, 3);
@@ -862,8 +990,7 @@ fn a_din_bolt_group_on_the_knee_brace_joint_shows_the_full_stack_in_the_viewport
             "none",
         ],
     );
-    let stats = Stats::default();
-    let snapshot = source::load(&cli, &root.join("store"), &stats).unwrap();
+    let snapshot = support::load_store(&root.join("store")).unwrap();
     let scene = Scene::from_snapshot(&snapshot, Representation::Full).unwrap();
     assert_eq!(scene.elements, 3);
     // The merged stack of both fasteners, by hand from the library definition (head across
@@ -1018,19 +1145,33 @@ fn the_default_catalogue_set_colours_the_element_classes_in_the_viewport() {
             "none",
         ],
     );
-    let stats = Stats::default();
-    let snapshot = source::load(&cli, &root.join("store"), &stats).unwrap();
+    let snapshot = support::load_store(&root.join("store")).unwrap();
     assert_eq!(snapshot.len(), 3, "the member, the plate and the group");
     // The window's own evaluation path: the built-in catalogue set against the store head.
     let set = beamcraft_ui::colour_sets::Sets::default()
         .find(beamcraft_ui::colour_sets::CATALOGUE_SET_NAME)
         .unwrap()
         .clone();
-    let cancel = std::sync::atomic::AtomicBool::new(false);
-    let overlay =
-        beamcraft_ui::colour_sets::evaluate(&cli, &root.join("store"), &set, &cancel, &stats)
-            .unwrap();
+    let cancel = beamcraft_host::control::Cancellation::default();
+    let worker = super::support::worker_for(&cli);
+    let overlay = beamcraft_ui::colour_sets::evaluate(
+        &worker,
+        &root.join("store"),
+        &set,
+        Some(snapshot.pin().revision()),
+        &cancel,
+    )
+    .unwrap();
     assert_eq!(overlay.len(), 3, "every element takes its class colour");
+    let stale = beamcraft_ui::colour_sets::evaluate(
+        &worker,
+        &root.join("store"),
+        &set,
+        Some(ContentDigest::from_bytes([0; 32])),
+        &cancel,
+    )
+    .unwrap_err();
+    assert_eq!(stale.code, "STALE_WORKSPACE");
     let gpu = gpu();
     let scene = Scene::from_snapshot(&snapshot, Representation::Full).unwrap();
     // Large enough that the bolt group covers pixels on a software rasteriser too.

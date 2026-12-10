@@ -121,7 +121,7 @@ impl Selection {
                     )
             })
             .filter(|kind| match kind {
-                SnapKind::Vertex | SnapKind::Edge => self.snap_geometry,
+                SnapKind::Vertex | SnapKind::Edge | SnapKind::Intersection => self.snap_geometry,
                 SnapKind::AxisEnd | SnapKind::Axis | SnapKind::Center => self.snap_reference,
                 SnapKind::GridIntersection | SnapKind::GridEnd | SnapKind::GridLine => {
                     self.snap_reference && self.snap_grids
@@ -134,7 +134,7 @@ impl Selection {
                 | SnapKind::ConstructionPlane => self.snap_construction,
                 SnapKind::Midpoint => self.snap_reference || self.snap_geometry,
                 // Member axes and grid lines: both are reference geometry.
-                SnapKind::Perpendicular => self.snap_reference,
+                SnapKind::Perpendicular => self.snap_reference || self.snap_geometry,
             })
             .collect()
     }

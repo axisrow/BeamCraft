@@ -7,7 +7,7 @@
 
 use crate::command_context::{self, CONTEXT_OPTIONS};
 use crate::plate_cmd::{footprint_json, id_error, revision_json};
-use beamcraft_commands::weld::{WeldChange, WeldContext, WeldView, create_weld, welds};
+use beamcraft_commands::weld::{WeldChange, WeldView, create_weld, welds};
 use beamcraft_host::{
     ids::IdSource,
     revision::{NoFault, RevisionStore},
@@ -216,14 +216,7 @@ fn run(args: &[OsString]) -> Run<Json> {
             message: "no identity could be generated",
         })
     };
-    let common = command_context::parse(&options, &mut fresh)?;
-    let context = WeldContext {
-        op_id: common.op_id,
-        revision_id: common.revision_id,
-        actor: common.actor,
-        project: common.project,
-        workspace: common.workspace,
-    };
+    let context = command_context::parse(&options, &mut fresh)?;
     let new_id = match given("--new-id") {
         Some(text) => ElementId::parse(text).map_err(id_error)?,
         None => ElementId::from_uuid(crate::command_context::default_id(

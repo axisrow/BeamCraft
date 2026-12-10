@@ -308,6 +308,146 @@ pub fn contact(a: &TriMesh, b: &TriMesh, limits: Limits) -> Result<PairReport, C
     Ok(report)
 }
 
+/// One display segment and the outward normals of the two participating surfaces.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DisplaySegment {
+    /// Endpoints in millimetres in the frame of the two meshes.
+    pub points: [[f64; 3]; 2],
+    /// Unit outward normals at the intersection, in the same frame.
+    pub normals: [[f64; 3]; 2],
+}
+
+/// Display segments along the transverse intersection or a face-to-face joint of two bodies.
+/// Geometry and clash classification are left to [`contact`]. Coplanar triangle pairs,
+/// isolated edge/point touches, and duplicate surfaces do not generate display segments.
+pub fn intersection_segments(
+    a: &TriMesh,
+    b: &TriMesh,
+    limits: Limits,
+    max_segments: usize,
+) -> Result<Vec<DisplaySegment>, ContactError> {
+    if max_segments == 0 {
+        return Ok(Vec::new());
+    }
+    let report = contact(a, b, limits)?;
+    let draw = match report.relation {
+        Relation::Separated => false,
+        Relation::Touching => report.face_contact,
+        Relation::Overlapping { surface_crossing } => surface_crossing || !report.coincident,
+    };
+    if !draw {
+        return Ok(Vec::new());
+    }
+    let a = Shell::of(a)?;
+    let b = Shell::of(b)?;
+    let index =
+        BoxIndex::build(&a.boxes, limits.max_index_nodes, || false).map_err(ContactError::Index)?;
+    let mut segments = Vec::new();
+    let mut remaining = usize::try_from(limits.max_candidate_pairs).unwrap_or(usize::MAX);
+    for (tb, bounds) in b.tris.iter().zip(&b.boxes) {
+        let candidates = index
+            .overlapping(bounds, remaining)
+            .map_err(ContactError::Index)?;
+        remaining = remaining
+            .checked_sub(candidates.len())
+            .ok_or(ContactError::Index(IndexError::PairCap))?;
+        for candidate in candidates {
+            let ta = a.tris.get(candidate as usize).ok_or(ContactError::Range)?;
+            if let Some(segment) = transverse_segment(*ta, *tb) {
+                if segments.len() == max_segments {
+                    return Err(ContactError::Index(IndexError::PairCap));
+                }
+                segments.push(segment);
+            }
+        }
+    }
+    Ok(segments)
+}
+
+fn segment_sub([x, y, z]: [f64; 3], [a, b, c]: [f64; 3]) -> [f64; 3] {
+    [x - a, y - b, z - c]
+}
+
+fn segment_dot([x, y, z]: [f64; 3], [a, b, c]: [f64; 3]) -> f64 {
+    x * a + y * b + z * c
+}
+
+fn segment_cross([x, y, z]: [f64; 3], [a, b, c]: [f64; 3]) -> [f64; 3] {
+    [y * c - z * b, z * a - x * c, x * b - y * a]
+}
+
+fn segment_unit(v: [f64; 3]) -> Option<[f64; 3]> {
+    let length = segment_dot(v, v).sqrt();
+    (length.is_finite() && length > 0.0).then(|| v.map(|value| value / length))
+}
+
+fn segment_lerp([x, y, z]: [f64; 3], [a, b, c]: [f64; 3], t: f64) -> [f64; 3] {
+    [x + (a - x) * t, y + (b - y) * t, z + (c - z) * t]
+}
+
+fn triangle_normal([a, b, c]: Tri) -> Option<[f64; 3]> {
+    segment_unit(segment_cross(segment_sub(b, a), segment_sub(c, a)))
+}
+
+// Only for display. The threshold absorbs binary64 noise where a vertex lies in the other
+// triangle plane, including world coordinates near the model coordinate cap.
+const SEGMENT_EPS_MM: f64 = 0.000_01;
+
+/// Endpoints of the slice of one triangle by the plane of the other, ordered along `axis`.
+fn plane_span(
+    tri: Tri,
+    on_plane: [f64; 3],
+    normal: [f64; 3],
+    origin: [f64; 3],
+    axis: [f64; 3],
+) -> Option<[(f64, [f64; 3]); 2]> {
+    let [a, b, c] = tri.map(|point| {
+        let d = segment_dot(segment_sub(point, on_plane), normal);
+        (point, if d.abs() <= SEGMENT_EPS_MM { 0.0 } else { d })
+    });
+    if a.1 == 0.0 && b.1 == 0.0 && c.1 == 0.0 {
+        return None;
+    }
+    let mut low = (f64::INFINITY, [0.0; 3]);
+    let mut high = (f64::NEG_INFINITY, [0.0; 3]);
+    for ((p, d), (q, e)) in [(a, b), (b, c), (c, a)] {
+        let point = if d == 0.0 {
+            p
+        } else if d * e < 0.0 {
+            segment_lerp(p, q, d / (d - e))
+        } else {
+            continue;
+        };
+        let along = segment_dot(segment_sub(point, origin), axis);
+        if along < low.0 {
+            low = (along, point);
+        }
+        if along > high.0 {
+            high = (along, point);
+        }
+    }
+    (high.0 - low.0 > SEGMENT_EPS_MM).then_some([low, high])
+}
+
+fn transverse_segment(a: Tri, b: Tri) -> Option<DisplaySegment> {
+    let na = triangle_normal(a)?;
+    let nb = triangle_normal(b)?;
+    let axis = segment_cross(na, nb);
+    if segment_dot(axis, axis) <= 1.0e-20 {
+        return None;
+    }
+    let axis = segment_unit(axis)?;
+    let [pa, ..] = a;
+    let [pb, ..] = b;
+    let [(a0, p), (a1, q)] = plane_span(a, pb, nb, pa, axis)?;
+    let [(b0, _), (b1, _)] = plane_span(b, pa, na, pa, axis)?;
+    let (low, high) = (a0.max(b0), a1.min(b1));
+    (high - low > SEGMENT_EPS_MM).then(|| DisplaySegment {
+        points: [low, high].map(|s| segment_lerp(p, q, (s - a0) / (a1 - a0))),
+        normals: [na, nb],
+    })
+}
+
 /// Decides one candidate pair; true when the pair strictly crosses.
 fn pair_facts(
     preds: &mut Predicates,
@@ -1480,6 +1620,67 @@ mod tests {
 
     fn limits() -> Limits {
         Limits::DEFAULT
+    }
+
+    #[test]
+    fn intersection_lines_follow_the_column_footprint_on_each_plate_face() {
+        let plate = shell_box([-500.0, -500.0, 0.0], [500.0, 500.0, 20.0]);
+        let column = shell_box([-70.0, -40.0, -10.0], [70.0, 40.0, 300.0]);
+        let segments = intersection_segments(&plate, &column, limits(), 128).unwrap();
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-8;
+        for DisplaySegment {
+            points: [[x, y, z], [u, v, w]],
+            ..
+        } in &segments
+        {
+            assert!(near(*z, *w) && (near(*z, 0.0) || near(*z, 20.0)));
+            assert!(
+                (near(*x, *u) && near(x.abs(), 70.0)) || (near(*y, *v) && near(y.abs(), 40.0)),
+                "interior or diagonal line: {segments:?}"
+            );
+        }
+        for face in [0.0, 20.0] {
+            let length: f64 = segments
+                .iter()
+                .map(|segment| segment.points)
+                .filter(|[a, _]| near(a[2], face))
+                .map(|[a, b]| (a[0] - b[0]).hypot(a[1] - b[1]))
+                .sum();
+            assert!(
+                near(length, 440.0),
+                "incomplete perimeter at {face}: {length}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_face_to_face_joint_shows_its_footprint_without_marking_a_clash() {
+        let plate = shell_box([-500.0, -500.0, 0.0], [500.0, 500.0, 20.0]);
+        let column = shell_box([-70.0, -40.0, 20.0], [70.0, 40.0, 300.0]);
+        let report = contact(&plate, &column, limits()).unwrap();
+        assert_eq!(report.relation, Relation::Touching);
+        assert!(report.face_contact);
+        let segments = intersection_segments(&plate, &column, limits(), 128).unwrap();
+        let length: f64 = segments
+            .iter()
+            .map(
+                |DisplaySegment {
+                     points: [[x, y, z], [u, v, w]],
+                     ..
+                 }| {
+                    assert_eq!((*z, *w), (20.0, 20.0));
+                    assert!((x == u && x.abs() == 70.0) || (y == v && y.abs() == 40.0));
+                    (x - u).hypot(y - v)
+                },
+            )
+            .sum();
+        assert!((length - 440.0).abs() < 1e-8);
+        let separated = shell_box([-70.0, -40.0, 20.1], [70.0, 40.0, 300.0]);
+        assert!(
+            intersection_segments(&plate, &separated, limits(), 128)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     /// A cube as 12 consistently oriented triangles, the shared test vocabulary.

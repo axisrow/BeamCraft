@@ -31,7 +31,7 @@ use crate::plate::{
 use crate::publication::{PublishRequest, changed_layers, publish_revision};
 use beamcraft_engine::footprint::Footprint;
 use beamcraft_engine::solid::rotate_vector;
-use beamcraft_host::revision::{CommitHook, CommitOutcome, RevisionError, RevisionStore, Uuid7};
+use beamcraft_host::revision::{CommitHook, CommitOutcome, RevisionError, RevisionStore};
 use beamcraft_layer_engine::authored::{
     Change, Element, Placement as LayerPlacement, Prepare, Resource, schema_identity,
     validate_layers,
@@ -41,7 +41,8 @@ use beamcraft_model::command::CommandError;
 use beamcraft_model::command::Placement;
 use beamcraft_model::digest::ContentDigest;
 use beamcraft_model::error::ErrorCode;
-use beamcraft_model::id::{ElementId, OpId, ProjectId, RevisionId, WorkspaceId};
+use beamcraft_model::id::{ElementId, OpId, ProjectId, WorkspaceId};
+use serde::{Deserialize, Serialize};
 use session::Refusal;
 use session::pipeline::{
     RevisionSummary, base_of, control, digest_of, host_uuid, integrity, load_base, open_base,
@@ -65,20 +66,13 @@ use steel::model::command::{
     HoleRecord, MAX_HOLES, MemberHoleRecord, UpdateBoltGroup,
 };
 
+mod input;
+pub use input::{
+    GroupInput, PinnedFastener, fastener_by_digest, normalize_group_plane, pinned_fastener,
+};
+
 /// Identities of one A05 call beyond the command itself.
-#[derive(Debug, Clone)]
-pub struct BoltContext {
-    /// The logical operation.
-    pub op_id: OpId,
-    /// Identity of the revision this call creates.
-    pub revision_id: RevisionId,
-    /// The acting user (trusted context).
-    pub actor: Uuid7,
-    /// Project of a store that has no revision yet.
-    pub project: ProjectId,
-    /// Workspace of a store that has no revision yet.
-    pub workspace: WorkspaceId,
-}
+pub type BoltContext = crate::CommandContext;
 
 /// One bolt group of the head.
 #[derive(Debug, Clone, PartialEq)]
@@ -187,9 +181,10 @@ fn bolt_of(
 
 /// The stored record of an A14.3 bolt group (bolt amendment section 4), decoded from the
 /// authored properties. The engine's decisions (crossing, grip, length) are already in it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GroupSpec {
     /// Content digest of the pinned fastener definition.
+    #[serde(with = "crate::digest_wire")]
     pub fastener: ContentDigest,
     /// World start of the row in millimetres.
     pub point1_mm: [f64; 3],
@@ -225,14 +220,33 @@ pub struct GroupSpec {
     pub hole_clearance_mm: Option<f64>,
 }
 
+impl GroupSpec {
+    /// The stored generator or explicit list of distances.
+    pub fn spacing(&self) -> BoltSpacing {
+        match self.spacing_mode.as_str() {
+            "pitch" => BoltSpacing::Pitch {
+                count: self.spacings_mm.len() + 1,
+                pitch_mm: self.spacing_value_mm,
+            },
+            "offset_end" => BoltSpacing::OffsetEnd {
+                count: self.spacings_mm.len() + 1,
+                offset_end_mm: self.spacing_value_mm,
+            },
+            _ => BoltSpacing::Spacings(self.spacings_mm.clone()),
+        }
+    }
+}
+
 /// One A14.3 bolt group of the head.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BoltGroupView {
     /// Identity.
+    #[serde(with = "crate::view::identity")]
     pub id: ElementId,
     /// Label.
     pub name: String,
     /// Connected parts, main part first.
+    #[serde(with = "crate::view::identity::list")]
     pub parts: Vec<ElementId>,
     /// The stored record.
     pub spec: GroupSpec,

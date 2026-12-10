@@ -54,6 +54,7 @@ use beamcraft_host::revision::{
 };
 use beamcraft_model::digest::Sha256;
 use beamcraft_model::error::ErrorCode;
+use serde::{Deserialize, Serialize};
 use session::Refusal;
 use session::pipeline::{RevisionSummary, host_uuid, integrity, summarize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -76,7 +77,7 @@ fn unusable() -> Refusal {
 }
 
 /// Which way a step moves.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Direction {
     /// Restore the state before the last unit.
     Undo,

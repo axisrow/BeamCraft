@@ -975,7 +975,10 @@ pub(super) fn cut_values(cuts: &[CutRecord]) -> Result<(), Diagnostic> {
     Ok(())
 }
 
-fn plate_corner_records(p: &Prim) -> Result<(), Diagnostic> {
+/// Decodes and validates the sparse corner records of an authored plate.
+pub fn decode_plate_corners(
+    p: &Prim,
+) -> Result<Vec<crate::model::command::PlateCorner>, Diagnostic> {
     use crate::model::command::{CornerTreatment, PlateCorner};
     let fields = [
         ("steel:plate:cornerVertex", "int[]"),
@@ -993,8 +996,10 @@ fn plate_corner_records(p: &Prim) -> Result<(), Diagnostic> {
             _ => return Err(invalid()),
         }
     }
-    if absent == 5 {
-        return Ok(());
+    let upper = optional(p, "steel:plate:cornerDz1Mm", "double[]")?;
+    let lower = optional(p, "steel:plate:cornerDz2Mm", "double[]")?;
+    if absent == fields.len() && upper.is_none() && lower.is_none() {
+        return Ok(Vec::new());
     }
     if absent != 0 {
         return Err(invalid());
@@ -1012,46 +1017,61 @@ fn plate_corner_records(p: &Prim) -> Result<(), Diagnostic> {
         return Err(invalid());
     }
     let count = points(p, "steel:plate:contourPointsMm")?.len();
-    let mut seen = Vec::new();
-    for ((((v, k), d1), d2), r) in vertices
+    let offsets = match (upper, lower) {
+        (None, None) => None,
+        (Some(Value::Array(upper)), Some(Value::Array(lower)))
+            if upper.len() == vertices.len() && lower.len() == vertices.len() =>
+        {
+            Some((upper, lower))
+        }
+        _ => return Err(invalid()),
+    };
+    let mut corners = Vec::with_capacity(vertices.len());
+    for (index, ((((v, k), d1), d2), r)) in vertices
         .iter()
         .zip(kinds.iter())
         .zip(d1s.iter())
         .zip(d2s.iter())
         .zip(radii.iter())
+        .enumerate()
     {
         let Value::Int(v) = v else {
             return Err(invalid());
         };
         let v = usize::try_from(*v).map_err(|_| invalid())?;
-        if v >= count || seen.contains(&v) {
+        if v >= count
+            || corners
+                .iter()
+                .any(|corner: &PlateCorner| corner.vertex == v)
+        {
             return Err(invalid());
         }
-        seen.push(v);
         let number = |n: &Value| match n {
             Value::Number(n) => Ok(*n),
             Value::Int(n) => Ok(*n as f64),
             _ => Err(invalid()),
         };
         let (d1, d2, r) = (number(d1)?, number(d2)?, number(r)?);
-        let treatment = match k {
-            Value::Text(k) if k == "chamfer" && r == 0. => CornerTreatment::Chamfer {
-                d1_mm: d1,
-                d2_mm: d2,
-            },
-            Value::Text(k) if k == "round" && d1 == 0. && d2 == 0. => {
-                CornerTreatment::Round { radius_mm: r }
-            }
-            _ => return Err(invalid()),
+        let Value::Text(kind) = k else {
+            return Err(invalid());
         };
-        PlateCorner {
+        let dz = match offsets {
+            Some((upper, lower)) => [
+                number(upper.get(index).ok_or_else(invalid)?)?,
+                number(lower.get(index).ok_or_else(invalid)?)?,
+            ],
+            None => [0.0; 2],
+        };
+        let treatment =
+            CornerTreatment::from_attributes(kind, d1, d2, r, dz).ok_or_else(invalid)?;
+        let corner = PlateCorner {
             vertex: v,
             treatment,
-        }
-        .validate()
-        .map_err(|_| invalid())?;
+        };
+        corner.validate().map_err(|_| invalid())?;
+        corners.push(corner);
     }
-    Ok(())
+    Ok(corners)
 }
 
 /// Validates one owned plate, beam or column prim of a loaded layer: the operation history, the
@@ -1121,7 +1141,7 @@ pub(super) fn steel_part(
                     number(p, "steel:plate:thicknessMm")?,
                 )?;
             }
-            plate_corner_records(p)?;
+            decode_plate_corners(p)?;
             plate_holes(p)?;
             plate_hole_records(p)?;
             element_cut(p)?;

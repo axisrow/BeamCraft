@@ -1,50 +1,36 @@
 // SPDX-License-Identifier: MPL-2.0
 // SPDX-FileCopyrightText: 2026 Apibim
 
-//! The Bolt bench (V19): two picked parts and two points on the active plane commit through the
-//! same `create-bolt-group` command a user types (A14.3), and a placed group is loaded from the
-//! bench's group list and edited through `update-bolt-group` as one atomic edit (slice 2). The
-//! fastener travels by designation through a fastener library file, listed read-only with
-//! `list-library`; the groups are listed read-only with `bolts`. The reply is the CLI's; a
-//! refusal publishes nothing and is shown next to the form.
+//! The Bolt bench (V19): selects parts, a fastener and two points, previews the row on the
+//! active plane, and applies the group and its holes in one verified revision.
 
 use super::{App, PointText};
 use crate::camera::View;
 use crate::command;
 use crate::edit::{Ray, pick_in};
-use crate::tools::{MAX_TEXT, ToolError, decode, rejection, text};
+use crate::tools::{MAX_TEXT, ToolError};
+use beamcraft_commands::bolt::{BoltGroupView, GroupInput, PinnedFastener};
+use beamcraft_commands::worker::{self, BoltEdit, EditBoltGroup, LibraryFastener};
 use beamcraft_engine::ViewSnapshot;
-use beamcraft_json::Json;
+use beamcraft_host::control::Cancellation;
 use beamcraft_model::command::Placement as PartPlacement;
-use beamcraft_model::digest::ContentDigest;
 use beamcraft_model::id::ElementId;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
-use std::sync::Arc;
+use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use steel::engine::bolt::Bounds;
 use steel::engine::bolt::GeneratedHole;
-use steel::model::command::{BoltGroupInputs, BoltLength, BoltSpacing};
-use steel::model::fastener::{FastenerKind, FastenerSpec, HeadKind, HoleMode, WasherSpec};
+use steel::model::command::BoltSpacing;
+use steel::model::fastener::HoleMode;
 
-/// The longest library path the form accepts, as the CLI bounds one argument.
+/// The longest library path the form accepts.
 const MAX_PATH: usize = 4096;
-
-/// The most designations one listing may hold, as `--limit` asks for.
-const MAX_ENTRIES: usize = 200;
-
-/// The most placed groups one listing may hold.
-const MAX_GROUPS: usize = 200;
 
 /// The most candidate holes the preview decides: past this many fasteners times parts the
 /// drawing is noise, and the commit's own caps still govern the real group.
 const MAX_PREVIEW_HOLES: usize = 4096;
 
-/// The definition fetch of one library-and-designation pair, as the worker returns it: the
-/// digest it pins and the specification the preview draws from.
-pub(super) type SpecFetch = Result<(ContentDigest, Arc<FastenerSpec>), ToolError>;
-
-/// Where the holes come from, as `--hole-mode` spells it.
+/// The source of the bolt group's holes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum Holes {
     /// One group-owned hole record per crossing fastener on every connected plate.
@@ -55,14 +41,6 @@ pub(crate) enum Holes {
 }
 
 impl Holes {
-    /// The CLI token.
-    pub(crate) const fn token(self) -> &'static str {
-        match self {
-            Self::Generate => "generate",
-            Self::Quiet => "none",
-        }
-    }
-
     /// The form label.
     pub(crate) const fn label(self) -> &'static str {
         match self {
@@ -113,15 +91,17 @@ pub(crate) struct Panel {
     pub(crate) entries: Vec<String>,
     pub(super) entries_job: Option<Receiver<Result<Vec<String>, ToolError>>>,
     /// The placed groups the last `bolts` listing reported.
-    pub(crate) groups: Vec<Listing>,
-    pub(super) groups_job: Option<Receiver<Result<Vec<Listing>, ToolError>>>,
+    pub(crate) groups: Vec<BoltGroupView>,
+    pub(super) groups_job: Option<Receiver<Result<GroupListing, ToolError>>>,
+    groups_base: Option<crate::props::RevisionStamp>,
+    multiple: Option<MultipleGroups>,
     /// The fetched definition of the form's designation, as the read-only `show-library`
     /// reported it: the digest it pins and the specification the preview draws from.
-    pub(crate) spec: Option<(ContentDigest, Arc<FastenerSpec>)>,
+    pub(crate) spec: Option<PinnedFastener>,
     /// The library and designation the current `spec` answers; a form that names another pair
     /// has no preview yet.
     pub(crate) spec_for: Option<(String, String)>,
-    pub(super) spec_job: Option<Receiver<SpecFetch>>,
+    pub(super) spec_job: Option<Receiver<Result<PinnedFastener, ToolError>>>,
     /// The group loaded for editing, as its stored identity; `None` builds a new group.
     pub(crate) edit_target: Option<String>,
     /// The plane normal of the loaded group, kept across the edit (`--plane-normal`); `None`
@@ -173,6 +153,8 @@ impl Default for Panel {
             entries_job: None,
             groups: Vec::new(),
             groups_job: None,
+            groups_base: None,
+            multiple: None,
             spec: None,
             spec_for: None,
             spec_job: None,
@@ -198,44 +180,361 @@ impl Default for Panel {
     }
 }
 
-/// One placed group of a `bolts` listing, as the command reports it: every value is the
-/// store's own text, parsed here for the edit form.
-#[derive(Debug, Clone)]
-pub(crate) struct Listing {
-    /// The group's element identity.
-    pub(crate) id: String,
-    /// The group's label.
-    pub(crate) name: String,
-    /// The connected parts, main first.
-    pub(crate) parts: Vec<String>,
-    /// The row's first point and direction point, world millimetres.
-    pub(crate) point1: [f64; 3],
-    /// The second point.
-    pub(crate) point2: [f64; 3],
-    /// The stored plane normal.
-    pub(crate) normal: [f64; 3],
-    /// The stored rotation, radians.
-    pub(crate) rotation_rad: f64,
-    /// The stored `--on-plane`, millimetres.
-    pub(crate) on_plane: f64,
-    /// The stored `--depth`, millimetres.
-    pub(crate) depth: f64,
-    /// The stored `--offset-start`, millimetres.
-    pub(crate) offset_start: f64,
-    /// `spacings`, `pitch` or `offset_end`.
-    pub(crate) spacing_mode: String,
-    /// The generator's value; `0` for an explicit list.
-    pub(crate) spacing_value: f64,
-    /// The authoritative gaps between neighbouring fasteners.
-    pub(crate) spacings: Vec<f64>,
-    /// The stored washer switches.
-    pub(crate) washer_head: bool,
-    /// The stored washer switch under the nut.
-    pub(crate) washer_nut: bool,
-    /// `generate` or `none`.
-    pub(crate) hole_mode: String,
-    /// The stored clearance, when the group generates holes.
-    pub(crate) hole_clearance: Option<f64>,
+type GroupListing = (Vec<BoltGroupView>, Option<crate::props::RevisionStamp>);
+
+struct MultipleGroups {
+    ids: Vec<String>,
+    base: crate::props::RevisionStamp,
+    values: Vec<BoltProperty>,
+    pattern: Option<Spacing>,
+    pattern_edited: bool,
+    spacings: String,
+    pitch: String,
+    end: String,
+    count: String,
+    repin: bool,
+    library: String,
+    designation: String,
+}
+
+struct BoltProperty {
+    label: &'static str,
+    flag: &'static str,
+    read: fn(&BoltGroupView) -> String,
+    choices: &'static [(&'static str, &'static str)],
+    value: String,
+    mixed: bool,
+    edited: bool,
+}
+
+impl MultipleGroups {
+    fn new(
+        ids: Vec<String>,
+        base: crate::props::RevisionStamp,
+        groups: &[&BoltGroupView],
+    ) -> Option<Self> {
+        const SWITCH: &[(&str, &str)] = &[("true", "Yes"), ("false", "No")];
+        const HOLES: &[(&str, &str)] = &[("generate", "Generate holes"), ("none", "No holes")];
+        let [first, rest @ ..] = groups else {
+            return None;
+        };
+        type Field = (
+            &'static str,
+            &'static str,
+            fn(&BoltGroupView) -> String,
+            &'static [(&'static str, &'static str)],
+        );
+        let fields: [Field; 9] = [
+            ("Name", "--name", |row| row.name.clone(), &[]),
+            (
+                "Clearance, mm",
+                "--hole-clearance",
+                |row| row.spec.hole_clearance_mm.map_or_else(String::new, clean),
+                &[],
+            ),
+            (
+                "On plane, mm",
+                "--on-plane",
+                |row| clean(row.spec.on_plane_mm),
+                &[],
+            ),
+            (
+                "Rotation, °",
+                "--rotation-deg",
+                |row| clean(row.spec.rotation_rad.to_degrees()),
+                &[],
+            ),
+            ("Depth, mm", "--depth", |row| clean(row.spec.depth_mm), &[]),
+            (
+                "Offset start, mm",
+                "--offset-start",
+                |row| clean(row.spec.offset_start_mm),
+                &[],
+            ),
+            (
+                "Washer under head",
+                "--washer-under-head",
+                |row| row.spec.washer_under_head.to_string(),
+                SWITCH,
+            ),
+            (
+                "Washer under nut",
+                "--washer-under-nut",
+                |row| row.spec.washer_under_nut.to_string(),
+                SWITCH,
+            ),
+            (
+                "Holes",
+                "--hole-mode",
+                |row| row.spec.hole_mode.clone(),
+                HOLES,
+            ),
+        ];
+        let values = fields
+            .into_iter()
+            .map(|(label, flag, read, choices)| {
+                let value = read(first);
+                let mixed = rest.iter().any(|row| read(row) != value);
+                BoltProperty {
+                    label,
+                    flag,
+                    read,
+                    choices,
+                    value: if mixed { String::new() } else { value },
+                    mixed,
+                    edited: false,
+                }
+            })
+            .collect();
+        let pattern = rest
+            .iter()
+            .all(|row| row.spec.spacing_mode == first.spec.spacing_mode)
+            .then_some(match first.spec.spacing_mode.as_str() {
+                "pitch" => Spacing::Pitch,
+                "offset_end" => Spacing::OffsetEnd,
+                _ => Spacing::List,
+            });
+        let mut panel = Panel::default();
+        panel.load_group(first);
+        let same_gaps = rest
+            .iter()
+            .all(|row| row.spec.spacings_mm == first.spec.spacings_mm);
+        let same_value = rest
+            .iter()
+            .all(|row| row.spec.spacing_value_mm == first.spec.spacing_value_mm);
+        let same_count = rest
+            .iter()
+            .all(|row| row.spec.spacings_mm.len() == first.spec.spacings_mm.len());
+        Some(Self {
+            ids,
+            base,
+            values,
+            pattern,
+            pattern_edited: false,
+            spacings: if same_gaps && pattern == Some(Spacing::List) {
+                panel.spacings
+            } else {
+                String::new()
+            },
+            pitch: if same_value && pattern == Some(Spacing::Pitch) {
+                panel.pitch
+            } else {
+                String::new()
+            },
+            end: if same_value && pattern == Some(Spacing::OffsetEnd) {
+                panel.offset_end
+            } else {
+                String::new()
+            },
+            count: if same_count {
+                panel.count
+            } else {
+                String::new()
+            },
+            repin: false,
+            library: String::new(),
+            designation: String::new(),
+        })
+    }
+
+    fn form(&mut self, ui: &mut egui::Ui) {
+        for field in &mut self.values {
+            crate::kit::mark_next_changed(ui, field.edited);
+            if field.choices.is_empty() {
+                field.edited |= crate::kit::prop_text_edit(
+                    ui,
+                    field.label,
+                    egui::TextEdit::singleline(&mut field.value)
+                        .hint_text(if field.mixed && !field.edited {
+                            "Mixed"
+                        } else {
+                            ""
+                        })
+                        .char_limit(256),
+                )
+                .changed();
+            } else {
+                crate::kit::prop_row(ui, field.label, |ui| {
+                    let shown = field
+                        .choices
+                        .iter()
+                        .find(|(token, _)| *token == field.value)
+                        .map_or("Mixed", |(_, label)| *label);
+                    egui::ComboBox::from_id_salt(field.flag)
+                        .width(ui.available_width())
+                        .selected_text(shown)
+                        .show_ui(ui, |ui| {
+                            for (token, name) in field.choices {
+                                field.edited |= ui
+                                    .selectable_value(&mut field.value, (*token).into(), *name)
+                                    .changed();
+                            }
+                        });
+                });
+            }
+        }
+        crate::kit::prop_row(ui, "Spacing pattern", |ui| {
+            egui::ComboBox::from_id_salt("multi-bolt-spacing")
+                .width(ui.available_width())
+                .selected_text(self.pattern.map_or("Mixed", Spacing::label))
+                .show_ui(ui, |ui| {
+                    for spacing in [Spacing::List, Spacing::Pitch, Spacing::OffsetEnd] {
+                        self.pattern_edited |= ui
+                            .selectable_value(&mut self.pattern, Some(spacing), spacing.label())
+                            .changed();
+                    }
+                });
+        });
+        if let Some(pattern) = self.pattern {
+            let (label, value) = match pattern {
+                Spacing::List => ("Spacings, mm", &mut self.spacings),
+                Spacing::Pitch => ("Pitch, mm", &mut self.pitch),
+                Spacing::OffsetEnd => ("Offset end, mm", &mut self.end),
+            };
+            self.pattern_edited |= crate::kit::prop_text(ui, label, value).changed();
+            if pattern != Spacing::List {
+                self.pattern_edited |=
+                    crate::kit::prop_text(ui, "Count", &mut self.count).changed();
+            }
+        }
+        crate::kit::prop_check(ui, "Change fastener", &mut self.repin);
+        if self.repin {
+            crate::kit::prop_text(ui, "Library (path)", &mut self.library);
+            crate::kit::prop_text(ui, "Designation", &mut self.designation);
+        }
+    }
+
+    fn request(
+        &self,
+        group: &BoltGroupView,
+        store: PathBuf,
+        actor: Option<String>,
+    ) -> Result<Option<EditBoltGroup>, String> {
+        let spec = &group.spec;
+        let bolt_count = spec.spacings_mm.len().saturating_add(1);
+        let original_spacing = match spec.spacing_mode.as_str() {
+            "pitch" => BoltSpacing::Pitch {
+                pitch_mm: spec.spacing_value_mm,
+                count: bolt_count,
+            },
+            "offset_end" => BoltSpacing::OffsetEnd {
+                offset_end_mm: spec.spacing_value_mm,
+                count: bolt_count,
+            },
+            _ => BoltSpacing::Spacings(spec.spacings_mm.clone()),
+        };
+        let mut input = GroupInput {
+            parts: group.parts.clone(),
+            point1_mm: spec.point1_mm,
+            point2_mm: spec.point2_mm,
+            plane_normal_mm: spec.plane_normal_mm,
+            rotation_rad: spec.rotation_rad,
+            on_plane_mm: spec.on_plane_mm,
+            depth_mm: spec.depth_mm,
+            offset_start_mm: spec.offset_start_mm,
+            spacing: original_spacing.clone(),
+            washer_under_head: Some(spec.washer_under_head),
+            washer_under_nut: Some(spec.washer_under_nut),
+            length: None,
+            hole_mode: HoleMode::from_token(&spec.hole_mode),
+            hole_clearance_mm: spec.hole_clearance_mm,
+        };
+        let original = input.clone();
+        let mut name = group.name.clone();
+        for field in self.values.iter().filter(|field| field.edited) {
+            let value = field.value.trim();
+            if (field.read)(group) == value {
+                continue;
+            }
+            let boolean = || {
+                value
+                    .parse::<bool>()
+                    .map_err(|_| format!("Enter Yes or No for {}.", field.label))
+            };
+            match field.flag {
+                "--name" => name = value.into(),
+                "--hole-clearance" => input.hole_clearance_mm = Some(number(field.label, value)?),
+                "--on-plane" => input.on_plane_mm = number(field.label, value)?,
+                "--rotation-deg" => input.rotation_rad = number(field.label, value)?.to_radians(),
+                "--depth" => input.depth_mm = number(field.label, value)?,
+                "--offset-start" => input.offset_start_mm = number(field.label, value)?,
+                "--washer-under-head" => input.washer_under_head = Some(boolean()?),
+                "--washer-under-nut" => input.washer_under_nut = Some(boolean()?),
+                "--hole-mode" => {
+                    input.hole_mode =
+                        Some(HoleMode::from_token(value).ok_or("Choose a hole mode.")?)
+                }
+                _ => return Err("The selected bolt property is unavailable.".into()),
+            }
+        }
+        if self.pattern_edited
+            && let Some(pattern) = self.pattern
+        {
+            let mut panel = Panel::default();
+            panel.load_group(group);
+            let keep = |typed: &str, previous: &str| -> Result<String, String> {
+                if !typed.trim().is_empty() {
+                    Ok(typed.trim().into())
+                } else if panel.spacing == pattern {
+                    Ok(previous.into())
+                } else {
+                    Err("Enter the values for the new spacing pattern.".into())
+                }
+            };
+            input.spacing = match pattern {
+                Spacing::List => {
+                    BoltSpacing::Spacings(spacings(&keep(&self.spacings, &panel.spacings)?)?)
+                }
+                Spacing::Pitch => BoltSpacing::Pitch {
+                    pitch_mm: number("Pitch", &keep(&self.pitch, &panel.pitch)?)?,
+                    count: count("Count", &keep(&self.count, &panel.count)?)?,
+                },
+                Spacing::OffsetEnd => BoltSpacing::OffsetEnd {
+                    offset_end_mm: number("Offset end", &keep(&self.end, &panel.offset_end)?)?,
+                    count: count("Count", &keep(&self.count, &panel.count)?)?,
+                },
+            };
+            if panel.spacing == pattern
+                && match pattern {
+                    Spacing::List => self.spacings.trim().is_empty(),
+                    Spacing::Pitch => self.pitch.trim().is_empty() && self.count.trim().is_empty(),
+                    Spacing::OffsetEnd => {
+                        self.end.trim().is_empty() && self.count.trim().is_empty()
+                    }
+                }
+            {
+                input.spacing = original_spacing;
+            }
+        }
+        if input.hole_mode == Some(HoleMode::None)
+            && input.hole_clearance_mm == original.hole_clearance_mm
+        {
+            input.hole_clearance_mm = None;
+        }
+        let repin = if self.repin {
+            let panel = Panel {
+                library: self.library.clone(),
+                designation: self.designation.clone(),
+                ..Panel::default()
+            };
+            Some(checked_fastener(&panel)?)
+        } else {
+            None
+        };
+        if input == original && name == group.name && repin.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(EditBoltGroup {
+            store,
+            actor,
+            name,
+            input,
+            edit: BoltEdit::Update {
+                target: group.id,
+                repin,
+            },
+        }))
+    }
 }
 
 impl Panel {
@@ -302,47 +601,46 @@ impl Panel {
         self.clearance = fresh.clearance;
     }
 
-    /// Fills the form from one listed group, as an edit of that group. The stored plane normal
-    /// and the pinned length travel inside the panel: the update sends no length arguments, so
-    /// the command keeps the stored length mode whatever it is.
-    pub(crate) fn load_group(&mut self, listing: &Listing) {
-        self.edit_target = Some(listing.id.clone());
-        self.parts = listing.parts.clone();
-        self.point1 = Some(listing.point1);
-        self.point2 = Some(listing.point2);
-        self.normal = Some(listing.normal);
+    /// Fills the edit form from a placed group's stored values.
+    pub(crate) fn load_group(&mut self, listing: &BoltGroupView) {
+        let spec = &listing.spec;
+        self.edit_target = Some(listing.id.to_string());
+        self.parts = listing.parts.iter().map(ToString::to_string).collect();
+        self.point1 = Some(spec.point1_mm);
+        self.point2 = Some(spec.point2_mm);
+        self.normal = Some(spec.plane_normal_mm);
         self.name = listing.name.clone();
-        self.rotation = clean(listing.rotation_rad.to_degrees());
-        self.on_plane = clean(listing.on_plane);
-        self.depth = clean(listing.depth);
-        self.offset_start = clean(listing.offset_start);
-        self.count = (listing.spacings.len().saturating_add(1)).to_string();
-        match listing.spacing_mode.as_str() {
+        self.rotation = clean(spec.rotation_rad.to_degrees());
+        self.on_plane = clean(spec.on_plane_mm);
+        self.depth = clean(spec.depth_mm);
+        self.offset_start = clean(spec.offset_start_mm);
+        self.count = (spec.spacings_mm.len().saturating_add(1)).to_string();
+        match spec.spacing_mode.as_str() {
             "pitch" => {
                 self.spacing = Spacing::Pitch;
-                self.pitch = clean(listing.spacing_value);
+                self.pitch = clean(spec.spacing_value_mm);
             }
             "offset_end" => {
                 self.spacing = Spacing::OffsetEnd;
-                self.offset_end = clean(listing.spacing_value);
+                self.offset_end = clean(spec.spacing_value_mm);
             }
             _ => {
                 self.spacing = Spacing::List;
-                self.spacings = listing
-                    .spacings
+                self.spacings = spec
+                    .spacings_mm
                     .iter()
                     .map(|gap| clean(*gap))
                     .collect::<Vec<_>>()
                     .join(",");
             }
         }
-        self.washer_head = listing.washer_head;
-        self.washer_nut = listing.washer_nut;
-        self.holes = match listing.hole_mode.as_str() {
-            "none" => Holes::Quiet,
+        self.washer_head = spec.washer_under_head;
+        self.washer_nut = spec.washer_under_nut;
+        self.holes = match HoleMode::from_token(&spec.hole_mode) {
+            Some(HoleMode::None) => Holes::Quiet,
             _ => Holes::Generate,
         };
-        self.clearance = listing.hole_clearance.map_or_else(String::new, clean);
+        self.clearance = spec.hole_clearance_mm.map_or_else(String::new, clean);
         self.note = None;
     }
 }
@@ -413,16 +711,8 @@ fn spacings(value: &str) -> Result<Vec<f64>, String> {
     Ok(parsed)
 }
 
-/// Three world millimetres, as a command's point option takes them.
-fn point_text(p: [f64; 3]) -> String {
-    p.iter()
-        .map(|v| v.to_string())
-        .collect::<Vec<_>>()
-        .join(",")
-}
-
-/// The checked name, parts and points of the form, shared by both commands.
-type Placement = (String, Vec<String>, [f64; 3], [f64; 3]);
+/// The checked name, parts and points of the form.
+type Placement = (String, Vec<ElementId>, [f64; 3], [f64; 3]);
 
 fn checked_placement(panel: &Panel) -> Result<Placement, String> {
     let name = panel.name.trim();
@@ -454,11 +744,19 @@ fn checked_placement(panel: &Panel) -> Result<Placement, String> {
     {
         return Err("The two points coincide; pick a different second point.".into());
     }
-    Ok((name.to_owned(), panel.parts.clone(), point1, point2))
+    let parts = panel
+        .parts
+        .iter()
+        .map(|part| {
+            ElementId::parse(part)
+                .map_err(|_| format!("Part \"{part}\" is not an element identity."))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((name.to_owned(), parts, point1, point2))
 }
 
 /// The checked fastener library entry of the form: path and designation.
-fn checked_fastener(panel: &Panel) -> Result<(String, String), String> {
+fn checked_fastener(panel: &Panel) -> Result<LibraryFastener, String> {
     let library = panel.library.trim();
     if library.is_empty() {
         return Err("Library: enter the path of the fastener library file.".into());
@@ -475,526 +773,79 @@ fn checked_fastener(panel: &Panel) -> Result<(String, String), String> {
     if designation.len() > MAX_TEXT {
         return Err(format!("Designation: at most {MAX_TEXT} bytes"));
     }
-    Ok((library.to_owned(), designation.to_owned()))
+    Ok(LibraryFastener {
+        library: library.to_owned(),
+        designation: designation.to_owned(),
+    })
 }
 
-/// The parsed spacing pattern of the form: what `checked_tail_values` returns for the tail
-/// both the commit argv and the preview inputs build from.
-#[derive(Debug, Clone, PartialEq)]
-enum SpacingValues {
-    /// An explicit list of gaps.
-    List(Vec<f64>),
-    /// One pitch over `count` fasteners.
-    Pitch {
-        /// The pitch in millimetres.
-        pitch: f64,
-        /// The fastener count.
-        count: usize,
-    },
-    /// `count` fasteners ending `end` before the row's second point.
-    OffsetEnd {
-        /// The end offset in millimetres.
-        end: f64,
-        /// The fastener count.
-        count: usize,
-    },
-}
-
-/// The typed tail of the form: the position values, spacing pattern and hole clearance parsed
-/// once, so the commit argv and the preview inputs build from the same numbers and can never
-/// disagree about what a field says.
-struct TailValues {
-    /// The first point.
-    point1: [f64; 3],
-    /// The second point.
-    point2: [f64; 3],
-    /// The rotation in degrees, as the command spells it.
-    rotation_deg: f64,
-    /// The on-plane offset in millimetres.
-    on_plane: f64,
-    /// The depth in millimetres.
-    depth: f64,
-    /// The offset start in millimetres.
-    offset_start: f64,
-    /// The parsed spacing pattern.
-    spacing: SpacingValues,
-    /// The parsed hole clearance, when the form carries one.
-    clearance: Option<f64>,
-}
-
-fn checked_tail_values(panel: &Panel) -> Result<TailValues, String> {
-    let (Some(point1), Some(point2)) = (panel.point1, panel.point2) else {
-        return Err(
-            "Pick the two points on the work plane: the first fastener's spot, then the row's direction.".into(),
-        );
-    };
-    let offset_start = number("Offset start", &panel.offset_start)?;
-    let on_plane = number("On plane", &panel.on_plane)?;
-    let rotation_deg = number("Rotation", &panel.rotation)?;
-    let depth = number("Depth", &panel.depth)?;
-    let clearance = match panel.clearance.trim() {
+fn group_input(panel: &Panel, normal: [f64; 3]) -> Result<(String, GroupInput), String> {
+    let (name, parts, point1_mm, point2_mm) = checked_placement(panel)?;
+    let offset_start_mm = number("Offset start", &panel.offset_start)?;
+    let on_plane_mm = number("On plane", &panel.on_plane)?;
+    let rotation_rad = number("Rotation", &panel.rotation)?.to_radians();
+    let depth_mm = number("Depth", &panel.depth)?;
+    let hole_clearance_mm = match panel.clearance.trim() {
         "" => None,
         value => Some(number("Clearance", value)?),
     };
     let spacing = match panel.spacing {
-        Spacing::List => SpacingValues::List(spacings(&panel.spacings)?),
-        Spacing::Pitch => SpacingValues::Pitch {
-            pitch: number("Pitch", &panel.pitch)?,
+        Spacing::List => BoltSpacing::Spacings(spacings(&panel.spacings)?),
+        Spacing::Pitch => BoltSpacing::Pitch {
+            pitch_mm: number("Pitch", &panel.pitch)?,
             count: count("Count", &panel.count)?,
         },
-        Spacing::OffsetEnd => SpacingValues::OffsetEnd {
-            end: number("Offset end", &panel.offset_end)?,
+        Spacing::OffsetEnd => BoltSpacing::OffsetEnd {
+            offset_end_mm: number("Offset end", &panel.offset_end)?,
             count: count("Count", &panel.count)?,
         },
     };
-    Ok(TailValues {
-        point1,
-        point2,
-        rotation_deg,
-        on_plane,
-        depth,
-        offset_start,
-        spacing,
-        clearance,
-    })
-}
-
-/// The checked position values, spacing pattern and hole setting of the form, as the option
-/// tail from `--point1` on; `normal` is the plane normal the commit sends.
-fn checked_tail(panel: &Panel, normal: [f64; 3]) -> Result<Vec<String>, String> {
-    let tail = checked_tail_values(panel)?;
-    let mut args = vec![
-        "--point1".into(),
-        point_text(tail.point1),
-        "--point2".into(),
-        point_text(tail.point2),
-        "--plane-normal".into(),
-        point_text(normal),
-        "--rotation-deg".into(),
-        tail.rotation_deg.to_string(),
-        "--on-plane".into(),
-        tail.on_plane.to_string(),
-        "--depth".into(),
-        tail.depth.to_string(),
-        "--offset-start".into(),
-        tail.offset_start.to_string(),
-    ];
-    match tail.spacing {
-        SpacingValues::List(gaps) => {
-            args.extend([
-                "--spacings".into(),
-                gaps.iter()
-                    .map(|g| g.to_string())
-                    .collect::<Vec<_>>()
-                    .join(","),
-            ]);
-        }
-        SpacingValues::Pitch { pitch, count } => {
-            args.extend([
-                "--pitch".into(),
-                pitch.to_string(),
-                "--count".into(),
-                count.to_string(),
-            ]);
-        }
-        SpacingValues::OffsetEnd { end, count } => {
-            args.extend([
-                "--offset-end".into(),
-                end.to_string(),
-                "--count".into(),
-                count.to_string(),
-            ]);
-        }
-    }
-    args.extend([
-        "--washer-under-head".into(),
-        panel.washer_head.to_string(),
-        "--washer-under-nut".into(),
-        panel.washer_nut.to_string(),
-        "--hole-mode".into(),
-        panel.holes.token().into(),
-    ]);
-    if let Some(clearance) = tail.clearance {
-        args.extend(["--hole-clearance".into(), clearance.to_string()]);
-    }
-    Ok(args)
-}
-
-/// The `create-bolt-group` arguments of the form, exactly as the command takes them. `normal`
-/// is the active work plane's normal, `0,0,1` without one, taken when the commit starts.
-pub(crate) fn create_args(
-    panel: &Panel,
-    normal: [f64; 3],
-    store: &Path,
-    actor: Option<&str>,
-) -> Result<Vec<String>, String> {
-    let (name, parts, _, _) = checked_placement(panel)?;
-    let (library, designation) = checked_fastener(panel)?;
-    let mut args = vec![
-        "create-bolt-group".to_owned(),
-        "--store".into(),
-        store.to_string_lossy().into_owned(),
-        "--name".into(),
+    Ok((
         name,
-        "--parts".into(),
-        parts.join(","),
-        "--fastener-library".into(),
-        library,
-        "--designation".into(),
-        designation,
-    ];
-    args.extend(checked_tail(panel, normal)?);
-    if let Some(actor) = actor {
-        args.extend(["--actor-id".into(), actor.to_owned()]);
-    }
-    Ok(args)
-}
-
-/// The `update-bolt-group` arguments of the loaded group's edit: the complete new inputs
-/// replace the stored ones, and `--repin` follows the library entry the form names. The
-/// length arguments stay absent on purpose, so the command keeps the stored length mode.
-pub(crate) fn update_args(
-    panel: &Panel,
-    normal: [f64; 3],
-    store: &Path,
-    actor: Option<&str>,
-) -> Result<Vec<String>, String> {
-    let Some(target) = panel.edit_target.as_deref() else {
-        return Err("No group is loaded for editing.".into());
-    };
-    let (name, parts, _, _) = checked_placement(panel)?;
-    let mut args = vec![
-        "update-bolt-group".to_owned(),
-        "--store".into(),
-        store.to_string_lossy().into_owned(),
-        "--target".into(),
-        target.to_owned(),
-        "--name".into(),
-        name,
-        "--parts".into(),
-        parts.join(","),
-    ];
-    if panel.repin {
-        let (library, designation) = checked_fastener(panel)?;
-        args.extend([
-            "--repin".into(),
-            "true".into(),
-            "--fastener-library".into(),
-            library,
-            "--designation".into(),
-            designation,
-        ]);
-    }
-    args.extend(checked_tail(panel, normal)?);
-    if let Some(actor) = actor {
-        args.extend(["--actor-id".into(), actor.to_owned()]);
-    }
-    Ok(args)
-}
-
-/// The engine inputs the preview draws from: the form's values over the fetched definition,
-/// through the same parsing the commit argv builds from. The length stays `Auto` — the
-/// preview's decisions never read it, and the commit's length is the parts' own decision.
-pub(crate) fn preview_inputs(
-    panel: &Panel,
-    normal: [f64; 3],
-    digest: ContentDigest,
-    spec: &FastenerSpec,
-) -> Result<BoltGroupInputs, String> {
-    let (_, parts, _, _) = checked_placement(panel)?;
-    let tail = checked_tail_values(panel)?;
-    let mut ids = Vec::with_capacity(parts.len());
-    for part in &parts {
-        ids.push(
-            ElementId::parse(part)
-                .map_err(|_| format!("Part: \"{part}\" is not an element identity"))?,
-        );
-    }
-    Ok(BoltGroupInputs {
-        parts: ids,
-        fastener_digest: digest,
-        fastener: spec.clone(),
-        point1_mm: tail.point1,
-        point2_mm: tail.point2,
-        plane_normal_mm: normal,
-        rotation_rad: tail.rotation_deg.to_radians(),
-        on_plane_mm: tail.on_plane,
-        depth_mm: tail.depth,
-        offset_start_mm: tail.offset_start,
-        spacing: match tail.spacing {
-            SpacingValues::List(list) => BoltSpacing::Spacings(list),
-            SpacingValues::Pitch { pitch, count } => BoltSpacing::Pitch {
-                count,
-                pitch_mm: pitch,
-            },
-            SpacingValues::OffsetEnd { end, count } => BoltSpacing::OffsetEnd {
-                count,
-                offset_end_mm: end,
-            },
+        GroupInput {
+            parts,
+            point1_mm,
+            point2_mm,
+            plane_normal_mm: normal,
+            rotation_rad,
+            on_plane_mm,
+            depth_mm,
+            offset_start_mm,
+            spacing,
+            washer_under_head: Some(panel.washer_head),
+            washer_under_nut: Some(panel.washer_nut),
+            length: None,
+            hole_mode: Some(match panel.holes {
+                Holes::Generate => HoleMode::Generate,
+                Holes::Quiet => HoleMode::None,
+            }),
+            hole_clearance_mm,
         },
-        washer_under_head: Some(panel.washer_head),
-        washer_under_nut: Some(panel.washer_nut),
-        length: BoltLength::Auto,
-        hole_mode: Some(match panel.holes {
-            Holes::Generate => HoleMode::Generate,
-            Holes::Quiet => HoleMode::None,
-        }),
-        hole_clearance_mm: tail.clearance,
+    ))
+}
+
+fn edit_request(
+    panel: &Panel,
+    normal: [f64; 3],
+    store: PathBuf,
+    actor: Option<String>,
+) -> Result<EditBoltGroup, String> {
+    let (name, input) = group_input(panel, normal)?;
+    let edit = match panel.edit_target.as_deref() {
+        None => BoltEdit::Create(checked_fastener(panel)?),
+        Some(target) => BoltEdit::Update {
+            target: ElementId::parse(target)
+                .map_err(|_| "The loaded group has an invalid identity.".to_owned())?,
+            repin: panel.repin.then(|| checked_fastener(panel)).transpose()?,
+        },
+    };
+    Ok(EditBoltGroup {
+        store,
+        actor,
+        name,
+        input,
+        edit,
     })
-}
-
-/// The read-only `list-library` call of the fastener listing.
-pub(crate) fn list_args(library: &str) -> Vec<String> {
-    vec![
-        "list-library".into(),
-        "--fastener-library".into(),
-        library.to_owned(),
-        "--family".into(),
-        "fastener".into(),
-        "--limit".into(),
-        MAX_ENTRIES.to_string(),
-    ]
-}
-
-/// The read-only `show-library` call of the definition fetch: the entry the preview draws from.
-pub(crate) fn spec_args(library: &str, designation: &str) -> Vec<String> {
-    vec![
-        "show-library".into(),
-        "--fastener-library".into(),
-        library.to_owned(),
-        "--designation".into(),
-        designation.to_owned(),
-    ]
-}
-
-/// The designations of a listing reply.
-pub(crate) fn parse_entries(
-    exit_code: Option<i32>,
-    stdout: &[u8],
-) -> Result<Vec<String>, ToolError> {
-    let reply = decode(stdout)?;
-    if let Some(error) = rejection(&reply, exit_code) {
-        return Err(error);
-    }
-    Ok(reply
-        .get("entries")
-        .and_then(Json::array)
-        .map(|entries| {
-            entries
-                .iter()
-                .filter_map(|entry| text(entry, "designation"))
-                .take(MAX_ENTRIES)
-                .collect()
-        })
-        .unwrap_or_default())
-}
-
-/// The definition `show-library` names, as the reply's own text and numbers: the digest it
-/// pins and the specification the preview draws from. A non-fastener entry, a reply field the
-/// entry does not carry, or a definition the model refuses is no spec — the preview draws
-/// nothing rather than a guess.
-pub(crate) fn parse_spec(
-    exit_code: Option<i32>,
-    stdout: &[u8],
-) -> Result<(ContentDigest, Arc<FastenerSpec>), ToolError> {
-    let reply = decode(stdout)?;
-    if let Some(error) = rejection(&reply, exit_code) {
-        return Err(error);
-    }
-    let unreadable = |message: &'static str| ToolError::local("LIBRARY_REPLY", message);
-    let entry = reply
-        .get("entry")
-        .map_err(|_| unreadable("the reply carries no entry"))?;
-    if text(entry, "kind").as_deref() != Some("fastener") {
-        return Err(unreadable("the designation is not a fastener"));
-    }
-    let digest = entry
-        .get("digest")
-        .ok()
-        .and_then(|d| d.string().ok())
-        .and_then(|d| d.parse::<ContentDigest>().ok())
-        .ok_or_else(|| unreadable("the entry carries no readable digest"))?;
-    let number = |name: &str| -> Result<f64, ToolError> {
-        entry
-            .get(name)
-            .ok()
-            .and_then(|v| v.float().ok())
-            .ok_or_else(|| unreadable("the entry carries no readable numbers"))
-    };
-    let optional = |name: &str| -> Result<Option<f64>, ToolError> {
-        match entry.get(name) {
-            Ok(Json::Null) | Err(_) => Ok(None),
-            Ok(value) => value
-                .float()
-                .ok()
-                .map(Some)
-                .ok_or_else(|| unreadable("the entry carries no readable numbers")),
-        }
-    };
-    let optional_text = |name: &str| -> Option<String> {
-        match entry.get(name) {
-            Ok(Json::Null) | Err(_) => None,
-            Ok(value) => value.string().ok().map(str::to_owned),
-        }
-    };
-    let flag = |name: &str| -> Result<bool, ToolError> {
-        entry
-            .get(name)
-            .ok()
-            .and_then(|v| v.boolean().ok())
-            .ok_or_else(|| unreadable("the entry carries no readable switches"))
-    };
-    // The reply carries the washer as three flat dimensions, or no washer dimensions at all
-    // (`washer: null` is the reply's only marker of a bare fastener).
-    let washer = if entry.get("washer_outer_diameter_mm").is_ok() {
-        Some(WasherSpec {
-            outer_diameter_mm: number("washer_outer_diameter_mm")?,
-            inner_diameter_mm: number("washer_inner_diameter_mm")?,
-            thickness_mm: number("washer_thickness_mm")?,
-        })
-    } else {
-        None
-    };
-    let lengths = entry
-        .get("lengths_mm")
-        .ok()
-        .and_then(|v| v.array().ok())
-        .map(|list| {
-            list.iter()
-                .filter_map(|v| v.float().ok())
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    let kind = match text(entry, "fastener_kind").as_deref() {
-        Some("bolt") => FastenerKind::Bolt,
-        Some("screw") => FastenerKind::Screw,
-        _ => return Err(unreadable("the entry names no fastener kind")),
-    };
-    let head_kind = match text(entry, "head_kind").as_deref() {
-        Some("hex") => HeadKind::Hex,
-        _ => return Err(unreadable("the entry names no head kind")),
-    };
-    let hole_mode = match text(entry, "hole_mode").as_deref() {
-        Some("none") => HoleMode::None,
-        Some("generate") => HoleMode::Generate,
-        _ => return Err(unreadable("the entry names no hole mode")),
-    };
-    let spec = FastenerSpec {
-        designation: optional_text("designation"),
-        standard: optional_text("standard"),
-        grade: optional_text("grade"),
-        display_name: optional_text("display_name"),
-        kind,
-        head_kind,
-        nominal_diameter_mm: number("nominal_diameter_mm")?,
-        head_across_flats_mm: number("head_across_flats_mm")?,
-        head_height_mm: number("head_height_mm")?,
-        nut_across_flats_mm: optional("nut_across_flats_mm")?,
-        nut_height_mm: optional("nut_height_mm")?,
-        washer,
-        hole_clearance_mm: number("hole_clearance_mm")?,
-        lengths_mm: lengths,
-        thread_protrusion_mm: number("thread_protrusion_mm")?,
-        washer_under_head: flag("washer_under_head")?,
-        washer_under_nut: flag("washer_under_nut")?,
-        hole_mode,
-        mass_each_kg: optional("mass_each_kg")?,
-    };
-    spec.validate()
-        .map_err(|e| ToolError::local("DEFINITION_INVALID", e.message))?;
-    Ok((digest, Arc::new(spec)))
-}
-
-/// The read-only `bolts` call of the groups listing.
-pub(crate) fn group_list_args(store: &Path) -> Vec<String> {
-    vec![
-        "bolts".into(),
-        "--store".into(),
-        store.to_string_lossy().into_owned(),
-    ]
-}
-
-/// The placed groups of a `bolts` listing; an entry whose fields do not parse is skipped, so
-/// one unreadable group never hides the others.
-pub(crate) fn parse_groups(
-    exit_code: Option<i32>,
-    stdout: &[u8],
-) -> Result<Vec<Listing>, ToolError> {
-    let reply = decode(stdout)?;
-    if let Some(error) = rejection(&reply, exit_code) {
-        return Err(error);
-    }
-    let f64s = |json: &Json, key: &str| -> Option<[f64; 3]> {
-        let values = json.get(key).ok().and_then(|v| v.array().ok())?;
-        let parsed = values
-            .iter()
-            .filter_map(|v| v.string().ok()?.parse::<f64>().ok())
-            .collect::<Vec<_>>();
-        <[f64; 3]>::try_from(parsed.as_slice()).ok()
-    };
-    let number = |json: &Json, key: &str| -> Option<f64> {
-        json.get(key)
-            .ok()
-            .and_then(|v| v.string().ok())?
-            .parse::<f64>()
-            .ok()
-    };
-    let flag = |json: &Json, key: &str| -> Option<bool> {
-        match text(json, key)?.as_str() {
-            "true" => Some(true),
-            "false" => Some(false),
-            _ => None,
-        }
-    };
-    Ok(reply
-        .get("bolt_groups")
-        .and_then(Json::array)
-        .map(|groups| {
-            groups
-                .iter()
-                .take(MAX_GROUPS)
-                .filter_map(|group| {
-                    let spacings = group
-                        .get("spacings_mm")
-                        .ok()?
-                        .array()
-                        .ok()?
-                        .iter()
-                        .filter_map(|v| v.string().ok()?.parse::<f64>().ok())
-                        .collect::<Vec<_>>();
-                    Some(Listing {
-                        id: text(group, "id")?,
-                        name: text(group, "name")?,
-                        parts: group
-                            .get("parts")
-                            .ok()?
-                            .array()
-                            .ok()?
-                            .iter()
-                            .filter_map(|v| v.string().ok().map(str::to_owned))
-                            .collect(),
-                        point1: f64s(group, "point1_mm")?,
-                        point2: f64s(group, "point2_mm")?,
-                        normal: f64s(group, "plane_normal_mm")?,
-                        rotation_rad: number(group, "rotation_rad")?,
-                        on_plane: number(group, "on_plane_mm")?,
-                        depth: number(group, "depth_mm")?,
-                        offset_start: number(group, "offset_start_mm")?,
-                        spacing_mode: text(group, "spacing_mode")?,
-                        spacing_value: number(group, "spacing_value_mm")?,
-                        spacings,
-                        washer_head: flag(group, "washer_under_head")?,
-                        washer_nut: flag(group, "washer_under_nut")?,
-                        hole_mode: text(group, "hole_mode")?,
-                        hole_clearance: match group.get("hole_clearance_mm") {
-                            Ok(Json::Null) | Err(_) => None,
-                            Ok(_) => number(group, "hole_clearance_mm"),
-                        },
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default())
 }
 
 /// The preview the Bolt bench draws for the form as filled: the row line, a marker at every
@@ -1215,7 +1066,7 @@ impl App {
         self.bolt.note = None;
     }
 
-    /// Starts the fastener listing on a worker: the read-only `list-library` a user types.
+    /// Starts the read-only fastener listing.
     pub(crate) fn start_entries_load(&mut self) {
         if self.other_command_running() {
             self.bolt.note = Some(Err(
@@ -1230,15 +1081,19 @@ impl App {
             ));
             return;
         }
-        let cli = self.source.cli.clone();
-        let stats = Arc::clone(&self.stats);
-        let args = list_args(&library);
+        if library.len() > MAX_PATH {
+            self.bolt.note = Some(Err(format!("Library: at most {MAX_PATH} bytes")));
+            return;
+        }
         let (tx, rx) = channel();
         let spawned = std::thread::Builder::new()
             .name("beamcraft-bolt-entries".into())
             .spawn(move || {
-                let result = command::run(&cli, &args, command::DEADLINE, &stats)
-                    .and_then(|out| parse_entries(out.code, &out.stdout));
+                let result = (|| {
+                    let worker = command::model_worker()?;
+                    let control = command::control_for(Cancellation::default())?;
+                    Ok(worker::list_fasteners_at(&worker, library, &control)?)
+                })();
                 let _ = tx.send(result);
             });
         match spawned {
@@ -1249,21 +1104,22 @@ impl App {
         }
     }
 
-    /// Starts the groups listing on a worker: the read-only `bolts` a user types. Quiet when
-    /// another command runs (the bench's opening load), loud when the caller has a note.
+    /// Starts the listing of placed groups when the operation lane is free.
     pub(crate) fn bolt_load(&mut self) {
         if self.other_command_running() || self.bolt.groups_job.is_some() {
             return;
         }
-        let cli = self.source.cli.clone();
-        let stats = Arc::clone(&self.stats);
-        let args = group_list_args(&self.source.store);
+        let store = self.source.store.clone();
         let (tx, rx) = channel();
         let spawned = std::thread::Builder::new()
             .name("beamcraft-bolt-groups".into())
             .spawn(move || {
-                let result = command::run(&cli, &args, command::DEADLINE, &stats)
-                    .and_then(|out| parse_groups(out.code, &out.stdout));
+                let result = (|| {
+                    let worker = command::model_worker()?;
+                    let control = command::control_for(Cancellation::default())?;
+                    let listing = worker::bolt_groups_at(&worker, store, &control)?;
+                    Ok((listing.groups, listing.revision.map(Into::into)))
+                })();
                 let _ = tx.send(result);
             });
         if spawned.is_ok() {
@@ -1281,22 +1137,25 @@ impl App {
         })
     }
 
-    /// Starts the definition fetch on a worker: the read-only `show-library` a user types. The
-    /// pair is recorded before the reply arrives, so a slow or failed reply never respawns for
-    /// the same pair; a failed fetch draws no preview until the form names another pair.
+    /// Starts a definition fetch for the preview. Tracks the pair so each request runs once.
     pub(crate) fn start_spec_load(&mut self, pair: (String, String)) {
         if self.other_command_running() {
             return;
         }
-        let cli = self.source.cli.clone();
-        let stats = Arc::clone(&self.stats);
-        let args = spec_args(&pair.0, &pair.1);
+        let query = LibraryFastener {
+            library: pair.0.clone(),
+            designation: pair.1.clone(),
+        };
+        self.bolt.spec = None;
         let (tx, rx) = channel();
         let spawned = std::thread::Builder::new()
             .name("beamcraft-bolt-spec".into())
             .spawn(move || {
-                let result = command::run(&cli, &args, command::DEADLINE, &stats)
-                    .and_then(|out| parse_spec(out.code, &out.stdout));
+                let result = (|| {
+                    let worker = command::model_worker()?;
+                    let control = command::control_for(Cancellation::default())?;
+                    Ok(worker::fastener_at(&worker, query, &control)?)
+                })();
                 let _ = tx.send(result);
             });
         match spawned {
@@ -1306,48 +1165,39 @@ impl App {
         self.bolt.spec_for = Some(pair);
     }
 
-    /// Starts the committed `create-bolt-group` or `update-bolt-group` on a worker: the same
-    /// command a user types.
+    /// Starts the verified bolt group write.
     pub(crate) fn start_bolt_commit(&mut self) {
+        if self.source.read_only() {
+            return;
+        }
         if self.other_command_running() {
             self.bolt.note = Some(Err(
                 "another command is running; wait for it to finish.".into()
             ));
             return;
         }
-        let normal = self.bolt_plane_normal();
-        let editing = self.bolt.edit_target.is_some();
-        let args = match if editing {
-            update_args(
-                &self.bolt,
-                normal,
-                &self.source.store,
-                self.source.actor.as_deref(),
-            )
-        } else {
-            create_args(
-                &self.bolt,
-                normal,
-                &self.source.store,
-                self.source.actor.as_deref(),
-            )
-        } {
-            Ok(args) => args,
+        let request = match edit_request(
+            &self.bolt,
+            self.bolt_plane_normal(),
+            self.source.store.clone(),
+            self.source.actor.clone(),
+        ) {
+            Ok(request) => request,
             Err(message) => {
                 self.bolt.note = Some(Err(message));
                 return;
             }
         };
-        let cli = self.source.cli.clone();
-        let stats = Arc::clone(&self.stats);
         let (tx, rx) = channel();
         let spawned = std::thread::Builder::new()
-            .name("beamcraft-bolt-create".into())
+            .name("beamcraft-bolt-write".into())
             .spawn(move || {
-                let result = command::run(&cli, &args, command::DEADLINE, &stats).and_then(|out| {
-                    let reply = decode(&out.stdout)?;
-                    rejection(&reply, out.code).map_or(Ok(()), Err)
-                });
+                let result = (|| {
+                    let worker = command::model_worker()?;
+                    let control = command::control_for(Cancellation::default())?;
+                    worker::edit_bolt_group_at(&worker, request, &control)?;
+                    Ok(())
+                })();
                 let _ = tx.send(result);
             });
         match spawned {
@@ -1362,8 +1212,7 @@ impl App {
     /// Drains the listings, the definition fetch and the commit; a success reloads the model
     /// the viewport shows.
     pub(crate) fn poll_bolt(&mut self) {
-        // The definition of the form's designation, fetched once per pair by the read-only
-        // `show-library` a user types; the preview draws from it.
+        // Fetch the definition once per selected library and designation for the preview.
         if let Some(pair) = self.bolt.spec_query() {
             self.start_spec_load(pair);
         }
@@ -1372,7 +1221,7 @@ impl App {
                 Ok(result) => Some(result),
                 Err(TryRecvError::Empty) => None,
                 Err(TryRecvError::Disconnected) => Some(Err(ToolError::local(
-                    "CLI_FAILED",
+                    "BACKEND_UNAVAILABLE",
                     "The definition fetch ended without a result.",
                 ))),
             };
@@ -1392,7 +1241,7 @@ impl App {
                 Ok(result) => Some(result),
                 Err(TryRecvError::Empty) => None,
                 Err(TryRecvError::Disconnected) => Some(Err(ToolError::local(
-                    "CLI_FAILED",
+                    "BACKEND_UNAVAILABLE",
                     "The groups listing ended without a result.",
                 ))),
             };
@@ -1400,19 +1249,21 @@ impl App {
                 self.bolt.groups_job = None;
             }
             match outcome {
-                Some(Ok(groups)) => {
+                Some(Ok((groups, base))) => {
                     // A bolt group selected before its listing arrived takes its name now,
                     // so the panel and the status line say which group is selected.
                     if let Some(group) = self
                         .editor
                         .selected()
                         .filter(|info| info.kind == "bolt group" && info.name.is_empty())
-                        .and_then(|info| groups.iter().find(|group| group.id == info.id))
+                        .and_then(|info| ElementId::parse(&info.id).ok())
+                        .and_then(|id| groups.iter().find(|group| group.id == id))
                     {
-                        let (id, name) = (group.id.clone(), group.name.clone());
+                        let (id, name) = (group.id.to_string(), group.name.clone());
                         self.editor.rename_selected(&id, name);
                     }
                     self.bolt.groups = groups;
+                    self.bolt.groups_base = base;
                 }
                 Some(Err(error)) => self.bolt.note = Some(Err(error.to_string())),
                 None => {}
@@ -1423,7 +1274,7 @@ impl App {
                 Ok(result) => result,
                 Err(TryRecvError::Empty) => return,
                 Err(TryRecvError::Disconnected) => Err(ToolError::local(
-                    "CLI_FAILED",
+                    "BACKEND_UNAVAILABLE",
                     "The library listing ended without a result.",
                 )),
             };
@@ -1457,7 +1308,7 @@ impl App {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => Err(ToolError::local(
-                "CLI_FAILED",
+                "OUTCOME_UNKNOWN",
                 "The bolt command ended without a result.",
             )),
         };
@@ -1483,6 +1334,87 @@ impl App {
         }
     }
 
+    pub(super) fn finish_bulk_bolt_edit(&mut self) {
+        self.bolt.multiple = None;
+    }
+
+    pub(super) fn multiple_bolt_properties(&mut self, ui: &mut egui::Ui, ids: &[String]) {
+        let busy = self.other_command_running() || self.select_job.is_some();
+        crate::kit::type_box(
+            ui,
+            crate::theme::Icon::Bolt,
+            &format!("{} bolt groups selected", ids.len()),
+        );
+        if self.props.head_stamp().is_none()
+            || self.bolt.groups_base.as_ref() != self.props.head_stamp()
+        {
+            if self.bolt.groups_job.is_some() {
+                ui.spinner();
+            } else if ui
+                .add_enabled(!busy, egui::Button::new("Reload properties"))
+                .clicked()
+            {
+                self.bolt_load();
+            }
+            return;
+        }
+        let Some(base) = self.bolt.groups_base.clone() else {
+            return;
+        };
+        let groups: Vec<_> = ids
+            .iter()
+            .filter_map(|id| {
+                self.bolt
+                    .groups
+                    .iter()
+                    .find(|group| group.id.to_string() == *id)
+            })
+            .collect();
+        if groups.len() != ids.len() {
+            ui.label(
+                "The model did not return editable placement data for every selected bolt group.",
+            );
+            return;
+        }
+        if self
+            .bolt
+            .multiple
+            .as_ref()
+            .is_none_or(|edit| edit.ids != ids || edit.base != base)
+        {
+            self.bolt.multiple = MultipleGroups::new(ids.to_vec(), base, &groups);
+        }
+        let Some(edit) = &mut self.bolt.multiple else {
+            return;
+        };
+        ui.add_enabled_ui(!busy, |ui| edit.form(ui));
+        let changed =
+            edit.pattern_edited || edit.repin || edit.values.iter().any(|field| field.edited);
+        let done = crate::kit::actions(ui, "Apply", changed, "Reset", busy);
+        if done.cancel {
+            self.bolt.multiple = None;
+        } else if done.primary {
+            let mut commands = Vec::new();
+            for group in groups {
+                match edit.request(group, self.source.store.clone(), self.source.actor.clone()) {
+                    Ok(Some(request)) => {
+                        commands.push(worker::PropertyChange::Bolt(Box::new(request)))
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        self.props_note = Some(Err(error));
+                        return;
+                    }
+                }
+            }
+            let base = edit.base.manifest_digest.clone();
+            let store = self.source.store.clone();
+            self.spawn_property_job(move |worker| {
+                command::commit_properties(worker, &store, base, commands)
+            });
+        }
+    }
+
     /// The preview the Bolt bench draws for the form as filled: the row and the holes the
     /// engine decides over the parts the snapshot shows. `None` draws nothing — a command
     /// running, an incomplete form, a definition the form has not fetched yet, a part the
@@ -1505,9 +1437,9 @@ impl App {
         {
             return None;
         }
-        let (digest, spec) = self.bolt.spec.as_ref()?;
-        let normal = self.bolt_plane_normal();
-        let inputs = preview_inputs(&self.bolt, normal, *digest, spec).ok()?;
+        let fastener = self.bolt.spec.as_ref()?;
+        let (_, input) = group_input(&self.bolt, self.bolt_plane_normal()).ok()?;
+        let inputs = input.bind(fastener.clone(), None);
         let row = steel::engine::bolt::preview_row(&inputs).ok()?;
         // The display budget: a preview past this many candidate holes is noise, and the
         // commit's own caps still govern the real group.
@@ -1581,12 +1513,16 @@ impl App {
         );
         // The listing is shown from a local copy: picking a row mutates the panel mid-loop.
         let listed_groups = self.bolt.groups.clone();
-        let loaded_id = self.bolt.edit_target.clone();
+        let loaded_id = self
+            .bolt
+            .edit_target
+            .as_deref()
+            .and_then(|id| ElementId::parse(id).ok());
         kit::section(ui, "bolt", "Group", true, |ui| {
             kit::prop_row(ui, "Groups", |ui| {
                 let loaded = listed_groups
                     .iter()
-                    .find(|listed| Some(listed.id.as_str()) == loaded_id.as_deref());
+                    .find(|listed| Some(listed.id) == loaded_id);
                 egui::ComboBox::from_id_salt("bolt-groups")
                     .width((ui.available_width() - kit::SPACE_XS).max(60.0))
                     .truncate()
@@ -1597,7 +1533,8 @@ impl App {
                     })
                     .show_ui(ui, |ui| {
                         for listed in &listed_groups {
-                            let label = format!("{} · {}", listed.name, listed.spacings.len() + 1);
+                            let label =
+                                format!("{} · {}", listed.name, listed.spec.spacings_mm.len() + 1);
                             if ui
                                 .selectable_label(loaded.is_some_and(|l| l.id == listed.id), label)
                                 .clicked()
@@ -1771,81 +1708,56 @@ mod tests {
         panel
     }
 
-    fn args(spacing: Spacing) -> Vec<String> {
-        let mut panel = form();
-        panel.spacing = spacing;
-        create_args(&panel, [0.0, 0.0, 1.0], Path::new("S"), None).unwrap()
-    }
-
     #[test]
-    fn the_form_builds_the_exact_create_bolt_group_command() {
-        assert_eq!(
-            args(Spacing::List),
-            vec![
-                "create-bolt-group",
-                "--store",
-                "S",
-                "--name",
-                "Bolt group",
-                "--parts",
-                &format!("{MAIN},{OTHER}"),
-                "--fastener-library",
-                "fasteners.usda",
-                "--designation",
-                "SYN-BOLT-12x50",
-                "--point1",
-                "100,250,0",
-                "--point2",
-                "600,250,0",
-                "--plane-normal",
-                "0,0,1",
-                "--rotation-deg",
-                "0",
-                "--on-plane",
-                "0",
-                "--depth",
-                "0",
-                "--offset-start",
-                "50",
-                "--spacings",
-                "150",
-                "--washer-under-head",
-                "true",
-                "--washer-under-nut",
-                "true",
-                "--hole-mode",
-                "generate",
-            ]
-        );
-        let mut pitched = form();
-        pitched.spacing = Spacing::Pitch;
-        pitched.rotation = "90".into();
-        pitched.depth = "-10".into();
-        pitched.holes = Holes::Quiet;
-        pitched.clearance = "1.5".into();
-        let pitched =
-            create_args(&pitched, [0.0, 1.0, 0.0], Path::new("S"), Some("actor")).unwrap();
-        for expected in [
-            &["--pitch", "150"],
-            &["--count", "2"],
-            &["--rotation-deg", "90"],
-            &["--depth", "-10"],
-            &["--plane-normal", "0,1,0"],
-            &["--hole-mode", "none"],
-            &["--hole-clearance", "1.5"],
-            &["--actor-id", "actor"],
+    fn the_form_uses_typed_spacing_patterns() {
+        for (spacing, expected) in [
+            (Spacing::List, BoltSpacing::Spacings(vec![150.0])),
+            (
+                Spacing::Pitch,
+                BoltSpacing::Pitch {
+                    count: 2,
+                    pitch_mm: 150.0,
+                },
+            ),
+            (
+                Spacing::OffsetEnd,
+                BoltSpacing::OffsetEnd {
+                    count: 2,
+                    offset_end_mm: 50.0,
+                },
+            ),
         ] {
-            assert!(
-                pitched.windows(2).any(|pair| pair == expected),
-                "{expected:?}"
+            let mut panel = form();
+            panel.spacing = spacing;
+            panel.rotation = "45".into();
+            panel.depth = "-10".into();
+            panel.clearance = "1.5".into();
+            panel.holes = Holes::Quiet;
+            let normal = [0.0, 1.0, 0.0];
+            let request =
+                edit_request(&panel, normal, PathBuf::from("S"), Some("actor".into())).unwrap();
+            let BoltEdit::Create(entry) = request.edit else {
+                panic!("the form should create a group");
+            };
+            assert_eq!(entry.library, "fasteners.usda");
+            assert_eq!(entry.designation, "SYN-BOLT-12x50");
+            assert_eq!(request.actor.as_deref(), Some("actor"));
+            assert_eq!(request.input.point1_mm, [100.0, 250.0, 0.0]);
+            assert_eq!(request.input.point2_mm, [600.0, 250.0, 0.0]);
+            assert_eq!(
+                request.input.parts,
+                [
+                    ElementId::parse(MAIN).unwrap(),
+                    ElementId::parse(OTHER).unwrap()
+                ]
             );
+            assert_eq!(request.input.spacing, expected);
+            assert_eq!(request.input.plane_normal_mm, normal);
+            assert_eq!(request.input.rotation_rad, 45_f64.to_radians());
+            assert_eq!(request.input.depth_mm, -10.0);
+            assert_eq!(request.input.hole_mode, Some(HoleMode::None));
+            assert_eq!(request.input.hole_clearance_mm, Some(1.5));
         }
-        let mut ended = form();
-        ended.spacing = Spacing::OffsetEnd;
-        let ended = create_args(&ended, [0.0, 0.0, 1.0], Path::new("S"), None).unwrap();
-        assert!(ended.windows(2).any(|pair| pair == ["--offset-end", "50"]));
-        assert!(ended.windows(2).any(|pair| pair == ["--count", "2"]));
-        assert!(!ended.windows(2).any(|pair| pair == ["--spacings", "150"]));
     }
 
     #[test]
@@ -1853,7 +1765,7 @@ mod tests {
         let refused = |change: &dyn Fn(&mut Panel)| {
             let mut panel = form();
             change(&mut panel);
-            create_args(&panel, [0.0, 0.0, 1.0], Path::new("S"), None)
+            edit_request(&panel, [0.0, 0.0, 1.0], PathBuf::from("S"), None)
                 .err()
                 .unwrap_or_else(|| panic!("the form must refuse"))
         };
@@ -1881,7 +1793,7 @@ mod tests {
             let mut panel = form();
             panel.spacing = Spacing::Pitch;
             change(&mut panel);
-            create_args(&panel, [0.0, 0.0, 1.0], Path::new("S"), None)
+            edit_request(&panel, [0.0, 0.0, 1.0], PathBuf::from("S"), None)
                 .err()
                 .unwrap_or_else(|| panic!("the form must refuse"))
         };
@@ -1890,14 +1802,14 @@ mod tests {
         assert!(pitched(&|p| p.count = "2.5".into()).contains("Count"));
         // An engine-level value (a non-positive spacing) reaches the real command.
         assert!(
-            create_args(
+            edit_request(
                 &{
                     let mut panel = form();
                     panel.spacings = "0".into();
                     panel
                 },
                 [0.0, 0.0, 1.0],
-                Path::new("S"),
+                PathBuf::from("S"),
                 None,
             )
             .is_ok()
@@ -1905,156 +1817,36 @@ mod tests {
     }
 
     #[test]
-    fn parse_entries_reads_the_designations_and_refuses_a_bad_reply() {
-        let listing =
-            br#"{"outcome":"library","entries":[{"designation":"A"},{"designation":"B"}]}"#;
-        let parsed = parse_entries(Some(0), listing).unwrap();
-        assert_eq!(parsed, ["A", "B"]);
-        assert!(parse_entries(Some(0), b"not json").is_err());
-        let refused = br#"{"outcome":"rejected","code":"LIBRARY_UNREADABLE","message":"no"}"#;
-        assert!(parse_entries(Some(2), refused).is_err());
-        assert!(
-            parse_entries(Some(0), br#"{"outcome":"library"}"#)
-                .unwrap()
-                .is_empty()
-        );
-    }
-
-    /// The form of one loaded group, as `bolts` reports it for the shipped synthetic library.
-    fn listed() -> Listing {
-        Listing {
-            id: "019a7bf0-0000-7000-8000-00000071c001".into(),
-            name: "G1".into(),
-            parts: vec![MAIN.to_owned(), OTHER.to_owned()],
-            point1: [100.0, 250.0, 0.0],
-            point2: [600.0, 250.0, 0.0],
-            normal: [0.0, 0.0, 1.0],
-            rotation_rad: 0.0,
-            on_plane: 0.0,
-            depth: 0.0,
-            offset_start: 50.0,
-            spacing_mode: "spacings".into(),
-            spacing_value: 0.0,
-            spacings: vec![150.0],
-            washer_head: true,
-            washer_nut: true,
-            hole_mode: "generate".into(),
-            hole_clearance: Some(1.5),
-        }
-    }
-
-    #[test]
-    fn update_args_sends_the_whole_edit_and_repins_only_when_asked() {
+    fn the_edit_keeps_the_pinned_definition_and_length_unless_repinning() {
         let mut panel = form();
-        panel.edit_target = Some("019a7bf0-0000-7000-8000-00000071c001".into());
-        panel.normal = Some([0.0, 0.0, 1.0]);
-        let updated = update_args(&panel, [0.0, 0.0, 1.0], Path::new("S"), None).unwrap();
+        let id = ElementId::parse("019a7bf0-0000-7000-8000-00000071c001").unwrap();
+        panel.edit_target = Some(id.to_string());
+        let request =
+            |panel: &Panel| edit_request(panel, [0.0, 0.0, 1.0], PathBuf::from("S"), None);
+        let edit = request(&panel).unwrap();
         assert_eq!(
-            updated[..10],
-            [
-                "update-bolt-group".to_owned(),
-                "--store".into(),
-                "S".into(),
-                "--target".into(),
-                "019a7bf0-0000-7000-8000-00000071c001".to_owned(),
-                "--name".into(),
-                "Bolt group".into(),
-                "--parts".into(),
-                format!("{MAIN},{OTHER}"),
-                "--point1".into(),
-            ]
+            edit.edit,
+            BoltEdit::Update {
+                target: id,
+                repin: None
+            }
         );
-        assert!(!updated.iter().any(|arg| arg == "--repin"));
-        assert!(!updated.iter().any(|arg| arg == "--fastener-library"));
-        assert!(!updated.iter().any(|arg| arg == "--length-mode"));
-        assert!(updated.windows(2).any(|pair| pair == ["--spacings", "150"]));
-        // A repin names the library entry it follows, and travels without one the form refuses.
-        panel.repin = true;
-        panel.library = String::new();
-        assert_eq!(
-            update_args(&panel, [0.0, 0.0, 1.0], Path::new("S"), None).unwrap_err(),
-            "Library: enter the path of the fastener library file."
-        );
-        panel.library = "fasteners.usda".into();
-        panel.designation = String::new();
-        assert!(
-            update_args(&panel, [0.0, 0.0, 1.0], Path::new("S"), None)
-                .unwrap_err()
-                .contains("Designation")
-        );
-        panel.designation = "SYN-BOLT-12x50".into();
-        let repinned = update_args(&panel, [0.0, 0.0, 1.0], Path::new("S"), None).unwrap();
-        assert!(repinned.windows(2).any(|pair| pair == ["--repin", "true"]));
-        assert!(
-            repinned
-                .windows(2)
-                .any(|pair| pair == ["--fastener-library", "fasteners.usda"])
-        );
-        // No target, no update.
-        panel.edit_target = None;
-        assert_eq!(
-            update_args(&panel, [0.0, 0.0, 1.0], Path::new("S"), None).unwrap_err(),
-            "No group is loaded for editing."
-        );
-    }
+        assert!(edit.input.length.is_none());
 
-    #[test]
-    fn a_loaded_listing_fills_the_form_across_the_stored_patterns() {
-        // The listing itself parses from the reply's own text shapes.
-        let reply = br#"{"outcome":"bolts","bolt_groups":[
-            {"id":"019a7bf0-0000-7000-8000-00000071c001","name":"G1",
-             "parts":["0197aabb-ccdd-7ebb-9beb-59df63a5fc11","0197aabb-ccdd-7ebb-9beb-59df63a5fc12"],
-             "fastener":"ab","count":"2",
-             "point1_mm":["100","250","0"],"point2_mm":["600","250","0"],
-             "plane_normal_mm":["0","0","1"],"rotation_rad":"0.017453292519943295",
-             "on_plane_mm":"2.5","depth_mm":"-4","offset_start_mm":"50",
-             "spacing_mode":"pitch","spacing_value_mm":"150","spacings_mm":["150","150"],
-             "length_mode":"fixed","length_mm":"60",
-             "washer_under_head":"true","washer_under_nut":"false",
-             "hole_mode":"none","hole_clearance_mm":null}]}"#;
-        let groups = parse_groups(Some(0), reply).unwrap();
-        assert_eq!(groups.len(), 1);
-        assert!(parse_groups(Some(0), b"no").is_err());
-        // The stored values come back as the form's texts, one edit away from the command.
-        let mut panel = Panel::empty();
-        panel.load_group(&groups[0]);
-        assert_eq!(panel.edit_target.as_deref(), Some(groups[0].id.as_str()));
-        assert_eq!(panel.parts, groups[0].parts);
-        assert_eq!(panel.point1, Some([100.0, 250.0, 0.0]));
-        assert_eq!(panel.rotation, "1");
-        assert_eq!(panel.on_plane, "2.5");
-        assert_eq!(panel.depth, "-4");
-        assert_eq!(panel.offset_start, "50");
-        assert_eq!(panel.spacing, Spacing::Pitch);
-        assert_eq!(panel.pitch, "150");
-        assert_eq!(panel.count, "3");
-        assert!(!panel.washer_nut);
-        assert_eq!(panel.holes, Holes::Quiet);
-        assert_eq!(panel.clearance, "");
-        // The loaded form round-trips through the update arguments: the stored radians come
-        // back within the degree the form holds, and the normal is the stored one.
-        panel.repin = false;
-        let updated = update_args(&panel, panel.normal.unwrap(), Path::new("S"), None).unwrap();
-        let rotation = updated
-            .iter()
-            .position(|arg| arg == "--rotation-deg")
-            .map(|index| updated[index + 1].parse::<f64>().unwrap())
-            .unwrap();
-        assert!((rotation - groups[0].rotation_rad.to_degrees()).abs() < 1e-6);
-        assert!(
-            updated
-                .windows(2)
-                .any(|pair| pair == ["--plane-normal", "0,0,1"])
+        panel.repin = true;
+        panel.library.clear();
+        assert!(request(&panel).unwrap_err().contains("Library"));
+        panel.library = "fasteners.usda".into();
+        assert_eq!(
+            request(&panel).unwrap().edit,
+            BoltEdit::Update {
+                target: id,
+                repin: Some(LibraryFastener {
+                    library: "fasteners.usda".into(),
+                    designation: "SYN-BOLT-12x50".into(),
+                }),
+            }
         );
-        // An explicit list and an offset-end group load into their own patterns.
-        let mut list = listed();
-        list.spacing_mode = "offset_end".into();
-        list.spacing_value = 45.0;
-        let mut panel = Panel::empty();
-        panel.load_group(&list);
-        assert_eq!(panel.spacing, Spacing::OffsetEnd);
-        assert_eq!(panel.offset_end, "45");
-        assert_eq!(panel.count, "2");
     }
 
     #[test]
@@ -2064,132 +1856,6 @@ mod tests {
         assert_eq!(clean(1.5), "1.5");
         assert_eq!(clean(-10.0), "-10");
         assert_eq!(clean(2.25), "2.25");
-    }
-
-    /// One `show-library` reply of a washered bolt entry, as the CLI's definition view spells
-    /// it: the washer as three flat dimensions, the switches as booleans.
-    fn spec_reply() -> Vec<u8> {
-        br#"{"outcome":"library_entry",
-            "library":{"id":"lib","digest":"aa"},"library_path":"fasteners.usda",
-            "entry":{
-              "digest":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-              "kind":"fastener","units":"mm","schema_version":"0.1.0","display_name":null,
-              "fastener_kind":"bolt","head_kind":"hex",
-              "nominal_diameter_mm":12,"head_across_flats_mm":18,"head_height_mm":7.5,
-              "nut_across_flats_mm":18,"nut_height_mm":9,
-              "washer_outer_diameter_mm":24,"washer_inner_diameter_mm":13,"washer_thickness_mm":2,
-              "hole_clearance_mm":1.5,"lengths_mm":[30,40,50,55],"thread_protrusion_mm":3,
-              "mass_each_kg":null,"washer_under_head":true,"washer_under_nut":true,
-              "hole_mode":"generate","designation":"SYN-BOLT-12x50","standard":null,"grade":null
-            },
-            "shadowed":null}"#
-            .to_vec()
-    }
-
-    #[test]
-    fn parse_spec_reads_the_reply_the_cli_spells() {
-        let (digest, spec) = parse_spec(Some(0), &spec_reply()).unwrap();
-        assert_eq!(
-            digest.to_string(),
-            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-        );
-        assert_eq!(spec.designation.as_deref(), Some("SYN-BOLT-12x50"));
-        assert_eq!(spec.nominal_diameter_mm, 12.0);
-        assert_eq!(spec.washer.as_ref().map(|w| w.thickness_mm), Some(2.0));
-        assert!(spec.washer_under_head && spec.washer_under_nut);
-        assert_eq!(spec.lengths_mm, [30.0, 40.0, 50.0, 55.0]);
-        assert_eq!(spec.hole_mode, HoleMode::Generate);
-        // Refusals: not json, a rejected command, a non-fastener entry, an unreadable digest,
-        // a definition the model refuses.
-        assert!(parse_spec(Some(0), b"not json").is_err());
-        let refused = br#"{"outcome":"rejected","code":"LIBRARY_UNREADABLE","message":"no"}"#;
-        assert!(parse_spec(Some(2), refused).is_err());
-        let profile = br#"{"outcome":"library_entry","entry":{"kind":"section_profile"}}"#;
-        assert!(parse_spec(Some(0), profile).is_err());
-        let bare = br#"{"outcome":"library_entry","entry":{"kind":"fastener","digest":"aa"}}"#;
-        assert!(parse_spec(Some(0), bare).is_err());
-        let nutless = br#"{"outcome":"library_entry","entry":{"kind":"fastener",
-            "digest":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-            "fastener_kind":"bolt","head_kind":"hex","nominal_diameter_mm":12,
-            "head_across_flats_mm":18,"head_height_mm":7.5,"hole_clearance_mm":1.5,
-            "lengths_mm":[30],"thread_protrusion_mm":3,"washer_under_head":false,
-            "washer_under_nut":false,"hole_mode":"generate"}}"#;
-        assert!(parse_spec(Some(0), nutless).is_err());
-    }
-
-    #[test]
-    fn the_preview_inputs_match_the_commit_argv_across_the_patterns() {
-        let (digest, spec) = parse_spec(Some(0), &spec_reply()).unwrap();
-        // List, pitch and offset-end: the argv the commit sends and the inputs the preview
-        // builds read the same numbers from the same form.
-        for spacing in [Spacing::List, Spacing::Pitch, Spacing::OffsetEnd] {
-            let mut panel = form();
-            panel.spacing = spacing;
-            panel.rotation = "45".into();
-            panel.on_plane = "2.5".into();
-            panel.depth = "-4".into();
-            panel.holes = Holes::Quiet;
-            panel.clearance = "1.5".into();
-            let normal = [0.0, 1.0, 0.0];
-            let argv = create_args(&panel, normal, Path::new("S"), None).unwrap();
-            let inputs = preview_inputs(&panel, normal, digest, &spec).unwrap();
-            let pair = |key: &str| {
-                let at = argv
-                    .iter()
-                    .position(|arg| arg == key)
-                    .unwrap_or_else(|| panic!("{key} is in the argv"));
-                argv[at + 1].clone()
-            };
-            assert_eq!(pair("--point1"), point_text(inputs.point1_mm));
-            assert_eq!(pair("--point2"), point_text(inputs.point2_mm));
-            assert_eq!(pair("--plane-normal"), point_text(inputs.plane_normal_mm));
-            let rotation = pair("--rotation-deg").parse::<f64>().unwrap();
-            assert_eq!(inputs.rotation_rad, rotation.to_radians());
-            assert_eq!(inputs.on_plane_mm.to_string(), pair("--on-plane"));
-            assert_eq!(inputs.depth_mm.to_string(), pair("--depth"));
-            assert_eq!(inputs.offset_start_mm.to_string(), pair("--offset-start"));
-            match (&inputs.spacing, spacing) {
-                (BoltSpacing::Spacings(list), Spacing::List) => {
-                    assert_eq!(
-                        pair("--spacings"),
-                        list.iter()
-                            .map(f64::to_string)
-                            .collect::<Vec<_>>()
-                            .join(",")
-                    );
-                }
-                (
-                    BoltSpacing::Pitch {
-                        count,
-                        pitch_mm: pitch,
-                    },
-                    Spacing::Pitch,
-                ) => {
-                    assert_eq!(pitch.to_string(), pair("--pitch"));
-                    assert_eq!(count.to_string(), pair("--count"));
-                }
-                (
-                    BoltSpacing::OffsetEnd {
-                        count,
-                        offset_end_mm: end,
-                    },
-                    Spacing::OffsetEnd,
-                ) => {
-                    assert_eq!(end.to_string(), pair("--offset-end"));
-                    assert_eq!(count.to_string(), pair("--count"));
-                }
-                _ => panic!("the pattern does not round-trip"),
-            }
-            assert_eq!(inputs.washer_under_head, Some(panel.washer_head));
-            assert_eq!(inputs.washer_under_nut, Some(panel.washer_nut));
-            assert_eq!(inputs.hole_mode, Some(HoleMode::None));
-            assert_eq!(inputs.hole_clearance_mm, Some(1.5));
-            assert_eq!(inputs.length, BoltLength::Auto);
-            // A malformed field refuses both the argv and the preview inputs.
-            panel.offset_start = "wide".into();
-            assert!(create_args(&panel, normal, Path::new("S"), None).is_err());
-            assert!(preview_inputs(&panel, normal, digest, &spec).is_err());
-        }
     }
 
     #[test]

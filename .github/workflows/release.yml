@@ -34,7 +34,7 @@ jobs:
           key: dist-${{ matrix.target }}
 
       - name: Build
-        run: cargo build --profile dist --locked --target ${{ matrix.target }} -p beamcraft-cli -p beamcraft-ui
+        run: cargo build --profile dist --locked --target ${{ matrix.target }} -p beamcraft-cli -p beamcraft-ui -p beamcraft-usd-worker
 
       - name: Package
         shell: bash
@@ -65,15 +65,18 @@ jobs:
             test -f "$dir/BeamCraft.iconset/icon_512x512@2x.png"
             ./BeamCraft.app/Contents/MacOS/beamcraft --version
             test -f BeamCraft.app/Contents/MacOS/beamcraft-ui
+            test -f BeamCraft.app/Contents/MacOS/beamcraft-usd-worker
             test -f BeamCraft.app/Contents/Resources/assets/fonts/inter/Inter-Regular.ttf
             test -f BeamCraft.app/Contents/Resources/environments/europe/din-fasteners.usda
           else
             if [ "${{ matrix.kind }}" = win ]; then
               ./beamcraft.exe --version
               test -f beamcraft-ui.exe
+              test -f beamcraft-usd-worker.exe
             else
               ./beamcraft --version
               test -f beamcraft-ui
+              test -f beamcraft-usd-worker
             fi
             test -f assets/fonts/inter/Inter-Regular.ttf
             test -f environments/europe/din-fasteners.usda

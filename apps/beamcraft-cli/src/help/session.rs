@@ -29,7 +29,8 @@ pub(super) const HELP: &str = concat!(
     "one-process ones and the batch words work as in a session; the answer is one JSON ",
     "summary {outcome: script_complete, commands, failed, replies} whose replies carry ",
     "each command's exit code and reply in order; a command-level refusal is an entry, not ",
-    "a process status, and a script that ends with an open batch abandons it; only ",
-    "--store and --file are options of run-script itself, a nested session or script is ",
-    "refused, and every line must name the script's own --store)",
+    "a process status, and a script that ends with an open batch abandons it. A nested ",
+    "session or script is refused, and every line must name the script's own --store. ",
+    "With --atomic-base SHA256, the script must contain batchable commands. It checks the ",
+    "head digest, stops at the first refusal, and publishes all edits as one revision.)",
 );

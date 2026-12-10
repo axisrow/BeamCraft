@@ -5,13 +5,11 @@
 //!
 //! `open-revision` verifies the manifest and every blob, which says nothing about whether this
 //! build can interpret the layers: a store written by a build with another layer mapping
-//! (another `SCHEMA_DESCRIPTOR` digest) is intact yet every content command refuses it with
-//! `UNSUPPORTED_VERSION`. Pre-alpha stores are deliberately not migrated, so the honest answer
-//! is to report the store's pins next to this build's digest and let `open-revision` refuse an
-//! incompatible store instead of calling it verified.
+//! can be intact yet unreadable by content commands. Report the store's pins next to this build's
+//! digest and let `open-revision` refuse mappings outside the supported set.
 
 use beamcraft_host::revision::Revision;
-use beamcraft_layer_engine::authored::{schema_identity, stored_schema_pins};
+use beamcraft_layer_engine::authored::{pin_accepted, schema_identity, stored_schema_pins};
 use session::Refusal;
 use session::pipeline::{ROOT_LAYER, base_with_layers, open_base};
 
@@ -22,7 +20,7 @@ pub struct SchemaStatus {
     pub store_digests: Vec<String>,
     /// The digest of this build's layer mapping.
     pub build_digest: String,
-    /// Whether every pin is this build's digest, so content commands can read the store.
+    /// Whether this build can read every mapping pinned by the store.
     pub compatible: bool,
 }
 
@@ -46,7 +44,10 @@ pub fn schema_status(
     let request = open_base(&base)?;
     let store_digests = stored_schema_pins(&request)?;
     let build_digest = schema_identity()?.digest.to_string();
-    let compatible = store_digests.iter().all(|pin| *pin == build_digest);
+    let mut compatible = true;
+    for pin in &store_digests {
+        compatible &= pin_accepted(pin)?;
+    }
     Ok(Some(SchemaStatus {
         store_digests,
         build_digest,

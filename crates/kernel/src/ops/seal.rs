@@ -29,6 +29,8 @@ pub enum OpKind {
     Sweep,
     /// A ruled surface between two contours (G13).
     Ruled,
+    /// A plate with vertically offset contour vertices.
+    PlateCornerOffsets,
 }
 
 /// An uncertified candidate in operation-local numbering.

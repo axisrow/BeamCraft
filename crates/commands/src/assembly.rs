@@ -25,7 +25,9 @@ use crate::plate::{check_footprint, prior_op_with, property, replay_summary, tex
 use crate::publication::{PublishRequest, changed_layers, publish_revision};
 use beamcraft_engine::assembly::{Membership, PartKind};
 use beamcraft_engine::footprint::Footprint;
-use beamcraft_host::revision::{CommitHook, CommitOutcome, RevisionError, RevisionStore, Uuid7};
+use beamcraft_host::revision::{
+    CommitHook, CommitOutcome, Revision, RevisionError, RevisionStore, Uuid7,
+};
 use beamcraft_layer_engine::authored::{
     Change, Element, Placement as LayerPlacement, Prepare, Shape, schema_identity, validate_layers,
 };
@@ -37,12 +39,13 @@ use beamcraft_model::command::{
 use beamcraft_model::digest::ContentDigest;
 use beamcraft_model::error::ErrorCode;
 use beamcraft_model::id::{ElementId, OpId, ProjectId, RevisionId, WorkspaceId};
+use serde::{Deserialize, Serialize};
 use session::Refusal;
 use session::pipeline::{
     Base, RevisionSummary, base_of, control, has_head, host_uuid, integrity, load_base, open_base,
     summarize,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use steel::engine::transaction::PriorOp;
 
 /// Identities of one A01 call beyond the command itself.
@@ -61,18 +64,161 @@ pub struct AssemblyContext {
 }
 
 /// One assembly of the head.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AssemblyView {
     /// Identity.
+    #[serde(with = "crate::view::identity")]
     pub id: ElementId,
     /// Label.
     pub name: String,
     /// The assembly it is a part of, when nested.
+    #[serde(with = "crate::view::identity::optional")]
     pub parent: Option<ElementId>,
     /// Direct parts, in identity order.
+    #[serde(with = "crate::view::identity::list")]
     pub parts: Vec<ElementId>,
     /// The main part, when the assembly has named one (A16.1).
+    #[serde(with = "crate::view::identity::optional")]
     pub main: Option<ElementId>,
+}
+
+/// One assembly editing operation accepted by both front ends.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Edit {
+    /// Creates an empty assembly with the supplied label.
+    Create {
+        /// Identity of the new assembly.
+        #[serde(with = "crate::view::identity")]
+        id: ElementId,
+        /// Assembly label.
+        name: String,
+    },
+    /// Adds a part to an assembly.
+    Attach {
+        /// Assembly receiving the part.
+        #[serde(with = "crate::view::identity")]
+        assembly: ElementId,
+        /// Part being attached.
+        #[serde(with = "crate::view::identity")]
+        part: ElementId,
+    },
+    /// Detaches a member from its assembly.
+    Detach {
+        /// Part being detached.
+        #[serde(with = "crate::view::identity")]
+        part: ElementId,
+    },
+    /// Designates an existing member as the main part.
+    SetMain {
+        /// Assembly being changed.
+        #[serde(with = "crate::view::identity")]
+        assembly: ElementId,
+        /// Member becoming the main part.
+        #[serde(with = "crate::view::identity")]
+        part: ElementId,
+    },
+    /// Dissolves an assembly into its component parts.
+    Explode {
+        /// Assembly being dissolved.
+        #[serde(with = "crate::view::identity")]
+        id: ElementId,
+    },
+}
+
+impl Edit {
+    /// The element identity whose assembly state changes.
+    pub fn subject(&self) -> ElementId {
+        match *self {
+            Self::Create { id, .. } | Self::Explode { id } => id,
+            Self::Attach { part, .. } | Self::Detach { part } => part,
+            Self::SetMain { assembly, .. } => assembly,
+        }
+    }
+
+    /// Applies the operation through the assembly validation and revision pipeline.
+    pub fn commit(
+        &self,
+        store: &RevisionStore,
+        context: &AssemblyContext,
+        hook: &mut dyn CommitHook,
+    ) -> Result<AssemblyChange, Refusal> {
+        match self {
+            Self::Create { id, name } => create_assembly(
+                store,
+                context,
+                &CreateAssembly {
+                    new_id: *id,
+                    name: name.clone(),
+                },
+                hook,
+            ),
+            Self::Attach { assembly, part } => attach(
+                store,
+                context,
+                &AttachToAssembly {
+                    assembly_id: *assembly,
+                    part_id: *part,
+                },
+                hook,
+            ),
+            Self::Detach { part } => {
+                detach(store, context, &DetachFromAssembly { part_id: *part }, hook)
+            }
+            Self::SetMain { assembly, part } => set_main_part(
+                store,
+                context,
+                &SetAssemblyMainPart {
+                    assembly_id: *assembly,
+                    part_id: *part,
+                },
+                hook,
+            ),
+            Self::Explode { id } => {
+                explode(store, context, &ExplodeAssembly { assembly_id: *id }, hook)
+            }
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Removal {
+    Assembly(Edit),
+    Element(ElementId),
+}
+
+/// Plans the assembly adjustments that precede deletion of selected elements.
+/// Dissolve assemblies with at most one remaining part and replace any main part that will go.
+pub(crate) fn plan_removal(assemblies: &[AssemblyView], ids: &[ElementId]) -> Vec<Removal> {
+    let selected: BTreeSet<_> = ids.iter().copied().collect();
+    let mut steps = Vec::new();
+    let mut dissolved = BTreeSet::new();
+    for assembly in assemblies {
+        let selected_assembly = selected.contains(&assembly.id);
+        let mut remaining = assembly
+            .parts
+            .iter()
+            .filter(|part| !selected.contains(*part));
+        let next_main = remaining.next().copied();
+        let parts_left = usize::from(next_main.is_some()) + remaining.count();
+        if selected_assembly || (parts_left < assembly.parts.len() && parts_left <= 1) {
+            steps.push(Removal::Assembly(Edit::Explode { id: assembly.id }));
+            dissolved.insert(assembly.id);
+        } else if assembly.main.is_some_and(|main| selected.contains(&main))
+            && let Some(part) = next_main
+        {
+            steps.push(Removal::Assembly(Edit::SetMain {
+                assembly: assembly.id,
+                part,
+            }));
+        }
+    }
+    steps.extend(
+        ids.iter()
+            .filter(|id| !dissolved.contains(*id))
+            .copied()
+            .map(Removal::Element),
+    );
+    steps
 }
 
 /// Result of one A01 command.
@@ -222,18 +368,26 @@ pub(crate) fn is_assembly(
 
 /// The assemblies of the verified head (empty for a store without a revision).
 pub fn assemblies(store: &RevisionStore) -> Result<Vec<AssemblyView>, Refusal> {
-    let control = control();
     let revision = match store.open() {
         Ok(revision) => revision,
         Err(RevisionError::NoRevision) => return Ok(Vec::new()),
         Err(error) => return Err(error.into()),
     };
+    if !session::draft::is_open() {
+        return assemblies_revision(&revision);
+    }
     let content = revision.manifest().content();
     let damaged = |_| integrity("head manifest identity is not a UUIDv7");
     let project = ProjectId::parse(content.project().as_str()).map_err(damaged)?;
     let workspace = WorkspaceId::parse(content.workspace().as_str()).map_err(damaged)?;
     let (_, base) = load_base(store, &project, &workspace)?;
-    Ok(views(&model_of(&open_base(&base)?, &control)?))
+    Ok(views(&model_of(&open_base(&base)?, &control())?))
+}
+
+/// Reads the assembly hierarchy of an already opened verified revision.
+pub fn assemblies_revision(revision: &Revision) -> Result<Vec<AssemblyView>, Refusal> {
+    let base = base_of(revision)?;
+    Ok(views(&model_of(&open_base(&base)?, &control())?))
 }
 
 /// The planned command of [`apply`]: the layer change, the footprint, and how to recognise its

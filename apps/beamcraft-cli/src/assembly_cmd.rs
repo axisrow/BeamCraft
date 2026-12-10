@@ -8,8 +8,7 @@
 use crate::command_context::{self, CONTEXT_OPTIONS};
 use crate::plate_cmd::{footprint_json, id_error, revision_json};
 use beamcraft_commands::assembly::{
-    AssemblyChange, AssemblyContext, AssemblyView, assemblies, attach, create_assembly, detach,
-    explode, set_main_part,
+    AssemblyChange, AssemblyContext, AssemblyView, Edit, assemblies,
 };
 use beamcraft_host::{
     ids::IdSource,
@@ -17,9 +16,6 @@ use beamcraft_host::{
     storage::BlobStore,
 };
 use beamcraft_json::Json;
-use beamcraft_model::command::{
-    AttachToAssembly, CreateAssembly, DetachFromAssembly, ExplodeAssembly, SetAssemblyMainPart,
-};
 use beamcraft_model::error::ErrorCode;
 use beamcraft_model::id::{ElementId, OpId};
 use session::Refusal;
@@ -148,7 +144,7 @@ fn run(args: &[OsString]) -> Run<Json> {
         project: common.project,
         workspace: common.workspace,
     };
-    let (outcome, subject, change) = match *command {
+    let (outcome, edit) = match *command {
         "create-assembly" => {
             let new_id = match given("--new-id") {
                 Some(text) => ElementId::parse(text).map_err(id_error)?,
@@ -158,47 +154,45 @@ fn run(args: &[OsString]) -> Run<Json> {
                     &mut fresh,
                 )?),
             };
-            let command = CreateAssembly {
-                new_id,
-                name: given("--name")
-                    .ok_or_else(|| invalid("--name is required"))?
-                    .to_owned(),
-            };
-            let change = create_assembly(&store, &context, &command, &mut NoFault)?;
-            ("assembly_created", new_id, change)
+            (
+                "assembly_created",
+                Edit::Create {
+                    id: new_id,
+                    name: given("--name")
+                        .ok_or_else(|| invalid("--name is required"))?
+                        .to_owned(),
+                },
+            )
         }
-        "attach-to-assembly" => {
-            let command = AttachToAssembly {
-                part_id: element("--id", "--id is required")?,
-                assembly_id: element("--assembly-id", "--assembly-id is required")?,
-            };
-            let change = attach(&store, &context, &command, &mut NoFault)?;
-            ("part_attached", command.part_id, change)
-        }
-        "set-main-part" => {
-            let command = SetAssemblyMainPart {
-                assembly_id: element("--assembly-id", "--assembly-id is required")?,
-                part_id: element("--id", "--id is required")?,
-            };
-            let change = set_main_part(&store, &context, &command, &mut NoFault)?;
-            ("main_part_set", command.assembly_id, change)
-        }
-        "explode-assembly" => {
-            let command = ExplodeAssembly {
-                assembly_id: element("--id", "--id is required")?,
-            };
-            let change = explode(&store, &context, &command, &mut NoFault)?;
-            ("assembly_exploded", command.assembly_id, change)
-        }
-        _ => {
-            let command = DetachFromAssembly {
-                part_id: element("--id", "--id is required")?,
-            };
-            let change = detach(&store, &context, &command, &mut NoFault)?;
-            ("part_detached", command.part_id, change)
-        }
+        "attach-to-assembly" => (
+            "part_attached",
+            Edit::Attach {
+                part: element("--id", "--id is required")?,
+                assembly: element("--assembly-id", "--assembly-id is required")?,
+            },
+        ),
+        "set-main-part" => (
+            "main_part_set",
+            Edit::SetMain {
+                assembly: element("--assembly-id", "--assembly-id is required")?,
+                part: element("--id", "--id is required")?,
+            },
+        ),
+        "explode-assembly" => (
+            "assembly_exploded",
+            Edit::Explode {
+                id: element("--id", "--id is required")?,
+            },
+        ),
+        _ => (
+            "part_detached",
+            Edit::Detach {
+                part: element("--id", "--id is required")?,
+            },
+        ),
     };
-    Ok(change_json(outcome, subject, context.op_id, &change))
+    let change = edit.commit(&store, &context, &mut NoFault)?;
+    Ok(change_json(outcome, edit.subject(), context.op_id, &change))
 }
 
 /// One assembly view as JSON: its parts, parent and main part.

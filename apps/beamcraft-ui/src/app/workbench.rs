@@ -433,8 +433,15 @@ impl App {
             ));
             return;
         }
+        if bench == Bench::Delete && self.grid_edit.is_none() && self.delete_point_selection() {
+            return;
+        }
         self.grid_line.click = None;
         self.tools.cancel();
+        if bench != Bench::Select {
+            self.clear_contour_corner();
+            self.clear_point_selection();
+        }
         if bench != Bench::Select && self.grid_edit.take().is_some() {
             self.grid_form = crate::grid::GridForm::default();
             self.grid_note = None;
@@ -794,14 +801,18 @@ impl App {
                             Icon::Table,
                             "Profiles",
                             self.profile_catalog.open,
-                            edits_free,
+                            self.profile_catalog.open || edits_free,
                         )
                         .on_hover_text("Browse Profile Catalogue or add parametric profiles")
                         .clicked()
                         {
-                            self.open_profile_catalog(
-                                super::profile_catalog::ProfileTarget::MemberTool,
-                            );
+                            if self.profile_catalog.open {
+                                self.profile_catalog.open = false;
+                            } else {
+                                self.open_profile_catalog(
+                                    super::profile_catalog::ProfileTarget::MemberTool,
+                                );
+                            }
                         }
                     });
                     group(ui, "Connect", &mut |ui| {
@@ -1315,7 +1326,7 @@ impl App {
             Bench::Reference => self.reference.note.as_ref(),
             Bench::Array => self.array.note.as_ref(),
             Bench::Grid => self.grid_note.as_ref(),
-            Bench::Levels => self.level_panel.note.as_ref(),
+            Bench::Levels => self.level_panel.note.as_ref().or(self.props_note.as_ref()),
             Bench::Plate | Bench::Beam | Bench::Column | Bench::Brace => self.tool_note.as_ref(),
             Bench::Annotations => self.annotation.note.as_ref(),
             Bench::Move | Bench::Copy | Bench::Delete => self.edit_note.as_ref(),
@@ -1742,11 +1753,14 @@ impl App {
         false
     }
 
-    /// Whether a menu page runs a job that opens a model: a `create-project` on New, or a
-    /// remember on Open. The menu waits for it; the name suggestion and the recent-list read are
-    /// background reads and do not count.
+    /// Whether the menu must stay on the current page while choosing, creating or opening a
+    /// model. The name suggestion and recent-list reads do not hold the page open.
     pub(crate) fn menu_busy(&self) -> bool {
-        self.menu_new.creating() || self.menu_models.opening()
+        self.menu_new.creating()
+            || self.menu_new.browsing()
+            || self.menu_models.opening()
+            || self.menu_models.browsing()
+            || self.picker.pending()
     }
 
     /// Whether the menu's Open entry works in this window: a model opened from the library may
@@ -1792,11 +1806,9 @@ impl App {
     fn menu_new_page(&mut self, ui: &mut Ui) {
         let outer_busy = self.other_command_running();
         let host = crate::library::Host {
-            cli: &self.source.cli,
             config_dir: self.source.config_dir.as_deref(),
             actor: self.source.actor.as_deref(),
             environment: self.source.environment.as_deref(),
-            stats: &self.stats,
         };
         match self.menu_new.ui(ui, &host, outer_busy) {
             Some(crate::library::FormEvent::Created(project)) => {
@@ -2043,18 +2055,13 @@ impl App {
                     )
                     .clicked()
                     {
-                        if let Some(file) = self.source.ifc_source.as_ref() {
+                        if self.source.ifc_source.is_some() {
                             // A source window has no model library behind it: Open asks for
                             // another received IFC file with the same picker the start page
                             // shows, and the choice replaces this window read-only — the
                             // same switch the export panel's «Open IFC…» runs (issue 617).
                             // A cancelled dialog changes nothing.
-                            let start = file.parent().filter(|dir| dir.is_dir());
-                            match crate::dialog::pick_file("Open an IFC file", start) {
-                                Ok(Some(chosen)) => self.open_source_request = Some(chosen),
-                                Ok(None) => {}
-                                Err(e) => self.menu_note = Some(Err(e.to_string())),
-                            }
+                            self.browse(ui.ctx(), super::Browse::OpenIfc);
                         } else {
                             self.menu_section = open;
                             self.menu_models.refresh(self.source.config_dir.as_deref());

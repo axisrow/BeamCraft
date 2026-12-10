@@ -33,7 +33,7 @@ use beamcraft_engine::numbering::GroupKind;
 use beamcraft_engine::numbering_approval::{
     ApproveNumbering, Assignment, Basis, Mark, Report, StoredMark, approve, assess,
 };
-use beamcraft_host::revision::{CommitHook, CommitOutcome, RevisionStore, Uuid7};
+use beamcraft_host::revision::{CommitHook, CommitOutcome, RevisionStore};
 use beamcraft_layer_engine::authored::{
     Change, MARK_BASIS, MARK_NUMBER, MARK_SERIES, Mark as LayerMark, Prepare, schema_identity,
     validate_layers,
@@ -41,7 +41,7 @@ use beamcraft_layer_engine::authored::{
 use beamcraft_layer_engine::{Control, OpenRequest, Reader, Value};
 use beamcraft_model::command::CommandError;
 use beamcraft_model::error::ErrorCode;
-use beamcraft_model::id::{ElementId, OpId, ProjectId, RevisionId, WorkspaceId};
+use beamcraft_model::id::ElementId;
 use session::Refusal;
 use session::pipeline::{
     RevisionSummary, base_of, control, digest_of, host_uuid, integrity, load_base, open_base,
@@ -51,19 +51,7 @@ use std::collections::BTreeMap;
 use steel::engine::transaction::PriorOp;
 
 /// Identities of one A09 call beyond the command itself.
-#[derive(Debug, Clone)]
-pub struct ApprovalContext {
-    /// The logical operation.
-    pub op_id: OpId,
-    /// Identity of the revision this call creates.
-    pub revision_id: RevisionId,
-    /// The acting user (trusted context).
-    pub actor: Uuid7,
-    /// Project of a store that has no revision yet (an approval of such a store is `NOT_FOUND`).
-    pub project: ProjectId,
-    /// Workspace of a store that has no revision yet.
-    pub workspace: WorkspaceId,
-}
+pub type ApprovalContext = crate::context::CommandContext;
 
 /// Result of [`approve_numbering`].
 #[derive(Debug, Clone, PartialEq)]

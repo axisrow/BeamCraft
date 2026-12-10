@@ -202,6 +202,51 @@ fn a_vertex_move_takes_its_treatment_along_and_a_set_corner_edits_one_vertex() {
 }
 
 #[test]
+fn corner_profiles_round_trip_and_offsets_change_the_solid() {
+    let f = StoreFixture::new("plate-corner-profiles");
+    let id = element_id(&create_plate(&f, "Profiles", ""));
+    let set = |shape| {
+        ok(
+            &f,
+            "set-plate-corner",
+            &["--id", &id, "--vertex", "2", "--corner", shape],
+        );
+    };
+    for (shape, token) in [
+        ("arc:100", "arc"),
+        ("arc-point", "arc-point"),
+        ("square:80,120", "square"),
+        ("square-parallel:80,120", "square-parallel"),
+        ("line-arc:60,140", "line-arc"),
+    ] {
+        set(shape);
+        let listed = plates(&f);
+        let plate = by_id(&listed, &id);
+        assert_eq!(text(&list(plate, "corners")[0], "corner"), token);
+        assert_ne!(num(plate, &["quantities", "volume", "mm3"]), 10_000_000.0);
+    }
+    set("chamfer:100,60@4,-2");
+    let listed = plates(&f);
+    let plate = by_id(&listed, &id);
+    let corner = &list(plate, "corners")[0];
+    assert_eq!(text(corner, "corner"), "chamfer");
+    assert_eq!(list(corner, "offsets_mm")[0].float().unwrap(), 4.0);
+    assert_eq!(list(corner, "offsets_mm")[1].float().unwrap(), -2.0);
+    assert!(num(plate, &["quantities", "volume", "mm3"]) > 9_970_000.0);
+
+    refused(
+        &f,
+        "set-plate-corner",
+        &["--id", &id, "--vertex", "2", "--corner", "sharp@-10,1"],
+    );
+    set("sharp");
+    let listed = plates(&f);
+    let plate = by_id(&listed, &id);
+    assert!(list(plate, "corners").is_empty());
+    assert_eq!(num(plate, &["quantities", "volume", "mm3"]), 10_000_000.0);
+}
+
+#[test]
 fn a_delete_removes_the_treatment_and_an_insert_shifts_the_rest() {
     let f = StoreFixture::new("a12-3-delete-shift");
     let created = create_plate(&f, "Two", "1=round:80;3=chamfer:60");

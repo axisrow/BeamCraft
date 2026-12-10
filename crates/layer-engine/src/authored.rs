@@ -66,9 +66,10 @@ pub const SCHEMA_DESCRIPTOR: &str = concat!(
     "bim:isDeactivated=bool(optional,default=false);bim:schemaVersion=string(0.1.0);bim:createdBy=string(uuid7);bim:revision=string(uuid7,optional)\n",
     "steel:plate:contourPointsMm=double3[];steel:plate:thicknessMm=double;",
     "steel:plate:thicknessSide=token(optional,top|middle|bottom;absent=top);",
-    "steel:plate:cornerVertex=int[](optional);steel:plate:cornerKind=token[](optional,chamfer|round);",
+    "steel:plate:cornerVertex=int[](optional);steel:plate:cornerKind=token[](optional,sharp|chamfer|round|arc|arc-point|square|square-parallel|line-arc);",
     "steel:plate:cornerD1Mm=double[](optional);steel:plate:cornerD2Mm=double[](optional);steel:plate:cornerRadiusMm=double[](optional);",
-    "all five steel:plate:corner attributes or none, equal lengths, one vertex at most once, sharp corners store nothing\n",
+    "steel:plate:cornerDz1Mm=double[](optional);steel:plate:cornerDz2Mm=double[](optional);",
+    "five shape arrays together or absent, two offset arrays together or absent, equal lengths, one vertex at most once, unshifted sharp corners store nothing\n",
     "steel:plate:bendOperationId=string[](optional,uuid7);steel:plate:bendKind=token[](optional,fold|roll);",
     "steel:plate:bendLineAMm=double3[](optional);steel:plate:bendLineBMm=double3[](optional);",
     "steel:plate:bendRadiusMm=double[](optional);steel:plate:bendRadiusBMm=double[](optional);steel:plate:bendAngleRad=double[](optional);",
@@ -238,9 +239,12 @@ pub fn schema_identity() -> Result<SchemaIdentity, Diagnostic> {
     })
 }
 
-/// Only the U16 mapping is admitted. Pre-alpha stores are deliberately not migrated.
-pub(crate) fn pin_accepted(pin: &str) -> Result<bool, Diagnostic> {
-    Ok(pin == schema_identity()?.digest.to_string())
+/// Whether a layer pin uses the current mapping or the preceding mapping with plain corners.
+pub fn pin_accepted(pin: &str) -> Result<bool, Diagnostic> {
+    // The two new attributes default to zero on older layers.
+    const BEFORE_CORNER_PROFILES: &str =
+        "1adf2e03017362cb58d315db3daec11d67f0b3ed0083b7274f560c89c59e86e1";
+    Ok(pin == BEFORE_CORNER_PROFILES || pin == schema_identity()?.digest.to_string())
 }
 
 /// Key of the D1 project record in the root layer's `customLayerData`.
@@ -1277,8 +1281,12 @@ pub fn invalid() -> Diagnostic {
 mod pin_tests {
     use super::*;
     #[test]
-    fn only_the_current_mapping_is_accepted() {
+    fn current_and_compatible_corner_mappings_are_accepted() {
         assert!(pin_accepted(&schema_identity().unwrap().digest.to_string()).unwrap());
+        assert!(
+            pin_accepted("1adf2e03017362cb58d315db3daec11d67f0b3ed0083b7274f560c89c59e86e1")
+                .unwrap()
+        );
         let before_p13 =
             SCHEMA_DESCRIPTOR.replace("steel:member:pathType=token(arc,optional);", "");
         assert!(
