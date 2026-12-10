@@ -80,5 +80,16 @@ pub(super) const HELP: &str = concat!(
     "--radius MM [--radius-b MM] (appends one roll record: a rectangular blank rolls into ",
     "a cylinder section of the inner radius, whose wrap angle follows from the developed ",
     "length; with --radius-b the blank is the developed annular sector about --point-a and ",
-    "the two radii share one cone apex; a plate carries at most one roll and no fold)",
+    "the two radii share one cone apex; a plate carries at most one roll and no fold)\n",
+    "Directional pass (A10): cut-by-pass --id UUID --operation-id UUID --point X,Y,Z ",
+    "--direction X,Y,Z --depth MM --diameter MM (drills a bent plate with a round pass from ",
+    "the point along the direction, normalized, over the penetration depth: every flat ",
+    "portion the pass runs right through takes one through hole normal to the portion, ",
+    "centred where the pass axis crosses it and authored on the developed blank, so a local ",
+    "pass cuts one portion and a deeper pass may reach several; a pass that meets nothing ",
+    "is an argument error, and one that starts or ends inside a portion, enters or leaves ",
+    "one through an edge of the blank, crosses a bend region, runs along a portion or meets ",
+    "it more than 60 degrees off its normal refuses; ",
+    "the holes are ordinary add-hole records of the developed blank and one command is one ",
+    "undo unit; coordinates are element-local millimetres)"
 );

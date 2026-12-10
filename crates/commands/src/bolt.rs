@@ -793,25 +793,13 @@ fn expected_spec(
     }
 }
 
-/// Deterministic record identity of generated hole `index` of the operation (A14.4): the
-/// operation's UUIDv7 with its random bits replaced by the hash of the pair. A retry of the
-/// same operation authors the same record identities, so the committed result never depends
-/// on where fresh ids would come from.
+/// Deterministic record identity of generated hole `index` of the operation (A14.4), as
+/// [`steel::model::command::derived_op_id`] derives it. A retry of the same operation authors
+/// the same record identities, so the committed result never depends on where fresh ids would
+/// come from.
 fn derived_op_id(op: OpId, index: usize) -> Result<OpId, Refusal> {
-    let mut seed = Vec::with_capacity(24);
-    seed.extend_from_slice(op.as_bytes());
-    seed.extend_from_slice(&(index as u64).to_le_bytes());
-    let digest = beamcraft_model::digest::Sha256::digest(&seed)
-        .map_err(|_| integrity("the generated hole identity cannot be hashed"))?;
-    let mut bytes = *op.as_bytes();
-    for (slot, value) in bytes.iter_mut().skip(6).zip(digest.as_bytes()) {
-        *slot = *value;
-    }
-    bytes[6] = (bytes[6] & 0x0f) | 0x70;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    let uuid = beamcraft_model::id::Uuid7::from_bytes(bytes)
-        .map_err(|_| integrity("the generated hole identity is not a UUIDv7"))?;
-    Ok(OpId::from_uuid(uuid))
+    steel::model::command::derived_op_id(op, index)
+        .map_err(|_| integrity("the generated hole identity is not a UUIDv7"))
 }
 
 /// The changes a group's generated holes add (A14.4 and the F06 member-hole amendment): the

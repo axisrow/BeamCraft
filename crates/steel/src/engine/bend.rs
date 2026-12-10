@@ -37,11 +37,19 @@
 //! normal to the flat run of the fold that contains it, through the run's two broad faces
 //! ([`crate::kernel::strip_hole`]). A record outside every flat run (in a bend region or
 //! over a blank edge) refuses, and a rolled plate has no flat run to cut.
+//!
+//! [`cut_by_pass`] is the bolt-workflow shape of the same cut: a round pass with a start
+//! point, a unit direction and a penetration depth cuts every flat run its axis runs right
+//! through, one hole per run, centred where the axis crosses the run's mid-surface. A local
+//! pass cuts one run; a deeper pass may reach several.
 
 use crate::engine::command::{AuthoredPlate, PlateBody};
 use crate::kernel::ruled::{Loft, LoftFailure, LoftResult, MAX_LOFT_VERTICES, RuledContour};
 use crate::kernel::strip_hole::{StripHole, strip_through_holes};
-use crate::model::command::{BendPlate, BendRecord, BendSpec, HoleKind, HoleRecord, MAX_BENDS};
+use crate::model::command::{
+    BendPlate, BendRecord, BendSpec, CutByPass, HoleKind, HoleRecord, HoleSpec, MAX_BENDS,
+    MAX_HOLES, derived_op_id,
+};
 use beamcraft_engine::footprint::Footprint;
 use beamcraft_engine::solid::SolidMesh;
 use beamcraft_geom::{Point3, Vec3};
@@ -598,11 +606,21 @@ struct FlatRun {
     heading: [f64; 2],
 }
 
+/// One bend region of the developed mid-line: an arc of the mid radius in section
+/// coordinates, over `sweep` from `start`.
+struct BendSpan {
+    centre: [f64; 2],
+    mid_radius: f64,
+    start: f64,
+    sweep: f64,
+}
+
 /// The isometric image of the developed blank through the folds: the mid-line elements the
-/// cross-section is assembled from, and the runs they come from.
+/// cross-section is assembled from, and the runs and regions they come from.
 struct FoldWalk {
     elems: Vec<Elem>,
     runs: Vec<FlatRun>,
+    spans: Vec<BendSpan>,
 }
 
 /// The folded body of a plate with fold records, with what the holes on its flat runs read:
@@ -691,6 +709,7 @@ fn walk_developed(
     let mut walk = FoldWalk {
         elems: Vec::new(),
         runs: Vec::new(),
+        spans: Vec::new(),
     };
     let mut cursor = [0.0, 0.0];
     let mut heading = [1.0, 0.0];
@@ -733,6 +752,12 @@ fn walk_developed(
         walk.elems.push(Elem::Arc {
             centre,
             radius: mid_radius,
+            start: start_angle,
+            sweep: *angle,
+        });
+        walk.spans.push(BendSpan {
+            centre,
+            mid_radius,
             start: start_angle,
             sweep: *angle,
         });
@@ -938,6 +963,434 @@ fn replay_strip_holes(
     })
 }
 
+/// Why a directional pass is refused; each is the fixed message of a typed error.
+const PASS_MISSES: &str = "the pass intersects no folded portion";
+const PASS_BLIND: &str = "the pass must run right through every folded portion it meets: it \
+                          starts or ends inside one";
+const PASS_OFF_NORMAL: &str =
+    "the pass is more than 60 degrees off the normal of a folded portion it meets";
+const PASS_BEND: &str = "the pass crosses a bend region; only flat portions are cut";
+const PASS_EDGE: &str = "the pass enters or leaves a folded portion through an edge of the \
+                         blank; it must run right through every portion it meets";
+const PASS_ALONG: &str = "the pass runs along a folded portion instead of crossing it";
+
+/// A pass whose direction is this close to the plane of a run is parallel to it.
+const PASS_PARALLEL: f64 = 1e-9;
+
+/// One portion a directional pass cuts: the flat run across the blank, the hole record it
+/// takes and the centre of that hole on the developed blank.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PassHole {
+    /// The flat run, counted from zero across the blank.
+    pub portion: usize,
+    /// Identity of the hole record.
+    pub operation_id: OpId,
+    /// The hole's centre on the developed blank, element-local millimetres.
+    pub centre_mm: [f64; 2],
+}
+
+/// Everything one accepted `CutByPass` produces for the adapter.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CutByPassOutcome {
+    /// The target's authored state with the hole records appended.
+    pub authored: AuthoredPlate,
+    /// Declared read and write sets.
+    pub footprint: Footprint,
+    /// Digest of the typed arguments, for replay and reuse decisions.
+    pub fingerprint: ContentDigest,
+    /// The holes the pass cuts, in the order it meets their portions.
+    pub holes: Vec<PassHole>,
+}
+
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// Narrows a parameter interval to where `value + slope * u` is not negative, or not
+/// positive. An empty interval keeps a low end above its high end.
+fn narrow(interval: [f64; 2], value: f64, slope: f64, at_least: bool) -> [f64; 2] {
+    let (value, slope) = if at_least {
+        (value, slope)
+    } else {
+        (-value, -slope)
+    };
+    if slope == 0.0 {
+        return if value < 0.0 { [1.0, 0.0] } else { interval };
+    }
+    let root = -value / slope;
+    if slope > 0.0 {
+        [interval[0].max(root), interval[1]]
+    } else {
+        [interval[0], interval[1].min(root)]
+    }
+}
+
+/// The parts of a parameter interval where `q0 + u * dq` stays within `half` of the circle of
+/// `radius` about `centre`: the interval between its crossings of the outer circle, without
+/// the open stretch inside the inner one. A piece is empty when its low end is above its
+/// high end.
+fn in_band(
+    interval: [f64; 2],
+    q0: [f64; 2],
+    dq: [f64; 2],
+    centre: [f64; 2],
+    radius: f64,
+    half: f64,
+) -> [[f64; 2]; 2] {
+    let empty = [1.0, 0.0];
+    let (ex, ey) = (q0[0] - centre[0], q0[1] - centre[1]);
+    let (qq, eq, ee) = (
+        dq[0] * dq[0] + dq[1] * dq[1],
+        ex * dq[0] + ey * dq[1],
+        ex * ex + ey * ey,
+    );
+    // The squared distance from the centre is `ee + 2 u eq + u^2 qq`.
+    let crossings = |bound: f64| -> Option<[f64; 2]> {
+        let discriminant = eq * eq - qq * (ee - bound);
+        (qq > 0.0 && discriminant >= 0.0).then(|| {
+            let root = discriminant.sqrt();
+            [(-eq - root) / qq, (-eq + root) / qq]
+        })
+    };
+    let outer = match crossings((radius + half) * (radius + half)) {
+        Some([low, high]) => [interval[0].max(low), interval[1].min(high)],
+        None if qq == 0.0 && ee <= (radius + half) * (radius + half) => interval,
+        None => empty,
+    };
+    if outer[0] > outer[1] {
+        return [empty, empty];
+    }
+    match crossings((radius - half) * (radius - half)) {
+        Some([low, high]) => [
+            [outer[0], outer[1].min(low)],
+            [outer[0].max(high), outer[1]],
+        ],
+        None => [outer, empty],
+    }
+}
+
+/// Whether the pass meets the material of one bend region: somewhere over its length the
+/// pass must lie over the blank's extent along the fold direction, between the two rays that
+/// bound the arc, and within half the thickness of the arc's mid radius. Each condition
+/// narrows the parameter interval of the pass; what remains is a meeting.
+#[allow(clippy::too_many_arguments)]
+fn meets_span(
+    span: &BendSpan,
+    start: [f64; 3],
+    dir: [f64; 3],
+    depth: f64,
+    frame: &BlankFrame,
+    half: f64,
+    axis3: [f64; 3],
+    cross3: [f64; 3],
+) -> bool {
+    let along = dot3(start, axis3);
+    let step = dot3(dir, axis3);
+    let mut interval = narrow([0.0, depth], along, step, true);
+    interval = narrow(interval, frame.along - along, -step, true);
+    if interval[0] > interval[1] {
+        return false;
+    }
+    let (q0, dq) = ([dot3(start, cross3), start[2]], [dot3(dir, cross3), dir[2]]);
+    let (sin, cos) = span.start.sin_cos();
+    let (sin_end, cos_end) = (span.start + span.sweep).sin_cos();
+    // The angle of a point over the arc stays between the two rays, on the side the sweep turns.
+    let ray = |ray: [f64; 2]| {
+        (
+            ray[0] * (q0[1] - span.centre[1]) - ray[1] * (q0[0] - span.centre[0]),
+            ray[0] * dq[1] - ray[1] * dq[0],
+        )
+    };
+    let (value, slope) = ray([cos, sin]);
+    interval = narrow(interval, value, slope, span.sweep > 0.0);
+    let (value, slope) = ray([cos_end, sin_end]);
+    interval = narrow(interval, value, slope, span.sweep < 0.0);
+    if interval[0] > interval[1] {
+        return false;
+    }
+    in_band(interval, q0, dq, span.centre, span.mid_radius, half)
+        .iter()
+        .any(|piece| piece[0] <= piece[1])
+}
+
+/// Decides the flat runs a directional pass cuts. A run is cut when the pass axis crosses
+/// the run's mid-surface inside the run, reaches that crossing over `[0, depth]`, and runs
+/// right through the thickness there: a pass that starts or ends inside the run, or meets it
+/// more than 60 degrees off its normal (the bolt workflow's ceiling), refuses. The chord
+/// the pass sweeps through the thickness is what meets the material, so it decides both ways:
+/// the chord of a cut run must stay inside the run (it may not slip into a neighbouring bend
+/// region or out through an edge of the blank), and a run whose mid-surface the axis crosses
+/// outside the run still refuses when that chord lies partly inside it. A pass that meets the
+/// material of a bend region refuses, and so does one that runs along a run; a pass that meets
+/// nothing is an argument error. Returns the cut runs with where the axis crosses each, as
+/// `(s, m)` of the developed blank, in the order the pass meets them.
+fn pass_holes(
+    command: &CutByPass,
+    folded: &Folded,
+    thickness: f64,
+) -> Result<Vec<(usize, [f64; 2])>, CommandError> {
+    let frame = &folded.frame;
+    let half = thickness / 2.0;
+    let origin = [
+        frame.axis[0] * frame.s_min + frame.cross[0] * frame.m_min,
+        frame.axis[1] * frame.s_min + frame.cross[1] * frame.m_min,
+        0.0,
+    ];
+    let axis3 = [frame.axis[0], frame.axis[1], 0.0];
+    let cross3 = [frame.cross[0], frame.cross[1], 0.0];
+    let (dir, depth) = (command.direction, command.depth_mm);
+    let start = [
+        command.point_mm[0] - origin[0],
+        command.point_mm[1] - origin[1],
+        command.point_mm[2] - origin[2],
+    ];
+    let far = [
+        start[0] + dir[0] * depth,
+        start[1] + dir[1] * depth,
+        start[2] + dir[2] * depth,
+    ];
+    let mut cuts: Vec<(f64, usize, [f64; 2])> = Vec::new();
+    let mut along = false;
+    let mut edge = false;
+    let run_count = folded.walk.runs.len();
+    for (index, run) in folded.walk.runs.iter().enumerate() {
+        if run.developed[1] - run.developed[0] <= BLANK_EPSILON_MM {
+            continue;
+        }
+        let normal = [-run.heading[1], run.heading[0]];
+        let normal3 = [cross3[0] * normal[0], cross3[1] * normal[0], normal[1]];
+        let travel3 = [
+            cross3[0] * run.heading[0],
+            cross3[1] * run.heading[0],
+            run.heading[1],
+        ];
+        // A point of the blank over this run, as `(s, m)`: `s` from the blank's start along
+        // the fold direction, `m` the developed distance from its cross minimum.
+        let place = |at: [f64; 3]| {
+            [
+                dot3(at, axis3),
+                run.developed[0] + dot3(at, travel3)
+                    - (run.p0[0] * run.heading[0] + run.p0[1] * run.heading[1]),
+            ]
+        };
+        let cosine = dot3(dir, normal3);
+        let over = dot3(start, normal3) - (run.p0[0] * normal[0] + run.p0[1] * normal[1]);
+        if cosine.abs() < PASS_PARALLEL {
+            // Parallel to the run: inside its thickness band the pass runs in the sheet.
+            if over.abs() <= half + BLANK_EPSILON_MM {
+                let (first, last) = (place(start), place(far));
+                let meets = |a: f64, b: f64, low: f64, high: f64| a.min(b) < high && a.max(b) > low;
+                if meets(first[0], last[0], 0.0, frame.along)
+                    && meets(first[1], last[1], run.developed[0], run.developed[1])
+                {
+                    along = true;
+                }
+            }
+            continue;
+        }
+        // Where the axis crosses the mid-surface, and the chord it sweeps through the
+        // thickness there, both on the rectangle of the run as `(s, m)`.
+        let reach = -over / cosine;
+        let band = half / cosine.abs();
+        let on_run = |at: f64| {
+            place([
+                start[0] + dir[0] * at,
+                start[1] + dir[1] * at,
+                start[2] + dir[2] * at,
+            ])
+        };
+        let [s, m] = on_run(reach);
+        let (near_chord, far_chord) = (on_run(reach - band), on_run(reach + band));
+        let across = (
+            near_chord[0].min(far_chord[0]),
+            near_chord[0].max(far_chord[0]),
+        );
+        let up = (
+            near_chord[1].min(far_chord[1]),
+            near_chord[1].max(far_chord[1]),
+        );
+        let eps = BLANK_EPSILON_MM;
+        // The chord's footprint on the rectangle of the run: inside it, or overlapping it.
+        let within = across.0 > -eps
+            && across.1 < frame.along + eps
+            && up.0 > run.developed[0] - eps
+            && up.1 < run.developed[1] + eps;
+        let overlaps = across.1 > eps
+            && across.0 < frame.along - eps
+            && up.1 > run.developed[0] + eps
+            && up.0 < run.developed[1] - eps;
+        // Whether the chord lies within the length of the pass.
+        let reached = reach + band >= -eps && reach - band <= depth + eps;
+        if !(s > 0.0 && s < frame.along && m > run.developed[0] && m < run.developed[1]) {
+            // The crossing lies outside the run, but the chord through the thickness can still
+            // lie partly inside it: the pass then enters or leaves this portion through one of
+            // its edges and removes material there that no hole accounts for.
+            if reached && overlaps {
+                edge = true;
+            }
+            continue;
+        }
+        if !reached {
+            continue;
+        }
+        if reach - band < -eps || reach + band > depth + eps {
+            return Err(refused("depth_mm", PASS_BLIND));
+        }
+        if cosine.abs() < crate::engine::bolt::MIN_HOLE_AXIS_COSINE {
+            return Err(refused("direction", PASS_OFF_NORMAL));
+        }
+        if !within {
+            // The chord leaves the run it cuts through an edge: into the bend region on the
+            // other side, or through a free edge of the blank.
+            let into_bend = (up.0 < run.developed[0] - eps && index > 0)
+                || (up.1 > run.developed[1] + eps && index + 1 < run_count);
+            return Err(refused(
+                "point_mm",
+                if into_bend { PASS_BEND } else { PASS_EDGE },
+            ));
+        }
+        cuts.push((reach, index, [s, m]));
+    }
+    if folded
+        .walk
+        .spans
+        .iter()
+        .any(|span| meets_span(span, start, dir, depth, frame, half, axis3, cross3))
+    {
+        return Err(refused("point_mm", PASS_BEND));
+    }
+    if edge {
+        return Err(refused("point_mm", PASS_EDGE));
+    }
+    if cuts.is_empty() {
+        if along {
+            return Err(refused("direction", PASS_ALONG));
+        }
+        return Err(CommandError::new(
+            ErrorCode::InvalidArgument,
+            "point_mm",
+            PASS_MISSES,
+        ));
+    }
+    cuts.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap_or(core::cmp::Ordering::Equal));
+    Ok(cuts
+        .into_iter()
+        .map(|(_, index, [s, m])| {
+            (
+                index,
+                [
+                    origin[0] + s * frame.axis[0] + m * frame.cross[0],
+                    origin[1] + s * frame.axis[1] + m * frame.cross[1],
+                ],
+            )
+        })
+        .collect())
+}
+
+/// Applies `CutByPass` to the folded target's authored state in memory: decides the flat runs
+/// the pass cuts, authors one round hole record per run on the developed blank (centred where
+/// the axis crosses the run's mid-surface, cut normal to the run) and replays them, so a
+/// hole that does not fit refuses the whole pass. The record of the first run keeps the
+/// command's `operation_id`; each later one derives its identity from it. The ordinals count
+/// on from `next_ordinal`, the target's persistent hole counter. Nothing is evaluated for the
+/// adapter beyond that gate: it re-evaluates the body and refuses the whole command if the
+/// replay does.
+pub fn cut_by_pass(
+    command: &CutByPass,
+    plate: Option<&AuthoredPlate>,
+    operation_used: &dyn Fn(&OpId) -> bool,
+    next_ordinal: usize,
+) -> Result<CutByPassOutcome, CommandError> {
+    command.validate_arguments()?;
+    let Some(authored) = plate else {
+        return Err(refused("target_id", "a directional pass cuts plates only"));
+    };
+    if authored.id != command.target_id {
+        return Err(CommandError::new(
+            ErrorCode::NotFound,
+            "target_id",
+            "no such plate",
+        ));
+    }
+    if authored.bends.is_empty() {
+        return Err(refused(
+            "target_id",
+            "a directional pass cuts a folded plate; a flat plate takes add-hole",
+        ));
+    }
+    let Bent::Folded(folded) = bent_shape(authored)? else {
+        return Err(refused(
+            "target_id",
+            "a rolled plate has no flat portion to cut",
+        ));
+    };
+    let cuts = pass_holes(command, &folded, authored.thickness_mm)?;
+    if authored.hole_records.len() + cuts.len() > MAX_HOLES {
+        return Err(CommandError::new(
+            ErrorCode::LimitExceeded,
+            "hole",
+            "more than 64 holes on one plate",
+        )
+        .with_rule("DV-LIM-001"));
+    }
+    let mut next = authored.clone();
+    let mut holes = Vec::with_capacity(cuts.len());
+    for (index, (portion, centre)) in cuts.into_iter().enumerate() {
+        let id = if index == 0 {
+            command.operation_id
+        } else {
+            derived_op_id(command.operation_id, index)?
+        };
+        if operation_used(&id) {
+            return Err(CommandError::new(
+                ErrorCode::DuplicateId,
+                "operation_id",
+                "operation id already names a record of the project",
+            ));
+        }
+        let ordinal = next_ordinal
+            .checked_add(index)
+            .filter(|ordinal| *ordinal <= 999);
+        let Some(ordinal) = ordinal else {
+            return Err(CommandError::new(
+                ErrorCode::LimitExceeded,
+                "hole.ordinal",
+                "hole ordinal capacity exhausted",
+            ));
+        };
+        next.hole_records.push(HoleRecord {
+            operation_id: id,
+            ordinal,
+            polygon_mm: HoleSpec::Round {
+                centre_mm: centre,
+                diameter_mm: command.diameter_mm,
+            }
+            .polygon()?,
+            kind: HoleKind::Hole,
+            axis_direction_mm: [0.0, 0.0, 1.0],
+            owner: None,
+        });
+        holes.push(PassHole {
+            portion,
+            operation_id: id,
+            centre_mm: centre,
+        });
+    }
+    bent_solid(&next).map_err(|error| {
+        if error.field == "hole" {
+            CommandError::new(error.code, "diameter_mm", error.message)
+        } else {
+            error
+        }
+    })?;
+    Ok(CutByPassOutcome {
+        footprint: Footprint::for_update(command.target_id, false, false, true, false, None)?,
+        fingerprint: command.content_fingerprint()?,
+        authored: next,
+        holes,
+    })
+}
+
 /// The rolled body of a plate with one roll record: a cylinder or cone section about the axis.
 fn roll_loft(authored: &AuthoredPlate, spec: &BendSpec) -> Result<(LoftResult, f64), CommandError> {
     let (a, b, radius, radius_b) = match *spec {
@@ -1108,7 +1561,7 @@ fn cone_loft(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::command::{HoleSpec, PlateSide};
+    use crate::model::command::PlateSide;
     use beamcraft_model::id::{ElementId, OpId};
 
     fn id(n: u8) -> ElementId {
@@ -1652,6 +2105,355 @@ mod tests {
         0.5 * sides * radius * radius * (core::f64::consts::TAU / sides).sin()
     }
 
+    fn pass(point: [f64; 3], direction: [f64; 3], depth: f64, diameter: f64) -> CutByPass {
+        CutByPass {
+            target_id: id(1),
+            operation_id: op(3),
+            point_mm: point,
+            direction,
+            depth_mm: depth,
+            diameter_mm: diameter,
+        }
+    }
+
+    /// A pass normal to the first leg, started on its face, cuts that leg alone: one round
+    /// record centred exactly where the axis crosses the mid-surface, authored on the
+    /// developed blank, and the replay removes the polygon's prism from the bent body.
+    #[test]
+    fn a_pass_through_one_leg_cuts_one_hole_of_the_developed_blank() {
+        let authored = folded_angle();
+        let plain = crate::engine::command::evaluate_plate(&authored).unwrap();
+        let command = pass([40.0, 20.0, 1.0], [0.0, 0.0, -1.0], 4.0, 14.0);
+        let outcome = cut_by_pass(&command, Some(&authored), &|_| false, 0).unwrap();
+        let hole = outcome.holes.first().unwrap();
+        assert_eq!(
+            (hole.portion, hole.operation_id, hole.centre_mm),
+            (0, op(3), [40.0, 20.0])
+        );
+        let record = outcome.authored.hole_records.first().unwrap();
+        assert_eq!(record.ordinal, 0);
+        assert_eq!(record.kind, HoleKind::Hole);
+        assert_eq!(
+            record.polygon_mm,
+            HoleSpec::Round {
+                centre_mm: [40.0, 20.0],
+                diameter_mm: 14.0
+            }
+            .polygon()
+            .unwrap()
+        );
+        assert_eq!(outcome.fingerprint, command.content_fingerprint().unwrap());
+        let holed = crate::engine::command::evaluate_plate(&outcome.authored).unwrap();
+        assert_eq!(holed.hole_count, 1);
+        assert_eq!(
+            plain.algorithm(),
+            crate::engine::command::BENT_VOLUME_ALGORITHM
+        );
+        assert_eq!(
+            holed.algorithm(),
+            crate::engine::command::BENT_HOLED_VOLUME_ALGORITHM
+        );
+        // The removed volume is the hole's prism, `area x thickness`, exactly.
+        let prism = ngon_area(&record.polygon_mm, 7.0) * 2.0;
+        close(
+            plain.quantities().volume_mm3 - holed.quantities().volume_mm3,
+            prism,
+            1e-9,
+        );
+        assert_eq!(
+            holed.quantities().volume_gross_mm3,
+            plain.quantities().volume_gross_mm3
+        );
+        assert_eq!(holed.arc_deviation_mm, plain.arc_deviation_mm);
+        // The hole walls carry the through-hole ids beside the loft's own faces, and the two
+        // rims lie on the leg's faces.
+        let faces = holed.solid.scene_mesh().face_table;
+        assert!(faces.iter().any(|face| face == "cut:f.h0.s0"));
+        assert!(faces.iter().any(|face| face == "ruled:w20"));
+        let rims = holed
+            .solid
+            .vertices()
+            .iter()
+            .filter(|v| (v[0] - 40.0).hypot(v[1] - 20.0) <= 7.0 + 1e-9 && v[2].abs() == 1.0)
+            .count();
+        assert_eq!(rims, 2 * record.polygon_mm.len());
+    }
+
+    /// The maintainer's own example on a right-angle fold: a diagonal pass through the first
+    /// leg reaches the second leg only when it runs deep enough. A local pass cuts one leg
+    /// and a deeper one both, each hole centred where the axis crosses that leg's
+    /// mid-surface, at the closed-form positions on the developed blank.
+    #[test]
+    fn a_deeper_pass_reaches_the_second_leg_and_a_local_one_does_not() {
+        let authored = folded_angle();
+        let plain = crate::engine::command::evaluate_plate(&authored).unwrap();
+        let (mid, half) = (9.0, core::f64::consts::FRAC_1_SQRT_2);
+        // The pass starts 6 mm under the first leg and meets its mid-surface 20 mm up the
+        // blank; the line is `z = y - 20`.
+        let start = [40.0, 14.0, -6.0];
+        let direction = [0.0, half, half];
+        let local = cut_by_pass(
+            &pass(start, direction, 20.0, 10.0),
+            Some(&authored),
+            &|_| false,
+            4,
+        )
+        .unwrap();
+        assert_eq!(local.holes.len(), 1);
+        assert_eq!(local.authored.hole_records.first().unwrap().ordinal, 4);
+        let deep = cut_by_pass(
+            &pass(start, direction, 70.0, 10.0),
+            Some(&authored),
+            &|_| false,
+            0,
+        )
+        .unwrap();
+        let portions: Vec<usize> = deep.holes.iter().map(|hole| hole.portion).collect();
+        assert_eq!(portions, [0, 1]);
+        assert_eq!(deep.holes.first().unwrap().operation_id, op(3));
+        assert_eq!(
+            deep.holes.get(1).unwrap().operation_id,
+            derived_op_id(op(3), 1).unwrap()
+        );
+        let ordinals: Vec<usize> = deep
+            .authored
+            .hole_records
+            .iter()
+            .map(|record| record.ordinal)
+            .collect();
+        assert_eq!(ordinals, [0, 1]);
+        // Closed forms: the first hole where the line meets `z = 0`; the second where it
+        // meets the second leg's mid-plane, `y = tangent + mid radius`, at `z = y - 20`,
+        // which is `z - 9` up the leg from the end of the bend region.
+        let tangent = 50.0 - mid * core::f64::consts::FRAC_PI_4;
+        let leg2 = tangent + mid;
+        let centres = [
+            [40.0, 20.0],
+            [
+                40.0,
+                50.0 + mid * core::f64::consts::FRAC_PI_4 + (leg2 - 20.0 - mid),
+            ],
+        ];
+        for (hole, centre) in deep.holes.iter().zip(centres) {
+            close(hole.centre_mm[0], centre[0], 1e-12);
+            close(hole.centre_mm[1], centre[1], 1e-12);
+        }
+        for (record, hole) in deep.authored.hole_records.iter().zip(&deep.holes) {
+            assert_eq!(
+                record.polygon_mm,
+                HoleSpec::Round {
+                    centre_mm: hole.centre_mm,
+                    diameter_mm: 10.0
+                }
+                .polygon()
+                .unwrap()
+            );
+        }
+        let holed = crate::engine::command::evaluate_plate(&deep.authored).unwrap();
+        assert_eq!(holed.hole_count, 2);
+        let prism = ngon_area(&deep.authored.hole_records.first().unwrap().polygon_mm, 5.0) * 2.0;
+        close(
+            plain.quantities().volume_mm3 - holed.quantities().volume_mm3,
+            2.0 * prism,
+            1e-9,
+        );
+        // The second hole goes through the vertical leg: its rims sit on both of its faces,
+        // `leg2 ± 1` across, around the point 30 mm up the leg from the bend region's end.
+        let z = leg2 - 20.0;
+        let rims = holed
+            .solid
+            .vertices()
+            .iter()
+            .filter(|v| {
+                ((v[1] - (leg2 - 1.0)).abs() <= 1e-9 || (v[1] - (leg2 + 1.0)).abs() <= 1e-9)
+                    && ((v[0] - 40.0).hypot(v[2] - z) - 5.0).abs() <= 1e-9
+            })
+            .count();
+        assert_eq!(rims, 48);
+    }
+
+    /// Every documented refusal keeps its code, names its field and appends nothing.
+    #[test]
+    fn a_pass_that_cannot_be_served_refuses_with_typed_errors() {
+        let authored = folded_angle();
+        let down = [0.0, 0.0, -1.0];
+        let refused = |command: &CutByPass, plate: Option<&AuthoredPlate>| {
+            cut_by_pass(command, plate, &|_| false, 0).unwrap_err()
+        };
+        let error = refused(&pass([40.0, 20.0, 50.0], down, 10.0, 10.0), Some(&authored));
+        assert_eq!(
+            (error.code, error.field, error.message),
+            (ErrorCode::InvalidArgument, "point_mm", PASS_MISSES)
+        );
+        let steep = 75_f64.to_radians();
+        for (command, field, message) in [
+            // The pass ends inside the first leg, and starts inside it.
+            (
+                pass([40.0, 20.0, 1.0], down, 1.5, 10.0),
+                "depth_mm",
+                PASS_BLIND,
+            ),
+            (
+                pass([40.0, 20.0, 0.5], down, 5.0, 10.0),
+                "depth_mm",
+                PASS_BLIND,
+            ),
+            // 75 degrees off the first leg's normal.
+            (
+                pass(
+                    [40.0, 30.0, 1.0],
+                    [0.0, steep.sin(), -steep.cos()],
+                    30.0,
+                    10.0,
+                ),
+                "direction",
+                PASS_OFF_NORMAL,
+            ),
+            // In the mid-surface of the first leg.
+            (
+                pass([40.0, 10.0, 0.0], [0.0, 1.0, 0.0], 30.0, 10.0),
+                "direction",
+                PASS_ALONG,
+            ),
+            // Through the bend region, between the two legs.
+            (
+                pass([40.0, 46.0, -6.0], [0.0, 0.0, 1.0], 20.0, 10.0),
+                "point_mm",
+                PASS_BEND,
+            ),
+        ] {
+            let error = refused(&command, Some(&authored));
+            assert_eq!(error.code, ErrorCode::UnsupportedGeometry, "{field}");
+            assert_eq!((error.field, error.message), (field, message), "{field}");
+        }
+        // A hole that would break out over the blank's end is the strip cut's own admission:
+        // an argument error, as a hole of a flat plate that does not fit.
+        let error = refused(&pass([4.0, 20.0, 1.0], down, 4.0, 10.0), Some(&authored));
+        assert_eq!(
+            (error.code, error.field, error.message),
+            (ErrorCode::InvalidArgument, "diameter_mm", HOLE_UNFIT)
+        );
+        // A pass through the first leg that tilts towards the fold runs on into the bend
+        // region once it leaves the leg: refused, though the leg itself would be served.
+        let error = refused(
+            &pass([40.0, 32.0, -6.0], [0.0, 0.8, 0.6], 40.0, 10.0),
+            Some(&authored),
+        );
+        assert_eq!(
+            (error.code, error.message),
+            (ErrorCode::UnsupportedGeometry, PASS_BEND)
+        );
+        // A pass that enters or leaves a portion through an edge of the blank refuses: the
+        // chord through the thickness meets material there that no hole removes. The example
+        // of the first review of this slice: the second leg is crossed beyond its end, so it
+        // is not cut, but the chord still lies partly inside it.
+        let error = refused(
+            &pass(
+                [40.0, 9.8, -6.0],
+                [0.0, 0.5, 0.8660254037844386],
+                100.0,
+                10.0,
+            ),
+            Some(&authored),
+        );
+        assert_eq!(
+            (error.code, error.message),
+            (ErrorCode::UnsupportedGeometry, PASS_EDGE)
+        );
+        // Through the near edge of the first leg, and through its side along the fold
+        // direction: once with the axis crossing the leg outside it, once inside it.
+        for command in [
+            pass(
+                [40.0, 0.5, 1.0],
+                [0.0, -0.5773502691896258, -0.816496580927726],
+                6.0,
+                4.0,
+            ),
+            pass([0.2, 20.0, 1.0], [-0.28, 0.0, -0.96], 4.0, 10.0),
+            pass([0.4, 20.0, 1.0], [-0.28, 0.0, -0.96], 4.0, 10.0),
+        ] {
+            let error = refused(&command, Some(&authored));
+            assert_eq!(
+                (error.code, error.field, error.message),
+                (ErrorCode::UnsupportedGeometry, "point_mm", PASS_EDGE),
+                "{command:?}"
+            );
+        }
+        // The targets: a flat plate, a roll, another element and a missing plate.
+        let command = pass([40.0, 20.0, 1.0], down, 4.0, 10.0);
+        let mut flat = folded_angle();
+        flat.bends = Vec::new();
+        assert_eq!(refused(&command, Some(&flat)).field, "target_id");
+        let mut rolled = plate(rectangle(100.0, 20.0), 2.0);
+        rolled.bends = vec![BendRecord {
+            operation_id: op(2),
+            spec: BendSpec::Roll {
+                a_mm: [0.0, 0.0, 0.0],
+                b_mm: [100.0, 0.0, 0.0],
+                radius_mm: 8.0,
+                radius_b_mm: None,
+            },
+        }];
+        assert_eq!(refused(&command, Some(&rolled)).field, "target_id");
+        assert_eq!(
+            refused(&command, Some(&rolled)).code,
+            ErrorCode::UnsupportedGeometry
+        );
+        let mut other = folded_angle();
+        other.id = id(9);
+        assert_eq!(refused(&command, Some(&other)).code, ErrorCode::NotFound);
+        assert_eq!(refused(&command, None).code, ErrorCode::UnsupportedGeometry);
+        // A used identity, the record cap and the ordinal cap.
+        let used = cut_by_pass(&command, Some(&authored), &|id| *id == op(3), 0).unwrap_err();
+        assert_eq!(used.code, ErrorCode::DuplicateId);
+        let mut full = authored.clone();
+        for index in 0..MAX_HOLES {
+            full.hole_records.push(HoleRecord {
+                operation_id: op(4),
+                ordinal: index,
+                polygon_mm: HoleSpec::Round {
+                    centre_mm: [40.0, 20.0],
+                    diameter_mm: 10.0,
+                }
+                .polygon()
+                .unwrap(),
+                kind: HoleKind::Hole,
+                axis_direction_mm: [0.0, 0.0, 1.0],
+                owner: None,
+            });
+        }
+        let cap = cut_by_pass(&command, Some(&full), &|_| false, MAX_HOLES).unwrap_err();
+        assert_eq!(cap.code, ErrorCode::LimitExceeded);
+        let last = cut_by_pass(&command, Some(&authored), &|_| false, 999).unwrap();
+        assert_eq!(last.authored.hole_records.first().unwrap().ordinal, 999);
+        let deep = pass(
+            [40.0, 14.0, -6.0],
+            [
+                0.0,
+                core::f64::consts::FRAC_1_SQRT_2,
+                core::f64::consts::FRAC_1_SQRT_2,
+            ],
+            70.0,
+            10.0,
+        );
+        assert_eq!(
+            cut_by_pass(&deep, Some(&authored), &|_| false, 999)
+                .unwrap_err()
+                .code,
+            ErrorCode::LimitExceeded
+        );
+        // An argument error comes before any geometry: a non-unit direction on a missing plate.
+        let bad = CutByPass {
+            direction: [0.0, 0.0, 2.0],
+            ..command
+        };
+        let error = cut_by_pass(&bad, None, &|_| false, 0).unwrap_err();
+        assert_eq!(
+            (error.code, error.field),
+            (ErrorCode::InvalidArgument, "direction")
+        );
+    }
+
     /// A hole record of a bent plate is a hole of the developed blank: one inside a flat run
     /// is cut normal to that run, whichever run it is, and two records of one run are cut
     /// together; one in a bend region, over a blank edge or on a roll refuses.
@@ -1940,5 +2742,155 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The pass decides in the frame of the fold, whatever the fold's direction: on the rotated
+    /// blank of the first review a pass square to the first run lands its hole exactly where
+    /// the axis crosses the blank.
+    #[test]
+    fn a_pass_over_a_rotated_blank_lands_its_hole_where_the_axis_crosses() {
+        let (axis, cross) = ([0.8, 0.6], [-0.6, 0.8]);
+        let corner = |s: f64, m: f64| [axis[0] * s + cross[0] * m, axis[1] * s + cross[1] * m, 0.0];
+        let mut authored = plate(
+            vec![
+                corner(0.0, 0.0),
+                corner(100.0, 0.0),
+                corner(100.0, 40.0),
+                corner(0.0, 40.0),
+            ],
+            2.0,
+        );
+        authored.bends = vec![BendRecord {
+            operation_id: op(2),
+            spec: BendSpec::Fold {
+                a_mm: [-4.5, 6.0, 0.0],
+                b_mm: [75.5, 66.0, 0.0],
+                radius_mm: 1.5,
+                angle_rad: 2.0,
+            },
+        }];
+        // 25 mm along and 1.25 mm up the blank: inside the first run, off its mid-line.
+        let centre = [
+            axis[0] * 25.0 + cross[0] * 1.25,
+            axis[1] * 25.0 + cross[1] * 1.25,
+        ];
+        let command = CutByPass {
+            target_id: id(1),
+            operation_id: op(3),
+            point_mm: [centre[0], centre[1], 1.0],
+            direction: [0.0, 0.0, -1.0],
+            depth_mm: 4.0,
+            diameter_mm: 2.0,
+        };
+        let plain = crate::engine::command::evaluate_plate(&authored).unwrap();
+        let outcome = cut_by_pass(&command, Some(&authored), &|_| false, 0).unwrap();
+        let hole = outcome.holes.first().unwrap();
+        assert_eq!((outcome.holes.len(), hole.portion), (1, 0));
+        close(hole.centre_mm[0], centre[0], 1e-12);
+        close(hole.centre_mm[1], centre[1], 1e-12);
+        let body = crate::engine::command::evaluate_plate(&outcome.authored).unwrap();
+        let ring = &outcome.authored.hole_records.first().unwrap().polygon_mm;
+        close(
+            plain.quantities().volume_mm3 - body.quantities().volume_mm3,
+            ngon_area(ring, 1.0) * 2.0,
+            1e-9,
+        );
+    }
+
+    /// A fold the other way: its bend region lies on the other side of the blank's plane, so
+    /// the wedge of the bend test swaps. A pass through that bend region refuses there too,
+    /// and the diagonal through both legs cuts both at the developed places of the upward
+    /// fold.
+    #[test]
+    fn a_pass_over_a_fold_the_other_way_cuts_both_legs_and_refuses_its_bend() {
+        let mut authored = folded_angle();
+        let down = [
+            0.0,
+            core::f64::consts::FRAC_1_SQRT_2,
+            -core::f64::consts::FRAC_1_SQRT_2,
+        ];
+        if let Some(record) = authored.bends.first_mut() {
+            record.spec = fold(50.0, 8.0, -core::f64::consts::FRAC_PI_2);
+        }
+        let error = cut_by_pass(
+            &pass([40.0, 46.0, 6.0], [0.0, 0.0, -1.0], 20.0, 10.0),
+            Some(&authored),
+            &|_| false,
+            0,
+        )
+        .unwrap_err();
+        assert_eq!(
+            (error.code, error.message),
+            (ErrorCode::UnsupportedGeometry, PASS_BEND)
+        );
+        let plain = crate::engine::command::evaluate_plate(&authored).unwrap();
+        let outcome = cut_by_pass(
+            &pass([40.0, 14.0, 6.0], down, 70.0, 10.0),
+            Some(&authored),
+            &|_| false,
+            0,
+        )
+        .unwrap();
+        let portions: Vec<usize> = outcome.holes.iter().map(|hole| hole.portion).collect();
+        assert_eq!(portions, [0, 1]);
+        let (mid, quarter) = (9.0, core::f64::consts::FRAC_PI_4);
+        let leg = 50.0 - mid * quarter + mid;
+        let centres = [
+            [40.0, 20.0],
+            [40.0, 50.0 + mid * quarter + (leg - 20.0 - mid)],
+        ];
+        for (hole, centre) in outcome.holes.iter().zip(centres) {
+            close(hole.centre_mm[0], centre[0], 1e-12);
+            close(hole.centre_mm[1], centre[1], 1e-12);
+        }
+        let body = crate::engine::command::evaluate_plate(&outcome.authored).unwrap();
+        let prism = ngon_area(
+            &outcome.authored.hole_records.first().unwrap().polygon_mm,
+            5.0,
+        ) * 2.0;
+        close(
+            plain.quantities().volume_mm3 - body.quantities().volume_mm3,
+            2.0 * prism,
+            1e-9,
+        );
+    }
+
+    /// A pass with a component along the fold direction: its hole sits where the axis crosses
+    /// the leg, drifted along the fold, and the bend test reads where the pass is along the
+    /// fold direction. In the section plane the pass runs into the bend region, but started
+    /// near the blank's end and drifting along the fold it has left the blank first.
+    #[test]
+    fn a_pass_along_the_fold_direction_is_placed_and_tested_over_the_blank() {
+        let authored = folded_angle();
+        let outcome = cut_by_pass(
+            &pass([40.0, 20.0, 1.0], [0.28, 0.0, -0.96], 4.0, 10.0),
+            Some(&authored),
+            &|_| false,
+            0,
+        )
+        .unwrap();
+        let hole = outcome.holes.first().unwrap();
+        assert_eq!((outcome.holes.len(), hole.portion), (1, 0));
+        close(hole.centre_mm[0], 40.0 + 0.28 / 0.96, 1e-12);
+        close(hole.centre_mm[1], 20.0, 1e-12);
+        let refused = |point: [f64; 3], direction: [f64; 3]| {
+            cut_by_pass(
+                &pass(point, direction, 60.0, 10.0),
+                Some(&authored),
+                &|_| false,
+                0,
+            )
+            .unwrap_err()
+        };
+        let error = refused([40.0, 30.0, 5.0], [0.0, 1.0, 0.0]);
+        assert_eq!(
+            (error.code, error.message),
+            (ErrorCode::UnsupportedGeometry, PASS_BEND)
+        );
+        let error = refused([99.0, 30.0, 5.0], [0.9, 0.435889894354067, 0.0]);
+        assert_eq!(
+            (error.code, error.field, error.message),
+            (ErrorCode::InvalidArgument, "point_mm", PASS_MISSES)
+        );
     }
 }
