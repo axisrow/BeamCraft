@@ -7149,6 +7149,26 @@ mod tests {
         assert_eq!(move_error.rule_id, Some("DV-ATTR-003"));
     }
 
+    /// Pins the identities `derived_op_id` derives. The bolt adapter derived its generated
+    /// holes' identities with the same rule before it moved here, so records that stores
+    /// already hold keep their identities only while these values stay put.
+    #[test]
+    fn a_derived_record_identity_is_pinned() {
+        let op = OpId::parse("019a7bf0-0000-7000-8000-0000000000c0").unwrap();
+        for (index, expected) in [
+            (0_usize, "019a7bf0-0000-73de-bf9a-6578ba57ad2a"),
+            (1, "019a7bf0-0000-7e07-9b1c-174026556f29"),
+            (2, "019a7bf0-0000-7395-9847-50c957c22847"),
+            (17, "019a7bf0-0000-7ea5-92ab-cdc9630292fa"),
+        ] {
+            assert_eq!(
+                derived_op_id(op, index).unwrap().to_string(),
+                expected,
+                "index {index}"
+            );
+        }
+    }
+
     /// Pins the `A10/CutByPass/v1` bytes and the argument rules of the directional pass: a
     /// changed byte layout here would replay an accepted pass as `OP_ID_REUSE`.
     #[test]

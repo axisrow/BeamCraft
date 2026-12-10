@@ -87,8 +87,9 @@ pub(super) const HELP: &str = concat!(
     "portion the pass runs right through takes one through hole normal to the portion, ",
     "centred where the pass axis crosses it and authored on the developed blank, so a local ",
     "pass cuts one portion and a deeper pass may reach several; a pass that meets nothing ",
-    "is an argument error, and one that starts or ends inside a portion, crosses a bend ",
-    "region, runs along a portion or meets it more than 60 degrees off its normal refuses; ",
+    "is an argument error, and one that starts or ends inside a portion, enters or leaves ",
+    "one through an edge of the blank, crosses a bend region, runs along a portion or meets ",
+    "it more than 60 degrees off its normal refuses; ",
     "the holes are ordinary add-hole records of the developed blank and one command is one ",
     "undo unit; coordinates are element-local millimetres)"
 );

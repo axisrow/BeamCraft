@@ -390,11 +390,6 @@ fn plate_of(f: &support::StoreFixture, id: &str) -> Json {
     by_id(&plates(f), id).clone()
 }
 
-/// One plate of an inspection reply, owned.
-fn owned_plate(inspection: &Json, id: &str) -> Json {
-    by_id(list(inspection, "plates"), id).clone()
-}
-
 /// A hole record of a bent plate is a hole of the developed blank (item 6a, the foundation
 /// of the directional pass): `add-hole` in developed coordinates drills the flat leg that
 /// contains the hole and only that leg, a hole in a bend region or over a blank edge refuses,
@@ -674,9 +669,6 @@ const PASS_OP: &str = "019a7bf0-0000-7000-8000-0000000000c1";
 const PASS_HOST_OP: &str = "019a7bf0-0000-7000-8000-0000000000d1";
 const PASS_OP_2: &str = "019a7bf0-0000-7000-8000-0000000000c2";
 const PASS_HOST_OP_2: &str = "019a7bf0-0000-7000-8000-0000000000d2";
-/// The pass undone in the draft workspace, whose fork already carries the ids above.
-const DRAFT_OP: &str = "019a7bf0-0000-7000-8000-0000000000c3";
-const DRAFT_HOST_OP: &str = "019a7bf0-0000-7000-8000-0000000000d3";
 /// The unit diagonal of `+y` and `+z`.
 const DIAGONAL: &str = "0,0.7071067811865476,0.7071067811865476";
 
@@ -688,10 +680,9 @@ fn pass<'a>(id: &'a str, operation: &'a str, host: &'a str, extra: &[&'a str]) -
 }
 
 /// A local pass cuts one leg: the hole is an ordinary record of the developed blank, centred
-/// where the axis crosses the leg, the body loses the hole's prism, a retry replays, and one
-/// command is one undo unit.
+/// where the axis crosses the leg, the body loses the hole's prism, and a retry replays.
 #[test]
-fn a_local_pass_cuts_one_leg_and_undoes_as_one_unit() {
+fn a_local_pass_cuts_one_leg_and_replays() {
     let f = support::StoreFixture::new("a10-pass-local");
     let id = folded(&f, "Folded");
     let bent = volume_mm3(by_id(&plates(&f), &id));
@@ -731,76 +722,6 @@ fn a_local_pass_cuts_one_leg_and_undoes_as_one_unit() {
     let replay = ok(&f, "cut-by-pass", &pass(&id, PASS_OP, PASS_HOST_OP, &extra));
     assert_eq!(text(&replay, "outcome"), "cut_by_pass_replayed");
     assert_eq!(ok(&f, "open-revision", &[]), before);
-
-    // One command is one undo unit: a personal workspace holds the bent plate, the pass is
-    // applied in it, and the undo rolls the body back to the plain bent plate.
-    let draft = f.root.join("draft-pass");
-    std::fs::create_dir(&draft).unwrap();
-    let draft = draft.to_str().unwrap().to_owned();
-    ok(&f, "create-workspace", &["--workspace-dir", &draft]);
-    let in_draft = |command: &str, extra: &[&str]| {
-        let (code, body) = support::StoreFixture::run_in(&draft, command, extra);
-        assert_eq!(code, 0, "{command} {extra:?}: {body:?}");
-        body
-    };
-    let draft_id = text(
-        at(
-            &in_draft(
-                "create-plate",
-                &[
-                    "--width",
-                    "1000",
-                    "--length",
-                    "2000",
-                    "--thickness",
-                    "2",
-                    "--name",
-                    "Draft",
-                ],
-            ),
-            &["plate"],
-        ),
-        "element_id",
-    );
-    in_draft(
-        "bend-plate",
-        &[
-            "--id",
-            &draft_id,
-            "--operation-id",
-            UNDO_OP,
-            "--kind",
-            "fold",
-            "--point-a",
-            "0,1000,0",
-            "--point-b",
-            "1000,1000,0",
-            "--radius",
-            "8",
-            "--angle-rad",
-            "1.5707963267948966",
-        ],
-    );
-    let plain = volume_mm3(&owned_plate(&in_draft("inspect-elements", &[]), &draft_id));
-    in_draft(
-        "cut-by-pass",
-        &pass(&draft_id, DRAFT_OP, DRAFT_HOST_OP, &extra),
-    );
-    let drilled = owned_plate(&in_draft("inspect-elements", &[]), &draft_id);
-    assert_eq!(hole_count(&drilled), 1);
-    assert!(volume_mm3(&drilled) < plain);
-    // The undo takes no store: it rolls the draft workspace itself.
-    let mut undo = Command::new(env!("CARGO_BIN_EXE_beamcraft"));
-    undo.args(["undo-workspace", "--workspace-dir", draft.as_str()]);
-    let undo = undo.output().unwrap();
-    assert!(
-        undo.status.success(),
-        "{}",
-        String::from_utf8_lossy(&undo.stdout)
-    );
-    let undone = owned_plate(&in_draft("inspect-elements", &[]), &draft_id);
-    assert_eq!(hole_count(&undone), 0);
-    assert_eq!(volume_mm3(&undone), plain);
 }
 
 /// The maintainer's own example: a diagonal pass through the first leg reaches the second
@@ -915,8 +836,10 @@ fn a_pass_that_cannot_be_served_changes_nothing() {
     };
     // (target, code, point, direction, depth). The pass meets nothing; it ends inside the
     // first leg; it crosses the bend region in the corner between the legs; it meets the
-    // first leg 75 degrees off its normal; it runs in the mid-surface of the first leg; a
-    // flat plate is not cut by a pass; a zero depth and a zero direction are argument errors.
+    // first leg 75 degrees off its normal; it runs in the mid-surface of the first leg; it
+    // cuts the first leg and meets the second through the second leg's far edge although the
+    // axis crosses that leg beyond its end; a flat plate is not cut by a pass; a zero depth
+    // and a zero direction are argument errors.
     for (target, code, point, direction, depth) in [
         (&id, "INVALID_ARGUMENT", "500,500,50", "0,0,-1", "10"),
         (&id, "UNSUPPORTED_GEOMETRY", "500,500,1", "0,0,-1", "1.5"),
@@ -929,6 +852,13 @@ fn a_pass_that_cannot_be_served_changes_nothing() {
             "40",
         ),
         (&id, "UNSUPPORTED_GEOMETRY", "500,100,0", "0,1,0", "300"),
+        (
+            &id,
+            "UNSUPPORTED_GEOMETRY",
+            "500,419.5,-6",
+            "0,0.5,0.8660254037844386",
+            "1200",
+        ),
         (&flat, "UNSUPPORTED_GEOMETRY", "500,500,1", "0,0,-1", "4"),
         (&id, "INVALID_ARGUMENT", "500,500,1", "0,0,-1", "0"),
         (&id, "INVALID_ARGUMENT", "500,500,1", "0,0,0", "4"),

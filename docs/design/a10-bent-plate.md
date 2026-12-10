@@ -164,34 +164,49 @@ beamcraft cut-by-pass --store ROOT --id UUID --operation-id UUID --point X,Y,Z
   pass axis crosses the run's mid-surface inside the run, reaches that crossing over
   `[0, depth]`, and runs right through the thickness there: the pass must start at or before
   the entry face (a point on the face is outside) and end at or after the exit face. The chord
-  through the thickness must stay across the run, so the pass does not slip into a bend region
-  on its way in or out, and a pass that meets the material of a bend region anywhere over its
-  length refuses; that test narrows the parameter interval of the pass with each condition on
-  the true arcs.
+  the pass sweeps through the thickness is what meets the material, so its footprint on the
+  rectangle of the run decides both ways: the chord of a cut run must stay inside the run, so
+  the pass does not slip into a bend region on its way in or out or leave through an edge of
+  the blank; and a run whose mid-surface the axis crosses outside the run still refuses when
+  that chord lies partly inside it. A pass that meets the material of a bend region anywhere
+  over its length refuses; that test narrows the parameter interval of the pass with each
+  condition on the true arcs, for either way the fold turns, and with its place along the fold
+  direction.
 * **The cut lands on the developed blank.** Each cut run takes one round hole centred where
   the axis crosses its mid-surface and cut normal to the run by the strip cut of section 6 —
   the bolt workflow's shape and its ceiling (A14.4): a pass more than 60 degrees off a run's
   normal refuses rather than leave an oblique opening the A04 vocabulary cannot author. The
-  pass is decided on its axis; the cylinder around it is not tested against neighbouring
-  portions. A local pass cuts one run, a deeper pass may reach several.
+  pass is decided on its axis and the chord through the thickness; the cylinder around it is
+  not tested against neighbouring portions. A local pass cuts one run, a deeper pass may reach
+  several.
 * **Records.** The holes are the ordinary A04 records of section 6, so `remove-hole`,
   `update-hole`, copy, numbering and reports treat them like any hole. The record of the
   first run keeps `operation_id`; each later one derives its identity from it and its index
-  in pass order (the A14.4 rule, `derived_op_id`), so a retry authors the same records. The
+  in pass order (`derived_op_id`, the rule the bolt adapter used for its generated holes, moved
+  into the steel model with its values pinned), so a retry authors the same records. The
   ordinals count on from the plate's persistent hole counter. The replay is the refusal gate:
   a hole that does not fit inside its run refuses the whole pass.
 * **Refusals.** A non-positive depth or diameter: `INVALID_ARGUMENT`. A pass that meets no
   portion: `INVALID_ARGUMENT` (the `GEO_OP_NO_EFFECT` mapping, as for a plane cut that
-  misses). `UNSUPPORTED_GEOMETRY`: a pass that starts or ends inside a portion, crosses a bend
-  region, runs along a portion, meets one more than 60 degrees off its normal, a hole that
-  does not fit, a flat or rolled target. Record and ordinal caps: `LIMIT_EXCEEDED`.
+  misses). `UNSUPPORTED_GEOMETRY`: a pass that starts or ends inside a portion, enters or
+  leaves one through an edge of the blank, crosses a bend region, runs along a portion, meets
+  one more than 60 degrees off its normal, a hole that does not fit, a flat or rolled target.
+  Record and ordinal caps: `LIMIT_EXCEEDED`.
 * **Not done.** Rectangular or oval passes; bolt groups drilling a folded plate through a
   pass; oblique openings; native UI invocation (the engine API and the CLI are this slice).
 
-The engine tests (`crates/steel/src/engine/bend.rs`) pin the `A10/CutByPass/v1` fingerprint
-and the argument rules, a local pass (one record at the exact crossing, the polygon's prism
-removed), the deeper diagonal through a right-angle fold (both legs, closed-form centres, a
-derived record identity, two prisms) and every refusal with its code, field and message; the
-CLI end-to-end tests run the command against the real binary: a local pass with its exact
-centre and prism volume, the replay and one undo unit; the deeper diagonal with its
-`portions`; the refusals with the store unchanged; and the general cuts still refused.
+The model tests (`crates/steel/src/model/command.rs`) pin the `A10/CutByPass/v1` fingerprint,
+the argument rules and the identities `derived_op_id` derives. The engine tests
+(`crates/steel/src/engine/bend.rs`) pin a local pass (one record at the exact crossing, the
+polygon's prism removed), the deeper diagonal through a right-angle fold (both legs, closed-form
+centres, a derived record identity, two prisms) and every refusal with its code, field and
+message — among them the pass that cuts one leg and meets the second through its far edge. The
+same diagonal cuts both legs of a fold that turns the other way while a pass through that fold's
+bend region refuses, and a pass with a component along the fold direction is placed at its
+drifted crossing while the bend test reads where the pass is along the fold. Swapping the two
+sweep-sign conditions of the bend test, or dropping its narrowing along the fold direction,
+fails these tests. The CLI end-to-end tests run the command against the real binary: a local
+pass with its exact centre and prism volume and its replay; the deeper diagonal with its
+`portions`; the refusals, the far-edge pass among them, with the store unchanged; and the
+general cuts still refused. Undoing a pass is the ordinary rollback of a revision, as for
+`add-hole` and `bend-plate`; it is not re-tested for the pass.
