@@ -62,7 +62,7 @@ fn run(args: &[OsString]) -> Run<Json> {
             "--elevation",
             "--move-elements",
         ],
-        "levels" => &["--store"],
+        "levels" => &["--store", "--offset", "--limit"],
         _ => return Err(invalid("unknown command")),
     };
     if !tail.len().is_multiple_of(2) || tail.len() > 40 {
@@ -86,10 +86,48 @@ fn run(args: &[OsString]) -> Run<Json> {
     })?;
     let store = RevisionStore::new(blobs);
     if *command == "levels" {
-        return Ok(Json::object([
-            ("outcome", Json::text("levels")),
-            ("levels", views_json(&levels(&store)?)?),
-        ]));
+        let views = levels(&store)?;
+        let total = views.len();
+        let paged = options.contains_key("--offset") || options.contains_key("--limit");
+        if !paged {
+            return crate::plate_cmd::whole_listing(
+                Json::object([
+                    ("outcome", Json::text("levels")),
+                    ("levels", views_json(&views)?),
+                ]),
+                "the whole level listing exceeds the output budget: page it with --offset and --limit",
+            );
+        }
+        let (offset, limit) = crate::plate_cmd::page_of(&options)?;
+        let available = total.saturating_sub(offset);
+        return crate::plate_cmd::fit_page(available, limit, |count| {
+            let next = offset.saturating_add(count);
+            Ok(Json::object([
+                ("outcome", Json::text("levels")),
+                ("level_count", Json::uint(total as u64)),
+                ("offset", Json::uint(offset as u64)),
+                ("page_size", Json::uint(count as u64)),
+                (
+                    "next_offset",
+                    if next < total {
+                        Json::uint(next as u64)
+                    } else {
+                        Json::Null
+                    },
+                ),
+                (
+                    "levels",
+                    Json::Array(
+                        views
+                            .iter()
+                            .skip(offset)
+                            .take(count)
+                            .map(level_entry)
+                            .collect::<Run<Vec<_>>>()?,
+                    ),
+                ),
+            ]))
+        });
     }
     let _claim = check_project_option(&store, &options)?;
     let mut source = IdSource::system();
@@ -164,28 +202,28 @@ fn run(args: &[OsString]) -> Run<Json> {
     change_json(new_id, context.op_id, &change, "level_created")
 }
 
+/// One level view as JSON: its elevation and the elements assigned.
+fn level_entry(v: &LevelView) -> Run<Json> {
+    Ok(Json::object([
+        ("id", Json::text(v.id.to_string())),
+        ("name", Json::text(v.name.clone())),
+        ("elevation_mm", num(v.elevation_mm)?),
+        (
+            "elements",
+            Json::Array(
+                v.elements
+                    .iter()
+                    .map(|e| Json::text(e.to_string()))
+                    .collect(),
+            ),
+        ),
+    ]))
+}
+
 /// The levels as JSON, in the order given (ascending identity).
 pub(crate) fn views_json(views: &[LevelView]) -> Run<Json> {
     Ok(Json::Array(
-        views
-            .iter()
-            .map(|v| {
-                Ok(Json::object([
-                    ("id", Json::text(v.id.to_string())),
-                    ("name", Json::text(v.name.clone())),
-                    ("elevation_mm", num(v.elevation_mm)?),
-                    (
-                        "elements",
-                        Json::Array(
-                            v.elements
-                                .iter()
-                                .map(|e| Json::text(e.to_string()))
-                                .collect(),
-                        ),
-                    ),
-                ]))
-            })
-            .collect::<Run<Vec<_>>>()?,
+        views.iter().map(level_entry).collect::<Run<Vec<_>>>()?,
     ))
 }
 

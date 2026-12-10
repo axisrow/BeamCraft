@@ -3,10 +3,10 @@
 // Contributor-original synthetic scenarios; the fastener values are the shipped synthetic
 // library's, which follows no national standard, MPL-2.0.
 
-//! `--offset/--limit` pages of the whole-model listings (`bolts`, `welds`, `list-grids`,
-//! `list-feature`): a walk pages every entry exactly once with no gaps or duplicates, the
-//! reply without the options keeps its legacy shape, and a bad page refuses. The shared
-//! `fit_page` shrink and the option bounds are unit-tested in `plate_cmd`.
+//! `--offset/--limit` pages of the whole-model listings (`assemblies`, `bolts`, `levels`,
+//! `welds`, `list-grids`, `list-feature`): a walk pages every entry exactly once with no gaps or
+//! duplicates, the reply without the options keeps its legacy shape, and a bad page refuses. The
+//! shared `fit_page` shrink and the option bounds are unit-tested in `plate_cmd`.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
@@ -290,6 +290,102 @@ fn grid_pages_walk_the_listing_once_and_refuse_bad_pages() {
     for bad in [["--limit", "0"], ["--limit", "257"], ["--offset", "-1"]] {
         assert_eq!(
             rejected_code(&f, "list-grids", &bad),
+            "INVALID_ARGUMENT",
+            "{bad:?}"
+        );
+    }
+}
+
+/// Two plates and two assemblies, the first plate a part of the first assembly.
+fn two_assemblies(f: &StoreFixture) {
+    for id in [
+        "019a7bf0-0000-7000-8000-00000074000a",
+        "019a7bf0-0000-7000-8000-00000074000b",
+    ] {
+        ok(
+            f,
+            "create-plate",
+            &[
+                "--width",
+                "1000",
+                "--length",
+                "500",
+                "--thickness",
+                "10",
+                "--new-id",
+                id,
+            ],
+        );
+    }
+    for (name, id) in [
+        ("A1", "019a7bf0-0000-7000-8000-00000074000c"),
+        ("A2", "019a7bf0-0000-7000-8000-00000074000d"),
+    ] {
+        ok(f, "create-assembly", &["--name", name, "--new-id", id]);
+    }
+    let plate = text(
+        &list(&ok(f, "inspect-elements", &[]), "plates")[0],
+        "element_id",
+    );
+    ok(
+        f,
+        "attach-to-assembly",
+        &[
+            "--id",
+            plate.as_str(),
+            "--assembly-id",
+            "019a7bf0-0000-7000-8000-00000074000c",
+        ],
+    );
+}
+
+#[test]
+fn assembly_pages_walk_the_listing_once_and_refuse_bad_pages() {
+    let f = StoreFixture::new("listing-pages-assemblies");
+    two_assemblies(&f);
+    let whole = ok(&f, "assemblies", &[]);
+    assert!(whole.get("offset").is_err(), "legacy shape changed");
+    let expected = field_ids(&whole, "assemblies", "id");
+    assert_eq!(expected.len(), 2);
+    let listed = walk(&f, "assemblies", &["assemblies"]);
+    assert_eq!(listed, expected);
+    let page = ok(&f, "assemblies", &["--offset", "1", "--limit", "1"]);
+    assert_eq!(number(&page, "assembly_count"), Some(2));
+    assert_eq!(number(&page, "next_offset"), None);
+    for bad in [["--limit", "0"], ["--limit", "257"], ["--offset", "-1"]] {
+        assert_eq!(
+            rejected_code(&f, "assemblies", &bad),
+            "INVALID_ARGUMENT",
+            "{bad:?}"
+        );
+    }
+}
+
+#[test]
+fn level_pages_walk_the_listing_once_and_refuse_bad_pages() {
+    let f = StoreFixture::new("listing-pages-levels");
+    ok(
+        &f,
+        "create-level",
+        &["--name", "Ground", "--elevation", "0"],
+    );
+    ok(
+        &f,
+        "create-level",
+        &["--name", "Storey", "--elevation", "3500"],
+    );
+    let whole = ok(&f, "levels", &[]);
+    assert!(whole.get("offset").is_err(), "legacy shape changed");
+    let expected = field_ids(&whole, "levels", "id");
+    assert_eq!(expected.len(), 2);
+    let listed = walk(&f, "levels", &["levels"]);
+    assert_eq!(listed, expected);
+    let page = ok(&f, "levels", &["--offset", "1", "--limit", "1"]);
+    assert_eq!(number(&page, "level_count"), Some(2));
+    assert_eq!(number(&page, "next_offset"), None);
+    for bad in [["--limit", "0"], ["--limit", "257"], ["--offset", "-1"]] {
+        assert_eq!(
+            rejected_code(&f, "levels", &bad),
             "INVALID_ARGUMENT",
             "{bad:?}"
         );

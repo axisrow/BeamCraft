@@ -59,7 +59,7 @@ fn run(args: &[OsString]) -> Run<Json> {
         "detach-from-assembly" => &["--store", "--id"],
         "set-main-part" => &["--store", "--id", "--assembly-id"],
         "explode-assembly" => &["--store", "--id"],
-        "assemblies" => &["--store"],
+        "assemblies" => &["--store", "--offset", "--limit"],
         _ => return Err(invalid("unknown command")),
     };
     if !tail.len().is_multiple_of(2) || tail.len() > 40 {
@@ -85,10 +85,48 @@ fn run(args: &[OsString]) -> Run<Json> {
     let store = RevisionStore::new(blobs);
     let _claim = crate::plate_cmd::check_project_option(&store, &options)?;
     if *command == "assemblies" {
-        return Ok(Json::object([
-            ("outcome", Json::text("assemblies")),
-            ("assemblies", views_json(&assemblies(&store)?)),
-        ]));
+        let views = assemblies(&store)?;
+        let total = views.len();
+        let paged = options.contains_key("--offset") || options.contains_key("--limit");
+        if !paged {
+            return crate::plate_cmd::whole_listing(
+                Json::object([
+                    ("outcome", Json::text("assemblies")),
+                    ("assemblies", views_json(&views)),
+                ]),
+                "the whole assembly listing exceeds the output budget: page it with --offset and --limit",
+            );
+        }
+        let (offset, limit) = crate::plate_cmd::page_of(&options)?;
+        let available = total.saturating_sub(offset);
+        return crate::plate_cmd::fit_page(available, limit, |count| {
+            let next = offset.saturating_add(count);
+            Ok(Json::object([
+                ("outcome", Json::text("assemblies")),
+                ("assembly_count", Json::uint(total as u64)),
+                ("offset", Json::uint(offset as u64)),
+                ("page_size", Json::uint(count as u64)),
+                (
+                    "next_offset",
+                    if next < total {
+                        Json::uint(next as u64)
+                    } else {
+                        Json::Null
+                    },
+                ),
+                (
+                    "assemblies",
+                    Json::Array(
+                        views
+                            .iter()
+                            .skip(offset)
+                            .take(count)
+                            .map(assembly_entry)
+                            .collect(),
+                    ),
+                ),
+            ]))
+        });
     }
     let mut source = IdSource::system();
     let mut fresh = || {
@@ -163,30 +201,28 @@ fn run(args: &[OsString]) -> Run<Json> {
     Ok(change_json(outcome, subject, context.op_id, &change))
 }
 
+/// One assembly view as JSON: its parts, parent and main part.
+fn assembly_entry(v: &AssemblyView) -> Json {
+    Json::object([
+        ("id", Json::text(v.id.to_string())),
+        ("name", Json::text(v.name.clone())),
+        (
+            "part_of",
+            v.parent.map_or(Json::Null, |p| Json::text(p.to_string())),
+        ),
+        (
+            "parts",
+            Json::Array(v.parts.iter().map(|p| Json::text(p.to_string())).collect()),
+        ),
+        (
+            "main",
+            v.main.map_or(Json::Null, |p| Json::text(p.to_string())),
+        ),
+    ])
+}
+
 fn views_json(views: &[AssemblyView]) -> Json {
-    Json::Array(
-        views
-            .iter()
-            .map(|v| {
-                Json::object([
-                    ("id", Json::text(v.id.to_string())),
-                    ("name", Json::text(v.name.clone())),
-                    (
-                        "part_of",
-                        v.parent.map_or(Json::Null, |p| Json::text(p.to_string())),
-                    ),
-                    (
-                        "parts",
-                        Json::Array(v.parts.iter().map(|p| Json::text(p.to_string())).collect()),
-                    ),
-                    (
-                        "main",
-                        v.main.map_or(Json::Null, |p| Json::text(p.to_string())),
-                    ),
-                ])
-            })
-            .collect(),
-    )
+    Json::Array(views.iter().map(assembly_entry).collect())
 }
 
 fn change_json(outcome: &str, subject: ElementId, op_id: OpId, change: &AssemblyChange) -> Json {
