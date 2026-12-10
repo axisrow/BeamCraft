@@ -1,0 +1,8 @@
+#usda 1.0
+(
+    metersPerUnit = 0.001
+    upAxis = "Z"
+    customLayerData = {
+    string bimSchemaDigest = "d53c8de1d79478b2e7f18871c8fa32e36b0ded6de2d0b35ecaadd182da0b93e4"
+}
+)

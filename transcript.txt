@@ -1,0 +1,23 @@
+# Long-arc mesh-budget repro (axisrow/BeamCraft#629, item 1): the captured run of run.sh.
+# 2026-12-10, macOS on Apple silicon (aarch64), debug build of fork master 34b3d4ad:
+# `beamcraft --version` prints "beamcraft 0.0.1".
+# Command: sh -x ./run.sh store   (BEAMCRAFT_CONFIG_DIR pointed at an empty directory)
+# stdout and stderr are merged. Lines that start with "+ " are the shell's echo of a command;
+# every other line is CLI output.
++ set -e
++ P=store
++ mkdir -p store
+++ cd store
+++ pwd -P
++ P=/private/tmp/629-long-arc-repro/pkg/store
++ S=/private/tmp/629-long-arc-repro/pkg/store/long-arc-repro
++ beamcraft create-project --parent /private/tmp/629-long-arc-repro/pkg/store --name long-arc-repro
+{"actor_id":"01a25f92-cad0-7360-959e-0e445e1b61fb","outcome":"project_created","project":{"created_ms":1796899785424,"modified_ms":1796899785424,"name":"long-arc-repro","path":"/private/tmp/629-long-arc-repro/pkg/store/long-arc-repro","project_id":"01a25f92-cad0-7189-8272-c4d37c1e7512","revision":{"manifest":{"index":{"prim_count":"0","structure_digest":"6145c52874f59367f813d7070bb9e72f9e0c6fe63a651e2bf4817830b6451637"},"layers":[{"digest":"811f32166f6098b4b5a428c4ba3fc1b711d31eb13b76a7642e46e009e11bfd2e","name":"authored.usda","role":"authored","size":"57"},{"digest":"811f32166f6098b4b5a428c4ba3fc1b711d31eb13b76a7642e46e009e11bfd2e","name":"derived.usda","role":"derived","size":"57"},{"digest":"9a04be930dfa4132b49214f7b94d331fdcedd118555763a645c59805878dffa0","name":"root.usda","role":"authored","size":"232"}],"op_id":"01a25f92-cad0-7371-9e2e-317d64606676","project_id":"01a25f92-cad0-7189-8272-c4d37c1e7512","workspace_generation":"1","workspace_id":"01a25f92-cad0-72ae-bc0c-6d7ab9e5021c"},"manifest_digest":"b2ea7bd4e067f0bc0e136b58225251e31c198279550dbd5fa2fdbac4a6c5cf19","revision_id":"01a25f92-cad0-770a-a84e-b54c81ff763c","sequence":"1"},"state":"ready"},"recent_recorded":true}+ echo
+
++ beamcraft define-profile --store /private/tmp/629-long-arc-repro/pkg/store/long-arc-repro --family i_shape --h 300 --b 150 --tw 7 --tf 10 --r 15
+{"checks":{"counts":{"CONTACT_WITHOUT_CONNECTION":{"fail":0,"unknown":0},"CORNER_NOT_CUT":{"fail":0,"unknown":0},"CORNER_OVERCUT":{"fail":0,"unknown":0},"PART_CLASH":{"fail":0,"unknown":0},"PART_DEGENERATE":{"fail":0,"unknown":0},"PART_UNCONNECTED":{"fail":0,"unknown":0},"PART_WITHOUT_MATERIAL":{"fail":0,"unknown":0},"QUANTITY_STALE":{"fail":0,"unknown":0},"WELD_WITHOUT_CONTACT":{"fail":0,"unknown":0}},"findings_total":0,"revision_id":"01a25f92-cb01-75a0-bee4-2f7a10cfb169","status":"green","task":{"reason":"TASK_APPROVAL_MISSING","status":"unknown"}},"definition":{"area_mm2":null,"declared_area_warning":null,"designation":null,"digest":"ab65a59b8176699770a235759253f6ea922ed4f49be99a14629927e30eff7516","display_name":"I 300x150","height_mm":300,"kind":"i_shape","mass_per_meter_kg":null,"parameters_mm":{"b":150,"h":300,"r":15,"tf":10,"tw":7},"prim_path":"/World/Definitions/Profiles/PRF_ab65a59b8176699770a235759253f6ea922ed4f49be99a14629927e30eff7516","schema_version":"0.1.0","standard":null,"surface_per_meter_m2":null,"units":"mm","width_mm":150},"outcome":"definition_created","revision":{"manifest":{"index":{"prim_count":"4","structure_digest":"ba3c91b4fd959534502db8aa537b973844839a31648f3118aa7dcd1a9f6571dd"},"layers":[{"digest":"32686393cd188218ac8eccabb1019a500507d8317ff32d71cd31436980526ec5","name":"authored.usda","role":"authored","size":"1055"},{"digest":"ca7bcc458c9e7889d5c391ed0deb1a8fefb2dfa3289ab033b5cdae297d36e2b4","name":"derived.usda","role":"derived","size":"179"},{"digest":"76c88ec116e7552267ea390560fd0a5dc8aa8161d6896a4f2948ae1aca3ccd43","name":"root.usda","role":"authored","size":"320"}],"op_id":"01a25f92-cb01-75a4-bf6d-2796e5d0f0d3","project_id":"01a25f92-cad0-7189-8272-c4d37c1e7512","workspace_generation":"2","workspace_id":"01a25f92-cad0-72ae-bc0c-6d7ab9e5021c"},"manifest_digest":"dd00cc0fcbf2bba3cac9fbbb6eeff87c9aab5f2385f3f6b7a44b725642b1581b","revision_id":"01a25f92-cb01-75a0-bee4-2f7a10cfb169","sequence":"2"}}+ echo
+
++ D=ab65a59b8176699770a235759253f6ea922ed4f49be99a14629927e30eff7516
++ beamcraft create-curved-beam --store /private/tmp/629-long-arc-repro/pkg/store/long-arc-repro --profile-digest ab65a59b8176699770a235759253f6ea922ed4f49be99a14629927e30eff7516 --start 0,0,0 --end 10000,0,0 --radius 12000 --normal 0,0,1
+{"code":"LIMIT_EXCEEDED","diagnostics":[],"message":"the swept mesh would exceed the 4096-vertex budget of one member: a shorter arc, fewer path points or a section with fewer outline points fits","observed_context":null,"outcome":"rejected"}+ echo 'create-curved-beam refused, exit code 2'
+create-curved-beam refused, exit code 2

@@ -1,0 +1,11 @@
+#usda 1.0
+(
+    customLayerData = {
+    string bimProjectId = "01a25f92-cad0-7189-8272-c4d37c1e7512"
+    string bimSchemaDigest = "d53c8de1d79478b2e7f18871c8fa32e36b0ded6de2d0b35ecaadd182da0b93e4"
+}
+    defaultPrim = "World"
+    metersPerUnit = 0.001
+    subLayers = [@authored.usda@, @derived.usda@]
+    upAxis = "Z"
+)

@@ -1,0 +1,16 @@
+beamcraft-revision-manifest 2
+project 01a25f92-cad0-7189-8272-c4d37c1e7512
+workspace 01a25f92-cad0-72ae-bc0c-6d7ab9e5021c
+revision 01a25f92-cb01-75a0-bee4-2f7a10cfb169
+op 01a25f92-cb01-75a4-bf6d-2796e5d0f0d3
+sequence 2
+workspace-generation 2
+base 01a25f92-cad0-770a-a84e-b54c81ff763c b2ea7bd4e067f0bc0e136b58225251e31c198279550dbd5fa2fdbac4a6c5cf19
+schema d53c8de1d79478b2e7f18871c8fa32e36b0ded6de2d0b35ecaadd182da0b93e4
+root root.usda
+index ba3c91b4fd959534502db8aa537b973844839a31648f3118aa7dcd1a9f6571dd 4
+evidence fa9b3f215cda383143bf815df9421df1626149fa468494071090de9f0d7e8575 338
+layers 3
+layer authored authored.usda 32686393cd188218ac8eccabb1019a500507d8317ff32d71cd31436980526ec5 1055
+layer derived derived.usda ca7bcc458c9e7889d5c391ed0deb1a8fefb2dfa3289ab033b5cdae297d36e2b4 179
+layer authored root.usda 76c88ec116e7552267ea390560fd0a5dc8aa8161d6896a4f2948ae1aca3ccd43 320

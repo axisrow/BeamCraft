@@ -1,0 +1,34 @@
+#usda 1.0
+(
+    metersPerUnit = 0.001
+    upAxis = "Z"
+    customLayerData = {
+    string bimSchemaDigest = "d53c8de1d79478b2e7f18871c8fa32e36b0ded6de2d0b35ecaadd182da0b93e4"
+}
+)
+
+def Xform "World" (
+    kind = "assembly"
+)
+{
+    def Scope "Definitions"
+    {
+        def Scope "Profiles"
+        {
+            def Scope "PRF_ab65a59b8176699770a235759253f6ea922ed4f49be99a14629927e30eff7516" (
+                displayName = "I 300x150"
+            )
+            {
+                custom string bim:schemaVersion = "0.1.0"
+                custom token bim:units = "mm"
+                custom token bim:definitionKind = "i_shape"
+                custom double steel:profile:hMm = 300.0
+                custom double steel:profile:bMm = 150.0
+                custom double steel:profile:twMm = 7.0
+                custom double steel:profile:tfMm = 10.0
+                custom double steel:profile:rMm = 15.0
+                custom string bim:contentDigest = "ab65a59b8176699770a235759253f6ea922ed4f49be99a14629927e30eff7516"
+            }
+        }
+    }
+}
