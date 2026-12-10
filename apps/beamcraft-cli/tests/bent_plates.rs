@@ -29,6 +29,7 @@ const ROLL_HOST_OP: &str = "019a7bf0-0000-7000-8000-0000000000b2";
 const HOLE_OP: &str = "019a7bf0-0000-7000-8000-0000000000a5";
 const HOLE_OP_2: &str = "019a7bf0-0000-7000-8000-0000000000a6";
 const HOLE_OP_3: &str = "019a7bf0-0000-7000-8000-0000000000a7";
+const HOLE_OP_4: &str = "019a7bf0-0000-7000-8000-0000000000a8";
 const GROUP: &str = "019a7bf0-0000-7000-8000-0000000000e1";
 const SYNTHETIC: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -448,6 +449,28 @@ fn a_hole_record_of_a_bent_plate_is_a_hole_of_the_developed_blank() {
         "{removed}"
     );
 
+    // A second hole of the first leg: both are cut through that leg together.
+    ok(
+        &f,
+        "add-hole",
+        &[
+            "--id",
+            &id,
+            "--operation-id",
+            HOLE_OP_4,
+            "--hole-round",
+            "800,500,22",
+        ],
+    );
+    let plate = &plate_of(&f, &id);
+    assert_eq!(hole_count(plate), 3);
+    let removed = bent - volume_mm3(plate);
+    assert!(
+        (removed - 3.0 * ngon_area(&list(plate, "holes_mm")[0], 11.0) * 2.0).abs()
+            <= 1e-6 * removed,
+        "{removed}"
+    );
+
     // In a bend region, or over the blank's end: refused, and the store is unchanged.
     refused(
         &f,
@@ -492,7 +515,7 @@ fn a_hole_record_of_a_bent_plate_is_a_hole_of_the_developed_blank() {
 
     // A record leaves again by its identity.
     ok(&f, "remove-hole", &["--id", &id, "--operation-id", HOLE_OP]);
-    assert_eq!(hole_count(by_id(&plates(&f), &id)), 1);
+    assert_eq!(hole_count(by_id(&plates(&f), &id)), 2);
 
     // A bolt group that generates holes does not drill the folded plate: its decision reads
     // the developed outline's box in the flat. With `none` the group connects the plate. The
@@ -550,5 +573,94 @@ fn a_hole_record_of_a_bent_plate_is_a_hole_of_the_developed_blank() {
         &[&group[..], &["--hole-mode", "none"]].concat(),
     );
     assert_eq!(text(&quiet, "outcome"), "bolt_group_committed");
-    assert_eq!(hole_count(by_id(&plates(&f), &id)), 1);
+    assert_eq!(hole_count(by_id(&plates(&f), &id)), 2);
+}
+
+/// A bolt group's generated holes stay with the group (A14.4): it regenerates them on the
+/// flat plate it listed and cannot serve a folded one. A fold of a drilled part refuses with
+/// the store unchanged until the group gives its holes up.
+#[test]
+fn a_fold_refuses_a_plate_whose_holes_a_bolt_group_owns() {
+    let f = support::StoreFixture::new("a10-owned-holes");
+    let part = |name: &str, z: &str| {
+        let created = ok(
+            &f,
+            "create-plate",
+            &[
+                "--width",
+                "1000",
+                "--length",
+                "500",
+                "--thickness",
+                "10",
+                "--translation",
+                &format!("0,0,{z}"),
+                "--name",
+                name,
+            ],
+        );
+        text(at(&created, &["plate"]), "element_id")
+    };
+    let low = part("Low", "0");
+    let high = part("High", "10");
+    let parts = format!("{low},{high}");
+    ok(
+        &f,
+        "create-bolt-group",
+        &[
+            "--name",
+            "G",
+            "--new-id",
+            GROUP,
+            "--parts",
+            &parts,
+            "--fastener-library",
+            SYNTHETIC,
+            "--designation",
+            "SYN-BOLT-12x50",
+            "--point1",
+            "0,250,0",
+            "--point2",
+            "600,250,0",
+            "--plane-normal",
+            "0,0,1",
+            "--offset-start",
+            "100",
+            "--spacings",
+            "150",
+        ],
+    );
+    assert_eq!(hole_count(&plate_of(&f, &low)), 2);
+    let fold = [
+        "--id",
+        low.as_str(),
+        "--operation-id",
+        FOLD_OP,
+        "--kind",
+        "fold",
+        "--point-a",
+        "0,250,0",
+        "--point-b",
+        "1000,250,0",
+        "--radius",
+        "8",
+        "--angle-rad",
+        "1.5707963267948966",
+    ];
+    let before = ok(&f, "open-revision", &[]);
+    let (code, body) = f.run("bend-plate", &fold);
+    assert_eq!(code, 2, "{body:?}");
+    assert_eq!(text(&body, "code"), "DEPENDENCY_CONFLICT", "{body:?}");
+    assert_eq!(ok(&f, "open-revision", &[]), before);
+    // The group gives its holes up; the plate then folds, without them.
+    ok(
+        &f,
+        "update-bolt-group",
+        &["--target", GROUP, "--hole-mode", "none"],
+    );
+    assert_eq!(hole_count(&plate_of(&f, &low)), 0);
+    ok(&f, "bend-plate", &fold);
+    let folded = &plate_of(&f, &low);
+    assert_eq!(hole_count(folded), 0);
+    assert_eq!(list(folded, "bends").len(), 1);
 }

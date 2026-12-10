@@ -40,8 +40,15 @@ pub struct StripHole {
     pub polygon_mm: Vec<[f64; 2]>,
 }
 
-/// The four corners of one broad face of the strip, counter-clockwise in `(u, v)` and started
-/// at its smallest corner: `A, B, C, D`, with `B` along `+u` from `A` and `D` along `+v`.
+/// The four corners of one broad face of the strip in the order the rings are placed from:
+/// counter-clockwise in `(u, v)`, started at the corner of the least `u` and the least `v`,
+/// so the second corner lies along `+u` from the first and the fourth along `+v`.
+///
+/// The corners are told apart by their place on the strip, in units of its own width and
+/// length. The two corners on one side of the face share their `u` only in exact arithmetic:
+/// on a fold line that is not axis-aligned the rounding of the projection may put either
+/// first, and a frame started at the wrong one mirrors every ring across the strip while the
+/// body stays certifiable.
 fn face_frame(
     mesh: &TriMesh,
     face: usize,
@@ -83,13 +90,37 @@ fn face_frame(
         corners.reverse();
         ids.reverse();
     }
-    let first = corners
+    let low = flat.iter().fold([f64::INFINITY; 2], |low, q| {
+        [low[0].min(q[0]), low[1].min(q[1])]
+    });
+    let high = flat.iter().fold([f64::NEG_INFINITY; 2], |high, q| {
+        [high[0].max(q[0]), high[1].max(q[1])]
+    });
+    let (width, length) = (high[0] - low[0], high[1] - low[1]);
+    if !(width.is_finite() && length.is_finite() && width > 0.0 && length > 0.0) {
+        return Err(unsupported());
+    }
+    let mut places = Vec::with_capacity(4);
+    for (q, _) in &corners {
+        places.push([(q[0] - low[0]) / width, (q[1] - low[1]) / length]);
+    }
+    // The first corner is the one of both least coordinates: its place sums to zero, its two
+    // neighbours' to one and the opposite corner's to two.
+    let first = places
         .iter()
         .enumerate()
-        .min_by(|(_, (p, _)), (_, (q, _))| p[0].total_cmp(&q[0]).then(p[1].total_cmp(&q[1])))
+        .min_by(|(_, a), (_, b)| (a[0] + a[1]).total_cmp(&(b[0] + b[1])))
         .map_or(0, |(index, _)| index);
     corners.rotate_left(first);
     ids.rotate_left(first);
+    places.rotate_left(first);
+    // Counter-clockwise from there the loop runs along `+u` first.
+    let (Some(second), Some(fourth)) = (places.get(1), places.get(3)) else {
+        return Err(unsupported());
+    };
+    if second[0] < 0.5 || fourth[1] < 0.5 {
+        return Err(unsupported());
+    }
     Ok(CapLoop {
         ids,
         xyz: corners.iter().map(|(_, point)| *point).collect(),
@@ -98,11 +129,15 @@ fn face_frame(
 
 /// Cuts `holes` normal to the flat strip whose two broad faces are the body faces `faces.0`
 /// and `faces.1` (`faces.0` is the one whose outward normal is the `(u, v)` frame's normal).
-/// `extent` is the strip's `[u_min, u_max, v_min, v_max]`; every hole polygon lies in `(u, v)`
-/// inside it, clockwise. The rings are placed on each face by the affine map of that face's
-/// own corners, so they sit on the face planes whatever the fold direction. The result is the
-/// body with every wall id it had plus the `cut:f.h<ordinal>.s<k>` walls; a refusal carries no
-/// partial result.
+/// `project` maps a body point to the strip's `(u, v)`; `extent` is the strip's
+/// `[u_min, u_max, v_min, v_max]` in that frame, and every hole polygon lies inside it,
+/// clockwise. The rings are placed on each face by the affine map of that face's own corners,
+/// so they sit on the face planes whatever the fold direction. The frame is checked against
+/// what was authored — each face must be the strip's rectangle, and every placed ring point
+/// must project back to its `(u, v)` within the body's geometric floor — so a frame that does
+/// not hold refuses instead of mirroring a ring across the strip. The result is the body with
+/// every wall id it had plus the `cut:f.h<ordinal>.s<k>` walls; a refusal carries no partial
+/// result.
 pub fn strip_through_holes(
     body: &Body,
     faces: (usize, usize),
@@ -183,6 +218,22 @@ pub fn strip_through_holes(
         face_frame(mesh, usize::from(faces.0), &project, &mut budget)?,
         face_frame(mesh, usize::from(faces.1), &project, &mut budget)?,
     ];
+    let eps = body.tolerance().eps_geom_mm();
+    // Each face must be the strip's rectangle in the authored frame: its four corners at
+    // `(u0, v0)`, `(u1, v0)`, `(u1, v1)` and `(u0, v1)`.
+    let expected = [[u0, v0], [u1, v0], [u1, v1], [u0, v1]];
+    for frame in &frames {
+        let corners = frame.xyz.iter().map(|point| project(*point));
+        if corners.zip(expected).any(|(found, wanted)| {
+            (found[0] - wanted[0]).abs() > eps || (found[1] - wanted[1]).abs() > eps
+        }) {
+            return Err(OpFailure::unsupported(
+                OpField::Body,
+                OpDefect::BodyCapFaces,
+                Stage::Build,
+            ));
+        }
+    }
     let sub = |p: [f64; 3], q: [f64; 3]| [p[0] - q[0], p[1] - q[1], p[2] - q[2]];
     let unit = |v: [f64; 3]| -> Result<[f64; 3], OpFailure> {
         let length = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
@@ -219,6 +270,17 @@ pub fn strip_through_holes(
                 .iter()
                 .map(|p| at(frame, *p))
                 .collect::<Result<_, _>>()?;
+            // A placed ring point is the authored `(u, v)` on this face, up to rounding.
+            if ring.xyz.iter().zip(&hole.polygon_mm).any(|(point, p)| {
+                let found = project(*point);
+                (found[0] - p[0]).abs() > eps || (found[1] - p[1]).abs() > eps
+            }) {
+                return Err(OpFailure::unsupported(
+                    OpField::Cutter,
+                    OpDefect::None,
+                    Stage::Build,
+                ));
+            }
             let first = vertices.len();
             vertices.extend(ring.xyz.iter().copied());
             ring.ids = (0..hole.polygon_mm.len())
@@ -366,4 +428,130 @@ pub fn strip_through_holes(
         },
         &mut |_| false,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use beamcraft_kernel::profile::{Point2, extrude};
+
+    /// A flat strip 100 x 5 mm and 2 mm thick on `z = 0`: the simplest body the cut serves.
+    fn strip() -> Body {
+        let outline = [
+            Point2::new(0.0, 0.0),
+            Point2::new(100.0, 0.0),
+            Point2::new(100.0, 5.0),
+            Point2::new(0.0, 5.0),
+        ];
+        Body::from_extrusion(&extrude(&outline, &[], 2.0).unwrap()).unwrap()
+    }
+
+    /// The body's faces `faces.0` (the frame's own, the top) and `faces.1` (the bottom).
+    fn faces(body: &Body) -> (usize, usize) {
+        let at = |id: &str| {
+            body.face_table()
+                .iter()
+                .position(|face| face == id)
+                .unwrap()
+        };
+        (at("extrusion:f.z1"), at("extrusion:f.z0"))
+    }
+
+    /// A clockwise square hole of side 2 mm about `centre`.
+    fn hole(ordinal: u16, centre: [f64; 2]) -> StripHole {
+        let [x, y] = centre;
+        StripHole {
+            ordinal,
+            polygon_mm: vec![
+                [x - 1.0, y - 1.0],
+                [x - 1.0, y + 1.0],
+                [x + 1.0, y + 1.0],
+                [x + 1.0, y - 1.0],
+            ],
+        }
+    }
+
+    /// Two holes of one strip go through one cut: both rings of each face in one cap
+    /// triangulation, two wall sets in one seal, the body minus two prisms, Euler minus four
+    /// and genus plus two.
+    #[test]
+    fn two_holes_of_one_strip_are_cut_together() {
+        let body = strip();
+        let result = strip_through_holes(
+            &body,
+            faces(&body),
+            |p| [p[0], p[1]],
+            [0.0, 100.0, 0.0, 5.0],
+            2.0,
+            &[hole(0, [20.0, 2.5]), hole(1, [60.0, 2.5])],
+        )
+        .unwrap();
+        close(
+            result.volume_mm3().midpoint(),
+            100.0 * 5.0 * 2.0 - 2.0 * 4.0 * 2.0,
+            1e-9,
+        );
+        assert_eq!(result.euler_characteristic(), -2);
+        assert_eq!(result.genus(), Some(2));
+        for id in [
+            "cut:f.h0.s0",
+            "cut:f.h1.s3",
+            "extrusion:f.z1",
+            "extrusion:f.o0",
+        ] {
+            assert!(
+                result.face_table().iter().any(|face| face == id),
+                "{id} is missing"
+            );
+        }
+        // Each ring lies on both faces of the strip at its authored place.
+        for (x, z) in [(19.0, 0.0), (19.0, 2.0), (61.0, 0.0), (61.0, 2.0)] {
+            let found = result
+                .body()
+                .mesh()
+                .vertices()
+                .iter()
+                .filter(|p| (p[0] - x).abs() <= 1e-12 && (p[1] - 1.5).abs() <= 1e-12 && p[2] == z)
+                .count();
+            assert_eq!(found, 1, "ring vertex ({x}, 1.5, {z})");
+        }
+    }
+
+    /// A face that is not the strip the caller described refuses: here the extent is twice
+    /// the face along `v`, so the corners do not sit on it.
+    #[test]
+    fn a_face_that_is_not_the_authored_strip_refuses() {
+        let body = strip();
+        let error = strip_through_holes(
+            &body,
+            faces(&body),
+            |p| [p[0], p[1]],
+            [0.0, 100.0, 0.0, 10.0],
+            2.0,
+            &[hole(0, [20.0, 2.5])],
+        )
+        .unwrap_err();
+        assert_eq!(
+            (error.code, error.defect),
+            (OpCode::OpUnsupported, OpDefect::BodyCapFaces)
+        );
+        // A hole over the strip's edge is the cap admission's own refusal.
+        let error = strip_through_holes(
+            &body,
+            faces(&body),
+            |p| [p[0], p[1]],
+            [0.0, 100.0, 0.0, 5.0],
+            2.0,
+            &[hole(0, [20.0, 4.8])],
+        )
+        .unwrap_err();
+        assert_eq!(error.code, OpCode::ContourInvalid);
+    }
+
+    fn close(actual: f64, expected: f64, relative: f64) {
+        assert!(
+            (actual - expected).abs() <= relative * expected.abs(),
+            "{actual} vs {expected}"
+        );
+    }
 }

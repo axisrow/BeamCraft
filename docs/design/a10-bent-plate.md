@@ -108,9 +108,14 @@ boolean on the curved body, no B-Rep and no general solid modelling is involved.
   are joined by the hole walls `cut:f.h<ordinal>.s<k>`, and the seal certifies the closed
   shell against the analytic volume (the body minus each ring's exact prism,
   `area x thickness`), its Euler characteristic (minus two per hole) and its genus (plus one
-  per hole). The kernel's directed member cutter does not serve the folded body: its bend
-  facets always lie inside a perpendicular cutter's range, and it refuses the mix of flat and
-  faceted walls.
+  per hole). A ring is placed on each face by the affine map of that face's own corners, so
+  it lies on the face plane whatever the fold direction; the corners are told apart by their
+  place on the strip, not by exact ties of rounded projections (on a fold line that is not
+  axis-aligned two corners of a face share their `u` only in exact arithmetic), and the cut
+  refuses unless each face is the authored strip and every placed ring point projects back to
+  its authored place. The kernel's directed member cutter does not serve the folded body: its
+  bend facets always lie inside a perpendicular cutter's range, and it refuses the mix of flat
+  and faceted walls.
 * **Quantities.** The net volume is the certified mesh, the gross volume stays the thickness
   times the developed area, and the removed volume is measured between the meshes, so a hole
   removes exactly its prism whatever the faceting of the bends. A holed bent plate carries the
@@ -118,15 +123,24 @@ boolean on the curved body, no B-Rep and no general solid modelling is involved.
 * **What stays refused.** Plane cuts, polygon cuts, part cuts and corner treatments on a bent
   plate, and the deprecated create-authored holes. A bolt group that generates holes does not
   drill a folded plate: its decision reads the developed outline's box in the flat, which is
-  not where the folded material lies (`UNSUPPORTED_GEOMETRY`, field `hole_mode`).
+  not where the folded material lies (`UNSUPPORTED_GEOMETRY`, field `hole_mode`). The other
+  way round, `bend-plate` refuses a plate while a bolt group owns one of its hole records
+  (`DEPENDENCY_CONFLICT`, `DV-REL-009`): the group regenerates its holes on the flat plate it
+  listed and could not serve the folded one. A copied part carries its records unowned, as
+  before, and folds.
 * **Consequences.** `add-hole`, `update-hole` and `remove-hole` address a bent plate's records
-  in developed coordinates; `bend-plate` on a drilled plate serves the holes that fall in flat
-  runs; `copy-element` carries the records with fresh identities, as for any plate. One
-  command stays one revision and one undo unit.
+  in developed coordinates; `bend-plate` on a drilled plate serves the hand-placed holes that
+  fall in flat runs; `copy-element` carries the records with fresh identities, as for any
+  plate. One command stays one revision and one undo unit. The feature table is unchanged: a
+  ruled-loft body has none, so `list-feature` still answers `GEO_FEATURE_NOT_FOUND` for a bent
+  plate, holed or not.
 
 The engine tests (`crates/steel/src/engine/bend.rs`) compare the removed volume with the
 closed form of the regular polygon's area times the thickness, place the rims of a hole of the
-vertical leg on both of its faces and pin every refusal; the CLI end-to-end test runs
-`add-hole`, `remove-hole` and a bolt group against the real binary. The directional pass that
-selects the portions by a direction and a penetration depth, completing the directive, is the
-next slice on this foundation; native UI invocation is a later slice.
+vertical leg on both of its faces, cut two records of one run together and pin every refusal;
+on a blank whose fold line is not axis-aligned every ring vertex of two holes is found at its
+authored place on the developed blank. The kernel tests (`strip_hole.rs`) run the cut on a flat
+strip directly: two holes in one seal, and a face that is not the authored strip refusing. The
+CLI end-to-end tests run `add-hole`, `remove-hole` and bolt groups against the real binary. The
+directional pass that selects the portions by a direction and a penetration depth, completing
+the directive, is the next slice on this foundation; native UI invocation is a later slice.
