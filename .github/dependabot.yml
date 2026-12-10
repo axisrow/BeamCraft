@@ -14,6 +14,10 @@ updates:
       - dependency-name: egui
       - dependency-name: eframe
       - dependency-name: skrifa
+      # eframe and the viewport share wgpu types. Major upgrades must move
+      # egui-wgpu, the patched eframe, and BeamCraft to the same wgpu version.
+      - dependency-name: wgpu
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: github-actions
     directory: /
     schedule:

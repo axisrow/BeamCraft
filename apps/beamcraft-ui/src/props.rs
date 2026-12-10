@@ -15,9 +15,18 @@
 //! assignment through the existing update command. Levels are read from the pinned inspection.
 //! Plate contour editing and member profile/axis editing remain separate tools.
 
+#[cfg(test)]
 use crate::edit::sequence_of;
-use crate::tools::{FormError, MAX_TEXT, ToolError, decode, rejection, text};
+use crate::tools::{FormError, MAX_TEXT, ToolError};
+#[cfg(test)]
+use crate::tools::{decode, rejection, text};
+use beamcraft_commands::part_creation::Profile;
+use beamcraft_commands::part_view;
+pub use beamcraft_commands::part_view::SectionPosition;
+use beamcraft_commands::worker::{Properties as Changes, Replace, UpdatePart};
+#[cfg(test)]
 use beamcraft_json::Json;
+use beamcraft_model::id::ElementId;
 use beamcraft_model::limits::{COORDINATE_CAP_MM, DIMENSION_CAP_MM};
 use std::path::Path;
 
@@ -32,8 +41,19 @@ pub struct RevisionStamp {
     pub sequence: u64,
 }
 
+impl From<beamcraft_commands::catalog::Revision> for RevisionStamp {
+    fn from(revision: beamcraft_commands::catalog::Revision) -> Self {
+        Self {
+            revision_id: revision.id,
+            manifest_digest: revision.manifest,
+            sequence: revision.sequence,
+        }
+    }
+}
+
 impl RevisionStamp {
     /// Reads the `revision` object of an engine reply.
+    #[cfg(test)]
     pub fn from_json(revision: &Json) -> Option<Self> {
         Some(Self {
             revision_id: text(revision, "revision_id")?,
@@ -72,24 +92,6 @@ pub struct Quantities {
     pub mass_status: Option<String>,
     /// The density the mass was computed with, kg/m3.
     pub density_kg_m3: Option<f64>,
-}
-
-/// A member's section position about its axis, as `inspect-elements` reports it: the tokens
-/// and millimetres of the engine's `SectionPlacement`.
-#[derive(Debug, Clone, PartialEq)]
-pub struct SectionPosition {
-    /// Across the width: `left`, `centre` or `right`.
-    pub plane: String,
-    /// Extra shift across the width, mm.
-    pub plane_offset_mm: f64,
-    /// Through the height: `front`, `centre` or `back`.
-    pub depth: String,
-    /// Extra shift through the height, mm.
-    pub depth_offset_mm: f64,
-    /// Offset of the start face along the axis, mm.
-    pub start_offset_mm: f64,
-    /// Offset of the end face along the axis, mm.
-    pub end_offset_mm: f64,
 }
 
 /// What `inspect-elements` reports about one element, read for the properties panel.
@@ -144,10 +146,120 @@ pub struct Details {
     pub quantities: Quantities,
 }
 
+impl From<part_view::Part> for Details {
+    fn from(part: part_view::Part) -> Self {
+        let (material, material_name) = part.material.map_or((None, None), |material| {
+            (Some(material.digest), material.name)
+        });
+        let quantities = part.quantities;
+        let mut details = Self {
+            id: part.id.to_string(),
+            kind: String::new(),
+            revision: part.revision.into(),
+            name: part.name,
+            class: part.class,
+            material,
+            material_name,
+            translation_mm: part.translation_mm,
+            orientation_xyzw: Some(part.orientation_xyzw),
+            contour: None,
+            thickness_mm: None,
+            thickness_side: None,
+            plate_size_mm: None,
+            section_mm: None,
+            axis_points_mm: None,
+            profile: None,
+            profile_name: None,
+            roll_rad: None,
+            section_placement: None,
+            level: part.level,
+            levels: part
+                .levels
+                .into_iter()
+                .map(|level| (level.id, level.name, level.elevation_mm))
+                .collect(),
+            shared_definition: part
+                .shared_definition
+                .map(|shared| (shared.owner.to_string(), shared.part_count)),
+            quantities: Quantities {
+                stored_volume_freshness: quantities.stored_volume_freshness,
+                stored_mass_freshness: quantities.stored_mass_freshness,
+                volume_mm3: Some(quantities.volume_mm3),
+                volume_status: Some(quantities.volume_status),
+                mass_kg: quantities.mass_kg,
+                mass_status: Some(quantities.mass_status),
+                density_kg_m3: quantities.density_kg_m3,
+            },
+        };
+        match part.geometry {
+            part_view::Geometry::Plate {
+                size_mm,
+                thickness_mm,
+                thickness_side,
+                contour,
+            } => {
+                details.kind = "plate".into();
+                details.thickness_mm = Some(thickness_mm);
+                details.thickness_side = Some(thickness_side);
+                details.plate_size_mm = Some(size_mm);
+                details.contour = contour.map(|contour| crate::edit::PlateContour {
+                    points: contour.points,
+                    corners: contour
+                        .corners
+                        .into_iter()
+                        .map(|(vertex, treatment)| {
+                            use steel::model::command::{CornerTreatment, PlateCorner};
+                            let treatment = match treatment {
+                                part_view::Treatment::Chamfer([d1_mm, d2_mm]) => {
+                                    CornerTreatment::Chamfer { d1_mm, d2_mm }
+                                }
+                                part_view::Treatment::Round(radius_mm) => {
+                                    CornerTreatment::Round { radius_mm }
+                                }
+                                part_view::Treatment::Profile {
+                                    style,
+                                    dimensions_mm,
+                                    offsets_mm,
+                                } => CornerTreatment::Profile {
+                                    style,
+                                    dimensions_mm,
+                                    offsets_mm,
+                                },
+                            };
+                            PlateCorner { vertex, treatment }
+                        })
+                        .collect(),
+                    translation_mm: part.translation_mm,
+                    orientation_xyzw: part.orientation_xyzw,
+                });
+            }
+            part_view::Geometry::Member {
+                kind,
+                profile,
+                section_mm,
+                endpoints_mm,
+                roll_rad,
+                section_placement,
+            } => {
+                details.kind = kind;
+                details.profile = Some(profile.digest);
+                details.profile_name = profile.name;
+                details.section_mm = Some(section_mm);
+                details.axis_points_mm = endpoints_mm;
+                details.roll_rad = roll_rad;
+                details.section_placement = section_placement;
+            }
+        }
+        details
+    }
+}
+
+#[cfg(test)]
 fn unreadable() -> ToolError {
     ToolError::local("UNREADABLE_REPLY", "the CLI reply lacks a field")
 }
 
+#[cfg(test)]
 fn floats<const N: usize>(json: &Json) -> Option<[f64; N]> {
     let items = json.array().ok()?;
     if items.len() != N {
@@ -160,10 +272,12 @@ fn floats<const N: usize>(json: &Json) -> Option<[f64; N]> {
     Some(out)
 }
 
+#[cfg(test)]
 fn optional_float(json: &Json, key: &str) -> Option<f64> {
     json.get(key).ok()?.float().ok().filter(|v| v.is_finite())
 }
 
+#[cfg(test)]
 fn read_quantities(element: &Json) -> Quantities {
     let volume = element.get("quantities").and_then(|q| q.get("volume")).ok();
     let mass = element.get("quantities").and_then(|q| q.get("mass")).ok();
@@ -190,11 +304,8 @@ fn read_quantities(element: &Json) -> Quantities {
 /// translation, a plate's thickness) and the revision are required: without them the element's
 /// properties are unknown and the reply is `UNREADABLE_REPLY`. Everything else is optional and
 /// stays `None` when absent. An id the revision does not hold is `NOT_FOUND`.
-pub fn parse_details(
-    id: &str,
-    exit_code: Option<i32>,
-    stdout: &[u8],
-) -> Result<Details, ToolError> {
+#[cfg(test)]
+fn parse_details(id: &str, exit_code: Option<i32>, stdout: &[u8]) -> Result<Details, ToolError> {
     let reply = decode(stdout)?;
     if let Some(error) = rejection(&reply, exit_code) {
         return Err(error);
@@ -590,26 +701,178 @@ impl Form {
             ),
         }
     }
-}
 
-/// One `update-element` command, ready to run: only the fields that differ from the reading.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PropertyEdit {
-    /// The arguments exactly as passed to the CLI, starting with the command name.
-    pub args: Vec<String>,
-    /// The labels of the changed properties, for the status line.
-    pub changed: Vec<&'static str>,
-}
-
-impl PropertyEdit {
-    /// The argument list, one JSON string per line (not a shell command line).
-    pub fn argument_list(&self) -> String {
-        self.args
-            .iter()
-            .map(|a| crate::json_string(a))
-            .collect::<Vec<_>>()
-            .join("\n")
+    fn merge_common(&mut self, other: &Self) {
+        macro_rules! mix_text {
+            ($($field:ident),+ $(,)?) => { $(if self.$field != other.$field { self.$field.clear(); })+ };
+        }
+        mix_text!(
+            name,
+            class,
+            thickness,
+            thickness_side,
+            roll_deg,
+            plane,
+            plane_offset,
+            depth,
+            depth_offset,
+            start_offset,
+            end_offset
+        );
+        for (value, other) in self.translation.iter_mut().zip(&other.translation) {
+            if value != other {
+                value.clear();
+            }
+        }
+        for (value, other) in [
+            (&mut self.level, &other.level),
+            (&mut self.material, &other.material),
+            (&mut self.profile, &other.profile),
+        ] {
+            if value != other {
+                *value = Some(MIXED_VALUE.into());
+            }
+        }
     }
+
+    fn carry_changes(&self, baseline: &Self, target: &mut Self) {
+        fn carry<T: Clone + PartialEq>(edit: &T, baseline: &T, target: &mut T) {
+            if edit != baseline {
+                target.clone_from(edit);
+            }
+        }
+        macro_rules! fields {
+            ($($field:ident),+ $(,)?) => { $(carry(&self.$field, &baseline.$field, &mut target.$field);)+ };
+        }
+        fields!(
+            level,
+            class,
+            name,
+            material,
+            profile,
+            thickness,
+            thickness_side,
+            roll_deg,
+            plane,
+            plane_offset,
+            depth,
+            depth_offset,
+            start_offset,
+            end_offset
+        );
+        for ((value, before), target) in self
+            .translation
+            .iter()
+            .zip(&baseline.translation)
+            .zip(&mut target.translation)
+        {
+            carry(value, before, target);
+        }
+    }
+
+    fn shared_fields_from(&mut self, other: &Self) {
+        self.material.clone_from(&other.material);
+        self.profile.clone_from(&other.profile);
+        self.thickness.clone_from(&other.thickness);
+        self.thickness_side.clone_from(&other.thickness_side);
+        self.roll_deg.clone_from(&other.roll_deg);
+        self.plane.clone_from(&other.plane);
+        self.plane_offset.clone_from(&other.plane_offset);
+        self.depth.clone_from(&other.depth);
+        self.depth_offset.clone_from(&other.depth_offset);
+        self.start_offset.clone_from(&other.start_offset);
+        self.end_offset.clone_from(&other.end_offset);
+    }
+}
+
+/// A display-only choice for a field whose values differ across the selection.
+pub(crate) const MIXED_VALUE: &str = "\0mixed";
+
+/// The common editing form and the individual values from one pinned model revision.
+pub(crate) struct MultiProperties {
+    pub(crate) details: Vec<Details>,
+    pub(crate) revision: RevisionStamp,
+    pub(crate) baseline: Form,
+    pub(crate) form: Form,
+}
+
+impl MultiProperties {
+    pub(crate) fn new(details: Vec<Details>) -> Result<Self, String> {
+        let first = details
+            .first()
+            .ok_or("Select several parts to edit together.")?;
+        let revision = first.revision.clone();
+        let mut form = Form::of(first);
+        for detail in details.iter().skip(1) {
+            if detail.revision != revision {
+                return Err(
+                    "The model changed while properties were loading. Reload properties.".into(),
+                );
+            }
+            form.merge_common(&Form::of(detail));
+        }
+        Ok(Self {
+            details,
+            revision,
+            baseline: form.clone(),
+            form,
+        })
+    }
+
+    pub(crate) fn prepare(
+        &self,
+        store: &Path,
+        actor: Option<&str>,
+    ) -> Result<Vec<beamcraft_commands::worker::PropertyChange>, FormError> {
+        let mut writes = Vec::new();
+        let mut shared_written = std::collections::BTreeSet::new();
+        for detail in &self.details {
+            let mut target = Properties::default();
+            target.load(&detail.id, Ok(detail.clone()));
+            target.observe_head(Some(self.revision.clone()));
+            target.actor = actor.map(str::to_owned);
+            self.form.carry_changes(&self.baseline, &mut target.form);
+            if let Some((owner, count)) = &detail.shared_definition {
+                let mut without_shared = target.form.clone();
+                without_shared.shared_fields_from(target.baseline());
+                if without_shared != target.form {
+                    let selected = self
+                        .details
+                        .iter()
+                        .filter(|part| {
+                            part.shared_definition
+                                .as_ref()
+                                .is_some_and(|(id, _)| id == owner)
+                        })
+                        .count();
+                    if selected != *count {
+                        return Err(refuse(
+                            "Properties",
+                            "select all linked parts to change their shared shape or material",
+                        ));
+                    }
+                    if !shared_written.insert(owner) {
+                        target.form = without_shared;
+                    }
+                }
+            }
+            if target.form != *target.baseline() {
+                writes.push(beamcraft_commands::worker::PropertyChange::Part(Box::new(
+                    target.prepare(store)?.request,
+                )));
+            }
+        }
+        Ok(writes)
+    }
+}
+
+/// A staged property edit containing only fields that differ from the reading.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PropertyEdit {
+    /// Typed model operation.
+    pub request: UpdatePart,
+    /// The labels of the changed properties for the status line.
+    pub changed: Vec<&'static str>,
 }
 
 fn refuse(field: &'static str, message: impl Into<String>) -> FormError {
@@ -619,9 +882,8 @@ fn refuse(field: &'static str, message: impl Into<String>) -> FormError {
     }
 }
 
-/// A typed decimal: trimmed, finite and within `limit` in absolute value. The text is forwarded
-/// as typed (the CLI parses it the same way).
-fn bounded(field: &'static str, typed: &str, limit: f64) -> Result<(String, f64), FormError> {
+/// A finite decimal within the product's coordinate or dimension limit.
+fn bounded(field: &'static str, typed: &str, limit: f64) -> Result<f64, FormError> {
     let typed = typed.trim();
     if typed.is_empty() || typed.len() > 32 {
         return Err(refuse(field, "enter a number"));
@@ -638,7 +900,7 @@ fn bounded(field: &'static str, typed: &str, limit: f64) -> Result<(String, f64)
             format!("\"{typed}\" is beyond the limit of {limit} mm"),
         ));
     }
-    Ok((typed.to_owned(), value))
+    Ok(value)
 }
 
 /// The properties panel's state machine: the reading, its currency, the form, and the preview,
@@ -715,6 +977,10 @@ impl Properties {
         self.head.is_some()
     }
 
+    pub(crate) fn head_stamp(&self) -> Option<&RevisionStamp> {
+        self.head.as_ref()
+    }
+
     /// The reading's state, `None` when nothing is selected. A reading is stale when its
     /// revision differs from the head's and is not newer than it; a reading newer than the
     /// last head seen (the view has not reloaded yet) is current.
@@ -780,39 +1046,35 @@ impl Properties {
             .read
             .as_ref()
             .ok_or_else(|| refuse("Element", "the properties were not read"))?;
-        let mut args = vec![
-            "update-element".to_owned(),
-            "--store".into(),
-            store.to_string_lossy().into_owned(),
-            "--id".into(),
-            id.clone(),
-        ];
+        let id = ElementId::parse(id)
+            .map_err(|_| refuse("Selection", "The element identity is invalid."))?;
+        let mut properties = Changes::default();
         let mut changed = Vec::new();
         if self.form.level != self.baseline.level {
-            if let Some(id) = &self.form.level {
-                beamcraft_model::id::ElementId::parse(id)
-                    .map_err(|_| refuse("Level", "Choose a valid existing level."))?;
-                if !details.levels.iter().any(|(known, _, _)| known == id) {
-                    return Err(refuse(
-                        "Level",
-                        "The selected level is no longer available. Reload the properties.",
-                    ));
+            properties.level = Some(match &self.form.level {
+                Some(id) => {
+                    ElementId::parse(id)
+                        .map_err(|_| refuse("Level", "Choose a valid existing level."))?;
+                    if !details.levels.iter().any(|(known, _, _)| known == id) {
+                        return Err(refuse(
+                            "Level",
+                            "The selected level is no longer available. Reload the properties.",
+                        ));
+                    }
+                    Replace::Set(id.clone())
                 }
-            }
-            args.extend([
-                "--level".into(),
-                self.form.level.clone().unwrap_or_else(|| "none".into()),
-            ]);
+                None => Replace::Clear,
+            });
             changed.push("level");
         }
         if self.form.class != self.baseline.class {
-            let class = self
-                .form
-                .class
-                .trim()
-                .parse::<i32>()
-                .map_err(|_| refuse("Class", "enter an int32 integer"))?;
-            args.extend(["--class".into(), class.to_string()]);
+            properties.class = Some(
+                self.form
+                    .class
+                    .trim()
+                    .parse::<i32>()
+                    .map_err(|_| refuse("Class", "enter an int32 integer"))?,
+            );
             changed.push("class");
         }
         if self.form.name != self.baseline.name {
@@ -823,93 +1085,85 @@ impl Properties {
             if name.chars().count() > MAX_TEXT {
                 return Err(refuse("Name", format!("at most {MAX_TEXT} characters")));
             }
-            args.extend(["--name".into(), name.to_owned()]);
+            properties.name = Some(name.to_owned());
             changed.push("name");
         }
         if self.form.material != self.baseline.material {
-            args.extend([
-                "--material-digest".into(),
-                self.form.material.clone().unwrap_or_else(|| "none".into()),
-            ]);
+            properties.material = Some(
+                self.form
+                    .material
+                    .clone()
+                    .map_or(Replace::Clear, Replace::Set),
+            );
             changed.push("material");
         }
-        if !details.is_plate() && self.form.profile != self.baseline.profile {
-            // A profile is always present on a member; clearing the choice is no edit.
-            if let Some(profile) = &self.form.profile {
-                match profile.strip_prefix(crate::tools::BY_NAME) {
-                    Some(name) => args.extend(["--profile".into(), name.to_owned()]),
-                    None => args.extend(["--profile-digest".into(), profile.clone()]),
-                }
-                changed.push("profile");
-            }
+        if !details.is_plate()
+            && self.form.profile != self.baseline.profile
+            && let Some(profile) = &self.form.profile
+        {
+            properties.profile = Some(match profile.strip_prefix(crate::tools::BY_NAME) {
+                Some(name) => Profile::Named(name.to_owned()),
+                None => Profile::Pinned(profile.clone()),
+            });
+            changed.push("profile");
         }
         if details.is_plate() && self.form.thickness != self.baseline.thickness {
-            let (typed, value) = bounded("Thickness", &self.form.thickness, DIMENSION_CAP_MM)?;
+            let value = bounded("Thickness", &self.form.thickness, DIMENSION_CAP_MM)?;
             if value <= 0.0 {
                 return Err(refuse("Thickness", "must be greater than zero"));
             }
-            args.extend(["--thickness".into(), typed]);
+            properties.thickness_mm = Some(value);
             changed.push("thickness");
         }
         if details.is_plate() && self.form.thickness_side != self.baseline.thickness_side {
-            args.extend(["--thickness-side".into(), self.form.thickness_side.clone()]);
+            properties.thickness_side = Some(self.form.thickness_side.clone());
             changed.push("thickness side");
         }
         if self.form.translation != self.baseline.translation {
+            let position = |value| bounded("Position", value, COORDINATE_CAP_MM);
             let [x, y, z] = &self.form.translation;
-            let point = [x, y, z]
-                .map(|part| bounded("Position", part, COORDINATE_CAP_MM).map(|(typed, _)| typed));
-            let [x, y, z] = point;
-            args.extend(["--translation".into(), format!("{},{},{}", x?, y?, z?)]);
+            properties.translation_mm = Some([
+                position(x.as_str())?,
+                position(y.as_str())?,
+                position(z.as_str())?,
+            ]);
             changed.push("position");
         }
         if !details.is_plate() && self.form.roll_deg != self.baseline.roll_deg {
-            let (_, degrees) = bounded("Rotation", &self.form.roll_deg, 360.0)?;
-            args.extend(["--roll".into(), show(degrees.to_radians())]);
+            let degrees = bounded("Rotation", &self.form.roll_deg, 360.0)?;
+            properties.roll_rad = Some(degrees.to_radians());
             changed.push("rotation");
         }
-        let section = |f: &Form| {
-            [
-                f.plane.clone(),
-                f.plane_offset.clone(),
-                f.depth.clone(),
-                f.depth_offset.clone(),
-                f.start_offset.clone(),
-                f.end_offset.clone(),
-            ]
-        };
-        if !details.is_plate() && section(&self.form) != section(&self.baseline) {
-            // The section flags replace the position whole, so all six are sent.
-            for (flag, label, value) in [
-                (
-                    "--section-plane-offset",
-                    "On plane offset",
-                    &self.form.plane_offset,
-                ),
-                (
-                    "--section-depth-offset",
-                    "At depth offset",
-                    &self.form.depth_offset,
-                ),
-                ("--start-offset", "Start offset", &self.form.start_offset),
-                ("--end-offset", "End offset", &self.form.end_offset),
-            ] {
-                let (typed, _) = bounded(label, value, DIMENSION_CAP_MM)?;
-                args.extend([flag.into(), typed]);
-            }
-            args.extend([
-                "--section-plane".into(),
-                self.form.plane.clone(),
-                "--section-depth".into(),
-                self.form.depth.clone(),
-            ]);
+        let section_changed = self.form.plane != self.baseline.plane
+            || self.form.plane_offset != self.baseline.plane_offset
+            || self.form.depth != self.baseline.depth
+            || self.form.depth_offset != self.baseline.depth_offset
+            || self.form.start_offset != self.baseline.start_offset
+            || self.form.end_offset != self.baseline.end_offset;
+        if !details.is_plate() && section_changed {
+            let offset = |label, value| bounded(label, value, DIMENSION_CAP_MM);
+            properties.section = Some(SectionPosition {
+                plane: self.form.plane.clone(),
+                plane_offset_mm: offset("On plane offset", &self.form.plane_offset)?,
+                depth: self.form.depth.clone(),
+                depth_offset_mm: offset("At depth offset", &self.form.depth_offset)?,
+                start_offset_mm: offset("Start offset", &self.form.start_offset)?,
+                end_offset_mm: offset("End offset", &self.form.end_offset)?,
+            });
             changed.push("position on the axis");
         }
         if changed.is_empty() {
             return Err(refuse("Properties", "nothing was changed"));
         }
-        crate::tools::push_actor(&mut args, self.actor.as_deref());
-        Ok(PropertyEdit { args, changed })
+        Ok(PropertyEdit {
+            request: UpdatePart {
+                store: store.to_path_buf(),
+                id,
+                actor: self.actor.clone(),
+                properties,
+            },
+            changed,
+        })
     }
 
     /// Stages the command for review; nothing is run or written.
@@ -1014,6 +1268,35 @@ mod tests {
 
     fn store() -> &'static Path {
         Path::new("S")
+    }
+
+    #[test]
+    fn multiple_plate_properties_keep_each_targets_unedited_values() {
+        let first = details(ID, 3, "d3");
+        let mut second = first.clone();
+        second.id = OTHER.into();
+        second.name = "P2".into();
+        second.thickness_mm = Some(16.0);
+        second.translation_mm = [200.0, 45.0, 10.0];
+        second.material = None;
+        let mut batch = MultiProperties::new(vec![first, second]).unwrap();
+        assert!(batch.form.thickness.is_empty());
+        assert_eq!(batch.form.material.as_deref(), Some(MIXED_VALUE));
+        batch.form.class = "5".into();
+        batch.form.thickness = "20".into();
+        batch.form.translation[0] = "500".into();
+        let edits = batch.prepare(store(), None).unwrap();
+        assert_eq!(edits.len(), 2);
+        for (change, translation) in edits.iter().zip([[500., -20.5, 0.], [500., 45., 10.]]) {
+            let beamcraft_commands::worker::PropertyChange::Part(edit) = change else {
+                panic!("expected a part update");
+            };
+            assert_eq!(edit.properties.translation_mm, Some(translation));
+            assert_eq!(edit.properties.thickness_mm, Some(20.0));
+            assert_eq!(edit.properties.class, Some(5));
+            assert!(edit.properties.name.is_none());
+            assert!(edit.properties.material.is_none());
+        }
     }
 
     #[test]
@@ -1235,16 +1518,22 @@ mod tests {
     }
 
     #[test]
-    fn a_changed_thickness_side_is_one_flag() {
+    fn a_changed_thickness_side_is_the_only_change() {
         let mut p = loaded();
         p.form.thickness_side = "bottom".into();
         let edit = p.prepare(store()).unwrap();
-        assert_eq!(edit.args.get(5..).unwrap(), ["--thickness-side", "bottom"]);
+        assert_eq!(
+            edit.request.properties,
+            Changes {
+                thickness_side: Some("bottom".into()),
+                ..Changes::default()
+            }
+        );
         assert_eq!(edit.changed, ["thickness side"]);
     }
 
     #[test]
-    fn the_command_carries_only_the_changed_fields() {
+    fn the_request_carries_only_the_changed_fields() {
         let mut p = loaded();
         assert_eq!(p.prepare(store()).unwrap_err().field, "Properties");
         p.form.name = "  Gusset  ".into();
@@ -1252,56 +1541,53 @@ mod tests {
         p.form.translation = ["100".into(), "-20.5".into(), "300".into()];
         p.form.material = None;
         let edit = p.prepare(store()).unwrap();
+        assert_eq!(edit.request.id.to_string(), ID);
+        assert_eq!(edit.request.store, store());
         assert_eq!(
-            edit.args,
-            [
-                "update-element",
-                "--store",
-                "S",
-                "--id",
-                ID,
-                "--name",
-                "Gusset",
-                "--material-digest",
-                "none",
-                "--thickness",
-                "12.5",
-                "--translation",
-                "100,-20.5,300"
-            ]
+            edit.request.properties,
+            Changes {
+                name: Some("Gusset".into()),
+                material: Some(Replace::Clear),
+                thickness_mm: Some(12.5),
+                translation_mm: Some([100.0, -20.5, 300.0]),
+                ..Changes::default()
+            }
         );
         assert_eq!(edit.changed, ["name", "material", "thickness", "position"]);
-        // One field alone.
         let mut p = loaded();
         p.form.material = Some("feedface".into());
         assert_eq!(
-            p.prepare(store()).unwrap().args.get(5..).unwrap(),
-            ["--material-digest", "feedface"]
+            p.prepare(store()).unwrap().request.properties,
+            Changes {
+                material: Some(Replace::Set("feedface".into())),
+                ..Changes::default()
+            }
         );
-        // A member takes no thickness.
         let mut m = Properties::default();
         m.load(BEAM, Ok(details(BEAM, 3, "d3")));
+        m.observe_head(Some(head(3, "d3")));
         m.form.thickness = "5".into();
         assert_eq!(m.prepare(store()).unwrap_err().field, "Properties");
     }
 
     #[test]
-    fn a_member_profile_change_is_one_flag_by_digest_or_by_name() {
+    fn a_member_profile_changes_by_pinned_digest_or_catalogue_name() {
         let mut m = Properties::default();
         m.load(BEAM, Ok(details(BEAM, 3, "d3")));
         m.observe_head(Some(head(3, "d3")));
         assert_eq!(m.form.profile.as_deref(), Some("aa11"));
         m.form.profile = Some("bb22".into());
         let edit = m.prepare(store()).unwrap();
-        assert_eq!(edit.args.get(5..).unwrap(), ["--profile-digest", "bb22"]);
+        assert_eq!(
+            edit.request.properties.profile,
+            Some(Profile::Pinned("bb22".into()))
+        );
         assert_eq!(edit.changed, ["profile"]);
-        // A choice that only the project environment has is passed by name.
         m.form.profile = Some("name:I-300x150".into());
         assert_eq!(
-            m.prepare(store()).unwrap().args.get(5..).unwrap(),
-            ["--profile", "I-300x150"]
+            m.prepare(store()).unwrap().request.properties.profile,
+            Some(Profile::Named("I-300x150".into()))
         );
-        // A plate has no profile.
         assert_eq!(loaded().form.profile, None);
     }
 
@@ -1383,7 +1669,7 @@ mod tests {
         // A different store is a different command.
         assert!(!p.can_commit(Path::new("T")));
         let edit = p.begin_commit(store()).unwrap();
-        assert!(edit.argument_list().contains("\"--name\""));
+        assert_eq!(edit.request.properties.name.as_deref(), Some("M"));
         assert!(p.busy() && p.staged().is_none());
         p.preview(store()).unwrap();
         assert!(!p.can_commit(store()), "not while busy");

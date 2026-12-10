@@ -18,8 +18,8 @@ use crate::plate_cmd::{
 use crate::report::report;
 use beamcraft_commands::reference::{
     AttachRequest, Attached, Comparison, Edited, Ids, MeasuredReference, ReferenceInspection,
-    SourceSide, UpdateRequest, Wrapper, attach_reference, correct_wrapper_units,
-    inspect_references, measure_references, move_wrapper, refuse_foreign_write,
+    SourceSide, Summary, UpdateRequest, Wrapper, attach_reference, correct_wrapper_units,
+    inspect_references, measure_references, move_wrapper, plan_placement, refuse_foreign_write,
     update_wrapper_source,
 };
 use beamcraft_engine::measure::{MeshReading, ReferenceMeasurement};
@@ -169,17 +169,11 @@ fn placement(options: &BTreeMap<&str, &str>) -> Run<Placement> {
         .get("--rotation-z-deg")
         .map(|t| {
             t.parse::<f64>()
-                .ok()
-                .filter(|d| d.is_finite() && d.abs() <= 3600.0)
-                .ok_or_else(|| invalid("the rotation is not a number of degrees within 3600"))
+                .map_err(|_| invalid("the rotation is not a number of degrees within 3600"))
         })
         .transpose()?
         .unwrap_or(0.0);
-    let half = degrees.to_radians() / 2.0;
-    Ok(Placement {
-        translation_mm,
-        orientation_xyzw: [0.0, 0.0, half.sin(), half.cos()],
-    })
+    plan_placement(translation_mm, degrees)
 }
 
 fn attach_command(store: &RevisionStore, options: &BTreeMap<&str, &str>) -> Run<Json> {
@@ -457,12 +451,13 @@ fn write_command(store: &RevisionStore, options: &BTreeMap<&str, &str>) -> Run<J
 }
 
 fn wrapper_json(wrapper: &Wrapper) -> Run<Json> {
+    let summary = Summary::from(wrapper);
     let record = &wrapper.record;
     let [x, y, z, w] = record.placement.orientation_xyzw;
     let source = &record.source;
     let optional = |value: Option<f64>| value.map_or(Ok(Json::Null), num);
     Ok(Json::object([
-        ("id", Json::text(record.id.to_string())),
+        ("id", Json::text(summary.id.to_string())),
         (
             "path",
             Json::text(
@@ -471,11 +466,11 @@ fn wrapper_json(wrapper: &Wrapper) -> Run<Json> {
                     .prim_path(beamcraft_model::prim::ElementCategory::Reference),
             ),
         ),
-        ("name", Json::text(record.name.clone())),
+        ("name", Json::text(summary.name)),
         (
             "placement",
             Json::object([
-                ("translation_mm", triple(record.placement.translation_mm)?),
+                ("translation_mm", triple(summary.translation_mm)?),
                 (
                     "orientation_xyzw",
                     Json::Array(vec![num(x)?, num(y)?, num(z)?, num(w)?]),
@@ -485,10 +480,10 @@ fn wrapper_json(wrapper: &Wrapper) -> Run<Json> {
         (
             "source",
             Json::object([
-                ("layer", Json::text(wrapper.layer.clone())),
+                ("layer", Json::text(summary.layer)),
                 ("digest", Json::text(source.digest.to_string())),
                 ("bytes", Json::uint(source.bytes)),
-                ("format", Json::text(source.format.as_str())),
+                ("format", Json::text(summary.format)),
                 ("default_prim", Json::text(source.default_prim.clone())),
                 ("version", Json::uint(u64::from(source.version))),
                 ("label", Json::text(source.label.clone())),
@@ -516,11 +511,8 @@ fn wrapper_json(wrapper: &Wrapper) -> Run<Json> {
                 ]),
             },
         ),
-        ("units_status", Json::text(wrapper.status.as_str())),
-        (
-            "foreign_prim_count",
-            Json::uint(wrapper.foreign.len() as u64),
-        ),
+        ("units_status", Json::text(summary.units_status)),
+        ("foreign_prim_count", Json::uint(summary.prim_count as u64)),
         (
             "foreign_prims_truncated",
             Json::Bool(wrapper.foreign.len() > MAX_LISTED_FOREIGN_PRIMS),

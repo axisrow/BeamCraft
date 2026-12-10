@@ -6,23 +6,17 @@
 use crate::camera::View;
 use crate::props::RevisionStamp;
 use crate::scene::SceneSummary;
-use crate::stats::Stats;
-use crate::tools::{FormError, ToolError, decode, push_actor, rejection, text};
+use crate::tools::{FormError, ToolError};
 use crate::{command, theme};
-use beamcraft_json::Json;
-use beamcraft_model::grid::{
-    GridLabelError, MAX_GRID_LINES_PER_FAMILY, MAX_GRIDS, parse_grid_expression, parse_grid_labels,
+use beamcraft_commands::worker::{
+    DrawnEdit, DrawnLine, EditGrid, GridOperation, GridPatch, NewGrid, NewGridFamily,
+    RegularFamily, RegularFamilyPatch, edit_grid_at,
 };
+use beamcraft_host::control::Cancellation;
+use beamcraft_model::grid::{GridLabelError, parse_grid_expression, parse_grid_labels};
+use beamcraft_model::grid_edit::GridFamilyId;
 use beamcraft_model::id::ElementId;
 use std::path::Path;
-
-fn pair(json: &Json, key: &str) -> Option<[f64; 2]> {
-    let [a, b] = json.get(key).ok()?.array().ok()? else {
-        return None;
-    };
-    let values = [a.float().ok()?, b.float().ok()?];
-    values.iter().all(|n| n.is_finite()).then_some(values)
-}
 
 /// Whether the grid line between `points` belongs to `shown`, the view a pane displays; a pane
 /// with no saved view shows every line. A grid line stands for the vertical grid plane through
@@ -351,39 +345,57 @@ fn form_error(field: &'static str, message: &str) -> FormError {
     }
 }
 
-fn decimal(field: &'static str, value: &str) -> Result<String, FormError> {
+fn decimal(field: &'static str, value: &str) -> Result<f64, FormError> {
     let value = value.trim();
-    if value.len() > 64 || !value.parse::<f64>().is_ok_and(f64::is_finite) {
-        return Err(form_error(
-            field,
-            "Enter a finite number using a decimal point.",
-        ));
+    if value.len() <= 64
+        && let Ok(number) = value.parse::<f64>()
+        && number.is_finite()
+    {
+        return Ok(number);
     }
-    Ok(value.to_owned())
+    Err(form_error(
+        field,
+        "Enter a finite number using a decimal point.",
+    ))
 }
 
-/// Draft of one drawn-line command. Clicks only fill these fields; Apply publishes once.
+/// The action selected in the drawn grid editor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrawAction {
+    /// Adds a line.
+    Draw,
+    /// Moves a line's endpoints.
+    Reshape,
+    /// Renames an axis.
+    Relabel,
+    /// Removes an axis.
+    Remove,
+    /// Edits the grid's label and placement.
+    Properties,
+}
+
+/// Draft of a drawn grid edit. Clicks fill its fields and Apply publishes one revision.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DrawLineForm {
-    /// Draw, reshape, relabel or remove, using the existing headless command.
-    pub action: String,
+    /// Selected action.
+    pub action: DrawAction,
     /// U or V for a new line.
-    pub family: String,
-    /// Existing AxisId for an edit.
+    pub family: GridFamilyId,
+    /// Existing axis identity for an edit.
     pub axis: String,
     /// Explicit new label.
     pub label: String,
     /// World XY endpoints in millimetres.
     pub points: [[String; 2]; 2],
-    /// Next click fills the first or second endpoint; absent when not drawing.
+    /// Next click fills the first or second endpoint, when drawing.
     pub click: Option<bool>,
 }
 
 impl Default for DrawLineForm {
     fn default() -> Self {
         Self {
-            action: "draw-grid-line".into(),
-            family: "u".into(),
+            action: DrawAction::Draw,
+            family: GridFamilyId::U,
             axis: String::new(),
             label: "D1".into(),
             points: [["0".into(), "0".into()], ["3000".into(), "4000".into()]],
@@ -392,129 +404,100 @@ impl Default for DrawLineForm {
     }
 }
 
+fn grid_id(id: &str) -> Result<ElementId, FormError> {
+    ElementId::parse(id)
+        .map_err(|_| form_error("Grid", "The selected grid has an invalid identity."))
+}
+
+fn request(
+    store: &Path,
+    actor: Option<&str>,
+    operation: GridOperation,
+) -> Result<EditGrid, FormError> {
+    if store.to_str().is_none() {
+        return Err(form_error("Model", "The model path must be UTF-8."));
+    }
+    Ok(EditGrid {
+        store: store.to_owned(),
+        actor: actor.map(str::to_owned),
+        operation,
+    })
+}
+
 impl DrawLineForm {
-    /// Build one command against an existing grid, or create a grid with one drawn line.
-    /// All engineering admission remains in the engine.
+    /// Prepares an existing grid's edit or creation with one drawn line.
     pub fn prepare(
         &self,
         grid: Option<&str>,
         form: &GridForm,
         store: &Path,
         actor: Option<&str>,
-    ) -> Result<Vec<String>, FormError> {
-        let store = store
-            .to_str()
-            .ok_or_else(|| form_error("Model", "The model path must be UTF-8."))?;
-        if !matches!(self.family.as_str(), "u" | "v") {
-            return Err(form_error("Family", "Choose U or V."));
-        }
-        let drawing = self.action == "draw-grid-line";
-        if !matches!(
-            self.action.as_str(),
-            "draw-grid-line"
-                | "reshape-grid-line"
-                | "relabel-grid-line"
-                | "remove-grid-line"
-                | "update-grid"
-        ) || grid.is_none() && !drawing
-        {
-            return Err(form_error("Line", "Choose a supported line operation."));
-        }
-        let mut args = vec![
-            if grid.is_some() {
-                self.action.clone()
-            } else {
-                "create-grid".into()
-            },
-            "--store".into(),
-            store.into(),
-        ];
-        if let Some(id) = grid {
-            ElementId::parse(id).map_err(|_| form_error("Grid", "Select a grid."))?;
-            args.extend(["--id".into(), id.into()]);
-            if self.action == "update-grid" {
-                if form.name.trim().is_empty() || form.name.len() > 256 {
-                    return Err(form_error(
-                        "Name",
-                        "Enter a grid name of at most 256 UTF-8 bytes.",
-                    ));
-                }
-                args.extend([
-                    "--name".into(),
-                    form.name.trim().into(),
-                    "--origin".into(),
-                    [
-                        decimal("Origin X", &form.origin[0])?,
-                        decimal("Origin Y", &form.origin[1])?,
-                    ]
-                    .join(","),
-                    "--rotation".into(),
-                    decimal("Rotation", &form.rotation)?,
-                ]);
-            } else if drawing {
-                args.extend(["--family".into(), self.family.clone()]);
-            } else {
-                ElementId::parse(&self.axis)
-                    .map_err(|_| form_error("Axis", "Select an existing axis."))?;
-                args.extend(["--axis-id".into(), self.axis.clone()]);
-            }
-        } else {
-            if form.name.trim().is_empty() || form.name.len() > 256 {
-                return Err(form_error(
-                    "Name",
-                    "Enter a grid name of at most 256 UTF-8 bytes.",
-                ));
-            }
-            args.extend([
-                "--name".into(),
-                form.name.trim().into(),
-                "--origin".into(),
-                [
-                    decimal("Origin X", &form.origin[0])?,
-                    decimal("Origin Y", &form.origin[1])?,
-                ]
-                .join(","),
-                "--rotation".into(),
-                decimal("Rotation", &form.rotation)?,
-            ]);
-        }
-        let key = |suffix| {
-            if grid.is_none() {
-                format!("--{}-{suffix}", self.family)
-            } else {
-                format!("--{suffix}")
-            }
-        };
-        if drawing || self.action == "relabel-grid-line" {
+    ) -> Result<EditGrid, FormError> {
+        let label = || {
             beamcraft_model::grid::validate_grid_labels(std::slice::from_ref(&self.label))
                 .map_err(|_| form_error("Label", "Enter a valid unique axis label."))?;
-            args.extend([key("label"), self.label.clone()]);
-        }
-        if drawing || self.action == "reshape-grid-line" {
-            for (suffix, point) in ["from", "to"].into_iter().zip(&self.points) {
-                args.extend([
-                    key(suffix),
-                    [decimal("X", &point[0])?, decimal("Y", &point[1])?].join(","),
-                ]);
+            Ok(self.label.clone())
+        };
+        let endpoint = |[x, y]: &[String; 2]| Ok([decimal("X", x)?, decimal("Y", y)?]);
+        let points = || {
+            let [from, to] = &self.points;
+            Ok([endpoint(from)?, endpoint(to)?])
+        };
+        let line = || {
+            Ok(DrawnLine {
+                label: label()?,
+                points_mm: points()?,
+            })
+        };
+        let axis = || {
+            ElementId::parse(&self.axis).map_err(|_| form_error("Axis", "Select an existing axis."))
+        };
+        let operation = match grid.map(grid_id).transpose()? {
+            Some(id) => {
+                let edit = match self.action {
+                    DrawAction::Draw => DrawnEdit::Draw {
+                        family: self.family,
+                        line: line()?,
+                    },
+                    DrawAction::Reshape => DrawnEdit::Reshape {
+                        axis: axis()?,
+                        points_mm: points()?,
+                    },
+                    DrawAction::Relabel => DrawnEdit::Relabel {
+                        axis: axis()?,
+                        label: label()?,
+                    },
+                    DrawAction::Remove => DrawnEdit::Remove { axis: axis()? },
+                    DrawAction::Properties => {
+                        return Err(form_error("Line", "Choose a line operation."));
+                    }
+                };
+                GridOperation::Line { id, edit }
             }
-        }
-        push_actor(&mut args, actor);
-        Ok(args)
+            None if self.action == DrawAction::Draw => {
+                let mut input = form.frame()?;
+                let family = Some(NewGridFamily::Drawn(line()?));
+                match self.family {
+                    GridFamilyId::U => input.u = family,
+                    GridFamilyId::V => input.v = family,
+                }
+                GridOperation::Create(Box::new(input))
+            }
+            None => return Err(form_error("Line", "Choose a supported line operation.")),
+        };
+        request(store, actor, operation)
     }
 }
 
-fn start_coordinate(value: &str) -> Result<String, FormError> {
-    let value = decimal("Line start", value)?;
-    let distance = value
-        .parse::<f64>()
-        .map_err(|_| form_error("Line start", "Enter a number."))?;
+fn start_coordinate(value: &str) -> Result<f64, FormError> {
+    let distance = decimal("Line start", value)?;
     if distance < 0.0 {
         return Err(form_error(
             "Line start",
             "Enter a positive distance or zero.",
         ));
     }
-    Ok((-distance).to_string())
+    Ok(-distance)
 }
 
 fn display_rotation(radians: f64) -> String {
@@ -528,134 +511,7 @@ fn display_rotation(radians: f64) -> String {
 }
 
 impl GridForm {
-    /// Prepare only changed common properties, including for a fully drawn grid.
-    pub fn prepare_properties(
-        &self,
-        original: &Self,
-        id: &str,
-        store: &Path,
-        actor: Option<&str>,
-    ) -> Result<Vec<String>, FormError> {
-        let prepared = DrawLineForm {
-            action: "update-grid".into(),
-            ..DrawLineForm::default()
-        }
-        .prepare(Some(id), self, store, actor)?;
-        let mut args = vec!["update-grid".into()];
-        let mut changed = false;
-        for [key, value] in prepared.get(1..).unwrap_or_default().as_chunks::<2>().0 {
-            let include = match key.as_str() {
-                "--name" => self.name.trim() != original.name.trim(),
-                "--origin" => self.origin != original.origin,
-                "--rotation" => self.rotation != original.rotation,
-                _ => true,
-            };
-            if include {
-                changed |= matches!(key.as_str(), "--name" | "--origin" | "--rotation");
-                args.extend([key.clone(), value.clone()]);
-            }
-        }
-        if !changed {
-            return Err(form_error("Grid", "No properties have changed."));
-        }
-        Ok(args)
-    }
-
-    /// Prepares a regular-grid update, sending only fields changed in the properties panel.
-    /// Unchanged frames and labels retain their exact engine-authored values.
-    pub fn prepare_update(
-        &self,
-        original: &Self,
-        id: &str,
-        store: &Path,
-        actor: Option<&str>,
-    ) -> Result<Vec<String>, FormError> {
-        if ElementId::parse(id).is_err() {
-            return Err(form_error(
-                "Grid",
-                "The selected grid has an invalid identity.",
-            ));
-        }
-        let mut normalized = self.clone();
-        for (family, numeric) in [(&mut normalized.u, true), (&mut normalized.v, false)] {
-            if !family.expression.trim().is_empty() && family.labels.trim().is_empty() {
-                let (_, positions) = parse_grid_expression(family.expression.trim())
-                    .map_err(|_| form_error("Coordinates", "Enter valid grid coordinates."))?;
-                family.labels = beamcraft_model::grid::generate_grid_labels(
-                    if numeric { "numeric" } else { "alpha" },
-                    positions.len(),
-                    None,
-                    None,
-                    beamcraft_model::grid::GridLabelOrder::Ascending,
-                )
-                .map_err(|_| form_error("Labels", "Automatic labels could not be generated."))?
-                .join(" ");
-            }
-        }
-        let prepared = normalized.prepare(store, actor)?;
-        let mut args = vec!["update-grid".into(), "--id".into(), id.to_owned()];
-        let (_, tail) = prepared
-            .split_first()
-            .ok_or_else(|| form_error("Grid", "The grid request is empty."))?;
-        for [key, value] in tail.as_chunks::<2>().0 {
-            let changed = match key.as_str() {
-                "--name" => self.name.trim() != original.name.trim(),
-                "--origin" => {
-                    self.origin.clone().map(|n| n.trim().parse::<f64>().ok())
-                        != original
-                            .origin
-                            .clone()
-                            .map(|n| n.trim().parse::<f64>().ok())
-                }
-                "--rotation" => {
-                    self.rotation.trim().parse::<f64>().ok()
-                        != original.rotation.trim().parse::<f64>().ok()
-                }
-                "--u-expression" | "--u-labels" => {
-                    self.u.expression != original.u.expression || self.u.labels != original.u.labels
-                }
-                "--v-expression" | "--v-labels" => {
-                    self.v.expression != original.v.expression || self.v.labels != original.v.labels
-                }
-                "--u-span" => self.u.span != original.u.span,
-                "--v-span" => self.v.span != original.v.span,
-                _ => true,
-            };
-            if changed {
-                args.extend([key.clone(), value.clone()]);
-            }
-        }
-        for (family, old) in [(&self.u, &original.u), (&self.v, &original.v)] {
-            if family.expression.trim().is_empty() && !old.expression.is_empty() {
-                return Err(form_error(
-                    "Coordinates",
-                    "A regular family needs at least one coordinate.",
-                ));
-            }
-        }
-        if self.u.expression != original.u.expression || self.v.expression != original.v.expression
-        {
-            args.extend(["--fit-spans".into(), "true".into()]);
-        }
-        if !args.iter().any(|key| {
-            matches!(
-                key.as_str(),
-                "--name"
-                    | "--origin"
-                    | "--rotation"
-                    | "--u-expression"
-                    | "--v-expression"
-                    | "--u-span"
-                    | "--v-span"
-            )
-        }) {
-            return Err(form_error("Grid", "No properties have changed."));
-        }
-        Ok(args)
-    }
-
-    /// Builds the real `create-grid` arguments. No model is read or changed here.
-    pub fn prepare(&self, store: &Path, actor: Option<&str>) -> Result<Vec<String>, FormError> {
+    fn frame(&self) -> Result<NewGrid, FormError> {
         let name = self.name.trim();
         if name.is_empty() || name.len() > 256 {
             return Err(form_error(
@@ -663,98 +519,223 @@ impl GridForm {
                 "Enter a grid name of at most 256 UTF-8 bytes.",
             ));
         }
-        let store = store
-            .to_str()
-            .ok_or_else(|| form_error("Model", "The model path must be UTF-8."))?;
-        let origin = [
-            decimal("Origin X", &self.origin[0])?,
-            decimal("Origin Y", &self.origin[1])?,
-        ]
-        .join(",");
-        let mut args = vec![
-            "create-grid".into(),
-            "--store".into(),
-            store.into(),
-            "--name".into(),
-            name.into(),
-            "--origin".into(),
-            origin,
-            "--rotation".into(),
-            decimal("Rotation", &self.rotation)?,
-        ];
-        for (prefix, family, field, labels_field) in [
-            ("u", &self.u, "U coordinates", "U labels"),
-            ("v", &self.v, "V coordinates", "V labels"),
-        ] {
-            let expression = family.expression.trim();
-            if expression.is_empty() {
-                if !family.labels.trim().is_empty()
-                    || family.span.iter().any(|s| !s.trim().is_empty())
-                {
-                    return Err(form_error(
-                        field,
-                        "Coordinates are required when labels or line limits are supplied.",
-                    ));
-                }
-                continue;
-            }
-            let (normalized, positions) = parse_grid_expression(expression).map_err(|_| form_error(field, "Enter a start coordinate followed by positive spacings, for example 0 2*4000. At most 200 lines are allowed."))?;
-            args.extend([format!("--{prefix}-expression"), normalized]);
-            if !family.labels.trim().is_empty() {
-                let labels = parse_grid_labels(&family.labels, positions.len()).map_err(|error| {
-                    let message = match error {
-                        GridLabelError::Count => {
-                            "Enter a starting label, or leave Labels blank for automatic labels."
-                        }
-                        GridLabelError::Duplicate => "Each axis needs a unique label.",
-                        GridLabelError::Invalid | GridLabelError::Limit =>
-                            "Use labels of up to 16 letters or digits, with -, _, ., + or /. Separate labels with spaces or commas.",
-                    };
-                    form_error(labels_field, message)
-                })?;
-                args.extend([format!("--{prefix}-labels"), labels.join(" ")]);
-            }
-            let [start, end] = &family.span;
-            if !start.trim().is_empty() || !end.trim().is_empty() {
-                args.extend([
-                    format!("--{prefix}-span"),
-                    [start_coordinate(start)?, decimal("Span end", end)?].join(","),
-                ]);
-            }
-        }
-        if self.u.expression.trim().is_empty() && self.v.expression.trim().is_empty() {
+        let [x, y] = &self.origin;
+        Ok(NewGrid {
+            name: name.to_owned(),
+            origin_mm: [decimal("Origin X", x)?, decimal("Origin Y", y)?],
+            rotation_deg: decimal("Rotation", &self.rotation)?,
+            u: None,
+            v: None,
+        })
+    }
+
+    fn regular_families(&self) -> Result<[Option<RegularFamily>; 2], FormError> {
+        let u = regular_family(&self.u, "U coordinates", "U labels")?;
+        let v = regular_family(&self.v, "V coordinates", "V labels")?;
+        if u.is_none() && v.is_none() {
             return Err(form_error("Coordinates", "Enter at least one grid family."));
         }
-        push_actor(&mut args, actor);
-        Ok(args)
+        Ok([u, v])
+    }
+
+    /// Prepares creation from the form's regular families and placement.
+    pub fn prepare(&self, store: &Path, actor: Option<&str>) -> Result<EditGrid, FormError> {
+        let mut input = self.frame()?;
+        let [u, v] = self
+            .regular_families()?
+            .map(|family| family.map(NewGridFamily::Regular));
+        input.u = u;
+        input.v = v;
+        request(store, actor, GridOperation::Create(Box::new(input)))
+    }
+
+    /// Prepares only changed placement and label fields, including for drawn grids.
+    pub fn prepare_properties(
+        &self,
+        original: &Self,
+        id: &str,
+        store: &Path,
+        actor: Option<&str>,
+    ) -> Result<EditGrid, FormError> {
+        let input = self.frame()?;
+        request_update(
+            store,
+            actor,
+            GridPatch {
+                id: grid_id(id)?,
+                name: (self.name.trim() != original.name.trim()).then_some(input.name),
+                origin_mm: (self.origin != original.origin).then_some(input.origin_mm),
+                rotation_deg: (self.rotation != original.rotation).then_some(input.rotation_deg),
+                u: None,
+                v: None,
+                fit_spans: false,
+            },
+        )
+    }
+
+    /// Prepares only changed properties or regular families.
+    pub fn prepare_update(
+        &self,
+        original: &Self,
+        id: &str,
+        store: &Path,
+        actor: Option<&str>,
+    ) -> Result<EditGrid, FormError> {
+        let id = grid_id(id)?;
+        let input = self.frame()?;
+        let [u, v] = self.regular_families()?;
+        let numeric_origin = |form: &Self| {
+            form.origin
+                .each_ref()
+                .map(|text| text.trim().parse::<f64>().ok())
+        };
+        let numeric_rotation = |form: &Self| form.rotation.trim().parse::<f64>().ok();
+        request_update(
+            store,
+            actor,
+            GridPatch {
+                id,
+                name: (self.name.trim() != original.name.trim()).then_some(input.name),
+                origin_mm: (numeric_origin(self) != numeric_origin(original))
+                    .then_some(input.origin_mm),
+                rotation_deg: (numeric_rotation(self) != numeric_rotation(original))
+                    .then_some(input.rotation_deg),
+                u: family_patch(u, &self.u, &original.u, "numeric")?,
+                v: family_patch(v, &self.v, &original.v, "alpha")?,
+                fit_spans: self.u.expression != original.u.expression
+                    || self.v.expression != original.v.expression,
+            },
+        )
     }
 }
 
-/// Prepare a standalone repair of regular grid extents without changing coordinates or labels.
-pub fn fit_args(store: &Path, id: &str, actor: Option<&str>) -> Result<Vec<String>, FormError> {
-    if ElementId::parse(id).is_err() {
-        return Err(form_error(
-            "Grid",
-            "The selected grid has an invalid identity.",
-        ));
+fn request_update(
+    store: &Path,
+    actor: Option<&str>,
+    patch: GridPatch,
+) -> Result<EditGrid, FormError> {
+    if patch.name.is_none()
+        && patch.origin_mm.is_none()
+        && patch.rotation_deg.is_none()
+        && patch.u.is_none()
+        && patch.v.is_none()
+    {
+        return Err(form_error("Grid", "No properties have changed."));
     }
-    let store = store
-        .to_str()
-        .ok_or_else(|| form_error("Model", "The model path must be UTF-8."))?;
-    let mut args = vec![
-        "update-grid".into(),
-        "--store".into(),
-        store.into(),
-        "--id".into(),
-        id.into(),
-        "--fit-spans".into(),
-        "true".into(),
-    ];
-    push_actor(&mut args, actor);
-    Ok(args)
+    request(store, actor, GridOperation::Update(Box::new(patch)))
 }
 
-/// An accepted grid creation or property update, returned by the real CLI.
+fn regular_family(
+    family: &FamilyForm,
+    field: &'static str,
+    labels_field: &'static str,
+) -> Result<Option<RegularFamily>, FormError> {
+    if family.expression.trim().is_empty() {
+        if !family.labels.trim().is_empty() || family.span.iter().any(|s| !s.trim().is_empty()) {
+            return Err(form_error(
+                field,
+                "Coordinates are required when labels or line limits are supplied.",
+            ));
+        }
+        return Ok(None);
+    }
+    let (expression, positions) = parse_grid_expression(family.expression.trim()).map_err(|_| form_error(
+        field, "Enter a start coordinate followed by positive spacings, for example 0 2*4000. At most 200 lines are allowed.",
+    ))?;
+    let labels = if family.labels.trim().is_empty() {
+        None
+    } else {
+        Some(parse_grid_labels(&family.labels, positions.len()).map_err(|error| {
+            let message = match error {
+                GridLabelError::Count => "Enter a starting label, or leave Labels blank for automatic labels.",
+                GridLabelError::Duplicate => "Each axis needs a unique label.",
+                GridLabelError::Invalid | GridLabelError::Limit =>
+                    "Use labels of up to 16 letters or digits, with -, _, ., + or /. Separate labels with spaces or commas.",
+            };
+            form_error(labels_field, message)
+        })?)
+    };
+    let [start, end] = &family.span;
+    let span_mm = if start.trim().is_empty() && end.trim().is_empty() {
+        None
+    } else {
+        Some([start_coordinate(start)?, decimal("Span end", end)?])
+    };
+    Ok(Some(RegularFamily {
+        expression,
+        labels,
+        span_mm,
+    }))
+}
+
+fn family_patch(
+    prepared: Option<RegularFamily>,
+    family: &FamilyForm,
+    original: &FamilyForm,
+    scheme: &str,
+) -> Result<Option<RegularFamilyPatch>, FormError> {
+    let Some(prepared) = prepared else {
+        if !original.expression.is_empty() {
+            return Err(form_error(
+                "Coordinates",
+                "A regular family needs at least one coordinate.",
+            ));
+        }
+        return Ok(None);
+    };
+    let span_mm = if family.span != original.span {
+        prepared.span_mm
+    } else {
+        None
+    };
+    let changed = family.expression != original.expression || family.labels != original.labels;
+    if !changed {
+        return Ok(span_mm.map(|span| RegularFamilyPatch {
+            expression: None,
+            labels: None,
+            span_mm: Some(span),
+        }));
+    }
+    let labels = match prepared.labels {
+        Some(labels) => labels,
+        None => {
+            let (_, positions) = parse_grid_expression(&prepared.expression)
+                .map_err(|_| form_error("Coordinates", "Enter valid grid coordinates."))?;
+            beamcraft_model::grid::generate_grid_labels(
+                scheme,
+                positions.len(),
+                None,
+                None,
+                beamcraft_model::grid::GridLabelOrder::Ascending,
+            )
+            .map_err(|_| form_error("Labels", "Automatic labels could not be generated."))?
+        }
+    };
+    Ok(Some(RegularFamilyPatch {
+        expression: Some(prepared.expression),
+        labels: Some(labels),
+        span_mm,
+    }))
+}
+
+/// Prepares a repair of regular grid spans while retaining coordinates and labels.
+pub fn fit_request(store: &Path, id: &str, actor: Option<&str>) -> Result<EditGrid, FormError> {
+    request(
+        store,
+        actor,
+        GridOperation::Update(Box::new(GridPatch {
+            id: grid_id(id)?,
+            name: None,
+            origin_mm: None,
+            rotation_deg: None,
+            u: None,
+            v: None,
+            fit_spans: true,
+        })),
+    )
+}
+
+/// The accepted grid identity and revision.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreatedGrid {
     /// Identity of the created or updated grid.
@@ -763,10 +744,11 @@ pub struct CreatedGrid {
     pub revision: RevisionStamp,
 }
 
-/// Reads a grid command reply while preserving engine refusals.
-pub fn parse_created(exit: Option<i32>, bytes: &[u8]) -> Result<CreatedGrid, ToolError> {
-    let json = decode(bytes)?;
-    if let Some(mut error) = rejection(&json, exit) {
+/// Applies a typed grid request and translates grid validation diagnostics for the form.
+pub fn commit(worker: &Path, request: EditGrid) -> Result<CreatedGrid, ToolError> {
+    let control = command::control_for(Cancellation::default())?;
+    let result = edit_grid_at(worker, request, &control).map_err(|error| {
+        let mut error = ToolError::from(error);
         let message = match error.message.as_str() {
             "GRID_LABEL_DUPLICATE" => Some(
                 "Axis labels must be unique across both grid families. Choose different U and V labels.",
@@ -800,48 +782,12 @@ pub fn parse_created(exit: Option<i32>, bytes: &[u8]) -> Result<CreatedGrid, Too
         if let Some(message) = message {
             error.message = message.to_owned();
         }
-        return Err(error);
-    }
-    let bad = || {
-        ToolError::local(
-            "UNREADABLE_REPLY",
-            "The grid command returned an incomplete reply.",
-        )
-    };
-    if !matches!(
-        text(&json, "outcome").as_deref(),
-        Some(
-            "grid_created"
-                | "grid_created_replayed"
-                | "grid_updated"
-                | "grid_update_replayed"
-                | "grid_line_drawn"
-                | "grid_line_drawn_replayed"
-                | "grid_line_reshaped"
-                | "grid_line_reshaped_replayed"
-                | "grid_line_removed"
-                | "grid_line_removed_replayed"
-                | "grid_line_relabelled"
-                | "grid_line_relabelled_replayed"
-        )
-    ) {
-        return Err(bad());
-    }
-    let id = text(&json, "element_id")
-        .filter(|id| ElementId::parse(id).is_ok())
-        .ok_or_else(bad)?;
-    let revision = json
-        .get("revision")
-        .ok()
-        .and_then(RevisionStamp::from_json)
-        .ok_or_else(bad)?;
-    Ok(CreatedGrid { id, revision })
-}
-
-/// Executes one prepared grid request; call on a worker thread.
-pub fn commit(cli: &Path, args: &[String], stats: &Stats) -> Result<CreatedGrid, ToolError> {
-    let out = command::run(cli, args, command::DEADLINE, stats)?;
-    parse_created(out.code, &out.stdout)
+        error
+    })?;
+    Ok(CreatedGrid {
+        id: result.id.to_string(),
+        revision: result.revision.into(),
+    })
 }
 
 /// One label and its engine-computed world segment.
@@ -868,6 +814,32 @@ pub struct GridScene {
     pub part_classes: std::collections::BTreeMap<ElementId, i32>,
 }
 
+pub(crate) struct GridDisplay {
+    segments: Vec<Option<[[f64; 3]; 2]>>,
+    selected: Vec<std::ops::Range<usize>>,
+}
+
+pub(crate) fn guide_colour(palette: theme::Palette) -> egui::Color32 {
+    palette.link.gamma_multiply(0.6)
+}
+
+impl GridDisplay {
+    fn is_selected(&self, index: usize) -> bool {
+        self.selected.iter().any(|range| range.contains(&index))
+    }
+
+    pub(crate) fn guides(&self, origin: [f64; 3]) -> impl Iterator<Item = [[f32; 3]; 2]> + '_ {
+        self.segments
+            .iter()
+            .enumerate()
+            .filter_map(move |(index, points)| {
+                let points = (*points).filter(|_| !self.is_selected(index))?;
+                let [ox, oy, oz] = origin;
+                Some(points.map(|[x, y, z]| [(x - ox) as f32, (y - oy) as f32, (z - oz) as f32]))
+            })
+    }
+}
+
 /// Properties read from the same engine inspection as the displayed guides.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GridProperties {
@@ -882,247 +854,121 @@ pub struct GridProperties {
 }
 
 impl GridScene {
-    /// Reads a bounded `list-grids`-shaped reply. An absent legacy frame means no grids.
-    pub fn from_reply(bytes: &[u8]) -> Result<Self, ToolError> {
-        if bytes.is_empty() {
-            return Ok(Self::default());
-        }
-        let json = decode(bytes)?;
-        if let Some(error) = rejection(&json, Some(0)) {
-            return Err(error);
-        }
+    /// Displays guides returned by a verified snapshot request.
+    pub fn from_guides(guides: beamcraft_commands::view::ViewGuides) -> Result<Self, ToolError> {
+        use beamcraft_model::grid::{DrawnGridLine, Grid, GridFamily};
         let bad = || {
             ToolError::local(
                 "UNREADABLE_REPLY",
                 "The model returned invalid grid display data.",
             )
         };
-        if text(&json, "outcome").as_deref() != Some("grids") {
-            return Err(bad());
-        }
-        let grids = json.get("grids").and_then(Json::array).map_err(|_| bad())?;
-        if grids.len() > MAX_GRIDS {
-            return Err(bad());
-        }
-        let mut lines = Vec::new();
-        let mut properties = Vec::new();
-        let mut query_grids = Vec::new();
-        let mut member_axes = Vec::new();
-        if let Ok(axes) = json.get("member_axes") {
-            let axes = axes.array().map_err(|_| bad())?;
-            if axes.len() > beamcraft_engine::query::pick::MAX_SCANNED_ELEMENTS {
-                return Err(bad());
-            }
-            let mut seen = std::collections::BTreeSet::new();
-            for axis in axes {
-                let id = text(axis, "element_id")
-                    .and_then(|s| ElementId::parse(&s).ok())
-                    .ok_or_else(bad)?;
-                if !seen.insert(id) {
-                    return Err(bad());
-                }
-                let points = axis
-                    .get("points_mm")
-                    .and_then(Json::array)
-                    .map_err(|_| bad())?;
-                if !(2..=beamcraft_model::limits::CONTOUR_POINT_CAP).contains(&points.len()) {
-                    return Err(bad());
-                }
-                let points_mm = points
-                    .iter()
-                    .map(|p| {
-                        let [x, y, z] = p.array().map_err(|_| bad())? else {
-                            return Err(bad());
-                        };
-                        let point = [
-                            x.float().map_err(|_| bad())?,
-                            y.float().map_err(|_| bad())?,
-                            z.float().map_err(|_| bad())?,
-                        ];
-                        if point.iter().any(|v| {
-                            !v.is_finite() || v.abs() > beamcraft_model::limits::COORDINATE_CAP_MM
-                        }) {
-                            return Err(bad());
-                        }
-                        Ok(point)
-                    })
-                    .collect::<Result<Vec<_>, ToolError>>()?;
-                member_axes.push(beamcraft_engine::query::pick::MemberSnapAxis {
-                    element_id: id,
-                    points_mm,
-                });
-            }
-        }
-        let mut part_classes = std::collections::BTreeMap::new();
-        if let Ok(classes) = json.get("part_classes") {
-            let classes = classes.array().map_err(|_| bad())?;
-            if classes.len() > beamcraft_engine::query::pick::MAX_SCANNED_ELEMENTS {
-                return Err(bad());
-            }
-            for item in classes {
-                let id = text(item, "element_id")
-                    .and_then(|s| ElementId::parse(&s).ok())
-                    .ok_or_else(bad)?;
-                let value = item.get("class").and_then(Json::float).map_err(|_| bad())?;
-                if !value.is_finite()
-                    || value.fract() != 0.0
-                    || value < f64::from(i32::MIN)
-                    || value > f64::from(i32::MAX)
-                {
-                    return Err(bad());
-                }
-                part_classes.insert(id, value as i32);
-            }
-        }
-        let mut identities = std::collections::BTreeSet::new();
-        for grid in grids {
-            let initial_count = lines.len();
-            let id = text(grid, "id")
-                .filter(|id| ElementId::parse(id).is_ok() && identities.insert(id.clone()))
-                .ok_or_else(bad)?;
-            let name = text(grid, "name")
-                .filter(|name| !name.is_empty() && name.len() <= 256)
-                .ok_or_else(bad)?;
-            let origin = pair(grid, "origin_mm").ok_or_else(bad)?;
-            let rotation = grid
-                .get("rotation_rad")
-                .and_then(Json::float)
-                .map_err(|_| bad())?;
-            if origin.iter().any(|n| n.abs() > 1e9)
-                || !rotation.is_finite()
-                || rotation.abs() > std::f64::consts::TAU + 1e-9
-            {
-                return Err(bad());
-            }
-            let mut form = GridForm {
-                name,
-                origin: origin.map(|n| n.to_string()),
-                rotation: display_rotation(rotation),
-                ..GridForm::default()
+        let mut scene = Self {
+            member_axes: guides
+                .member_axes
+                .into_iter()
+                .map(|axis| beamcraft_engine::query::pick::MemberSnapAxis {
+                    element_id: axis.id,
+                    points_mm: axis.points,
+                })
+                .collect(),
+            part_classes: guides
+                .classes
+                .into_iter()
+                .map(|part| (part.id, part.class))
+                .collect(),
+            ..Self::default()
+        };
+        for grid in guides.grids {
+            let first = scene.lines.len();
+            let [u, v] = grid.families;
+            let half = grid.rotation / 2.0;
+            let frame = Grid {
+                id: grid.id,
+                name: grid.name.clone(),
+                translation_mm: grid.origin,
+                orientation_zw: [half.sin(), half.cos()],
+                u: GridFamily::Drawn(Vec::new()),
+                v: GridFamily::Drawn(Vec::new()),
             };
-            let mut editable = true;
-            let mut labels = Vec::new();
-            let mut query_grid = beamcraft_model::grid::Grid {
-                id: ElementId::parse(&id).map_err(|_| bad())?,
-                name: form.name.clone(),
-                translation_mm: origin,
-                orientation_zw: [(rotation / 2.0).sin(), (rotation / 2.0).cos()],
-                u: beamcraft_model::grid::GridFamily::Drawn(Vec::new()),
-                v: beamcraft_model::grid::GridFamily::Drawn(Vec::new()),
-            };
-            for family in ["u", "v"] {
-                let family_start = labels.len();
-                let family_json = grid.get(family).map_err(|_| bad())?;
-                let axes = grid
-                    .get(family)
-                    .and_then(|f| f.get("lines"))
-                    .and_then(Json::array)
-                    .map_err(|_| bad())?;
-                if axes.len() > MAX_GRID_LINES_PER_FAMILY {
-                    return Err(bad());
-                }
-                let mut query_lines = Vec::new();
-                for axis in axes {
-                    let label = text(axis, "label")
-                        .filter(|s| s.len() <= 64 && s.chars().count() <= 16 && !s.is_empty())
-                        .ok_or_else(bad)?;
-                    labels.push(label.clone());
-                    let point = |key| -> Result<[f64; 3], ToolError> {
-                        let coords = axis.get(key).and_then(Json::array).map_err(|_| bad())?;
-                        let [x, y, z] = coords else {
-                            return Err(bad());
-                        };
-                        let point = [
-                            x.float().map_err(|_| bad())?,
-                            y.float().map_err(|_| bad())?,
-                            z.float().map_err(|_| bad())?,
-                        ];
-                        if point.iter().any(|n| !n.is_finite() || n.abs() > 1e7) || point[2] != 0.0
-                        {
-                            return Err(bad());
-                        }
-                        Ok(point)
-                    };
-                    let points = [point("start_mm")?, point("end_mm")?];
-                    let local = |key, p: [f64; 3]| {
-                        let result = if axis.get(key).is_ok() {
-                            pair(axis, key).ok_or_else(bad)?
-                        } else {
-                            beamcraft_engine::grid_edit::world_to_local(&query_grid, [p[0], p[1]])
-                        };
-                        let world =
-                            beamcraft_engine::grid_query::local_to_world(&query_grid, result);
-                        if (world[0] - p[0]).abs() > 1e-6 || (world[1] - p[1]).abs() > 1e-6 {
-                            return Err(bad());
-                        }
-                        Ok(result)
-                    };
-                    query_lines.push(beamcraft_model::grid::DrawnGridLine {
-                        axis_id: ElementId::parse(&text(axis, "axis_id").ok_or_else(bad)?)
-                            .map_err(|_| bad())?,
-                        label: label.clone(),
-                        start_mm: local("start_local_mm", points[0])?,
-                        end_mm: local("end_local_mm", points[1])?,
+            let mut family = |family: beamcraft_commands::view::GridFamilyView| {
+                let mut lines = Vec::new();
+                for line in family.lines {
+                    if line
+                        .world
+                        .into_iter()
+                        .flatten()
+                        .any(|n| !n.is_finite() || n.abs() > 1e7)
+                        || line
+                            .local
+                            .into_iter()
+                            .zip(line.world)
+                            .any(|(local, world)| {
+                                let expected =
+                                    beamcraft_engine::grid_query::local_to_world(&frame, local);
+                                world[2] != 0.0
+                                    || (expected[0] - world[0]).abs() > 1e-6
+                                    || (expected[1] - world[1]).abs() > 1e-6
+                            })
+                    {
+                        return Err(bad());
+                    }
+                    let [start_mm, end_mm] = line.local;
+                    scene.lines.push(GridLine {
+                        label: line.label.clone(),
+                        points: line.world,
                     });
-                    lines.push(GridLine { label, points });
+                    lines.push(DrawnGridLine {
+                        axis_id: line.id,
+                        label: line.label,
+                        start_mm,
+                        end_mm,
+                    });
                 }
-                let family_form = match text(family_json, "mode").as_deref() {
-                    Some("regular") => {
-                        let expression = text(family_json, "expression").ok_or_else(bad)?;
-                        let (_, positions) =
-                            parse_grid_expression(&expression).map_err(|_| bad())?;
-                        let span = pair(family_json, "span_mm").ok_or_else(bad)?;
-                        if positions.len() != axes.len()
-                            || span.iter().any(|n| n.abs() > 1e6)
-                            || span[1] - span[0] < 1.0
-                        {
-                            return Err(bad());
-                        }
-                        FamilyForm {
-                            expression,
-                            labels: labels.get(family_start..).ok_or_else(bad)?.join(" "),
-                            span: [span[0].abs().to_string(), span[1].to_string()],
-                        }
-                    }
-                    Some("drawn") => {
-                        editable &= axes.is_empty();
-                        FamilyForm {
-                            expression: String::new(),
-                            labels: String::new(),
-                            span: [String::new(), String::new()],
-                        }
-                    }
-                    _ => return Err(bad()),
+                let editable = family.regular.is_some() || lines.is_empty();
+                let form = match family.regular {
+                    Some(regular) => FamilyForm {
+                        expression: regular.expression,
+                        labels: lines
+                            .iter()
+                            .map(|line| line.label.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                        span: [
+                            regular.span[0].abs().to_string(),
+                            regular.span[1].to_string(),
+                        ],
+                    },
+                    None => FamilyForm {
+                        expression: String::new(),
+                        labels: String::new(),
+                        span: [String::new(), String::new()],
+                    },
                 };
-                if family == "u" {
-                    form.u = family_form;
-                    query_grid.u = beamcraft_model::grid::GridFamily::Drawn(query_lines);
-                } else {
-                    form.v = family_form;
-                    query_grid.v = beamcraft_model::grid::GridFamily::Drawn(query_lines);
-                }
-            }
-            if lines.len() == initial_count
-                || beamcraft_model::grid::validate_grid_labels(&labels).is_err()
-            {
-                return Err(bad());
-            }
-            query_grids.push(query_grid);
-            properties.push(GridProperties {
-                id,
-                form,
-                editable,
-                lines: initial_count..lines.len(),
+                Ok((form, GridFamily::Drawn(lines), editable))
+            };
+            let (u, query_u, editable_u) = family(u)?;
+            let (v, query_v, editable_v) = family(v)?;
+            scene.query_grids.push(Grid {
+                u: query_u,
+                v: query_v,
+                ..frame
+            });
+            scene.grids.push(GridProperties {
+                id: grid.id.to_string(),
+                form: GridForm {
+                    name: grid.name,
+                    origin: grid.origin.map(|coordinate| coordinate.to_string()),
+                    rotation: display_rotation(grid.rotation),
+                    u,
+                    v,
+                },
+                editable: editable_u && editable_v,
+                lines: first..scene.lines.len(),
             });
         }
-        beamcraft_engine::grid_query::validate(&query_grids).map_err(|_| bad())?;
-        Ok(Self {
-            lines,
-            grids: properties,
-            query_grids,
-            member_axes,
-            part_classes,
-        })
+        beamcraft_engine::grid_query::validate(&scene.query_grids).map_err(|_| bad())?;
+        Ok(scene)
     }
 
     /// Finds an identity in the displayed revision.
@@ -1131,9 +977,8 @@ impl GridScene {
     }
 
     /// Picks a visible guide in screen pixels. This is display hit testing of engine endpoints.
-    /// `shown` is the view the pane displays: a line its depth slab leaves out is not drawn
-    /// (see [`Self::paint`]), so it is not picked either, and a click where nothing is drawn
-    /// selects no grid (the 584 recheck: an elevation's hidden lines still selected theirs).
+    /// Only guides within the active view's depth slab can be picked. In an elevation, hidden
+    /// axes are excluded even when they project onto the same screen line (issue 584 recheck).
     pub fn hit_test(
         &self,
         rect: egui::Rect,
@@ -1246,13 +1091,8 @@ impl GridScene {
         (centre, extent)
     }
 
-    /// Paints construction guides and labels using engine endpoints, without authoring geometry.
-    /// A bubble hangs outward off each line end, past the corner its line shares with the
-    /// crossing family, and a bubble that would cover one already placed is dropped: at a low
-    /// pitch or in an elevation the ends pile up, and stacked labels read as one long chain
-    /// (issue 562 items 35 and 38). A line seen nearly end-on owns no labels at all, so an
-    /// elevation does not draw a plan grid's labels on one horizontal line. The selected grid's
-    /// bubbles claim their places first. `shown` is the view the pane displays: in a vertical
+    /// Prepares the same world segments for the line pass and the label overlay.
+    /// `shown` is the view the pane displays: in a vertical
     /// view, lines outside its depth slab draw and label nothing, so an elevation on grid axis
     /// B labels B and not the family's first line, which an elevation flattens onto the same
     /// screen line (issue 584 item 8). A grid line stands for its vertical grid plane, which a
@@ -1260,19 +1100,16 @@ impl GridScene {
     /// (the 584 recheck: a level plan at 2000 with a ±500 depth lost every line). The work
     /// area is not part of the test: its box may lie strictly inside the spans while grid
     /// endpoints sit at the model limits, so requiring the endpoints inside would drop every
-    /// guide from a work-area view (PR 587 review). Returns the screen rectangles of the
-    /// bubbles it drew.
-    #[allow(clippy::too_many_arguments)]
-    pub fn paint(
+    /// guide from a work-area view (PR 587 review).
+    pub(crate) fn display(
         &self,
-        ui: &egui::Ui,
         rect: egui::Rect,
         view: &View,
         origin: [f64; 3],
-        selected: Option<&str>,
+        selected: &[String],
         shown: Option<&beamcraft_engine::views::ModelView>,
         elevations: &[f64],
-    ) -> Vec<egui::Rect> {
+    ) -> GridDisplay {
         let in_view = |points: &[[f64; 3]; 2]| line_in_view(shown, points);
         // What each line draws as. A line seen end-on in an elevation or a section (a crossing
         // axis) stands for its vertical grid plane, so it draws upright through the levels, as
@@ -1301,22 +1138,41 @@ impl GridScene {
                 long(&upright).then_some(upright)
             })
             .collect();
+        let selected = selected
+            .iter()
+            .filter_map(|id| self.get(id))
+            .map(|grid| grid.lines.clone())
+            .collect();
+        GridDisplay { segments, selected }
+    }
+
+    /// Draws the labels and the grid strokes that belong above the model as editor overlays.
+    /// Bubbles sit beyond their line ends, with selected grids claiming spaces first. Returns
+    /// their screen rectangles so the level labels can avoid them.
+    pub(crate) fn paint(
+        &self,
+        ui: &egui::Ui,
+        rect: egui::Rect,
+        view: &View,
+        origin: [f64; 3],
+        display: &GridDisplay,
+        depth_tested: bool,
+    ) -> Vec<egui::Rect> {
         let painter = ui.painter_at(rect);
         let palette = theme::Palette::current(ui);
-        let selected_lines = selected
-            .and_then(|id| self.get(id))
-            .map(|g| g.lines.clone());
-        for (index, points) in segments.iter().enumerate() {
+        let is_selected = |index| display.is_selected(index);
+        for (index, points) in display.segments.iter().enumerate() {
             let Some(points) = points else {
                 continue;
             };
-            let active = selected_lines
-                .as_ref()
-                .is_some_and(|range| range.contains(&index));
+            let active = is_selected(index);
+            if !active && depth_tested {
+                continue;
+            }
             let color = if active {
                 theme::BRAND
             } else {
-                palette.link.gamma_multiply(0.6)
+                guide_colour(palette)
             };
             if let Some([a, b]) = project_segment(*points, rect, view, origin) {
                 painter.line_segment(
@@ -1328,22 +1184,15 @@ impl GridScene {
         // Labels in a second pass, the selected grid first, so its bubbles claim their places;
         // the stable sort keeps the model order within each group.
         let mut order: Vec<usize> = (0..self.lines.len()).collect();
-        order.sort_by_key(|index| {
-            usize::from(
-                !selected_lines
-                    .as_ref()
-                    .is_some_and(|range| range.contains(index)),
-            )
-        });
+        order.sort_by_key(|index| usize::from(!is_selected(*index)));
         let mut placed: Vec<egui::Rect> = Vec::new();
         for index in order {
-            let (Some(line), Some(Some(points))) = (self.lines.get(index), segments.get(index))
+            let (Some(line), Some(Some(points))) =
+                (self.lines.get(index), display.segments.get(index))
             else {
                 continue;
             };
-            let active = selected_lines
-                .as_ref()
-                .is_some_and(|range| range.contains(&index));
+            let active = is_selected(index);
             let Some([a, b]) = project_segment(*points, rect, view, origin) else {
                 continue;
             };
@@ -1421,11 +1270,15 @@ mod form_tests {
     fn start_distance_is_positive_in_the_form_and_negative_in_the_command() {
         let mut form = GridForm::default();
         form.u.span = ["2500".into(), "12000".into()];
-        let args = form.prepare(Path::new("model"), None).unwrap();
-        assert!(
-            args.windows(2)
-                .any(|pair| pair == ["--u-span", "-2500,12000"])
-        );
+        let request = form.prepare(Path::new("model"), None).unwrap();
+        let span = match request.operation {
+            GridOperation::Create(input) => match input.u {
+                Some(NewGridFamily::Regular(family)) => family.span_mm,
+                _ => None,
+            },
+            _ => None,
+        };
+        assert_eq!(span, Some([-2500.0, 12000.0]));
         form.u.span[0] = "-2500".into();
         assert!(form.prepare(Path::new("model"), None).is_err());
         form.u.span[0] = "0".into();
@@ -1491,7 +1344,8 @@ mod form_tests {
                 ..Default::default()
             },
             |ui| {
-                scene.paint(ui, rect, &view, [0.0; 3], None, None, &[]);
+                let display = scene.display(rect, &view, [0.0; 3], &[], None, &[]);
+                scene.paint(ui, rect, &view, [0.0; 3], &display, false);
             },
         );
         output.textures_delta.clear();
@@ -1660,7 +1514,8 @@ mod form_tests {
                 ..Default::default()
             },
             |ui| {
-                scene.paint(ui, rect, &view, [0.0; 3], None, shown, &[]);
+                let display = scene.display(rect, &view, [0.0; 3], &[], shown, &[]);
+                scene.paint(ui, rect, &view, [0.0; 3], &display, false);
             },
         );
         output.textures_delta.clear();
@@ -1962,7 +1817,8 @@ mod form_tests {
                 ..Default::default()
             },
             |ui| {
-                scene.paint(ui, rect, &view, [0.0; 3], None, None, &[]);
+                let display = scene.display(rect, &view, [0.0; 3], &[], None, &[]);
+                scene.paint(ui, rect, &view, [0.0; 3], &display, false);
             },
         );
         output.textures_delta.clear();
@@ -1983,7 +1839,7 @@ mod form_tests {
         };
         let mut form = original.clone();
         form.name = "Renamed".into();
-        let args = form
+        let request = form
             .prepare_properties(
                 &original,
                 "01990000-0000-7000-8000-000000001001",
@@ -1991,12 +1847,9 @@ mod form_tests {
                 None,
             )
             .unwrap();
-        assert!(args.windows(2).any(|p| p == ["--name", "Renamed"]));
-        assert!(
-            !args
-                .iter()
-                .any(|p| matches!(p.as_str(), "--origin" | "--rotation"))
-        );
+        assert!(matches!(request.operation, GridOperation::Update(patch)
+            if patch.name.as_deref() == Some("Renamed")
+                && patch.origin_mm.is_none() && patch.rotation_deg.is_none()));
         assert!(
             original
                 .prepare_properties(

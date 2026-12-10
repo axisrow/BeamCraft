@@ -18,6 +18,8 @@ use beamcraft_model::error::ErrorCode;
 use beamcraft_model::id::{OpId, ProjectId};
 use std::cell::RefCell;
 use std::collections::BTreeSet;
+use std::marker::PhantomData;
+use std::rc::Rc;
 
 /// What one admitted command's preview claims: the generation and sequence of the revision it
 /// would create, and the pinned base that revision would carry.
@@ -181,7 +183,7 @@ thread_local! {
 /// `hold` refuses while a batch is open, and dropping the guard abandons whatever is left.
 #[must_use = "the batch ends when the guard is dropped"]
 pub struct BatchGuard {
-    _private: (),
+    _thread: PhantomData<Rc<()>>,
 }
 
 impl Drop for BatchGuard {
@@ -201,7 +203,9 @@ pub fn hold(base: Base, base_sequence: u64) -> Result<BatchGuard, Refusal> {
             ));
         }
         *open = Some(Draft::open(base, base_sequence));
-        Ok(BatchGuard { _private: () })
+        Ok(BatchGuard {
+            _thread: PhantomData,
+        })
     })
 }
 

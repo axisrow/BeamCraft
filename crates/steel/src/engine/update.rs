@@ -34,7 +34,7 @@
 
 use crate::engine::command::AuthoredPlate;
 use crate::engine::member::AuthoredMember;
-use crate::model::command::{ElementPatch, MemberPatch, PlatePatch};
+use crate::model::command::{CornerStyle, ElementPatch, MemberPatch, PlatePatch};
 use beamcraft_model::command::{CommandError, Placement};
 use beamcraft_model::error::ErrorCode;
 
@@ -145,6 +145,7 @@ impl ElementKindOps for PlatePatch {
     }
 
     fn apply_to_plate(&self, plate: &mut AuthoredPlate) -> Result<(), CommandError> {
+        self.validate_corner_cuts(plate)?;
         if let Some(points) = &self.contour_points_mm {
             plate.contour_points_mm.clone_from(points);
         }
@@ -169,6 +170,67 @@ impl ElementKindOps for PlatePatch {
     fn apply_to_member(&self, member: &mut AuthoredMember) -> Result<(), CommandError> {
         let _ = member;
         self.refuse_on_member()
+    }
+}
+
+impl PlatePatch {
+    fn validate_corner_cuts(&self, plate: &AuthoredPlate) -> Result<(), CommandError> {
+        use beamcraft_kernel::profile::Point2;
+        use beamcraft_kernel::profile::predicates::{orient2d, signed_area_sign};
+        use std::cmp::Ordering;
+
+        if self.contour_points_mm.is_none() && self.corners.is_none() {
+            return Ok(());
+        }
+        let points = self
+            .contour_points_mm
+            .as_deref()
+            .unwrap_or(&plate.contour_points_mm);
+        let corners = self.corners.as_deref().unwrap_or(&plate.corners);
+        let contour_changed = points != plate.contour_points_mm;
+        let mut cuts = corners
+            .iter()
+            .filter(|corner| {
+                corner.treatment.components().0 == CornerStyle::Chamfer
+                    && (contour_changed || !plate.corners.contains(corner))
+            })
+            .peekable();
+        if !(3..=beamcraft_geom::tolerance::CONTOUR_POINT_CAP).contains(&points.len())
+            || cuts.peek().is_none()
+        {
+            return Ok(());
+        }
+        let points: Vec<_> = points.iter().map(|&[x, y, _]| Point2::new(x, y)).collect();
+        let Ok(winding @ (Ordering::Less | Ordering::Greater)) = signed_area_sign(&points) else {
+            // The normal contour admission reports malformed coordinates or a degenerate outline.
+            return Ok(());
+        };
+        for corner in cuts {
+            let i = corner.vertex;
+            let Some(vertex) = points.get(i) else {
+                continue;
+            };
+            let prev = i
+                .checked_sub(1)
+                .and_then(|p| points.get(p))
+                .or_else(|| points.last());
+            let next = i
+                .checked_add(1)
+                .and_then(|p| points.get(p))
+                .or_else(|| points.first());
+            if let Some((prev, next)) = prev.zip(next)
+                && let Ok(turn @ (Ordering::Less | Ordering::Greater)) =
+                    orient2d(*prev, *vertex, *next)
+                && turn != winding
+            {
+                return Err(CommandError::new(
+                    ErrorCode::InvalidArgument,
+                    "corners",
+                    "A straight cut cannot be applied to an inside corner.",
+                ));
+            }
+        }
+        Ok(())
     }
 }
 

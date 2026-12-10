@@ -3,13 +3,18 @@
 
 //! The Profile Catalogue dialog (#840): browse model and environment steel section profiles by
 //! family and dimensions, inspect a scaled 2D section sketch, select a profile for member creation
-//! or element editing, and define new parametric or rectangular profiles via `define-profile`.
+//! or element editing, and define new parametric or rectangular profiles in the model.
 
 use super::App;
 use crate::command;
-use crate::tools::{Choice, ProfileMeta, ToolError, decode, rejection, text};
-use std::path::Path;
+use crate::tools::{Choice, ProfileMeta, ToolError};
+use beamcraft_commands::definition::ProfileGeometry;
+use beamcraft_commands::worker::{self, NewProfile};
+use beamcraft_host::control::Cancellation;
+use beamcraft_model::digest::ContentDigest;
+use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use steel::model::section::SectionFamily;
 
 /// Where selecting a profile writes the chosen digest/name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -17,6 +22,7 @@ pub(crate) enum ProfileTarget {
     #[default]
     MemberTool,
     Properties,
+    PartSelection,
 }
 
 /// Filter by definition location.
@@ -71,7 +77,7 @@ impl FamilyFilter {
     }
 }
 
-/// Parametric family options accepted by `define-profile`.
+/// Section choices supported by the profile creator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum CreatorFamily {
     #[default]
@@ -101,19 +107,19 @@ impl CreatorFamily {
         (Self::Rectangle, "Rectangle"),
     ];
 
-    fn token(self) -> &'static str {
-        match self {
-            Self::IShape => "i_shape",
-            Self::Channel => "channel",
-            Self::Angle => "angle",
-            Self::Rhs => "rhs",
-            Self::Chs => "chs",
-            Self::LippedC => "lipped_c",
-            Self::PlainC => "plain_c",
-            Self::LippedZ => "lipped_z",
-            Self::Omega => "omega",
-            Self::Rectangle => "rectangle",
-        }
+    fn section(self) -> Option<SectionFamily> {
+        Some(match self {
+            Self::IShape => SectionFamily::IShape,
+            Self::Channel => SectionFamily::Channel,
+            Self::Angle => SectionFamily::Angle,
+            Self::Rhs => SectionFamily::Rhs,
+            Self::Chs => SectionFamily::Chs,
+            Self::LippedC => SectionFamily::LippedC,
+            Self::PlainC => SectionFamily::PlainC,
+            Self::LippedZ => SectionFamily::LippedZ,
+            Self::Omega => SectionFamily::Omega,
+            Self::Rectangle => return None,
+        })
     }
 
     pub(crate) fn defaults(self) -> CreatorFields {
@@ -263,7 +269,7 @@ pub(crate) struct State {
     pub(crate) creator_family: CreatorFamily,
     pub(crate) creator: CreatorFields,
     pub(crate) note: Option<Result<String, String>>,
-    pub(crate) define_job: Option<Receiver<Result<String, ToolError>>>,
+    pub(crate) define_job: Option<Receiver<Result<ContentDigest, ToolError>>>,
     pub(crate) pending_select_digest: Option<String>,
 }
 
@@ -329,109 +335,48 @@ fn parse_non_negative(text: &str, name: &str) -> Result<f64, String> {
     Ok(v)
 }
 
-/// Builds the exact `define-profile` CLI arguments from the creator fields.
-pub(crate) fn build_define_profile_args(
-    store: &Path,
+fn profile_input(
+    store: PathBuf,
+    actor: Option<String>,
     family: CreatorFamily,
     fields: &CreatorFields,
-) -> Result<Vec<String>, String> {
-    let mut args = vec![
-        "define-profile".to_owned(),
-        "--store".to_owned(),
-        store.to_string_lossy().into_owned(),
-    ];
-    if family == CreatorFamily::Rectangle {
-        let width = parse_positive(&fields.b, "Width b")?;
-        let height = parse_positive(&fields.h, "Height h")?;
-        args.extend([
-            "--width".to_owned(),
-            width.to_string(),
-            "--height".to_owned(),
-            height.to_string(),
-        ]);
-        return Ok(args);
-    }
-    args.extend(["--family".to_owned(), family.token().to_owned()]);
-    match family {
-        CreatorFamily::IShape | CreatorFamily::Channel => {
-            let h = parse_positive(&fields.h, "h")?;
-            let b = parse_positive(&fields.b, "b")?;
-            let tw = parse_positive(&fields.tw, "tw")?;
-            let tf = parse_positive(&fields.tf, "tf")?;
-            let r = parse_non_negative(&fields.r, "r")?;
-            args.extend([
-                "--h".into(),
-                h.to_string(),
-                "--b".into(),
-                b.to_string(),
-                "--tw".into(),
-                tw.to_string(),
-                "--tf".into(),
-                tf.to_string(),
-                "--r".into(),
-                r.to_string(),
-            ]);
-        }
-        CreatorFamily::Angle | CreatorFamily::Rhs | CreatorFamily::PlainC => {
-            let h = parse_positive(&fields.h, "h")?;
-            let b = parse_positive(&fields.b, "b")?;
-            let t = parse_positive(&fields.t, "t")?;
-            let r = parse_non_negative(&fields.r, "r")?;
-            args.extend([
-                "--h".into(),
-                h.to_string(),
-                "--b".into(),
-                b.to_string(),
-                "--t".into(),
-                t.to_string(),
-                "--r".into(),
-                r.to_string(),
-            ]);
-        }
-        CreatorFamily::Chs => {
-            let d = parse_positive(&fields.d, "d")?;
-            let t = parse_positive(&fields.t, "t")?;
-            args.extend(["--d".into(), d.to_string(), "--t".into(), t.to_string()]);
-        }
-        CreatorFamily::LippedC | CreatorFamily::LippedZ | CreatorFamily::Omega => {
-            let h = parse_positive(&fields.h, "h")?;
-            let b = parse_positive(&fields.b, "b")?;
-            let c = parse_positive(&fields.c, "c")?;
-            let t = parse_positive(&fields.t, "t")?;
-            let r = parse_non_negative(&fields.r, "r")?;
-            args.extend([
-                "--h".into(),
-                h.to_string(),
-                "--b".into(),
-                b.to_string(),
-                "--c".into(),
-                c.to_string(),
-                "--t".into(),
-                t.to_string(),
-                "--r".into(),
-                r.to_string(),
-            ]);
-        }
-        CreatorFamily::Rectangle => {}
-    }
-    let designation = fields.designation.trim();
-    if !designation.is_empty() {
-        args.extend(["--designation".into(), designation.to_owned()]);
-    }
-    Ok(args)
-}
-
-/// Parses the definition digest returned by `define-profile`.
-pub(crate) fn parse_defined_digest(bytes: &[u8]) -> Result<String, ToolError> {
-    let reply = decode(bytes)?;
-    if let Some(error) = rejection(&reply, Some(0)) {
-        return Err(error);
-    }
-    reply
-        .get("definition")
-        .ok()
-        .and_then(|def| text(def, "digest"))
-        .ok_or_else(|| ToolError::local("UNREADABLE_REPLY", "define-profile returned no digest"))
+) -> Result<NewProfile, String> {
+    let (geometry, designation) = if let Some(family) = family.section() {
+        let dimensions = family
+            .parameters()
+            .iter()
+            .map(|name| match *name {
+                "h" => parse_positive(&fields.h, "h"),
+                "b" => parse_positive(&fields.b, "b"),
+                "tw" => parse_positive(&fields.tw, "tw"),
+                "tf" => parse_positive(&fields.tf, "tf"),
+                "r" => parse_non_negative(&fields.r, "r"),
+                "t" => parse_positive(&fields.t, "t"),
+                "c" => parse_positive(&fields.c, "c"),
+                "d" => parse_positive(&fields.d, "d"),
+                _ => Err(format!("The profile form has no field for {name}.")),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let designation = fields.designation.trim();
+        (
+            ProfileGeometry::Parametric { family, dimensions },
+            (!designation.is_empty()).then(|| designation.to_owned()),
+        )
+    } else {
+        (
+            ProfileGeometry::Rectangle {
+                width_mm: parse_positive(&fields.b, "Width b")?,
+                height_mm: parse_positive(&fields.h, "Height h")?,
+            },
+            None,
+        )
+    };
+    Ok(NewProfile {
+        store,
+        actor,
+        geometry,
+        designation,
+    })
 }
 
 fn param_value(meta: Option<&ProfileMeta>, key: &str) -> Option<f64> {
@@ -731,6 +676,13 @@ impl App {
         let active = match target {
             ProfileTarget::MemberTool => self.tools.member.profile.clone(),
             ProfileTarget::Properties => self.props.form.profile.clone(),
+            ProfileTarget::PartSelection => self
+                .part_properties
+                .as_ref()
+                .and_then(|read| read.loaded.as_ref())
+                .and_then(|result| result.as_ref().ok())
+                .and_then(|properties| properties.form.profile.clone())
+                .filter(|profile| profile != crate::props::MIXED_VALUE),
         };
         if active.is_some() {
             self.profile_catalog.selected_digest = active;
@@ -757,6 +709,15 @@ impl App {
             ProfileTarget::Properties => {
                 self.props.form.profile = Some(digest.clone());
             }
+            ProfileTarget::PartSelection => {
+                if let Some(Ok(properties)) = self
+                    .part_properties
+                    .as_mut()
+                    .and_then(|read| read.loaded.as_mut())
+                {
+                    properties.form.profile = Some(digest.clone());
+                }
+            }
         }
         self.profile_catalog.selected_digest = Some(digest);
     }
@@ -774,21 +735,25 @@ impl App {
         self.profile_catalog.define_job = None;
         match received {
             Some(Ok(digest)) => {
-                self.profile_catalog.pending_select_digest = Some(digest);
+                self.profile_catalog.pending_select_digest = Some(digest.to_string());
                 self.profile_catalog.note = Some(Ok("Profile added to the model.".into()));
                 self.reload();
             }
             Some(Err(err)) => {
+                if err.code == "OUTCOME_UNKNOWN" {
+                    self.reload();
+                }
                 self.profile_catalog.note = Some(Err(err.to_string()));
             }
             None => {
                 self.profile_catalog.note =
-                    Some(Err("define-profile worker stopped unexpectedly.".into()));
+                    Some(Err("The profile write ended without a result.".into()));
+                self.reload();
             }
         }
     }
 
-    fn start_define_profile(&mut self) {
+    pub(super) fn start_define_profile(&mut self) {
         if self.source.read_only() {
             self.profile_catalog.note =
                 Some(Err("Read-only models cannot add new profiles.".into()));
@@ -800,25 +765,27 @@ impl App {
             ));
             return;
         }
-        let args = match build_define_profile_args(
-            &self.source.store,
+        let request = match profile_input(
+            self.source.store.clone(),
+            self.source.actor.clone(),
             self.profile_catalog.creator_family,
             &self.profile_catalog.creator,
         ) {
-            Ok(args) => args,
+            Ok(request) => request,
             Err(msg) => {
                 self.profile_catalog.note = Some(Err(msg));
                 return;
             }
         };
-        let cli = self.source.cli.clone();
-        let stats = std::sync::Arc::clone(&self.stats);
         let (tx, rx) = channel();
         let spawned = std::thread::Builder::new()
             .name("beamcraft-define-profile".into())
             .spawn(move || {
-                let result = command::run(&cli, &args, command::DEADLINE, &stats)
-                    .and_then(|output| parse_defined_digest(&output.stdout));
+                let result = (|| {
+                    let worker = command::model_worker()?;
+                    let control = command::control_for(Cancellation::default())?;
+                    Ok(worker::define_profile_at(&worker, request, &control)?)
+                })();
                 let _ = tx.send(result);
             });
         match spawned {
@@ -828,17 +795,48 @@ impl App {
             }
             Err(e) => {
                 self.profile_catalog.note =
-                    Some(Err(format!("Could not start define-profile: {e}")));
+                    Some(Err(format!("Could not start the profile write ({e}).")));
             }
         }
     }
 
-    /// Renders the Profile Catalogue floating tool window when `self.profile_catalog.open` is true.
+    /// Renders the catalogue as a separate native window on desktop.
     pub(crate) fn show_profile_catalog(&mut self, ctx: &egui::Context) {
         if !self.profile_catalog.open {
             return;
         }
-        let mut open = self.profile_catalog.open;
+        if ctx.embed_viewports() {
+            let mut open = true;
+            crate::kit::tool_window("Profile Catalogue", &mut open, ctx)
+                .default_size([760.0, 520.0])
+                .min_size([520.0, 380.0])
+                .collapsible(false)
+                .show(ctx, |ui| self.profile_catalog_contents(ui));
+            self.profile_catalog.open &= open;
+            return;
+        }
+
+        ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of("profile-catalogue"),
+            egui::ViewportBuilder::default()
+                .with_title("Profile Catalogue")
+                .with_inner_size([760.0, 520.0])
+                .with_min_inner_size([520.0, 380.0]),
+            |ui, _| {
+                if ui.input(|input| input.viewport().close_requested()) {
+                    self.profile_catalog.open = false;
+                    return;
+                }
+                egui::CentralPanel::default().show(ui, |ui| self.profile_catalog_contents(ui));
+            },
+        );
+    }
+
+    fn profile_catalog_contents(&mut self, ui: &mut egui::Ui) {
+        if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            self.profile_catalog.open = false;
+            return;
+        }
         let profiles = self.tools.definitions.profiles.clone();
         let meta_map = self.tools.definitions.profile_meta.clone();
         let busy = self.profile_catalog.running() || self.other_command_running();
@@ -846,17 +844,38 @@ impl App {
         let mut apply_and_close: Option<String> = None;
         let mut trigger_define = false;
 
-        crate::kit::tool_window("Profile Catalogue", &mut open, ctx)
-            .default_size(egui::vec2(660.0, 500.0))
-            .min_size(egui::vec2(520.0, 380.0))
-            .show(ctx, |ui| {
-                // Top filter toolbar: search + source + target badge.
-                ui.horizontal(|ui| {
+        egui::Panel::bottom("profile-catalogue-actions").show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if crate::theme::button(
+                    ui,
+                    crate::theme::Kind::Primary,
+                    "Select profile",
+                    !busy && self.profile_catalog.selected_digest.is_some(),
+                )
+                .clicked()
+                {
+                    apply_and_close = self.profile_catalog.selected_digest.clone();
+                }
+                if crate::theme::button(ui, crate::theme::Kind::Secondary, "Close", true).clicked()
+                {
+                    self.profile_catalog.open = false;
+                }
+                if busy {
+                    ui.spinner();
+                }
+            });
+        });
+        let list_height = (ui.available_height() - 100.0).max(120.0);
+        egui::ScrollArea::vertical()
+            .id_salt("profile-catalogue-body")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
                     crate::kit::search_field(
                         ui,
                         &mut self.profile_catalog.search,
                         "Search designation or size (e.g. I-300, GOST, 200)",
-                        220.0,
+                        255.0,
                     );
                     egui::ComboBox::from_id_salt("profile-source-filter")
                         .selected_text(match self.profile_catalog.source_filter {
@@ -928,7 +947,6 @@ impl App {
                     .collect();
 
                 let palette = crate::theme::Palette::current(ui);
-                let avail_h = (ui.available_height() - 120.0).max(160.0);
 
                 // Split body: scrollable catalogue list on the left, 2D section sketch & specs on the right.
                 ui.horizontal_top(|ui| {
@@ -942,7 +960,7 @@ impl App {
                         );
                         egui::ScrollArea::vertical()
                             .id_salt("profile-catalog-list")
-                            .max_height(avail_h)
+                            .max_height(list_height)
                             .show(ui, |ui| {
                                 if filtered.is_empty() {
                                     ui.add_space(8.0);
@@ -977,7 +995,7 @@ impl App {
                                         self.profile_catalog.selected_digest =
                                             Some(choice.digest.clone());
                                     }
-                                    if resp.double_clicked() {
+                                    if resp.double_clicked() && !busy {
                                         apply_and_close = Some(choice.digest.clone());
                                     }
                                 }
@@ -1161,21 +1179,8 @@ impl App {
                     ui.colored_label(color, msg);
                 }
 
-                // Unified bottom action bar.
-                let can_select = self.profile_catalog.selected_digest.is_some();
-                let done =
-                    crate::kit::actions(ui, "Select profile", can_select, "Close", busy);
-                if done.primary
-                    && let Some(digest) = self.profile_catalog.selected_digest.clone()
-                {
-                    apply_and_close = Some(digest);
-                }
-                if done.cancel {
-                    self.profile_catalog.open = false;
-                }
             });
 
-        self.profile_catalog.open = self.profile_catalog.open && open;
         if trigger_define {
             self.start_define_profile();
         }
@@ -1189,53 +1194,45 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
 
     #[test]
-    fn build_define_profile_args_matches_cli_contract_for_all_families() {
-        let store = Path::new("model");
-        let rect = build_define_profile_args(
-            store,
-            CreatorFamily::Rectangle,
-            &CreatorFamily::Rectangle.defaults(),
-        )
-        .unwrap();
-        assert_eq!(
-            rect,
-            [
-                "define-profile",
-                "--store",
-                "model",
-                "--width",
-                "100",
-                "--height",
-                "200"
-            ]
+    fn profile_catalogue_publishes_a_pinned_section_without_the_cli() {
+        let mut app = super::super::tests::headless().expect("a graphics adapter is required");
+        let store = app
+            .source
+            .config_dir
+            .as_ref()
+            .unwrap()
+            .join("profile-store");
+        std::fs::create_dir(&store).unwrap();
+        app.source.store = store.clone();
+
+        app.profile_catalog.creator_family = CreatorFamily::Chs;
+        app.profile_catalog.creator = CreatorFamily::Chs.defaults();
+        app.start_define_profile();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while app.profile_catalog.running() && Instant::now() < deadline {
+            app.poll_profile_catalog();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !app.profile_catalog.running(),
+            "profile definition did not finish"
         );
+        let digest = app
+            .profile_catalog
+            .pending_select_digest
+            .clone()
+            .unwrap_or_else(|| panic!("profile definition failed: {:?}", app.profile_catalog.note));
 
-        let isec = build_define_profile_args(
-            store,
-            CreatorFamily::IShape,
-            &CreatorFamily::IShape.defaults(),
-        )
-        .unwrap();
-        assert!(isec.windows(2).any(|w| w == ["--family", "i_shape"]));
-        assert!(isec.windows(2).any(|w| w == ["--h", "300"]));
-        assert!(isec.windows(2).any(|w| w == ["--designation", "I-300x150"]));
-
-        let chs =
-            build_define_profile_args(store, CreatorFamily::Chs, &CreatorFamily::Chs.defaults())
-                .unwrap();
-        assert!(chs.windows(2).any(|w| w == ["--family", "chs"]));
-        assert!(chs.windows(2).any(|w| w == ["--d", "219.1"]));
-        assert!(chs.windows(2).any(|w| w == ["--t", "8"]));
-    }
-
-    #[test]
-    fn parse_defined_digest_reads_definition_digest_or_rejection() {
-        let ok = br#"{"outcome":"definition_created","definition":{"digest":"abc123"}}"#;
-        assert_eq!(parse_defined_digest(ok).unwrap(), "abc123");
-
-        let rej = br#"{"outcome":"rejected","code":"INVALID_ARGUMENT","message":"bad size"}"#;
-        assert!(parse_defined_digest(rej).is_err());
+        let worker = command::model_worker().unwrap();
+        let control = command::control_for(Cancellation::default()).unwrap();
+        let refreshed = worker::refresh_store_at(&worker, store.to_str().unwrap(), &control)
+            .unwrap()
+            .unwrap();
+        let catalog = refreshed.catalog.unwrap();
+        assert!(catalog.profiles.iter().any(|row| row.identity == digest));
+        std::fs::remove_dir_all(store).unwrap();
     }
 }

@@ -238,6 +238,7 @@ pub fn evaluate_bent(authored: &AuthoredPlate) -> Result<PlateBody, CommandError
         hole_count: 0,
         cut_applied: false,
         corner_treated: false,
+        corner_offsets: false,
         bent: true,
         outline_mm: authored
             .contour_points_mm

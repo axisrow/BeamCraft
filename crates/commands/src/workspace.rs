@@ -23,9 +23,10 @@
 use crate::publication::commit_verified;
 use beamcraft_engine::scope::WorkspaceScope;
 use beamcraft_host::revision::{
-    CommitHook, CommitOutcome, ExpectedBase, LayerEntry, LayerRole, Revision, RevisionDraft,
-    RevisionError, RevisionStore, Uuid7,
+    CommitHook, CommitOutcome, ExpectedBase, LayerEntry, LayerRole, NoFault, Revision,
+    RevisionDraft, RevisionError, RevisionStore, Uuid7,
 };
+use beamcraft_host::storage::BlobStore;
 use beamcraft_model::digest::ContentDigest;
 use beamcraft_model::error::ErrorCode;
 use session::Refusal;
@@ -214,6 +215,62 @@ pub(crate) fn write_meta(
 ) -> Result<(), Refusal> {
     WorkspaceState::open(dir)?.compare_and_swap(expected, next)?;
     Ok(())
+}
+
+/// The published store and its local draft workspace.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Target {
+    /// Root of the published store.
+    pub published: PathBuf,
+    /// Root of the local draft.
+    pub workspace: PathBuf,
+}
+
+/// Opens a local workspace for a published store. Aliases of the published root are rejected.
+pub fn open_workspace(published: &Path, dir: &Path) -> Result<RevisionStore, Refusal> {
+    if matches!((std::fs::canonicalize(published), std::fs::canonicalize(dir)), (Ok(a), Ok(b)) if a == b)
+    {
+        return Err(Refusal::invalid(
+            "the workspace directory is the published store",
+        ));
+    }
+    let blobs = BlobStore::new(dir)
+        .map_err(|error| Refusal::new(error.code(), "workspace directory is not usable"))?;
+    Ok(RevisionStore::new(blobs))
+}
+
+/// Prepares a workspace location for a fork, retaining an existing directory for replay.
+pub fn open_workspace_for_creation(published: &Path, dir: &Path) -> Result<RevisionStore, Refusal> {
+    if !dir.exists() {
+        std::fs::create_dir(dir).map_err(|_| {
+            Refusal::new(
+                ErrorCode::BackendUnavailable,
+                "workspace directory could not be created",
+            )
+        })?;
+    }
+    open_workspace(published, dir)
+}
+
+impl Target {
+    fn open(&self) -> Result<(RevisionStore, RevisionStore), Refusal> {
+        let blobs = BlobStore::new(&self.published)
+            .map_err(|error| Refusal::new(error.code(), "store root is not usable"))?;
+        let workspace = open_workspace(&self.published, &self.workspace)?;
+        Ok((RevisionStore::new(blobs), workspace))
+    }
+
+    /// Status after acquiring the workspace lease and resolving interrupted metadata changes.
+    pub fn status(&self) -> Result<WorkspaceStatus, Refusal> {
+        let (published, workspace) = self.open()?;
+        status(&published, &workspace, &self.workspace)
+    }
+
+    /// Publishes the local head using the revision's existing durable replay identity.
+    pub fn publish(&self) -> Result<Published, Refusal> {
+        let (published, workspace) = self.open()?;
+        publish_workspace(&published, &workspace, &self.workspace, &mut NoFault)
+    }
 }
 
 /// Identities of one `create` call.

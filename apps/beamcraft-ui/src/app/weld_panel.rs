@@ -1,19 +1,20 @@
 // SPDX-License-Identifier: MPL-2.0
 // SPDX-FileCopyrightText: 2026 Apibim
 
-//! The ribbon Weld button (V10): two picked parts commit through the same `weld create-weld`
-//! command a user types (A06, fillet welds). The reply is the CLI's; a refusal publishes
-//! nothing and is shown next to the form.
+//! Two selected parts define a fillet weld in the active model.
 
 use super::App;
 use crate::command;
 use crate::edit::{Ray, pick_in};
-use crate::tools::{MAX_TEXT, ToolError, decode, rejection};
+use crate::tools::{MAX_TEXT, ToolError};
+use beamcraft_commands::worker::{NewWeld, create_weld_at};
+use beamcraft_host::control::Cancellation;
+use beamcraft_model::id::ElementId;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use steel::model::command::{WeldLocation, WeldSide};
 
-/// Where a weld is made, as `--location` spells it.
+/// Where a weld is made.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum Location {
     #[default]
@@ -22,14 +23,6 @@ pub(crate) enum Location {
 }
 
 impl Location {
-    /// The CLI token.
-    pub(crate) const fn token(self) -> &'static str {
-        match self {
-            Self::Workshop => "workshop",
-            Self::Site => "site",
-        }
-    }
-
     /// The form label.
     pub(crate) const fn label(self) -> &'static str {
         match self {
@@ -39,7 +32,7 @@ impl Location {
     }
 }
 
-/// Which side of the joint the arrow points at, as `--side` spells it.
+/// Which side of the joint receives the weld.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum Side {
     #[default]
@@ -49,15 +42,6 @@ pub(crate) enum Side {
 }
 
 impl Side {
-    /// The CLI token.
-    pub(crate) const fn token(self) -> &'static str {
-        match self {
-            Self::Arrow => "arrow",
-            Self::Other => "other",
-            Self::Both => "both",
-        }
-    }
-
     /// The form label.
     pub(crate) const fn label(self) -> &'static str {
         match self {
@@ -74,7 +58,7 @@ pub(crate) struct Panel {
     pub(crate) main: Option<String>,
     /// The part the second click picked.
     pub(crate) secondary: Option<String>,
-    /// The weld's label (`--name`, required by the command).
+    /// The weld's required label.
     pub(crate) name: String,
     /// The fillet leg, as typed (`--size`, in millimetres).
     pub(crate) size: String,
@@ -112,7 +96,7 @@ impl Panel {
     }
 }
 
-/// The size a typed text stands for: a finite decimal, as the command's `--size` takes it.
+/// Parses the form size in millimetres.
 fn size_mm(text: &str) -> Result<f64, String> {
     let text = text.trim();
     if text.is_empty() || text.len() > 32 {
@@ -134,58 +118,44 @@ fn size_mm(text: &str) -> Result<f64, String> {
     )
 }
 
-/// The `weld create-weld` arguments of the form, exactly as the command takes them. The fillet
-/// type is the engine's only supported one, so it is stated rather than offered as a choice.
-#[allow(clippy::too_many_arguments)] // one argument per command option, as the command takes them
-pub(crate) fn create_args(
-    store: &Path,
-    actor: Option<&str>,
-    name: &str,
-    main: &str,
-    secondary: &str,
-    size: &str,
-    location: Location,
-    side: Side,
-) -> Result<Vec<String>, String> {
-    let name = name.trim();
-    if name.is_empty() {
-        return Err("Name: enter a label for the weld".into());
+impl Panel {
+    fn prepare(&self, store: &Path, actor: Option<&str>) -> Result<NewWeld, String> {
+        let name = self.name.trim();
+        if name.is_empty() {
+            return Err("Name: enter a label for the weld".into());
+        }
+        if name.len() > MAX_TEXT {
+            return Err(format!("Name: at most {MAX_TEXT} bytes"));
+        }
+        let (Some(main), Some(secondary)) = (self.main.as_deref(), self.secondary.as_deref())
+        else {
+            return Err("Pick the main part, then the secondary part, in the model view.".into());
+        };
+        let main = ElementId::parse(main.trim()).map_err(|error| error.to_string())?;
+        let secondary = ElementId::parse(secondary.trim()).map_err(|error| error.to_string())?;
+        if main == secondary {
+            return Err(
+                "A weld connects two distinct parts; pick a different secondary part.".into(),
+            );
+        }
+        Ok(NewWeld {
+            store: store.to_owned(),
+            actor: actor.map(str::to_owned),
+            name: name.to_owned(),
+            main,
+            secondary,
+            size_mm: size_mm(&self.size)?,
+            location: match self.location {
+                Location::Workshop => WeldLocation::Workshop,
+                Location::Site => WeldLocation::Site,
+            },
+            side: match self.side {
+                Side::Arrow => WeldSide::Arrow,
+                Side::Other => WeldSide::Other,
+                Side::Both => WeldSide::Both,
+            },
+        })
     }
-    if name.len() > MAX_TEXT {
-        return Err(format!("Name: at most {MAX_TEXT} bytes"));
-    }
-    let main = main.trim();
-    let secondary = secondary.trim();
-    if main.is_empty() || secondary.is_empty() {
-        return Err("Pick the main part, then the secondary part, in the model view.".into());
-    }
-    if main == secondary {
-        return Err("A weld connects two distinct parts; pick a different secondary part.".into());
-    }
-    let size = size_mm(size)?;
-    let mut args = vec![
-        "create-weld".into(),
-        "--store".into(),
-        store.to_string_lossy().into_owned(),
-        "--name".into(),
-        name.to_owned(),
-        "--main".into(),
-        main.to_owned(),
-        "--secondary".into(),
-        secondary.to_owned(),
-        "--type".into(),
-        "fillet".into(),
-        "--size".into(),
-        size.to_string(),
-        "--location".into(),
-        location.token().into(),
-        "--side".into(),
-        side.token().into(),
-    ];
-    if let Some(actor) = actor {
-        args.extend(["--actor-id".into(), actor.to_owned()]);
-    }
-    Ok(args)
 }
 
 impl App {
@@ -236,7 +206,7 @@ impl App {
         }
     }
 
-    /// Starts the committed `weld create-weld` on a worker: the same command a user types.
+    /// Starts fillet weld creation in the model worker.
     pub(crate) fn start_weld_commit(&mut self) {
         if self.other_command_running() {
             self.weld.note = Some(Err(
@@ -244,32 +214,26 @@ impl App {
             ));
             return;
         }
-        let args = match create_args(
-            &self.source.store,
-            self.source.actor.as_deref(),
-            &self.weld.name,
-            self.weld.main.as_deref().unwrap_or(""),
-            self.weld.secondary.as_deref().unwrap_or(""),
-            &self.weld.size,
-            self.weld.location,
-            self.weld.side,
-        ) {
-            Ok(args) => args,
+        let request = match self
+            .weld
+            .prepare(&self.source.store, self.source.actor.as_deref())
+        {
+            Ok(request) => request,
             Err(message) => {
                 self.weld.note = Some(Err(message));
                 return;
             }
         };
-        let cli = self.source.cli.clone();
-        let stats = Arc::clone(&self.stats);
         let (tx, rx) = channel();
         let spawned = std::thread::Builder::new()
             .name("beamcraft-weld-create".into())
             .spawn(move || {
-                let result = command::run(&cli, &args, command::DEADLINE, &stats).and_then(|out| {
-                    let reply = decode(&out.stdout)?;
-                    rejection(&reply, out.code).map_or(Ok(()), Err)
-                });
+                let result = (|| {
+                    let worker = command::model_worker()?;
+                    let control = command::control_for(Cancellation::default())?;
+                    create_weld_at(&worker, request, &control)?;
+                    Ok(())
+                })();
                 let _ = tx.send(result);
             });
         match spawned {
@@ -290,8 +254,8 @@ impl App {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => Err(ToolError::local(
-                "CLI_FAILED",
-                "The weld command ended without a result.",
+                "OUTCOME_UNKNOWN",
+                "The weld edit ended without a result.",
             )),
         };
         self.weld.commit_job = None;

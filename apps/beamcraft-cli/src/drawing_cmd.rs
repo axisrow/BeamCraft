@@ -4,19 +4,19 @@
 //! Read-only D02 drawing preview over one strictly inspected committed source revision.
 
 use crate::plate_cmd::num;
-use beamcraft_commands::drawing::archive::SourceArchive;
-use beamcraft_commands::drawing::document::store::request_fingerprint;
-use beamcraft_commands::drawing::document::{
-    DocumentRevision, DocumentStore, DocumentWrite, State,
+use beamcraft_commands::drawing::document::{DocumentRevision, DocumentStore};
+use beamcraft_commands::drawing::operations::{
+    DocumentContext, DocumentEdit, Format, capture_drawing, edit_drawing, inspect_drawing,
+    published_drawings, resolve_published,
 };
 use beamcraft_commands::plate::inspect_revision;
 use beamcraft_engine::drawing::projection::{
-    self, BodyProjection, DetailProjection, DimensionProjection, Projection, SectionProjection,
+    self, BodyProjection, DimensionProjection, Projection,
 };
 use beamcraft_engine::drawing::{
     CutSide, DEFAULT_SCALE_DENOMINATOR, DetailSpec, DimensionSpec, DraftingGeometry, DraftingSpec,
     Drawing, DrawingSpec, LayerSpec, LineType, Plane, SectionSpec, SheetFrame, SheetSpec,
-    SourceModelPin, TitleBlock, ViewSpec, print, sheet, svg,
+    SourceModelPin, TitleBlock, ViewSpec, print,
 };
 use beamcraft_engine::query::feature::FeatureId;
 use beamcraft_host::revision::{ExpectedBase, RevisionStore};
@@ -27,7 +27,7 @@ use beamcraft_model::id::{
     ActorId, DimensionId, DocumentVersionId, DraftingEntityId, DrawingId, DrawingViewId, ElementId,
     OpId, ProjectId, RevisionId, Uuid7,
 };
-use beamcraft_model::sheet::Sheet;
+use beamcraft_model::sheet::{DEFAULT_FRAME_INSET_MM, Sheet};
 use session::Refusal;
 use std::io::Write;
 use std::{collections::BTreeMap, ffi::OsString};
@@ -40,70 +40,6 @@ fn invalid(message: &'static str) -> Refusal {
         code: ErrorCode::InvalidArgument,
         message,
     }
-}
-
-/// One exact published version reopened from its own immutable archived source, with every
-/// derived view of a sheet document already resolved. The live model is never read and never
-/// changes; the document head is only read.
-struct PublishedDrawing {
-    revision: DocumentRevision,
-    projection: Projection,
-    bodies: Vec<BodyProjection>,
-    sections: Vec<SectionProjection>,
-    details: Vec<DetailProjection>,
-}
-
-/// Reopens the one revision that carries `version` as its published state and resolves its
-/// geometry: the primary projection always, and for a sheet document every placed view,
-/// section and detail, since both output surfaces render the same fixed sheet.
-fn resolve_published(
-    documents: &DocumentStore,
-    version: DocumentVersionId,
-) -> Run<PublishedDrawing> {
-    let revision = documents
-        .history()?
-        .into_iter()
-        .find(|revision| revision.state == State::Published && revision.version == Some(version))
-        .ok_or(Refusal {
-            rule_id: None,
-            code: ErrorCode::NotFound,
-            message: "no published document version carries this id",
-        })?;
-    let snapshot = revision.source.inspect()?.snapshot;
-    let projection = projection::resolve(&revision.drawing, &snapshot)?;
-    let mut bodies = Vec::new();
-    let mut sections = Vec::new();
-    let mut details = Vec::new();
-    if revision.drawing.sheet().is_some() {
-        for view in revision.drawing.views() {
-            bodies.push(projection::resolve_view(
-                &revision.drawing,
-                view,
-                &snapshot,
-            )?);
-        }
-        for section in revision.drawing.sections() {
-            sections.push(projection::resolve_section(
-                &revision.drawing,
-                section,
-                &snapshot,
-            )?);
-        }
-        for detail in revision.drawing.details() {
-            details.push(projection::resolve_detail(
-                &revision.drawing,
-                detail,
-                &snapshot,
-            )?);
-        }
-    }
-    Ok(PublishedDrawing {
-        revision,
-        projection,
-        bodies,
-        sections,
-        details,
-    })
 }
 
 /// Runs the headless adapter; successful unresolved geometry is explicit in the JSON result.
@@ -506,11 +442,13 @@ fn document_sheet(options: &BTreeMap<&str, &str>) -> Run<Option<SheetSpec>> {
             .ok_or_else(|| invalid("required drawing option is missing"))
     };
     let size = Sheet::parse(size).ok_or_else(|| invalid("sheet must be a4, a3, a2, a1 or a0"))?;
-    let inset = options.get("--sheet-frame").map_or(Ok(10.0), |value| {
-        value
-            .parse::<f64>()
-            .map_err(|_| invalid("invalid sheet frame inset"))
-    })?;
+    let inset = options
+        .get("--sheet-frame")
+        .map_or(Ok(DEFAULT_FRAME_INSET_MM), |value| {
+            value
+                .parse::<f64>()
+                .map_err(|_| invalid("invalid sheet frame inset"))
+        })?;
     Ok(Some(SheetSpec {
         size,
         frame: SheetFrame { inset_mm: inset },
@@ -599,7 +537,7 @@ fn title_json(title: &Option<String>) -> Json {
     }
 }
 
-fn document_json(revision: &beamcraft_commands::drawing::document::DocumentRevision) -> Run<Json> {
+fn document_json(revision: &DocumentRevision) -> Run<Json> {
     Ok(Json::object([
         (
             "revision_id",
@@ -645,13 +583,7 @@ fn document_json(revision: &beamcraft_commands::drawing::document::DocumentRevis
                 ]),
             },
         ),
-        (
-            "state",
-            Json::text(match revision.state {
-                State::Draft => "draft",
-                State::Published => "published",
-            }),
-        ),
+        ("state", Json::text(revision.state.as_str())),
         (
             "version_id",
             revision
@@ -804,6 +736,15 @@ fn document_json(revision: &beamcraft_commands::drawing::document::DocumentRevis
     ]))
 }
 
+fn requested_sheet(options: &BTreeMap<&str, &str>) -> Run<Option<Sheet>> {
+    options
+        .get("--sheet")
+        .map(|token| {
+            Sheet::parse(token).ok_or_else(|| invalid("sheet must be a4, a3, a2, a1 or a0"))
+        })
+        .transpose()
+}
+
 fn run_document(args: &[OsString]) -> Run<Json> {
     let command = args
         .first()
@@ -835,289 +776,65 @@ fn run_document(args: &[OsString]) -> Run<Json> {
                         .map_err(|_| invalid("expected head must be UUIDv7"))?,
                 )
             };
-            let source = SourceArchive::capture(std::path::Path::new(model_path))?;
-            let mut drawing = document_drawing(options, source.pin())?;
-            let document_path = std::path::Path::new(document_path);
-            let documents = if command == "create-drawing" && !document_path.exists() {
-                DocumentStore::create(document_path)?
-            } else {
-                DocumentStore::open(document_path)?
-            };
-            // The drawn objects and their layers are the document's own (D07, d01 §3): a
-            // refresh recaptures the source pin and re-authors the primary intent but carries
-            // them over. The placed views, sections and details do drop: a refreshed document
-            // carries only the views its caller named (§6b), and the CLI names none here.
-            if command == "refresh-drawing" {
-                let head = documents.head()?;
-                drawing = drawing.with_drafting(
-                    head.drawing.layers().to_vec(),
-                    head.drawing.drafting().to_vec(),
-                )?;
-            }
-            let latest_published = if command == "create-drawing" {
-                None
-            } else if let Some(previous) = documents.query(&op)? {
-                previous.latest_published
-            } else {
-                documents.head()?.latest_published
-            };
-            let (_, revision) = documents.commit(
-                &expected,
-                DocumentWrite {
+            let revised = capture_drawing(
+                std::path::Path::new(document_path),
+                std::path::Path::new(model_path),
+                DocumentContext {
+                    expected,
                     revision,
                     operation: op,
                     actor,
-                    drawing: &drawing,
-                    source: &source,
-                    state: State::Draft,
-                    version: None,
-                    latest_published,
                 },
+                |pin| document_drawing(options, pin),
             )?;
-            document_json(&revision)
+            document_json(&revised)
         }
-        "edit-drafting" => {
+        "edit-drafting" | "edit-views" | "edit-sheet" | "publish-drawing" => {
             let documents = DocumentStore::open(std::path::Path::new(required("--document-dir")?))?;
             let expected = ExpectedBase::Revision(
                 beamcraft_host::revision::Uuid7::parse(required("--expected-head")?)
                     .map_err(|_| invalid("expected head must be UUIDv7"))?,
             );
-            let op = OpId::parse(required("--op-id")?)
+            let operation = OpId::parse(required("--op-id")?)
                 .map_err(|_| invalid("operation id must be UUIDv7"))?;
             let revision = Uuid7::parse(required("--revision-id")?)
                 .map_err(|_| invalid("revision id must be UUIDv7"))?;
             let actor = ActorId::parse(required("--actor-id")?)
                 .map_err(|_| invalid("actor id must be UUIDv7"))?;
-            let layers = layer_specs(&parsed.layers)?;
-            let drafting = drafting_specs(&parsed.drafting)?;
-            // Replaying the exact accepted operation stays safe after later revisions. The
-            // fingerprint binds the incoming layers and drafting too: a retry that drops or
-            // changes either is a different request, never a replay.
-            if let Some(previous) = documents.query(&op)? {
-                let candidate = previous.drawing.clone().with_drafting(layers, drafting)?;
-                let request = request_fingerprint(
-                    &candidate,
-                    State::Draft,
-                    None,
-                    previous.latest_published,
-                    actor,
-                    &expected,
-                )?;
-                if previous.request == request {
-                    return document_json(&previous);
-                }
-                return Err(Refusal {
-                    rule_id: None,
-                    code: ErrorCode::OpIdReuse,
-                    message: "document operation id was already used for another request",
-                });
-            }
-            let current = documents.head()?;
-            // Drawn objects belong to the document only: no model store is read, the retained
-            // source archive and every identity carry over unchanged.
-            let edited = current.drawing.clone().with_drafting(layers, drafting)?;
-            let (_, revised) = documents.commit(
-                &expected,
-                DocumentWrite {
-                    revision,
-                    operation: op,
-                    actor,
-                    drawing: &edited,
-                    source: &current.source,
-                    state: State::Draft,
-                    version: None,
-                    latest_published: current.latest_published,
+            let edit = match command {
+                "edit-drafting" => DocumentEdit::Drafting(
+                    layer_specs(&parsed.layers)?,
+                    drafting_specs(&parsed.drafting)?,
+                ),
+                "edit-views" => DocumentEdit::Views(
+                    placed_view_specs(&parsed.views)?,
+                    placed_section_specs(&parsed.sections)?,
+                    placed_detail_specs(&parsed.details)?,
+                ),
+                "edit-sheet" => match options.get("--sheet-remove") {
+                    Some(value) if *value != "true" => {
+                        return Err(invalid("--sheet-remove must be true"));
+                    }
+                    Some(_) if options.contains_key("--sheet-size") => {
+                        return Err(invalid("choose either --sheet-remove true or a new sheet"));
+                    }
+                    Some(_) => DocumentEdit::RemoveSheet,
+                    None => document_sheet(options)?
+                        .map_or(DocumentEdit::MissingSheet, DocumentEdit::SetSheet),
                 },
-            )?;
-            Ok(document_json(&revised)?)
-        }
-        "edit-views" => {
-            let documents = DocumentStore::open(std::path::Path::new(required("--document-dir")?))?;
-            let expected = ExpectedBase::Revision(
-                beamcraft_host::revision::Uuid7::parse(required("--expected-head")?)
-                    .map_err(|_| invalid("expected head must be UUIDv7"))?,
-            );
-            let op = OpId::parse(required("--op-id")?)
-                .map_err(|_| invalid("operation id must be UUIDv7"))?;
-            let revision = Uuid7::parse(required("--revision-id")?)
-                .map_err(|_| invalid("revision id must be UUIDv7"))?;
-            let actor = ActorId::parse(required("--actor-id")?)
-                .map_err(|_| invalid("actor id must be UUIDv7"))?;
-            let views = placed_view_specs(&parsed.views)?;
-            let sections = placed_section_specs(&parsed.sections)?;
-            let details = placed_detail_specs(&parsed.details)?;
-            // Same replay discipline as edit-drafting: the fingerprint binds the incoming
-            // placement of all three collections, so a retry that drops or changes one is a
-            // different request.
-            let spliced = |drawing: &Drawing| {
-                drawing
-                    .clone()
-                    .with_views(views.clone())?
-                    .with_sections(sections.clone())?
-                    .with_details(details.clone())
-            };
-            if let Some(previous) = documents.query(&op)? {
-                let candidate = spliced(&previous.drawing)?;
-                let request = request_fingerprint(
-                    &candidate,
-                    State::Draft,
-                    None,
-                    previous.latest_published,
-                    actor,
-                    &expected,
-                )?;
-                if previous.request == request {
-                    return document_json(&previous);
-                }
-                return Err(Refusal {
-                    rule_id: None,
-                    code: ErrorCode::OpIdReuse,
-                    message: "document operation id was already used for another request",
-                });
-            }
-            let current = documents.head()?;
-            // Placed views belong to the document only: no model store is read, the retained
-            // source archive and every identity carry over unchanged.
-            let edited = spliced(&current.drawing)?;
-            let (_, revised) = documents.commit(
-                &expected,
-                DocumentWrite {
-                    revision,
-                    operation: op,
-                    actor,
-                    drawing: &edited,
-                    source: &current.source,
-                    state: State::Draft,
-                    version: None,
-                    latest_published: current.latest_published,
-                },
-            )?;
-            Ok(document_json(&revised)?)
-        }
-        "edit-sheet" => {
-            let documents = DocumentStore::open(std::path::Path::new(required("--document-dir")?))?;
-            let expected = ExpectedBase::Revision(
-                beamcraft_host::revision::Uuid7::parse(required("--expected-head")?)
-                    .map_err(|_| invalid("expected head must be UUIDv7"))?,
-            );
-            let op = OpId::parse(required("--op-id")?)
-                .map_err(|_| invalid("operation id must be UUIDv7"))?;
-            let revision = Uuid7::parse(required("--revision-id")?)
-                .map_err(|_| invalid("revision id must be UUIDv7"))?;
-            let actor = ActorId::parse(required("--actor-id")?)
-                .map_err(|_| invalid("actor id must be UUIDv7"))?;
-            if options
-                .get("--sheet-remove")
-                .is_some_and(|value| *value != "true")
-            {
-                return Err(invalid("--sheet-remove must be true"));
-            }
-            let remove = options.contains_key("--sheet-remove");
-            if remove && options.contains_key("--sheet-size") {
-                return Err(invalid("choose either --sheet-remove true or a new sheet"));
-            }
-            let sheet = if remove {
-                None
-            } else {
-                document_sheet(options)?
-            };
-            // Same replay discipline as edit-views: the fingerprint binds the incoming sheet,
-            // so a retry that drops or changes it is a different request.
-            if let Some(previous) = documents.query(&op)? {
-                let candidate = match sheet.clone() {
-                    Some(value) => previous.drawing.clone().with_sheet(value)?,
-                    None if remove => previous.drawing.clone().without_sheet(),
-                    None => previous.drawing.clone(),
-                };
-                let request = request_fingerprint(
-                    &candidate,
-                    State::Draft,
-                    None,
-                    previous.latest_published,
-                    actor,
-                    &expected,
-                )?;
-                if previous.request == request {
-                    return document_json(&previous);
-                }
-                return Err(Refusal {
-                    rule_id: None,
-                    code: ErrorCode::OpIdReuse,
-                    message: "document operation id was already used for another request",
-                });
-            }
-            let current = documents.head()?;
-            let edited = match sheet {
-                Some(value) => current.drawing.clone().with_sheet(value)?,
-                None if remove => current.drawing.clone().without_sheet(),
-                None => {
-                    return Err(invalid(
-                        "edit-sheet requires --sheet-size with its fields or --sheet-remove true",
-                    ));
+                _ => {
+                    let version = DocumentVersionId::parse(required("--version-id")?)
+                        .map_err(|_| invalid("document version id must be UUIDv7"))?;
+                    DocumentEdit::Publish(version)
                 }
             };
-            let (_, revised) = documents.commit(
-                &expected,
-                DocumentWrite {
-                    revision,
-                    operation: op,
-                    actor,
-                    drawing: &edited,
-                    source: &current.source,
-                    state: State::Draft,
-                    version: None,
-                    latest_published: current.latest_published,
-                },
-            )?;
-            Ok(document_json(&revised)?)
-        }
-        "publish-drawing" => {
-            let documents = DocumentStore::open(std::path::Path::new(required("--document-dir")?))?;
-            let expected = ExpectedBase::Revision(
-                beamcraft_host::revision::Uuid7::parse(required("--expected-head")?)
-                    .map_err(|_| invalid("expected head must be UUIDv7"))?,
-            );
-            let op = OpId::parse(required("--op-id")?)
-                .map_err(|_| invalid("operation id must be UUIDv7"))?;
-            let revision = Uuid7::parse(required("--revision-id")?)
-                .map_err(|_| invalid("revision id must be UUIDv7"))?;
-            let actor = ActorId::parse(required("--actor-id")?)
-                .map_err(|_| invalid("actor id must be UUIDv7"))?;
-            let version = DocumentVersionId::parse(required("--version-id")?)
-                .map_err(|_| invalid("document version id must be UUIDv7"))?;
-            if let Some(previous) = documents.query(&op)? {
-                let request = request_fingerprint(
-                    &previous.drawing,
-                    State::Published,
-                    Some(version),
-                    Some(version),
-                    actor,
-                    &expected,
-                )?;
-                if previous.request == request {
-                    return document_json(&previous);
-                }
-                return Err(Refusal {
-                    rule_id: None,
-                    code: ErrorCode::OpIdReuse,
-                    message: "document operation id was already used for another request",
-                });
-            }
-            let current = documents.head()?;
-            let (_, published) = documents.commit(
-                &expected,
-                DocumentWrite {
-                    revision,
-                    operation: op,
-                    actor,
-                    drawing: &current.drawing,
-                    source: &current.source,
-                    state: State::Published,
-                    version: Some(version),
-                    latest_published: Some(version),
-                },
-            )?;
-            document_json(&published)
+            let context = DocumentContext {
+                expected,
+                revision,
+                operation,
+                actor,
+            };
+            document_json(&edit_drawing(&documents, context, edit)?)
         }
         "export-drawing" => {
             let documents = DocumentStore::open(std::path::Path::new(required("--document-dir")?))?;
@@ -1125,79 +842,15 @@ fn run_document(args: &[OsString]) -> Run<Json> {
                 .map_err(|_| invalid("document version id must be UUIDv7"))?;
             let destination = required("--out")?;
             let published = resolve_published(&documents, version)?;
-            let format = options.get("--format").copied().unwrap_or("svg");
-            let bytes = match format {
-                "svg" => match published.revision.drawing.sheet() {
-                    Some(_) => sheet::export_svg(
-                        &published.revision.drawing,
-                        version,
-                        &published.projection,
-                        &published.bodies,
-                        &published.sections,
-                        &published.details,
-                    )?,
-                    None => {
-                        svg::export(&published.revision.drawing, version, &published.projection)?
-                    }
-                },
-                "pdf" => match published.revision.drawing.sheet() {
-                    // The sheet document prints its own fixed sheet; a different --sheet
-                    // is a contradictory request and refuses.
-                    Some(spec) => {
-                        if let Some(requested) = options.get("--sheet") {
-                            let parsed = Sheet::parse(requested)
-                                .ok_or_else(|| invalid("sheet must be a4, a3, a2, a1 or a0"))?;
-                            if parsed.as_str() != spec.size.as_str() {
-                                return Err(invalid(
-                                    "--sheet contradicts the document's own sheet",
-                                ));
-                            }
-                        }
-                        sheet::export_pdf(
-                            &published.revision.drawing,
-                            version,
-                            &published.projection,
-                            &published.bodies,
-                            &published.sections,
-                            &published.details,
-                        )?
-                    }
-                    None => {
-                        let sheet = Sheet::parse(options.get("--sheet").copied().unwrap_or("a4"))
-                            .ok_or_else(|| invalid("sheet must be a4, a3, a2, a1 or a0"))?;
-                        print::export(
-                            &published.revision.drawing,
-                            version,
-                            &published.projection,
-                            sheet,
-                        )?
-                    }
-                },
+            let (format, sheet) = match options.get("--format").copied().unwrap_or("svg") {
+                "svg" => (Format::Svg, None),
+                "pdf" => (Format::Pdf, requested_sheet(options)?),
                 _ => return Err(invalid("format must be svg or pdf")),
             };
-            // Reserve the destination only after the exact version verified and rendered; an
-            // existing file is never opened for writing or removed.
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(destination)
-                .map_err(|_| invalid("drawing export destination exists or cannot be created"))?;
-            if file
-                .write_all(&bytes)
-                .and_then(|()| file.sync_all())
-                .is_err()
-            {
-                drop(file);
-                let _ = std::fs::remove_file(destination);
-                return Err(Refusal {
-                    rule_id: None,
-                    code: ErrorCode::BackendUnavailable,
-                    message: "drawing export could not be written",
-                });
-            }
+            let bytes = published.export(format, sheet, std::path::Path::new(destination))?;
             Ok(Json::object([
                 ("outcome", Json::text("drawing_export")),
-                ("format", Json::text(format)),
+                ("format", Json::text(format.as_str())),
                 (
                     "drawing_id",
                     Json::text(published.revision.drawing.spec().id.to_string()),
@@ -1211,7 +864,7 @@ fn run_document(args: &[OsString]) -> Run<Json> {
                     "source_manifest",
                     Json::text(published.revision.source.pin().manifest.to_string()),
                 ),
-                ("bytes", num(bytes.len() as f64)?),
+                ("bytes", num(bytes as f64)?),
             ]))
         }
         "print-drawing" => {
@@ -1225,37 +878,7 @@ fn run_document(args: &[OsString]) -> Run<Json> {
                 Some(_) => return Err(invalid("--dry-run must be true or false")),
             };
             let published = resolve_published(&documents, version)?;
-            let pdf = match published.revision.drawing.sheet() {
-                // The sheet document prints its own fixed sheet; a different --sheet
-                // is a contradictory request and refuses.
-                Some(spec) => {
-                    if let Some(requested) = options.get("--sheet") {
-                        let parsed = Sheet::parse(requested)
-                            .ok_or_else(|| invalid("sheet must be a4, a3, a2, a1 or a0"))?;
-                        if parsed.as_str() != spec.size.as_str() {
-                            return Err(invalid("--sheet contradicts the document's own sheet"));
-                        }
-                    }
-                    sheet::export_pdf(
-                        &published.revision.drawing,
-                        version,
-                        &published.projection,
-                        &published.bodies,
-                        &published.sections,
-                        &published.details,
-                    )?
-                }
-                None => {
-                    let sheet = Sheet::parse(options.get("--sheet").copied().unwrap_or("a4"))
-                        .ok_or_else(|| invalid("sheet must be a4, a3, a2, a1 or a0"))?;
-                    print::export(
-                        &published.revision.drawing,
-                        version,
-                        &published.projection,
-                        sheet,
-                    )?
-                }
-            };
+            let pdf = published.pdf(requested_sheet(options)?)?;
             let spec = published.revision.drawing.spec();
             let job = print::PrintJob {
                 pdf,
@@ -1300,19 +923,8 @@ fn run_document(args: &[OsString]) -> Run<Json> {
         }
         "inspect-drawing" => {
             let documents = DocumentStore::open(std::path::Path::new(required("--document-dir")?))?;
-            let current = documents.head()?;
-            let freshness = match options.get("--model-store") {
-                Some(model_path) => {
-                    match SourceArchive::capture(std::path::Path::new(model_path)) {
-                        Ok(current_model) if current_model.pin() == current.source.pin() => {
-                            "current"
-                        }
-                        Ok(_) => "stale",
-                        Err(_) => "unavailable",
-                    }
-                }
-                None => "unknown",
-            };
+            let model = options.get("--model-store").map(std::path::Path::new);
+            let (current, freshness) = inspect_drawing(&documents, model)?;
             let mut fields = match document_json(&current)? {
                 Json::Object(fields) => fields,
                 _ => {
@@ -1323,7 +935,7 @@ fn run_document(args: &[OsString]) -> Run<Json> {
                     });
                 }
             };
-            fields.insert("freshness".to_owned(), Json::text(freshness));
+            fields.insert("freshness".to_owned(), Json::text(freshness.as_str()));
             Ok(Json::Object(fields))
         }
         "inspect-drawing-versions" => {
@@ -1333,10 +945,8 @@ fn run_document(args: &[OsString]) -> Run<Json> {
                 (
                     "versions",
                     Json::Array(
-                        documents
-                            .history()?
+                        published_drawings(&documents)?
                             .iter()
-                            .filter(|revision| revision.state == State::Published)
                             .map(document_json)
                             .collect::<Run<Vec<_>>>()?,
                     ),

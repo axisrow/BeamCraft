@@ -15,3 +15,4 @@ pub mod presets;
 pub mod revision;
 pub mod storage;
 pub mod views;
+pub mod worker;

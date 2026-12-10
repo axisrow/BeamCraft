@@ -20,8 +20,9 @@ use crate::plate_cmd::{
 };
 use crate::report::report_with;
 use beamcraft_commands::bolt::{
-    BoltContext, BoltGroupView, BoltView, GroupChange, bolt_groups, bolt_listing, bolts,
-    create_bolt_group, update_bolt_group,
+    BoltGroupView, BoltView, GroupChange, GroupInput, PinnedFastener, bolt_groups, bolt_listing,
+    bolts, create_bolt_group, fastener_by_digest, normalize_group_plane, pinned_fastener,
+    update_bolt_group,
 };
 use beamcraft_commands::definition::{DefinitionRecord, head_definitions};
 use beamcraft_commands::library::{Namespace, Resolution, resolve};
@@ -36,9 +37,7 @@ use beamcraft_model::id::{ElementId, OpId};
 use session::Refusal;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use steel::model::command::{
-    BoltGroupInputs, BoltLength, BoltSpacing, CreateBoltGroup, UpdateBoltGroup,
-};
+use steel::model::command::{BoltLength, BoltSpacing, CreateBoltGroup, UpdateBoltGroup};
 use steel::model::fastener::HoleMode;
 
 type Run<T> = Result<T, Refusal>;
@@ -104,13 +103,7 @@ fn boolean(text: &str) -> Run<bool> {
 /// Normalizes a plane normal: the model stores a unit vector, so the CLI normalizes its input
 /// and refuses zero as degenerate.
 fn unit_normal(text: &str) -> Run<[f64; 3]> {
-    let normal = vec3(text)?;
-    let squared = normal.iter().map(|v| v * v).sum::<f64>();
-    if squared <= 0.0 {
-        return Err(invalid("--plane-normal is a non-zero vector"));
-    }
-    let norm = squared.sqrt();
-    Ok([normal[0] / norm, normal[1] / norm, normal[2] / norm])
+    normalize_group_plane(vec3(text)?)
 }
 
 /// The stored record of one group: the row inputs, the authoritative spacings and the resolved
@@ -253,20 +246,6 @@ fn change_json(subject: ElementId, op_id: OpId, change: &GroupChange) -> Json {
         ("revision", revision_json(&change.revision)),
         ("footprint", footprint_json(change.footprint.as_ref())),
     ])
-}
-
-/// A digest names a fastener definition the head holds exactly; it follows no library.
-fn by_digest(store: &RevisionStore, text: &str) -> Run<DefinitionRecord> {
-    let digest = digest_option(text)?;
-    match head_definitions(store)?.remove(&digest) {
-        Some(record @ DefinitionRecord::Fastener { .. }) => Ok(record),
-        Some(_) => Err(invalid("the digest does not name a fastener")),
-        None => Err(Refusal {
-            rule_id: None,
-            code: ErrorCode::NotFound,
-            message: "no fastener definition in the head has this digest",
-        }),
-    }
 }
 
 /// The fastener definition a designation names, through the one creation resolver of #628
@@ -563,14 +542,7 @@ fn run(args: &[OsString], candidates: &mut Vec<Json>) -> Run<Json> {
     let opt_hole_mode = |options: &BTreeMap<&str, &str>| -> Run<Option<HoleMode>> {
         options.get("--hole-mode").map(|v| hole_mode(v)).transpose()
     };
-    let common = command_context::parse(&options, &mut fresh)?;
-    let context = BoltContext {
-        op_id: common.op_id,
-        revision_id: common.revision_id,
-        actor: common.actor,
-        project: common.project,
-        workspace: common.workspace,
-    };
+    let context = command_context::parse(&options, &mut fresh)?;
     if *command == "create-bolt-group" {
         let point1 = vec3(required("--point1", "--point1 is required")?)?;
         let point2 = vec3(required("--point2", "--point2 is required")?)?;
@@ -592,20 +564,15 @@ fn run(args: &[OsString], candidates: &mut Vec<Json>) -> Run<Json> {
         };
         let mut lookups = Lookups::default();
         let definition = match given("--fastener-digest") {
-            Some(text) => by_digest(&store, text)?,
+            Some(text) => fastener_by_digest(&store, &digest_option(text)?)?,
             None => designated(&store, &options, candidates, true, &mut lookups)?,
         };
-        let DefinitionRecord::Fastener { spec } = &definition else {
-            return Err(invalid("the designation does not name a fastener"));
-        };
-        let digest = definition.resource()?.digest;
+        let fastener = PinnedFastener::from_record(&definition)?;
         let command = CreateBoltGroup {
             new_id,
             name,
-            inputs: BoltGroupInputs {
+            inputs: GroupInput {
                 parts: parts(&options)?,
-                fastener_digest: digest,
-                fastener: spec.clone(),
                 point1_mm: point1,
                 point2_mm: point2,
                 plane_normal_mm: normal,
@@ -616,10 +583,11 @@ fn run(args: &[OsString], candidates: &mut Vec<Json>) -> Run<Json> {
                 spacing: spacing(&options)?,
                 washer_under_head: optional_flag("--washer-under-head")?,
                 washer_under_nut: optional_flag("--washer-under-nut")?,
-                length: length_choice(&options)?,
+                length: Some(length_choice(&options)?),
                 hole_mode: opt_hole_mode(&options)?,
                 hole_clearance_mm: optional_number("--hole-clearance")?,
-            },
+            }
+            .bind(fastener, None),
         };
         let subject = command.new_id;
         let change = create_bolt_group(&store, &context, &command, &definition, &mut NoFault)?;
@@ -662,7 +630,7 @@ fn run(args: &[OsString], candidates: &mut Vec<Json>) -> Run<Json> {
     }
     let mut lookups = Lookups::default();
     let definition = if let Some(text) = given("--fastener-digest") {
-        by_digest(&store, text)?
+        fastener_by_digest(&store, &digest_option(text)?)?
     } else {
         match (&current, repin || named) {
             // A repin follows the current library entry, so it never consults the model; the
@@ -670,10 +638,7 @@ fn run(args: &[OsString], candidates: &mut Vec<Json>) -> Run<Json> {
             (_, true) => designated(&store, &options, candidates, !repin, &mut lookups)?,
             (Some(group), false) => {
                 // No repin: the group keeps its pinned definition, whatever the library says now.
-                let pinned = head_definitions(&store)?;
-                pinned.get(&group.spec.fastener).cloned().ok_or_else(|| {
-                    invalid("the pinned definition of the group is not in the head revision")
-                })?
+                pinned_fastener(&store, &group.spec)?
             }
             (None, false) => {
                 return Err(invalid(
@@ -682,10 +647,7 @@ fn run(args: &[OsString], candidates: &mut Vec<Json>) -> Run<Json> {
             }
         }
     };
-    let DefinitionRecord::Fastener { spec } = &definition else {
-        return Err(invalid("the designation does not name a fastener"));
-    };
-    let digest = definition.resource()?.digest;
+    let fastener = PinnedFastener::from_record(&definition)?;
     // Each placement input is read on its own: an absent one keeps the stored value, and a
     // stored A05 group has no placement, so the upgrade must name every required one.
     let upgrade_needs = |key: &str| -> &'static str {
@@ -748,17 +710,7 @@ fn run(args: &[OsString], candidates: &mut Vec<Json>) -> Run<Json> {
     {
         Some(_) => spacing(&options)?,
         None => match &current {
-            Some(group) => match group.spec.spacing_mode.as_str() {
-                "pitch" => BoltSpacing::Pitch {
-                    count: group.spec.spacings_mm.len() + 1,
-                    pitch_mm: group.spec.spacing_value_mm,
-                },
-                "offset_end" => BoltSpacing::OffsetEnd {
-                    count: group.spec.spacings_mm.len() + 1,
-                    offset_end_mm: group.spec.spacing_value_mm,
-                },
-                _ => BoltSpacing::Spacings(group.spec.spacings_mm.clone()),
-            },
+            Some(group) => group.spec.spacing(),
             None => {
                 return Err(invalid(
                     "upgrading an A05 annotation group needs a spacing pattern",
@@ -767,41 +719,16 @@ fn run(args: &[OsString], candidates: &mut Vec<Json>) -> Run<Json> {
         },
     };
     let length = match given("--length-mode") {
-        Some(_) => length_choice(&options)?,
-        None => match &current {
-            Some(group) if group.spec.length_mode == "fixed" => {
-                BoltLength::Fixed(group.spec.length_mm)
-            }
-            _ => BoltLength::Auto,
-        },
+        Some(_) => Some(length_choice(&options)?),
+        None => None,
     };
-    // The hole setting follows the same rule: an absent --hole-mode keeps the stored one (an
-    // upgrade takes the definition's preference through the None default), and an absent
-    // --hole-clearance keeps the stored value only when the group keeps generating.
-    let stored_hole_mode = current
-        .as_ref()
-        .and_then(|g| steel::model::fastener::HoleMode::from_token(&g.spec.hole_mode));
-    let hole_mode = match given("--hole-mode") {
-        Some(text) => Some(hole_mode(text)?),
-        None => stored_hole_mode,
-    };
-    let hole_clearance_mm = match given("--hole-clearance") {
-        Some(text) => Some(
-            text.parse::<f64>()
-                .map_err(|_| invalid("the value is a number"))?,
-        ),
-        None => match hole_mode {
-            Some(HoleMode::Generate) => current.as_ref().and_then(|g| g.spec.hole_clearance_mm),
-            // A quiet group stores none; a mode that follows the definition takes its
-            // clearance too.
-            _ => None,
-        },
-    };
+    let hole_mode = opt_hole_mode(&options)?;
+    let hole_clearance_mm = optional_number("--hole-clearance")?;
     let command = UpdateBoltGroup {
         target_id: target,
         // An absent --name keeps the stored label; the given one renames the group.
         name: given("--name").map(|v| v.to_owned()),
-        inputs: BoltGroupInputs {
+        inputs: GroupInput {
             parts: match given("--parts") {
                 Some(_) => parts(&options)?,
                 None => match (&current, &annotation) {
@@ -814,8 +741,6 @@ fn run(args: &[OsString], candidates: &mut Vec<Json>) -> Run<Json> {
                     }
                 },
             },
-            fastener_digest: digest,
-            fastener: spec.clone(),
             point1_mm: point1,
             point2_mm: point2,
             plane_normal_mm: normal,
@@ -824,20 +749,13 @@ fn run(args: &[OsString], candidates: &mut Vec<Json>) -> Run<Json> {
             depth_mm: depth,
             offset_start_mm: offset_start,
             spacing,
-            washer_under_head: match optional_flag("--washer-under-head")? {
-                Some(flag) => Some(flag),
-                // A stored group keeps its switch; an upgrade takes the definition's own
-                // preference.
-                None => current.as_ref().map(|g| g.spec.washer_under_head),
-            },
-            washer_under_nut: match optional_flag("--washer-under-nut")? {
-                Some(flag) => Some(flag),
-                None => current.as_ref().map(|g| g.spec.washer_under_nut),
-            },
+            washer_under_head: optional_flag("--washer-under-head")?,
+            washer_under_nut: optional_flag("--washer-under-nut")?,
             length,
             hole_mode,
             hole_clearance_mm,
-        },
+        }
+        .bind(fastener, stored),
     };
     let change = update_bolt_group(&store, &context, &command, &definition, &mut NoFault)?;
     Ok(with_lookups(

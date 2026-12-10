@@ -4,8 +4,8 @@
 //! D06 headless annotation creation, listing and binding resolution, through the same atomic
 //! revision pipeline as the construction object commands.
 use crate::assembly::read_prims;
-use crate::attribute::attr_model;
-use crate::plate::{check_footprint, inspect, prior_op_with, replay_summary};
+use crate::attribute::attr_model_of;
+use crate::plate::{check_footprint, inspect, inspect_revision, prior_op_with, replay_summary};
 use crate::publication::{PublishRequest, changed_layers, publish_revision};
 use beamcraft_engine::footprint::Footprint;
 use beamcraft_host::revision::{CommitHook, CommitOutcome, RevisionError, RevisionStore};
@@ -13,16 +13,21 @@ use beamcraft_layer_engine::authored::{
     Change, Element, Prepare, Shape, annotation as storage, schema_identity, validate_layers,
 };
 use beamcraft_layer_engine::{Control, OpenRequest, Prim, Reader};
-use beamcraft_model::annotation::{Annotation, CreateAnnotation};
+use beamcraft_model::annotation::{
+    Annotation, AnnotationPayload, CreateAnnotation, FeatureRef, MAX_FEATURE_REF_BYTES,
+};
 use beamcraft_model::attribute::AttrValue;
 use beamcraft_model::command::CommandError;
+use beamcraft_model::digest::ContentDigest;
 use beamcraft_model::error::ErrorCode;
 use beamcraft_model::id::ElementId;
+use serde::{Deserialize, Serialize};
 use session::Refusal;
 use session::pipeline::{
-    Base, RevisionSummary, control, host_uuid, integrity, load_base, open_base, summarize,
+    Base, RevisionSummary, base_of, control, host_uuid, integrity, load_base, open_base, summarize,
 };
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 use steel::engine::transaction::PriorOp;
 
 /// Trusted context for an annotation creation, using the same identities as level creation.
@@ -41,6 +46,104 @@ pub struct AnnotationChange {
     pub changed_layers: Vec<String>,
     /// The annotations at the resulting head, in identity order.
     pub annotations: Vec<Annotation>,
+}
+
+/// A feature anchor admitted under the shared annotation input limits.
+pub fn feature_ref(text: &str) -> Result<FeatureRef, Refusal> {
+    if text.len() > MAX_FEATURE_REF_BYTES || !text.is_ascii() {
+        return Err(Refusal::invalid(
+            "a feature id is bounded ASCII of at most 64 bytes",
+        ));
+    }
+    FeatureRef::parse(text).map_err(|_| Refusal::invalid("the feature anchor is malformed"))
+}
+
+/// Builds the creation command. The verifier supplies each anchor's accepted mesh digest.
+pub fn placement(id: ElementId, name: String, payload: AnnotationPayload) -> CreateAnnotation {
+    let pins = payload
+        .anchors()
+        .map(|_| ContentDigest::from_bytes([0; 32]))
+        .collect();
+    CreateAnnotation {
+        annotation: Annotation {
+            id,
+            name,
+            payload,
+            pins,
+        },
+    }
+}
+
+/// Placement picked by the window.
+#[derive(Debug, Serialize, Deserialize)]
+pub enum Placement {
+    /// A linear dimension between two features.
+    Dimension {
+        /// First anchor.
+        from: String,
+        /// Second anchor.
+        to: String,
+    },
+    /// A mark showing an attribute of a feature's element.
+    Mark {
+        /// Attached feature.
+        anchor: String,
+        /// Attribute name.
+        attribute: String,
+    },
+    /// Text with a leader attached to a feature.
+    Leader {
+        /// Attached feature.
+        anchor: String,
+        /// Authored label.
+        text: String,
+        /// Free endpoint in world millimetres.
+        end_mm: [f64; 3],
+    },
+}
+
+impl Placement {
+    /// The annotation payload kind.
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            Self::Dimension { .. } => "dimension",
+            Self::Mark { .. } => "mark",
+            Self::Leader { .. } => "leader",
+        }
+    }
+
+    pub(crate) fn payload(self) -> Result<AnnotationPayload, Refusal> {
+        Ok(match self {
+            Self::Dimension { from, to } => AnnotationPayload::Dimension {
+                from: feature_ref(&from)?,
+                to: feature_ref(&to)?,
+            },
+            Self::Mark { anchor, attribute } => AnnotationPayload::Mark {
+                anchor: feature_ref(&anchor)?,
+                attribute,
+            },
+            Self::Leader {
+                anchor,
+                text,
+                end_mm,
+            } => AnnotationPayload::Leader {
+                anchor: feature_ref(&anchor)?,
+                text,
+                end_mm,
+            },
+        })
+    }
+}
+
+/// Named annotation to create in an open model.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CreatePlacement {
+    /// Model store.
+    pub store: PathBuf,
+    /// Authored name.
+    pub name: String,
+    /// Feature anchors and geometry of the placement.
+    pub placement: Placement,
 }
 
 fn snapshot(request: OpenRequest, c: &Control) -> Result<Vec<Prim>, Refusal> {
@@ -247,18 +350,115 @@ fn value_text(value: &AttrValue) -> String {
 /// Resolves every annotation of the verified head against its pinned view snapshot, with mark
 /// text from the anchored elements' user attributes (I04).
 pub fn status(store: &RevisionStore) -> Result<Vec<AnnotationReport>, Refusal> {
-    let inspection = inspect(store)?;
-    let model = attr_model(store)?;
+    Ok(resolved(store)?.1)
+}
+
+fn resolved(store: &RevisionStore) -> Result<(String, Vec<AnnotationReport>), Refusal> {
+    let revision = store.open()?;
+    let inspection = inspect_revision(&revision)?;
+    let model = attr_model_of(&open_base(&base_of(&revision)?)?, &control())?;
     let text = |id: &ElementId, name: &str| model.values.value_of(id, name).map(value_text);
     let statuses =
         beamcraft_engine::annotation::resolve(&inspection.snapshot, &inspection.annotations, &text);
-    Ok(inspection
+    let reports = inspection
         .annotations
         .iter()
         .cloned()
         .zip(statuses)
         .map(|(annotation, status)| AnnotationReport { annotation, status })
-        .collect())
+        .collect();
+    Ok((inspection.snapshot.token().as_str().to_owned(), reports))
+}
+
+/// Element identities addressed by an annotation's anchors, in stored order.
+pub fn host_elements(payload: &AnnotationPayload) -> impl Iterator<Item = ElementId> + '_ {
+    payload.anchors().filter_map(|anchor| {
+        beamcraft_engine::query::feature::FeatureId::parse(anchor.as_str())
+            .ok()
+            .map(|feature| feature.element())
+    })
+}
+
+/// Annotation data for a list or viewport overlay.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ViewRecord {
+    /// Annotation identity.
+    pub id: String,
+    /// Authored name.
+    pub name: String,
+    /// Annotation kind.
+    pub kind: String,
+    /// Current, stale or unresolved binding state.
+    pub status: String,
+    /// Why an anchor could not resolve.
+    pub reason: Option<String>,
+    /// Resolved distance in millimetres for a dimension.
+    pub value_mm: Option<f64>,
+    /// Label displayed in a mark or leader.
+    pub text: Option<String>,
+    /// Resolved world anchors in millimetres.
+    pub anchors: Vec<[f64; 3]>,
+    /// Free endpoint of a leader.
+    pub end_mm: Option<[f64; 3]>,
+    /// Elements addressed by the stored anchors, in order.
+    pub hosts: Vec<String>,
+}
+
+impl From<AnnotationReport> for ViewRecord {
+    fn from(report: AnnotationReport) -> Self {
+        use beamcraft_engine::annotation::Resolution;
+        let annotation = report.annotation;
+        let (status, bound, reason) = match report.status.resolution {
+            Resolution::Current(bound) => ("current", Some(bound), None),
+            Resolution::Stale(bound) => ("stale", Some(bound), None),
+            Resolution::Unresolved(reason) => ("unresolved", None, Some(reason.as_str().into())),
+        };
+        let (value_mm, text, anchors) = bound.map_or((None, None, Vec::new()), |bound| {
+            (bound.value_mm, bound.text, bound.anchors_mm)
+        });
+        let kind = annotation.payload.as_str().to_owned();
+        let hosts = host_elements(&annotation.payload)
+            .map(|id| id.to_string())
+            .collect();
+        let (text, end_mm) = match annotation.payload {
+            AnnotationPayload::Leader {
+                text: label,
+                end_mm,
+                ..
+            } => (text.or(Some(label)), Some(end_mm)),
+            _ => (text, None),
+        };
+        Self {
+            id: annotation.id.to_string(),
+            name: annotation.name,
+            kind,
+            status: status.into(),
+            reason,
+            value_mm,
+            text,
+            anchors,
+            end_mm,
+            hosts,
+        }
+    }
+}
+
+/// Resolved annotations and the exact viewport snapshot they describe.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct View {
+    /// Snapshot token of the inspected model.
+    pub token: String,
+    /// Records in identity order.
+    pub rows: Vec<ViewRecord>,
+}
+
+/// Reads one verified head for the annotation overlay.
+pub fn view(store: &RevisionStore) -> Result<View, Refusal> {
+    let (token, reports) = resolved(store)?;
+    Ok(View {
+        token,
+        rows: reports.into_iter().map(ViewRecord::from).collect(),
+    })
 }
 
 /// The payload kind token of a stored record.

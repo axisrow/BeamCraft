@@ -21,7 +21,7 @@ use beamcraft_layer_engine::authored::{Change, schema_identity};
 use beamcraft_layer_engine::index::{ElementId as LayerElementId, LinkTarget};
 use beamcraft_model::command::CommandError;
 use beamcraft_model::error::ErrorCode;
-use beamcraft_model::id::{OpId, ProjectId, RevisionId, WorkspaceId};
+use beamcraft_model::id::{ElementId, OpId, ProjectId, RevisionId, WorkspaceId};
 use session::Refusal;
 use session::pipeline::{
     Base, RevisionSummary, control, digest_of, has_head, host_uuid, integrity, load_base,
@@ -29,6 +29,15 @@ use session::pipeline::{
 };
 use steel::engine::transaction::PriorOp;
 use steel::model::command::ArrayElements;
+
+/// Reserves identities for an admitted number of copies.
+pub fn array_ids(
+    count: usize,
+    fresh: impl FnMut(usize) -> Result<ElementId, Refusal>,
+) -> Result<Vec<ElementId>, Refusal> {
+    ArrayElements::validate_count(count)?;
+    (0..count).map(fresh).collect()
+}
 
 /// Inputs of one `array-linear` or `array-polar` call beyond the command itself.
 #[derive(Debug, Clone)]

@@ -217,6 +217,61 @@ pub fn construction_step(
     frame.to_world([ax + dx, ay + dy, az + dz])
 }
 
+const RIGHT_ANGLE_EPS_MM: f64 = 1e-6;
+
+/// Nearest in-plane vertex for which the two incident segments form a right angle.
+///
+/// The valid vertices lie on the circle with the two fixed neighbours as its diameter.
+/// Coincident neighbours, a cursor at the circle's centre and zero-length sides have no snap.
+pub fn right_angle_vertex(
+    cursor: [f64; 2],
+    previous: [f64; 2],
+    next: [f64; 2],
+) -> Option<[f64; 2]> {
+    let [ax, ay] = previous;
+    let [bx, by] = next;
+    let [x, y] = cursor;
+    let radius = (bx - ax).hypot(by - ay) * 0.5;
+    let centre = [ax + (bx - ax) * 0.5, ay + (by - ay) * 0.5];
+    let [cx, cy] = centre;
+    let [dx, dy] = [x - cx, y - cy];
+    let distance = dx.hypot(dy);
+    if !(radius.is_finite()
+        && radius > RIGHT_ANGLE_EPS_MM
+        && distance.is_finite()
+        && distance > RIGHT_ANGLE_EPS_MM)
+    {
+        return None;
+    }
+    let point = [cx + dx / distance * radius, cy + dy / distance * radius];
+    (point.iter().all(|value| value.is_finite())
+        && [previous, next]
+            .iter()
+            .all(|[x, y]| (point[0] - x).hypot(point[1] - y) > RIGHT_ANGLE_EPS_MM))
+    .then_some(point)
+}
+
+/// Nearest in-plane end of a segment leaving `corner` square to the segment towards `fixed`.
+pub fn perpendicular_from_corner(
+    cursor: [f64; 2],
+    corner: [f64; 2],
+    fixed: [f64; 2],
+) -> Option<[f64; 2]> {
+    let [cx, cy] = corner;
+    let [fx, fy] = fixed;
+    let [px, py] = cursor;
+    let [dx, dy] = [fx - cx, fy - cy];
+    let length = dx.hypot(dy);
+    if !length.is_finite() || length <= RIGHT_ANGLE_EPS_MM {
+        return None;
+    }
+    let [nx, ny] = [-dy / length, dx / length];
+    let offset = (px - cx) * nx + (py - cy) * ny;
+    let point = [cx + nx * offset, cy + ny * offset];
+    (offset.abs() > RIGHT_ANGLE_EPS_MM && point.iter().all(|value| value.is_finite()))
+        .then_some(point)
+}
+
 /// Admit the plane of an ordered spatial contour. Keep the preferred frame when coplanar;
 /// otherwise construct a frame from the first non-collinear ordered points. Never flatten a point.
 pub fn contour_frame(
@@ -357,6 +412,22 @@ pub fn orthogonal_cursor(
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_right_angle_vertex_keeps_both_sides_and_refuses_degenerate_targets() {
+        let (a, b) = ([0.0, 0.0], [100.0, 0.0]);
+        assert_eq!(right_angle_vertex([50.0, -46.0], a, b), Some([50.0, -50.0]));
+        assert_eq!(right_angle_vertex([50.0, 47.0], a, b), Some([50.0, 50.0]));
+        assert_eq!(right_angle_vertex([50.0, 0.0], a, b), None);
+        assert_eq!(right_angle_vertex(a, a, b), None);
+        assert_eq!(right_angle_vertex([15.0, 28.0], a, a), None);
+        assert_eq!(
+            perpendicular_from_corner([2.0, 70.0], a, b),
+            Some([0.0, 70.0])
+        );
+        assert_eq!(perpendicular_from_corner([3.0, 0.0], a, b), None);
+        assert_eq!(perpendicular_from_corner([2.0, 70.0], a, a), None);
+    }
 
     #[test]
     fn absolute_relative_and_polar_share_the_reference_and_lock() {

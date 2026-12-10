@@ -251,6 +251,7 @@ fn plate_key(plate: &AuthoredPlate) -> Vec<u8> {
         key.push(match corner.treatment {
             CornerTreatment::Chamfer { .. } => 1,
             CornerTreatment::Round { .. } => 2,
+            profile => profile.profile_key().0,
         });
         match corner.treatment {
             CornerTreatment::Chamfer { d1_mm, d2_mm } => {
@@ -258,6 +259,11 @@ fn plate_key(plate: &AuthoredPlate) -> Vec<u8> {
                 push_f64(&mut key, d2_mm);
             }
             CornerTreatment::Round { radius_mm } => push_f64(&mut key, radius_mm),
+            profile => {
+                for value in profile.profile_key().1 {
+                    push_f64(&mut key, value);
+                }
+            }
         }
     }
     push_len(&mut key, holes_mm.len());

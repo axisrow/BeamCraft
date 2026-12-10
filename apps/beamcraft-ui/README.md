@@ -3,21 +3,15 @@
 V03: the native window and viewport. It shows the accepted (published) revision of a store.
 
 ```text
-beamcraft-ui --store ROOT [--cli PATH]
-beamcraft-ui --store ROOT --metrics FRAMES [--width W] [--height H] [--samples 1|4] [--cli PATH]
-beamcraft-ui --store ROOT --screenshot FILE [--width W] [--height H] [--samples 1|4] [--cli PATH]
+beamcraft-ui --store ROOT
+beamcraft-ui --store ROOT --metrics FRAMES [--width W] [--height H] [--samples 1|4]
+beamcraft-ui --store ROOT --screenshot FILE [--width W] [--height H] [--samples 1|4]
 beamcraft-ui --synthetic COUNT --metrics FRAMES [--width W] [--height H] [--samples 1|4]
-beamcraft-ui --store ROOT --perf-run PLAN [--samples 1|4] [--cli PATH]
+beamcraft-ui --store ROOT --perf-run PLAN [--samples 1|4]
 ```
 
-- The model comes from the engine, through the headless CLI in a separate process:
-  `beamcraft export-view --store ROOT --out - --with-definitions true` writes the pinned view
-  snapshot as one bundle, framed after the store's definitions from the same verified inspection,
-  and `beamcraft_engine::ViewSnapshot::from_bundle` rebuilds and re-validates it here. One refresh
-  is one process and one inspection; only when the export fails is the definitions listing asked on
-  its own. The UI never opens USD and never depends on the CLI crate (F08:
-  an app may not depend on an app). The CLI is looked up next to the UI executable unless `--cli`
-  names it.
+- Install `beamcraft-usd-worker` beside `beamcraft-ui`. Model operations use its typed API.
+  One verified store read supplies the view, grids, definitions and presets.
 - Each distinct mesh is uploaded once and drawn with one instance per element placement.
   Attached read-only references in the [R01 translation-only display profile](../../docs/design/r01-readonly-reference.md#translation-only-viewport-path-issue-137)
   use the same path and contribute to camera fit; unsupported foreign transforms are explicit
@@ -56,7 +50,7 @@ beamcraft-ui --store ROOT --perf-run PLAN [--samples 1|4] [--cli PATH]
   active view there whenever the model is left (window closed, another model opened, back to the
   library), so the library reads no geometry for it. A `thumbnail.png` a person put there (one
   without BeamCraft's PNG text marker) is shown and never replaced. A model with no picture yet
-  gets a geometry thumbnail from the CLI snapshot on a single background worker, cached for up to
+  gets a geometry thumbnail from the model worker on a background thread, cached for up to
   20 models, with an 8,192-triangle budget; failures and larger models show an explicit message
   and Retry, not a fabricated or incomplete preview. Uninspected rows retain generic symbols.
 - The window controls are always the operating system's own: on macOS the traffic lights over a
@@ -71,8 +65,8 @@ beamcraft-ui --store ROOT --perf-run PLAN [--samples 1|4] [--cli PATH]
   snapshot, not invented drawings or views. Menu → New and Open create or open another model in
   the same window; Model library (Ctrl+K) returns to the library when launched from the start
   page. Ctrl+K searches supported commands in a native dialog.
-  Existing create/edit/property/publish commands still use the same CLI paths. Ribbon tools that
-  do not exist yet stay disabled, with a "Not available yet" tooltip.
+  Plate and straight-member placement and the property panel use the model worker.
+  Ribbon tools under development stay disabled.
 - An orthographic elevation or section shows every level as a dashed line over the model and the
   grids, running a little past them on both sides, with its name and elevation at the right end;
   the view's grid switch shows and hides them with the grids.
@@ -122,7 +116,7 @@ beamcraft-ui --store ROOT --perf-run PLAN [--samples 1|4] [--cli PATH]
   a distinct restore glyph when maximized, neutral hover feedback and a red close hover.
   The compact welcome window retains equal 28-point minimize/close buttons without maximize.
 - The property inspector pins Apply and Reset at the bottom. Apply validates and submits through
-  the existing CLI property command; Reset restores the last inspected values without writing.
+  the same property update as the CLI; Reset restores the last inspected values.
   Reload re-reads current properties. Levels are selected by name and elevation; assignment changes
   only the relationship, without moving the part. Quantities show unavailable/stale states explicitly.
   Command arguments, revision hashes and Preview/Commit steps are absent from normal object workflows.
@@ -138,7 +132,7 @@ beamcraft-ui --store ROOT --perf-run PLAN [--samples 1|4] [--cli PATH]
   saved preference automatically.
 - New model uses `session::project::next_project_name` and numbered default names (`New Model`,
   `New Model 1`, etc.). Suggestions run off-thread and never overwrite a typed name; the
-  CLI's final exclusive-create check remains authoritative.
+  model worker reserves the final name and applies the chosen environment template.
 - The native Menu follows the prototype's dark 232-point navigation, section headings and
   flat 42-point command rows. New shows the model-creation form and Open lists recent models
   with Browse…, both inside the menu (Esc returns to the model); only windows started from the
@@ -201,8 +195,8 @@ beamcraft-ui --store ROOT --perf-run PLAN [--samples 1|4] [--cli PATH]
   `orbit:K`, `reload:K`, `select:K` (clicks onto box elements), `cancel:K` (a click, Esc while its
   lookup runs, another click), `edit:K` (creates K plates in the store through the Create panel's
   command path) and `resize:K`. Each phase reports frames, 3D draws, submits, uploads and bytes,
-  pipeline and target builds, CLI processes (started, killed) and their time, selection errors,
-  refresh timings and, on Linux, the CPU time of the process and of its CLI children and the
+  pipeline and target builds, selection errors, model work and refresh timings. On Linux, the
+  report includes CPU time of the process and its children and the
   resident set size; the exit status is 1 when a phase failed. See `src/perf.rs` and
   [the issue 26 design note](../../docs/design/issue-26-viewport-performance.md).
 - The UI font is the admitted Inter, read at run time from `assets/fonts/inter`; without it the

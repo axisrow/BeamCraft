@@ -10,6 +10,7 @@ use egui::{Color32, Painter, Rect, Response, Stroke, StrokeKind, Ui, pos2, vec2}
 
 const SIZE: f32 = 24.0;
 const GAP: f32 = 2.0;
+const SNAP_GAP: f32 = 0.5;
 
 #[derive(Clone, Copy)]
 enum Glyph {
@@ -17,6 +18,7 @@ enum Glyph {
     Component,
     Points,
     Cut,
+    Fitting,
     Surface,
     Handle,
     Edge,
@@ -45,7 +47,7 @@ const ENTITIES: &[(&str, Glyph)] = &[
     ("Select grids", Glyph::Existing(Icon::Grid)),
     ("Select construction points", Glyph::Points),
     ("Select cuts", Glyph::Cut),
-    ("Select fittings", Glyph::Perpendicular),
+    ("Select fittings", Glyph::Fitting),
     ("Select surfaces", Glyph::Surface),
     ("Select reinforcement", Glyph::Parallel),
     ("Select reference models", Glyph::Existing(Icon::Wire)),
@@ -59,6 +61,7 @@ const ENTITIES: &[(&str, Glyph)] = &[
 
 const SNAPS: &[(&str, Glyph)] = &[
     ("Snap grid intersections", Glyph::Intersection),
+    ("Snap part intersections", Glyph::Intersection),
     ("Snap endpoints", Glyph::Existing(Icon::End)),
     ("Snap axis centers", Glyph::Center),
     ("Snap midpoints", Glyph::Existing(Icon::Middle)),
@@ -125,6 +128,15 @@ fn paint(painter: &Painter, rect: Rect, glyph: Glyph, color: Color32, accent: Co
             box_at(10.0, 10.0, 12.0);
             segment([2.0, 17.0], [17.0, 2.0]);
             dot(10.0, 10.0);
+        }
+        Glyph::Fitting => {
+            painter.add(egui::Shape::closed_line(
+                [[3.0, 5.0], [15.0, 5.0], [10.0, 15.0], [3.0, 15.0]]
+                    .map(|[x, y]| at(x, y))
+                    .to_vec(),
+                stroke,
+            ));
+            painter.line_segment([at(16.5, 2.0), at(8.5, 18.0)], Stroke::new(1.25, accent));
         }
         Glyph::Surface | Glyph::Face => {
             painter.add(egui::Shape::closed_line(
@@ -266,7 +278,7 @@ pub(super) fn snap_marker(painter: &Painter, rect: Rect, kind: SnapKind, color: 
     let glyph = match kind {
         SnapKind::Midpoint => Glyph::Existing(Icon::Middle),
         SnapKind::Center => Glyph::Center,
-        SnapKind::GridIntersection => Glyph::Intersection,
+        SnapKind::GridIntersection | SnapKind::Intersection => Glyph::Intersection,
         SnapKind::Axis | SnapKind::Edge | SnapKind::GridLine => Glyph::OnLine,
         SnapKind::Perpendicular => Glyph::Perpendicular,
         _ => Glyph::Existing(Icon::End),
@@ -303,6 +315,7 @@ fn entity_class(label: &str) -> Option<SelectionClass> {
 fn snap_kinds(label: &str) -> &'static [SnapKind] {
     match label {
         "Snap grid intersections" => &[SnapKind::GridIntersection],
+        "Snap part intersections" => &[SnapKind::Intersection],
         "Snap endpoints" => &[SnapKind::Vertex, SnapKind::AxisEnd, SnapKind::GridEnd],
         "Snap axis centers" => &[SnapKind::Center],
         "Snap midpoints" => &[SnapKind::Midpoint],
@@ -348,9 +361,9 @@ pub(super) fn entities(ui: &mut Ui, selecting: bool, selection: &mut Selection) 
 /// Engine-backed snap switches with disabled placeholders for unsupported constraints.
 pub(super) fn snaps(ui: &mut Ui, selection: &mut Selection) {
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing = vec2(GAP, 0.0);
+        ui.spacing_mut().item_spacing = vec2(SNAP_GAP, 0.0);
         for (index, (label, glyph)) in SNAPS.iter().enumerate() {
-            if matches!(index, 11 | 12) {
+            if matches!(index, 12 | 13) {
                 separator(ui);
             }
             let kinds = snap_kinds(label);
@@ -397,7 +410,7 @@ pub(super) fn snaps(ui: &mut Ui, selection: &mut Selection) {
 }
 
 pub(super) fn snaps_width() -> f32 {
-    SNAPS.len() as f32 * (SIZE + GAP) - GAP + 2.0 * (5.0 + GAP)
+    SNAPS.len() as f32 * (SIZE + SNAP_GAP) - SNAP_GAP + 2.0 * (5.0 + SNAP_GAP)
 }
 
 #[cfg(test)]
@@ -410,7 +423,7 @@ mod tests {
         theme::install(&ctx);
         let mut labels = std::collections::BTreeSet::new();
         assert_eq!(ENTITIES.len(), 20);
-        assert_eq!(SNAPS.len(), 14);
+        assert_eq!(SNAPS.len(), 15);
         for (label, _) in ENTITIES.iter().chain(SNAPS) {
             assert!(labels.insert(label));
         }
@@ -452,6 +465,7 @@ mod tests {
                     }
                 });
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(SNAP_GAP, 0.0);
                     for (label, glyph) in SNAPS {
                         let response = button(ui, label, *glyph, false, false);
                         assert!(!response.enabled() && !response.clicked());
@@ -465,8 +479,7 @@ mod tests {
                 let [a, b] = pair else { return false };
                 a.top() != b.top() || a.right() <= b.left()
             }));
-            // Fourteen switches since T02 added the construction-objects source; the strip
-            // grows by one button and stays a single row.
+            // The part-intersection switch fits while keeping the existing button size.
             assert!(snaps_width() < 380.0);
         }
     }

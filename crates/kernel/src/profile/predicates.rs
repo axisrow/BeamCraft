@@ -8,7 +8,8 @@
 //! they never decide topology and never snap or heal.
 
 use super::Point2;
-use super::exact::{Uncertain, orient2d};
+use super::exact::Uncertain;
+pub use super::exact::{orient2d, signed_area_sign};
 use core::cmp::Ordering;
 
 /// Exact relation of two closed segments.

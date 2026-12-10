@@ -1,22 +1,23 @@
 // SPDX-License-Identifier: MPL-2.0
 // SPDX-FileCopyrightText: 2026 Apibim
 
-//! D06 annotations: hand placement of dimensions, marks and leaders, and their binding
-//! states. Placement resolves a feature from the click on the snapshot the window shows and
-//! commits through the same `annotation-create` command a user types; the list is the CLI's
-//! `annotation-list` with the engine's resolution verdicts.
+//! D06 placement and display of dimensions, marks and leaders. The model worker resolves
+//! their bindings in the verified revision and applies writes through the shared operations.
 
 use super::{App, View};
 use crate::command;
 use crate::edit::{Ray, feature_pick, ground_point, pick_point_in};
 use crate::theme::{BRAND, Palette};
-use crate::tools::{ToolError, decode, rejection};
-use beamcraft_json::Json;
+use crate::tools::ToolError;
+pub use beamcraft_commands::annotation::ViewRecord as Row;
+use beamcraft_commands::annotation::{CreatePlacement, Placement, View as AnnotationView};
+use beamcraft_commands::worker::{self, DeleteElement};
+use beamcraft_host::control::{Cancellation, Control};
+use beamcraft_model::id::ElementId;
 use egui::Color32;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
-use std::time::Duration;
 
 /// What a viewport click does while the Annotations bench is active.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -41,32 +42,6 @@ impl Tool {
             Self::Leader => "Leader",
         }
     }
-}
-
-/// One listed annotation with its binding state.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Row {
-    /// The element id.
-    pub id: String,
-    /// The label.
-    pub name: String,
-    /// `dimension`, `mark` or `leader`.
-    pub kind: String,
-    /// `current`, `stale`, `unresolved` or `unknown`.
-    pub status: String,
-    /// Why unresolved.
-    pub reason: Option<String>,
-    /// The measured distance of a dimension.
-    pub value_mm: Option<f64>,
-    /// The shown text of a mark or leader.
-    pub text: Option<String>,
-    /// The resolved world anchors, empty when nothing resolves.
-    pub anchors: Vec<[f64; 3]>,
-    /// The leader's free end, when the record is a leader.
-    pub end_mm: Option<[f64; 3]>,
-    /// The element ids the anchors address, in stored order: what an annotation is attached
-    /// to, so a view that hides an element hides its annotations with it (issue 569 item 18).
-    pub hosts: Vec<String>,
 }
 
 /// One list job's reply: the snapshot token the job captured at spawn and the rows it parsed.
@@ -123,73 +98,15 @@ impl Panel {
     }
 }
 
-/// The `annotation-list` reply as rows; the order is the CLI's (ascending identity).
-pub fn parse_rows(exit_code: Option<i32>, stdout: &[u8]) -> Result<Vec<Row>, ToolError> {
-    let reply = decode(stdout)?;
-    if let Some(error) = rejection(&reply, exit_code) {
-        return Err(error);
-    }
-    let unreadable = || ToolError {
-        code: "UNREADABLE_REPLY".into(),
-        message: "the CLI reply lacks a field".into(),
-    };
-    let entries = reply
-        .get("annotations")
-        .and_then(|j| j.array())
-        .map_err(|_| unreadable())?;
-    let text = |a: &Json, key: &str| {
-        a.get(key)
-            .ok()
-            .and_then(|v| v.string().ok())
-            .map(str::to_owned)
-    };
-    let point = |value: &Json| -> Result<[f64; 3], ToolError> {
-        let numbers = value.array().map_err(|_| unreadable())?;
-        if numbers.len() != 3 {
-            return Err(unreadable());
-        }
-        let mut out = [0.0; 3];
-        for (slot, number) in out.iter_mut().zip(numbers) {
-            *slot = number.float().map_err(|_| unreadable())?;
-        }
-        Ok(out)
-    };
-    entries
-        .iter()
-        .map(|a| {
-            // The CLI writes anchors for every record; an absent key (an older reply) is the
-            // same as nothing resolved. The host element ids read the same way.
-            let anchors = a
-                .get("anchors_mm")
-                .ok()
-                .and_then(|j| j.array().ok())
-                .unwrap_or(&[])
-                .iter()
-                .map(point)
-                .collect::<Result<Vec<_>, _>>()?;
-            let hosts = a
-                .get("host_elements")
-                .ok()
-                .and_then(|j| j.array().ok())
-                .unwrap_or(&[])
-                .iter()
-                .map(|v| v.string().map(str::to_owned).map_err(|_| unreadable()))
-                .collect::<Result<Vec<_>, _>>()?;
-            let end_mm = a.get("end_mm").ok().and_then(|v| point(v).ok());
-            Ok(Row {
-                id: text(a, "id").ok_or_else(unreadable)?,
-                name: text(a, "name").ok_or_else(unreadable)?,
-                kind: text(a, "kind").ok_or_else(unreadable)?,
-                status: text(a, "status").ok_or_else(unreadable)?,
-                reason: text(a, "reason"),
-                value_mm: a.get("value_mm").ok().and_then(|v| v.float().ok()),
-                text: text(a, "bound_text").or_else(|| text(a, "text")),
-                anchors,
-                end_mm,
-                hosts,
-            })
-        })
-        .collect()
+/// Reads the verified annotation overlay through the installed model worker.
+pub fn load(store: &Path) -> Result<AnnotationView, ToolError> {
+    let worker = command::model_worker()?;
+    let control = Control::new(None, Cancellation::default()).map_err(worker::Failure::from)?;
+    Ok(worker::annotations_at(
+        &worker,
+        &store.to_string_lossy(),
+        &control,
+    )?)
 }
 
 /// The span of `p..q` inside `rect` (Liang-Barsky in screen space): the part of a segment the
@@ -408,11 +325,11 @@ impl App {
                     });
                 }
                 Tool::Mark => {
-                    crate::app::field(ui, "Attribute", &mut self.annotation.attribute, 140.0);
+                    crate::app::field(ui, "Attribute", &mut self.annotation.attribute);
                     ui.label("Pick the feature to mark; the text is the attribute's value.");
                 }
                 Tool::Leader => {
-                    crate::app::field(ui, "Text", &mut self.annotation.text, 180.0);
+                    crate::app::field(ui, "Text", &mut self.annotation.text);
                     ui.label(match self.annotation.leader_end {
                         Some(_) => "Pick the feature the leader points at.",
                         None => "Pick the leader's end point, then its feature.",
@@ -513,100 +430,77 @@ impl App {
                 return;
             }
         };
-        let store = self.source.store.clone();
-        let cli = self.source.cli.clone();
-        let stats = Arc::clone(&self.stats);
-        let names: Vec<String> = self
+        let placement = match tool {
+            Tool::Dimension => match self.annotation.anchor.take() {
+                Some(from) => Placement::Dimension { from, to: loaded },
+                None => {
+                    self.annotation.anchor = Some(loaded);
+                    return;
+                }
+            },
+            Tool::Mark => Placement::Mark {
+                anchor: loaded,
+                attribute: self.annotation.attribute.clone(),
+            },
+            Tool::Leader => {
+                let Some(end_mm) = self.annotation.leader_end.take() else {
+                    return;
+                };
+                Placement::Leader {
+                    anchor: loaded,
+                    text: self.annotation.text.clone(),
+                    end_mm,
+                }
+            }
+            Tool::None => return,
+        };
+        let names: Vec<_> = self
             .annotation
             .rows
             .as_ref()
-            .map(|rows| rows.iter().map(|r| r.name.clone()).collect())
+            .map(|rows| rows.iter().map(|row| row.name.clone()).collect())
             .unwrap_or_default();
-        match tool {
-            Tool::Dimension if self.annotation.anchor.is_none() => {
-                self.annotation.anchor = Some(loaded);
-            }
-            Tool::Dimension | Tool::Mark | Tool::Leader => {
-                let from = if tool == Tool::Dimension {
-                    self.annotation.anchor.take().unwrap_or_default()
-                } else {
-                    loaded.clone()
-                };
-                let to = (tool == Tool::Dimension).then_some(loaded);
-                let (attribute, text, end) = match tool {
-                    Tool::Mark => (self.annotation.attribute.clone(), None, None),
-                    Tool::Leader => (
-                        String::new(),
-                        Some(self.annotation.text.clone()),
-                        self.annotation.leader_end.take(),
-                    ),
-                    _ => (String::new(), None, None),
-                };
-                let place = Placement {
-                    kind: match tool {
-                        Tool::Dimension => "dimension",
-                        Tool::Mark => "mark",
-                        _ => "leader",
-                    },
-                    from: &from,
-                    to: to.as_deref(),
-                    attribute: &attribute,
-                    text: text.as_deref(),
-                    end,
-                };
-                let name = fresh_name(&names, place.kind);
-                let args = create_args(&store, &name, &place);
-                let (tx, rx) = channel();
-                let started = std::thread::Builder::new()
-                    .name("beamcraft-annotation-create".into())
-                    .spawn(move || {
-                        let result =
-                            command::run(&cli, &args, command::DEADLINE, &stats).and_then(|out| {
-                                let reply = decode(&out.stdout)?;
-                                rejection(&reply, out.code).map_or(Ok(()), Err)
-                            });
-                        let _ = tx.send(result);
-                    });
-                match started {
-                    Ok(_) => {
-                        self.annotation.commit_job = Some(rx);
-                        self.annotation.note = None;
-                    }
-                    Err(_) => {
-                        self.annotation.note =
-                            Some(Err("The annotation command could not be started.".into()))
-                    }
-                }
-            }
-            Tool::None => {}
-        }
+        let request = CreatePlacement {
+            store: self.source.store.clone(),
+            name: fresh_name(&names, placement.kind()),
+            placement,
+        };
+        self.run_annotation_write(false, move |worker, control| {
+            worker::create_annotation_at(worker, request, control)
+        });
     }
 
-    /// Starts an `annotation-list` worker and keeps the last rows until it answers. The
-    /// snapshot token captured here rides the reply: the rows describe the store the CLI read,
-    /// so the stamp they set on arrival is that token, not the live one a mid-flight change
-    /// would leave behind (review of 569 item 24).
+    /// Reads the overlay on a background thread and keeps the last rows until it answers.
     pub(crate) fn annotation_load(&mut self) {
-        if self.other_command_running() || self.annotation.list_job.is_some() {
+        if self.source.read_only()
+            || self.other_command_running()
+            || self.annotation.list_job.is_some()
+        {
             return;
         }
-        let cli = self.source.cli.clone();
-        let stats = Arc::clone(&self.stats);
-        let args = vec![
-            "annotation-list".to_owned(),
-            "--store".to_owned(),
-            self.source.store.to_string_lossy().into_owned(),
-        ];
+        let store = self.source.store.clone();
         let stamp = self
             .loaded
             .as_ref()
-            .map(|l| l.snapshot.token().as_str().to_owned());
+            .map(|loaded| loaded.snapshot.token().as_str().to_owned());
         let (tx, rx) = channel();
         match std::thread::Builder::new()
             .name("beamcraft-annotation-list".into())
             .spawn(move || {
-                let result = command::run(&cli, &args, Duration::from_secs(30), &stats)
-                    .and_then(|out| parse_rows(out.code, &out.stdout));
+                let result = match load(&store) {
+                    Ok(view)
+                        if stamp
+                            .as_deref()
+                            .is_none_or(|expected| expected == view.token) =>
+                    {
+                        Ok(view.rows)
+                    }
+                    Ok(_) => Err(ToolError::local(
+                        "BASE_REVISION_MISMATCH",
+                        "the model view changed while reading its annotations",
+                    )),
+                    Err(error) => Err(error),
+                };
                 let _ = tx.send((stamp, result));
             }) {
             Ok(_) => self.annotation.list_job = Some(rx),
@@ -615,31 +509,42 @@ impl App {
     }
 
     fn annotation_delete(&mut self, id: &str) {
-        self.annotation.deleting = true;
-        let cli = self.source.cli.clone();
-        let stats = Arc::clone(&self.stats);
-        let args = vec![
-            "delete-element".to_owned(),
-            "--store".to_owned(),
-            self.source.store.to_string_lossy().into_owned(),
-            "--id".to_owned(),
-            id.to_owned(),
-        ];
+        let Ok(id) = ElementId::parse(id) else {
+            self.annotation.note = Some(Err("The annotation identity is invalid.".into()));
+            return;
+        };
+        let request = DeleteElement {
+            store: self.source.store.clone(),
+            id,
+            actor: None,
+        };
+        self.run_annotation_write(true, move |worker, control| {
+            worker::delete_element_at(worker, request, control).map(|_| ())
+        });
+    }
+
+    fn run_annotation_write(
+        &mut self,
+        deleting: bool,
+        operation: impl FnOnce(&Path, &Control) -> Result<(), worker::Failure> + Send + 'static,
+    ) {
         let (tx, rx) = channel();
-        match std::thread::Builder::new()
-            .name("beamcraft-annotation-delete".into())
+        let spawned = std::thread::Builder::new()
+            .name("beamcraft-annotation-write".into())
             .spawn(move || {
-                let result = command::run(&cli, &args, command::DEADLINE, &stats).and_then(|out| {
-                    let reply = decode(&out.stdout)?;
-                    rejection(&reply, out.code).map_or(Ok(()), Err)
+                let result = command::model_worker().and_then(|worker| {
+                    let control = command::control_for(Cancellation::default())?;
+                    Ok(operation(&worker, &control)?)
                 });
                 let _ = tx.send(result);
-            }) {
-            Ok(_) => {
-                self.annotation.commit_job = Some(rx);
-                self.annotation.note = None;
-            }
-            Err(_) => self.annotation.note = Some(Err("The delete could not be started.".into())),
+            });
+        if spawned.is_ok() {
+            self.annotation.commit_job = Some(rx);
+            self.annotation.deleting = deleting;
+            self.annotation.note = None;
+        } else {
+            self.annotation.note =
+                Some(Err("The annotation operation could not be started.".into()));
         }
     }
 
@@ -662,7 +567,7 @@ impl App {
                 Err(TryRecvError::Disconnected) => (
                     None,
                     Err(ToolError::local(
-                        "CLI_FAILED",
+                        "BACKEND_UNAVAILABLE",
                         "The list command ended without a result.",
                     )),
                 ),
@@ -680,7 +585,7 @@ impl App {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => Err(ToolError::local(
-                "CLI_FAILED",
+                "OUTCOME_UNKNOWN",
                 "The command ended without a result.",
             )),
         };
@@ -716,51 +621,6 @@ fn fresh_name(names: &[String], prefix: &str) -> String {
     format!("{prefix}{top}", top = top + 1)
 }
 
-/// Everything one placement needs, so `create_args` stays a small formatter.
-struct Placement<'a> {
-    kind: &'static str,
-    from: &'a str,
-    to: Option<&'a str>,
-    attribute: &'a str,
-    text: Option<&'a str>,
-    end: Option<[f64; 3]>,
-}
-
-/// The `annotation-create` arguments for one placement.
-fn create_args(store: &Path, name: &str, place: &Placement<'_>) -> Vec<String> {
-    let mut args = vec![
-        "annotation-create".to_owned(),
-        "--store".to_owned(),
-        store.to_string_lossy().into_owned(),
-        "--name".to_owned(),
-        name.to_owned(),
-        "--kind".to_owned(),
-        place.kind.to_owned(),
-    ];
-    match place.kind {
-        "dimension" => {
-            args.extend(["--from".into(), place.from.to_owned()]);
-            if let Some(to) = place.to {
-                args.extend(["--to".into(), to.to_owned()]);
-            }
-        }
-        "mark" => {
-            args.extend(["--anchor".into(), place.from.to_owned()]);
-            args.extend(["--attribute".into(), place.attribute.to_owned()]);
-        }
-        _ => {
-            args.extend(["--anchor".into(), place.from.to_owned()]);
-            if let Some(text) = place.text {
-                args.extend(["--text".into(), text.to_owned()]);
-            }
-            if let Some([x, y, z]) = place.end {
-                args.extend(["--end".into(), format!("{x},{y},{z}")]);
-            }
-        }
-    }
-    args
-}
-
 fn status_color(palette: &Palette, status: &str) -> Color32 {
     match status {
         "current" => BRAND,
@@ -775,68 +635,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_listing_becomes_rows_with_their_binding_states() {
-        // The exact CLI shape: an unresolved record carries no anchors, a leader its free end.
-        let reply = br#"{"annotations":[
-            {"id":"a","name":"DIM1","kind":"dimension","status":"current",
-             "value_mm":1200,"anchors_mm":[[0,300,5],[1200,300,5]]},
-            {"id":"b","name":"LD1","kind":"leader","status":"stale",
-             "text":"note","end_mm":[1500,900,50],"anchors_mm":[[0,300,10]]},
-            {"id":"c","name":"MK1","kind":"mark","status":"unresolved",
-             "reason":"feature-missing","anchors_mm":[]}
-        ]}"#;
-        let rows = parse_rows(Some(0), reply).unwrap();
-        assert_eq!(rows.len(), 3);
-        assert_eq!(rows[0].value_mm, Some(1200.0));
-        assert_eq!(
-            rows[0].anchors,
-            vec![[0.0, 300.0, 5.0], [1200.0, 300.0, 5.0]]
-        );
-        assert_eq!(rows[1].end_mm, Some([1500.0, 900.0, 50.0]));
-        assert_eq!(rows[1].text.as_deref(), Some("note"));
-        assert_eq!(rows[2].reason.as_deref(), Some("feature-missing"));
-        assert!(rows[2].anchors.is_empty());
-        assert!(parse_rows(Some(1), br#"{"outcome":"rejected"}"#).is_err());
-    }
-
-    #[test]
-    fn a_reply_without_anchors_is_an_empty_row_not_a_refusal() {
-        let reply = br#"{"annotations":[
-            {"id":"c","name":"MK1","kind":"mark","status":"unresolved",
-             "reason":"element-missing"}
-        ]}"#;
-        let rows = parse_rows(Some(0), reply).unwrap();
-        assert_eq!(rows.len(), 1);
-        assert!(rows[0].anchors.is_empty());
-    }
-
-    #[test]
     fn a_fresh_label_is_one_past_its_prefix() {
         assert_eq!(fresh_name(&[], "DIM"), "DIM1");
         assert_eq!(fresh_name(&["DIM1".into(), "MK9".into()], "DIM"), "DIM2");
         assert_eq!(fresh_name(&["DIM7".into()], "LD"), "LD1");
-    }
-
-    #[test]
-    fn a_row_carries_the_elements_its_anchors_address() {
-        let reply = br#"{"annotations":[
-            {"id":"a","name":"DIM1","kind":"dimension","status":"current",
-             "value_mm":1200,"anchors_mm":[[0,300,5],[1200,300,5]],
-             "host_elements":["m1","m1"]},
-            {"id":"b","name":"LD1","kind":"leader","status":"stale",
-             "text":"note","end_mm":[1500,900,50],"anchors_mm":[[0,300,10]],
-             "host_elements":["p1"]}
-        ]}"#;
-        let rows = parse_rows(Some(0), reply).unwrap();
-        assert_eq!(rows[0].hosts, vec!["m1".to_owned(), "m1".to_owned()]);
-        assert_eq!(rows[1].hosts, vec!["p1".to_owned()]);
-        // An older reply without the field reads as no hosts, not a refusal.
-        let old = parse_rows(
-            Some(0),
-            br#"{"annotations":[{"id":"c","name":"MK1","kind":"mark","status":"unresolved","reason":"feature-missing","anchors_mm":[]}]}"#,
-        )
-        .unwrap();
-        assert!(old[0].hosts.is_empty());
     }
 
     /// A perspective view whose eye sits 1811 mm from the target, close enough that an anchor

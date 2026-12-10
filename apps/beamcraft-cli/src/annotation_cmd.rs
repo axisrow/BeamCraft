@@ -10,7 +10,8 @@ use crate::plate_cmd::{
     check_project_option, footprint_json, id_error, num, revision_json, triple,
 };
 use beamcraft_commands::annotation::{
-    AnnotationChange, AnnotationContext, annotations, create_annotation, status,
+    AnnotationChange, AnnotationContext, create_annotation, feature_ref, host_elements, placement,
+    status,
 };
 use beamcraft_host::{
     ids::IdSource,
@@ -18,10 +19,7 @@ use beamcraft_host::{
     storage::BlobStore,
 };
 use beamcraft_json::Json;
-use beamcraft_model::annotation::{
-    AnnotationPayload, CreateAnnotation, FeatureRef, MAX_FEATURE_REF_BYTES,
-};
-use beamcraft_model::digest::ContentDigest;
+use beamcraft_model::annotation::{AnnotationPayload, FeatureRef};
 use beamcraft_model::error::ErrorCode;
 use beamcraft_model::id::{ElementId, OpId};
 use session::Refusal;
@@ -93,11 +91,13 @@ fn run(args: &[OsString]) -> Run<Json> {
     })?;
     let store = RevisionStore::new(blobs);
     if *command == "annotation-list" {
-        let found = annotations(&store)?;
         let resolved = status(&store)?;
         return Ok(Json::object([
             ("outcome", Json::text("annotations")),
-            ("annotations", list_json(&found, &resolved)?),
+            (
+                "annotations",
+                list_json(resolved.iter().map(|report| &report.annotation), &resolved)?,
+            ),
         ]));
     }
     let _claim = check_project_option(&store, &options)?;
@@ -129,10 +129,7 @@ fn run(args: &[OsString]) -> Run<Json> {
     // One qualified FeatureId text per anchor; the engine admits the full F06 grammar.
     let feature = |key: &'static str| -> Run<FeatureRef> {
         let text = given(key).ok_or_else(|| invalid("an anchor option is required"))?;
-        if text.len() > MAX_FEATURE_REF_BYTES || !text.is_ascii() {
-            return Err(invalid("a feature id is bounded ASCII of at most 64 bytes"));
-        }
-        FeatureRef::parse(text).map_err(|_| invalid("the feature anchor is malformed"))
+        feature_ref(text)
     };
     let payload = match given("--kind").ok_or_else(|| invalid("--kind is required"))? {
         "dimension" => AnnotationPayload::Dimension {
@@ -157,21 +154,8 @@ fn run(args: &[OsString]) -> Run<Json> {
         },
         _ => return Err(invalid("--kind is one of dimension, mark or leader")),
     };
-    let command = CreateAnnotation {
-        annotation: beamcraft_model::annotation::Annotation {
-            id: new_id,
-            name: given("--name")
-                .ok_or_else(|| invalid("--name is required"))?
-                .to_owned(),
-            // Placeholders of the right length; the store replaces them with the addressed
-            // bodies' verified digests at commit time.
-            pins: payload
-                .anchors()
-                .map(|_| ContentDigest::from_bytes([0; 32]))
-                .collect(),
-            payload,
-        },
-    };
+    let name = given("--name").ok_or_else(|| invalid("--name is required"))?;
+    let command = placement(new_id, name.to_owned(), payload);
     let change = create_annotation(&store, &context, &command, &mut NoFault)?;
     change_json(new_id, context.op_id, &change)
 }
@@ -193,8 +177,8 @@ fn coordinates(text: &str) -> Run<[f64; 3]> {
 }
 
 /// The annotations as JSON; `resolved` carries the binding state of each stored record.
-pub(crate) fn list_json(
-    stored: &[beamcraft_model::annotation::Annotation],
+fn list_json<'a>(
+    stored: impl Iterator<Item = &'a beamcraft_model::annotation::Annotation>,
     resolved: &[beamcraft_commands::annotation::AnnotationReport],
 ) -> Run<Json> {
     let state_of = |id: &ElementId| {
@@ -205,7 +189,6 @@ pub(crate) fn list_json(
     };
     Ok(Json::Array(
         stored
-            .iter()
             .map(|a| {
                 use beamcraft_engine::annotation::Resolution;
                 let mut fields = vec![
@@ -226,18 +209,13 @@ pub(crate) fn list_json(
                 // The host element ids the anchors address (issue 569 item 18): what a window
                 // that hides an element needs to hide the annotation with it. A malformed
                 // address contributes nothing; the admission path refuses such text anyway.
-                let hosts: Vec<String> = a
-                    .payload
-                    .anchors()
-                    .filter_map(|anchor| {
-                        beamcraft_engine::query::feature::FeatureId::parse(anchor.as_str())
-                            .ok()
-                            .map(|feature| feature.element().to_string())
-                    })
-                    .collect();
                 fields.push((
                     "host_elements",
-                    Json::Array(hosts.into_iter().map(Json::text).collect()),
+                    Json::Array(
+                        host_elements(&a.payload)
+                            .map(|id| Json::text(id.to_string()))
+                            .collect(),
+                    ),
                 ));
                 // Every record carries its anchors, empty when nothing resolves: the reply has
                 // one shape whatever the binding state.
@@ -306,7 +284,7 @@ fn change_json(subject: ElementId, op_id: OpId, change: &AnnotationChange) -> Ru
             "changed_layers",
             Json::Array(change.changed_layers.iter().map(Json::text).collect()),
         ),
-        ("annotations", list_json(&change.annotations, &[])?),
+        ("annotations", list_json(change.annotations.iter(), &[])?),
         ("revision", revision_json(&change.revision)),
         ("footprint", footprint_json(change.footprint.as_ref())),
     ]))

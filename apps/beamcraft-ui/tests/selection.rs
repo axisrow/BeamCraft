@@ -15,15 +15,15 @@
 )]
 
 use beamcraft_engine::query::pick::{SelectionClass, SelectionFilter};
+use beamcraft_host::control::Cancellation;
 use beamcraft_json::{Json, Limits};
 use beamcraft_ui::command;
 use beamcraft_ui::edit::{Ray, pick_in};
-use beamcraft_ui::source;
-use beamcraft_ui::stats::Stats;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::support;
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 const PLATE: &str = "019a7bf0-0000-7000-8000-0000000b0001";
@@ -109,7 +109,7 @@ fn fixture_with_plate() -> (Fixture, PathBuf, beamcraft_engine::ViewSnapshot, Ra
         "--new-id",
         PLATE,
     ]);
-    let snapshot = source::load(&f.cli, &store, &Stats::default()).unwrap();
+    let snapshot = support::load_store(&store).unwrap();
     let ray = Ray {
         origin: [500.0, 250.0, 1000.0],
         direction: [0.0, 0.0, -1.0],
@@ -136,14 +136,13 @@ fn a_switch_that_is_off_takes_its_class_out_of_the_click_selection_and_writes_no
 
     // The full click path (pick, then a details lookup) asks for no lookup at all while the
     // switch is off, and selects as usual with it on.
-    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel = Cancellation::default();
     let none = command::select(
-        &f.cli,
+        &support::worker_for(&f.cli),
         &store,
         &snapshot,
         &ray,
         &cancel,
-        &Stats::default(),
         parts_off,
         None,
         None,
@@ -152,12 +151,11 @@ fn a_switch_that_is_off_takes_its_class_out_of_the_click_selection_and_writes_no
     .unwrap();
     assert!(none.is_none());
     let picked = command::select(
-        &f.cli,
+        &support::worker_for(&f.cli),
         &store,
         &snapshot,
         &ray,
         &cancel,
-        &Stats::default(),
         SelectionFilter::ALL,
         None,
         None,

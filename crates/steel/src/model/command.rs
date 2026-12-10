@@ -217,6 +217,69 @@ impl PlateSide {
     }
 }
 
+/// The outline shape at a plate corner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CornerStyle {
+    /// Leave the authored corner sharp.
+    Sharp,
+    /// Replace the corner with one straight segment.
+    Chamfer,
+    /// Use an arc tangent to both edges.
+    Round,
+    /// Cut an arc centred on the authored vertex.
+    Arc,
+    /// Pass a circular arc through the authored vertex.
+    ArcPoint,
+    /// Use legs perpendicular to the adjacent edges.
+    Square,
+    /// Use legs parallel to the adjacent edges.
+    SquareParallel,
+    /// Combine a straight segment with a circular arc.
+    LineArc,
+}
+
+impl CornerStyle {
+    /// Available outline shapes in editor order.
+    pub const ALL: [Self; 8] = [
+        Self::Sharp,
+        Self::Chamfer,
+        Self::Round,
+        Self::Arc,
+        Self::ArcPoint,
+        Self::Square,
+        Self::SquareParallel,
+        Self::LineArc,
+    ];
+
+    /// Wire token for the shape.
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::Sharp => "sharp",
+            Self::Chamfer => "chamfer",
+            Self::Round => "round",
+            Self::Arc => "arc",
+            Self::ArcPoint => "arc-point",
+            Self::Square => "square",
+            Self::SquareParallel => "square-parallel",
+            Self::LineArc => "line-arc",
+        }
+    }
+
+    /// Reads a wire token.
+    pub fn parse(token: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|style| style.token() == token)
+    }
+
+    /// Number of active outline dimensions.
+    pub const fn dimension_count(self) -> usize {
+        match self {
+            Self::Sharp | Self::ArcPoint => 0,
+            Self::Round | Self::Arc => 1,
+            Self::Chamfer | Self::Square | Self::SquareParallel | Self::LineArc => 2,
+        }
+    }
+}
+
 /// The treatment of one contour vertex (A12.2, the F04 plate amendment section 2). The authored
 /// contour keeps the sharp corner point; the treatment is an authored parameter, so a rounded
 /// corner stays editable by its radius and is never a stored polygon.
@@ -236,14 +299,109 @@ pub enum CornerTreatment {
         /// Arc radius in millimetres.
         radius_mm: f64,
     },
+    /// A general outline shape with independent local Z offsets of the faces.
+    Profile {
+        /// Outline shape.
+        style: CornerStyle,
+        /// Edge distances, or the radius in the first slot. Unused slots are zero.
+        dimensions_mm: [f64; 2],
+        /// Signed offsets of the upper and lower faces respectively, in millimetres.
+        offsets_mm: [f64; 2],
+    },
 }
 
 impl CornerTreatment {
+    /// Builds a treatment, keeping the original representation of unshifted lines and rounds.
+    /// A sharp corner with no offsets has no treatment record.
+    pub fn new(style: CornerStyle, dimensions_mm: [f64; 2], offsets_mm: [f64; 2]) -> Option<Self> {
+        match (style, offsets_mm) {
+            (CornerStyle::Sharp, [0.0, 0.0]) => None,
+            (CornerStyle::Chamfer, [0.0, 0.0]) => Some(Self::Chamfer {
+                d1_mm: dimensions_mm[0],
+                d2_mm: dimensions_mm[1],
+            }),
+            (CornerStyle::Round, [0.0, 0.0]) => Some(Self::Round {
+                radius_mm: dimensions_mm[0],
+            }),
+            _ => Some(Self::Profile {
+                style,
+                dimensions_mm,
+                offsets_mm,
+            }),
+        }
+    }
+
+    /// Returns the shape, active dimensions and face offsets used by the editor and exchanges.
+    pub const fn components(self) -> (CornerStyle, [f64; 2], [f64; 2]) {
+        match self {
+            Self::Chamfer { d1_mm, d2_mm } => (CornerStyle::Chamfer, [d1_mm, d2_mm], [0.0; 2]),
+            Self::Round { radius_mm } => (CornerStyle::Round, [radius_mm, 0.0], [0.0; 2]),
+            Self::Profile {
+                style,
+                dimensions_mm,
+                offsets_mm,
+            } => (style, dimensions_mm, offsets_mm),
+        }
+    }
+
     /// The wire token of the treatment kind.
     pub const fn kind(self) -> &'static str {
+        self.components().0.token()
+    }
+
+    /// Stable profile code and scalar payload for geometry and command fingerprints.
+    pub fn profile_key(self) -> (u8, [f64; 4]) {
+        let (style, [a, b], [upper, lower]) = self.components();
+        let code = match style {
+            CornerStyle::Sharp => 3,
+            CornerStyle::Chamfer => 4,
+            CornerStyle::Round => 5,
+            CornerStyle::Arc => 6,
+            CornerStyle::ArcPoint => 7,
+            CornerStyle::Square => 8,
+            CornerStyle::SquareParallel => 9,
+            CornerStyle::LineArc => 10,
+        };
+        (code, [a, b, upper, lower])
+    }
+
+    /// Reads the USD corner arrays, including the optional upper and lower offsets.
+    pub fn from_attributes(
+        kind: &str,
+        d1: f64,
+        d2: f64,
+        radius: f64,
+        offsets: [f64; 2],
+    ) -> Option<Self> {
+        let style = CornerStyle::parse(kind)?;
+        let dimensions = match style.dimension_count() {
+            0 if [d1, d2, radius] == [0.0; 3] => [0.0; 2],
+            1 if [d1, d2] == [0.0; 2] => [radius, 0.0],
+            2 if radius == 0.0 => [d1, d2],
+            _ => return None,
+        };
+        Self::new(style, dimensions, offsets)
+    }
+
+    /// Supplies the three legacy dimension arrays of a USD corner record.
+    pub fn attribute_dimensions(self) -> [f64; 3] {
+        let (style, [a, b], _) = self.components();
+        if style.dimension_count() == 1 {
+            [0.0, 0.0, a]
+        } else {
+            [a, b, 0.0]
+        }
+    }
+
+    /// Returns the numeric command parameters for fingerprints, preserving legacy encodings.
+    fn command_key(self) -> (u8, [f64; 2], Option<[f64; 2]>) {
         match self {
-            Self::Chamfer { .. } => "chamfer",
-            Self::Round { .. } => "round",
+            Self::Chamfer { d1_mm, d2_mm } => (1, [d1_mm, d2_mm], None),
+            Self::Round { radius_mm } => (2, [radius_mm; 2], None),
+            Self::Profile { .. } => {
+                let (code, [a, b, upper, lower]) = self.profile_key();
+                (code, [a, b], Some([upper, lower]))
+            }
         }
     }
 }
@@ -262,11 +420,8 @@ impl PlateCorner {
     /// Admits one corner: the parameters are finite (`NON_FINITE_NUMBER`), greater than zero
     /// (`INVALID_ARGUMENT`) and within the F04 coordinate cap (`LIMIT_EXCEEDED`).
     pub fn validate(&self) -> Result<(), CommandError> {
-        let values = match self.treatment {
-            CornerTreatment::Chamfer { d1_mm, d2_mm } => [d1_mm, d2_mm],
-            CornerTreatment::Round { radius_mm } => [radius_mm, radius_mm],
-        };
-        if values.iter().any(|v| !v.is_finite()) {
+        let (style, dimensions, offsets) = self.treatment.components();
+        if dimensions.iter().chain(&offsets).any(|v| !v.is_finite()) {
             return Err(CommandError::new(
                 ErrorCode::NonFiniteNumber,
                 "corner",
@@ -274,14 +429,27 @@ impl PlateCorner {
             )
             .with_rule("DV-ATTR-003"));
         }
-        if values.iter().any(|v| *v <= 0.0) {
+        if dimensions
+            .iter()
+            .take(style.dimension_count())
+            .any(|v| *v <= 0.0)
+            || dimensions
+                .iter()
+                .skip(style.dimension_count())
+                .any(|v| *v != 0.0)
+            || Self::is_noncanonical(self.treatment)
+        {
             return Err(CommandError::new(
                 ErrorCode::InvalidArgument,
                 "corner",
                 "corner treatment value is not positive",
             ));
         }
-        if values.iter().any(|v| *v > COORDINATE_CAP_MM) {
+        if dimensions
+            .iter()
+            .chain(&offsets)
+            .any(|v| v.abs() > COORDINATE_CAP_MM)
+        {
             return Err(CommandError::new(
                 ErrorCode::LimitExceeded,
                 "corner",
@@ -290,6 +458,11 @@ impl PlateCorner {
             .with_rule("DV-LIM-001"));
         }
         Ok(())
+    }
+
+    fn is_noncanonical(treatment: CornerTreatment) -> bool {
+        let (style, dimensions, offsets) = treatment.components();
+        CornerTreatment::new(style, dimensions, offsets) != Some(treatment)
     }
 }
 
@@ -1053,15 +1226,9 @@ impl CreatePlate {
         bytes.extend_from_slice(&(self.corners.len() as u64).to_le_bytes());
         for corner in &self.corners {
             bytes.extend_from_slice(&(corner.vertex as u64).to_le_bytes());
-            bytes.push(match corner.treatment {
-                CornerTreatment::Chamfer { .. } => 1,
-                CornerTreatment::Round { .. } => 2,
-            });
-            let values = match corner.treatment {
-                CornerTreatment::Chamfer { d1_mm, d2_mm } => [d1_mm, d2_mm],
-                CornerTreatment::Round { radius_mm } => [radius_mm, radius_mm],
-            };
-            for v in values {
+            let (code, dimensions, offsets) = corner.treatment.command_key();
+            bytes.push(code);
+            for v in dimensions.into_iter().chain(offsets.into_iter().flatten()) {
                 bytes.extend_from_slice(&canonical_f64_bytes(v).map_err(|_| bad())?);
             }
         }
@@ -4316,15 +4483,9 @@ impl UpdateElement {
             bytes.extend_from_slice(&(corners.len() as u64).to_le_bytes());
             for corner in corners {
                 bytes.extend_from_slice(&(corner.vertex as u64).to_le_bytes());
-                bytes.push(match corner.treatment {
-                    CornerTreatment::Chamfer { .. } => 1,
-                    CornerTreatment::Round { .. } => 2,
-                });
-                let values = match corner.treatment {
-                    CornerTreatment::Chamfer { d1_mm, d2_mm } => [d1_mm, d2_mm],
-                    CornerTreatment::Round { radius_mm } => [radius_mm, radius_mm],
-                };
-                for v in values {
+                let (code, dimensions, offsets) = corner.treatment.command_key();
+                bytes.push(code);
+                for v in dimensions.into_iter().chain(offsets.into_iter().flatten()) {
                     bytes.extend_from_slice(&v.to_le_bytes());
                 }
             }
@@ -4527,13 +4688,9 @@ pub struct ArrayElements {
 }
 
 impl ArrayElements {
-    /// Admits the request: one to [`MAX_ARRAY_COPIES`] copies (`LIMIT_EXCEEDED`), distinct
-    /// identities that differ from the source (`DUPLICATE_ID`), a valid label, a nonzero
-    /// direction or axis, a positive spacing and finite angles (`NON_FINITE_NUMBER`,
-    /// `INVALID_ARGUMENT`, `LIMIT_EXCEEDED`). That the source exists, the placements stay in
-    /// range and the identities are unused are the engine's decisions.
-    pub fn validate_arguments(&self) -> Result<(), CommandError> {
-        if self.new_ids.is_empty() || self.new_ids.len() > MAX_ARRAY_COPIES {
+    /// Admits a copy count before identities or geometry are allocated.
+    pub fn validate_count(count: usize) -> Result<(), CommandError> {
+        if !(1..=MAX_ARRAY_COPIES).contains(&count) {
             return Err(CommandError::new(
                 ErrorCode::LimitExceeded,
                 "new_ids",
@@ -4541,6 +4698,16 @@ impl ArrayElements {
             )
             .with_rule("DV-LIM-001"));
         }
+        Ok(())
+    }
+
+    /// Admits the request: one to [`MAX_ARRAY_COPIES`] copies (`LIMIT_EXCEEDED`), distinct
+    /// identities that differ from the source (`DUPLICATE_ID`), a valid label, a nonzero
+    /// direction or axis, a positive spacing and finite angles (`NON_FINITE_NUMBER`,
+    /// `INVALID_ARGUMENT`, `LIMIT_EXCEEDED`). That the source exists, the placements stay in
+    /// range and the identities are unused are the engine's decisions.
+    pub fn validate_arguments(&self) -> Result<(), CommandError> {
+        Self::validate_count(self.new_ids.len())?;
         if self.new_ids.contains(&self.source_id) {
             return Err(CommandError::new(
                 ErrorCode::DuplicateId,

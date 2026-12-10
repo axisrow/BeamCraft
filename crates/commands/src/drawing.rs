@@ -7,3 +7,4 @@ pub mod archive;
 pub mod codec;
 pub mod derived;
 pub mod document;
+pub mod operations;

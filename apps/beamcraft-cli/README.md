@@ -1,9 +1,9 @@
 # BeamCraft CLI
 
-The `beamcraft` binary is the headless entry point to every feature. USD is read and written in
-this process by the pure-Rust layer engine (`beamcraft-layer-engine`); no other process is
-started, and no command opens a socket or a service except the opt-in loopback coordinator
-commands. A
+The `beamcraft` binary is the headless entry point. Plain `export-view` requests read
+verified store snapshots and IFC source files through the sibling `beamcraft-usd-worker`
+process. Other USD operations currently use the same pure-Rust layer engine in the CLI
+process. The coordinator is the opt-in loopback network service. A
 corrupt or hostile layer is an ordinary refusal with a stable F04 code under the layer engine's
 size and depth budgets; the project's own layers are verified by SHA-256 before they are parsed.
 `commit-revision` (below) publishes already stored blobs and does not parse USD (`open-revision`
@@ -13,7 +13,7 @@ reads only the layer-schema pins of a project head);
 The commands themselves are the library `beamcraft-commands` (`crates/commands`, #208); this
 package is the binary: argument parsing, help, dispatch and JSON rendering.
 
-Build offline with `cargo build --offline -p beamcraft-cli --bins`.
+Build offline with `cargo build --offline -p beamcraft-cli -p beamcraft-usd-worker --bins`.
 `beamcraft --help` describes the bounded arguments. Results are one JSON object on standard
 output, with strings for generations and other lossless integers.
 

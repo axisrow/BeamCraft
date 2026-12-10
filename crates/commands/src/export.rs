@@ -165,7 +165,7 @@ pub struct OutputInfo {
 }
 
 /// `ok` or `ok_with_losses`; a failed export is an error, not a report.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Status {
     /// Nothing raised and every element exported.
     Ok,

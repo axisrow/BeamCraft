@@ -1,23 +1,25 @@
 // SPDX-License-Identifier: MPL-2.0
 // SPDX-FileCopyrightText: 2026 Apibim
 
-//! The Array bench (#845): create linear (`array-linear`) and polar (`array-polar`) arrays of
-//! the selected element through the CLI commands.
+//! Linear and polar arrays of the selected part.
 
 use super::App;
 use crate::command;
-use crate::tools::{MAX_TEXT, ToolError, decode, rejection};
+use crate::tools::{MAX_TEXT, ToolError};
+use beamcraft_commands::worker::{ArrayParts, array_parts_at};
+use beamcraft_host::control::Cancellation;
+use beamcraft_model::id::ElementId;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use steel::model::command::ArrayStep;
 
 /// Which array pattern the form builds.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum ArrayKind {
-    /// `array-linear`: copies along a direction vector at equal spacing.
+    /// Copies along a direction vector at equal spacing.
     #[default]
     Linear,
-    /// `array-polar`: copies rotated around an axis at equal angular step.
+    /// Copies rotated around an axis at equal angular step.
     Polar,
 }
 
@@ -34,20 +36,24 @@ impl ArrayKind {
 pub(crate) struct Panel {
     /// Linear or Polar array.
     pub(crate) kind: ArrayKind,
-    /// Number of copies (`--count`).
+    /// Number of copies.
     pub(crate) count: String,
-    /// Optional base label (`--name`).
+    /// Optional base label.
     pub(crate) name: String,
-    /// Linear direction vector `[X, Y, Z]` (`--direction`).
+    /// Linear direction vector `[X, Y, Z]`.
     pub(crate) direction: [String; 3],
-    /// Linear spacing in mm (`--spacing`).
+    /// Linear spacing in mm.
     pub(crate) spacing: String,
-    /// Polar centre point `[X, Y, Z]` in mm (`--point`).
+    /// Polar centre point `[X, Y, Z]` in mm.
     pub(crate) point: [String; 3],
-    /// Polar rotation axis `[X, Y, Z]` (`--axis`).
+    /// Polar rotation axis `[X, Y, Z]`.
     pub(crate) axis: [String; 3],
-    /// Polar step angle in degrees (converted to radians for `--angle`).
+    /// Polar step angle in display degrees.
     pub(crate) angle_deg: String,
+    /// Operation identity of the array the window is trying to commit. It survives an
+    /// uncertain outcome, so resubmitting the form resolves the committed operation instead of
+    /// writing a second array; any resolved outcome or Cancel clears it.
+    pub(crate) pending_op: Option<String>,
     pub(super) commit_job: Option<Receiver<Result<String, ToolError>>>,
     /// Last outcome or refusal message.
     pub(crate) note: Option<Result<String, String>>,
@@ -64,6 +70,7 @@ impl Panel {
             point: ["0".into(), "0".into(), "0".into()],
             axis: ["0".into(), "0".into(), "1".into()],
             angle_deg: "45".into(),
+            pending_op: None,
             commit_job: None,
             note: None,
         }
@@ -74,136 +81,87 @@ impl Panel {
     }
 }
 
-fn triple(label: &str, coords: &[String; 3]) -> Result<String, String> {
-    let mut vals = [0.0f64; 3];
-    for (slot, s) in vals.iter_mut().zip(coords) {
-        let t = s.trim();
-        let v = t
+fn triple(label: &str, coords: &[String; 3]) -> Result<[f64; 3], String> {
+    let mut values = [0.0; 3];
+    for (slot, input) in values.iter_mut().zip(coords) {
+        let value = input.trim();
+        *slot = value
             .parse::<f64>()
-            .map_err(|_| format!("{label}: \"{t}\" is not a valid number."))?;
-        if !v.is_finite() {
+            .map_err(|_| format!("{label}: \"{value}\" is not a valid number."))?;
+        if !slot.is_finite() {
             return Err(format!("{label}: enter finite numbers."));
         }
-        *slot = v;
     }
-    let [x, y, z] = vals;
-    Ok(format!("{x},{y},{z}"))
+    Ok(values)
 }
 
-/// Builds the CLI arguments for `array-linear`.
-pub(crate) fn linear_args(
-    store: &Path,
-    actor: Option<&str>,
-    id: &str,
-    count: &str,
-    direction: &[String; 3],
-    spacing: &str,
-    name: &str,
-) -> Result<Vec<String>, String> {
-    let id = id.trim();
-    if id.is_empty() {
-        return Err("Select an element in the view to array.".into());
+impl Panel {
+    fn prepare(
+        &self,
+        store: &Path,
+        actor: Option<&str>,
+        source: &str,
+    ) -> Result<ArrayParts, String> {
+        if source.trim().is_empty() {
+            return Err("Select an element in the view to array.".into());
+        }
+        let source = ElementId::parse(source.trim()).map_err(|error| error.to_string())?;
+        let count = self
+            .count
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| "Count: enter a positive integer.".to_owned())?;
+        if count == 0 {
+            return Err("Count: must be at least 1.".into());
+        }
+        let step = match self.kind {
+            ArrayKind::Linear => {
+                let direction = triple("Direction", &self.direction)?;
+                let spacing_mm = self
+                    .spacing
+                    .trim()
+                    .parse::<f64>()
+                    .map_err(|_| "Spacing: enter a number of millimetres.".to_owned())?;
+                if !spacing_mm.is_finite() || spacing_mm <= 0.0 {
+                    return Err("Spacing: enter a positive number of millimetres.".into());
+                }
+                ArrayStep::Linear {
+                    direction,
+                    spacing_mm,
+                }
+            }
+            ArrayKind::Polar => {
+                let point_mm = triple("Point", &self.point)?;
+                let axis = triple("Axis", &self.axis)?;
+                let degrees = self
+                    .angle_deg
+                    .trim()
+                    .parse::<f64>()
+                    .map_err(|_| "Angle: enter a number of degrees.".to_owned())?;
+                if !degrees.is_finite() || degrees.abs() < 1e-6 {
+                    return Err("Angle: enter a non-zero angle in degrees.".into());
+                }
+                ArrayStep::Polar {
+                    point_mm,
+                    axis,
+                    angle_rad: degrees.to_radians(),
+                }
+            }
+        };
+        let name = self.name.trim();
+        if name.len() > MAX_TEXT {
+            return Err(format!("Name: at most {MAX_TEXT} bytes."));
+        }
+        Ok(ArrayParts {
+            store: store.to_owned(),
+            actor: actor.map(str::to_owned),
+            source,
+            count: count as usize,
+            name: (!name.is_empty()).then(|| name.to_owned()),
+            step,
+            op: None,
+        })
     }
-    let count_n = count
-        .trim()
-        .parse::<u32>()
-        .map_err(|_| "Count: enter a positive integer.".to_owned())?;
-    if count_n == 0 {
-        return Err("Count: must be at least 1.".into());
-    }
-    let dir = triple("Direction", direction)?;
-    let sp = spacing
-        .trim()
-        .parse::<f64>()
-        .map_err(|_| "Spacing: enter a number of millimetres.".to_owned())?;
-    if !sp.is_finite() || sp <= 0.0 {
-        return Err("Spacing: enter a positive number of millimetres.".into());
-    }
-    let name = name.trim();
-    if name.len() > MAX_TEXT {
-        return Err(format!("Name: at most {MAX_TEXT} bytes."));
-    }
-    let mut args = vec![
-        "array-linear".into(),
-        "--store".into(),
-        store.to_string_lossy().into_owned(),
-        "--id".into(),
-        id.to_owned(),
-        "--count".into(),
-        count_n.to_string(),
-        "--direction".into(),
-        dir,
-        "--spacing".into(),
-        sp.to_string(),
-    ];
-    if !name.is_empty() {
-        args.extend(["--name".into(), name.to_owned()]);
-    }
-    if let Some(actor) = actor {
-        args.extend(["--actor-id".into(), actor.to_owned()]);
-    }
-    Ok(args)
-}
-
-/// Builds the CLI arguments for `array-polar`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn polar_args(
-    store: &Path,
-    actor: Option<&str>,
-    id: &str,
-    count: &str,
-    point: &[String; 3],
-    axis: &[String; 3],
-    angle_deg: &str,
-    name: &str,
-) -> Result<Vec<String>, String> {
-    let id = id.trim();
-    if id.is_empty() {
-        return Err("Select an element in the view to array.".into());
-    }
-    let count_n = count
-        .trim()
-        .parse::<u32>()
-        .map_err(|_| "Count: enter a positive integer.".to_owned())?;
-    if count_n == 0 {
-        return Err("Count: must be at least 1.".into());
-    }
-    let pt = triple("Point", point)?;
-    let ax = triple("Axis", axis)?;
-    let deg = angle_deg
-        .trim()
-        .parse::<f64>()
-        .map_err(|_| "Angle: enter a number of degrees.".to_owned())?;
-    if !deg.is_finite() || deg.abs() < 1e-6 {
-        return Err("Angle: enter a non-zero angle in degrees.".into());
-    }
-    let rad = deg.to_radians();
-    let name = name.trim();
-    if name.len() > MAX_TEXT {
-        return Err(format!("Name: at most {MAX_TEXT} bytes."));
-    }
-    let mut args = vec![
-        "array-polar".into(),
-        "--store".into(),
-        store.to_string_lossy().into_owned(),
-        "--id".into(),
-        id.to_owned(),
-        "--count".into(),
-        count_n.to_string(),
-        "--point".into(),
-        pt,
-        "--axis".into(),
-        ax,
-        "--angle".into(),
-        rad.to_string(),
-    ];
-    if !name.is_empty() {
-        args.extend(["--name".into(), name.to_owned()]);
-    }
-    if let Some(actor) = actor {
-        args.extend(["--actor-id".into(), actor.to_owned()]);
-    }
-    Ok(args)
 }
 
 impl App {
@@ -213,52 +171,41 @@ impl App {
             self.array.note = Some(Err("Another command is running; wait for it.".into()));
             return;
         }
-        let id = self
-            .editor
-            .selected()
-            .map_or("", |info| info.id.as_str())
-            .to_owned();
-        let built = match self.array.kind {
-            ArrayKind::Linear => linear_args(
-                &self.source.store,
-                self.source.actor.as_deref(),
-                &id,
-                &self.array.count,
-                &self.array.direction,
-                &self.array.spacing,
-                &self.array.name,
-            ),
-            ArrayKind::Polar => polar_args(
-                &self.source.store,
-                self.source.actor.as_deref(),
-                &id,
-                &self.array.count,
-                &self.array.point,
-                &self.array.axis,
-                &self.array.angle_deg,
-                &self.array.name,
-            ),
+        let id = self.editor.selected().map_or("", |info| info.id.as_str());
+        let mut request =
+            match self
+                .array
+                .prepare(&self.source.store, self.source.actor.as_deref(), id)
+            {
+                Ok(request) => request,
+                Err(message) => {
+                    self.array.note = Some(Err(message));
+                    return;
+                }
+            };
+        let op = match self.array.pending_op.clone() {
+            Some(op) => op,
+            None => match beamcraft_commands::project::creation::fresh_id() {
+                Ok(id) => id.to_string(),
+                Err(error) => {
+                    self.array.note = Some(Err(error.message.to_owned()));
+                    return;
+                }
+            },
         };
-        let args = match built {
-            Ok(args) => args,
-            Err(msg) => {
-                self.array.note = Some(Err(msg));
-                return;
-            }
-        };
-        let count_str = self.array.count.trim().to_owned();
-        let cli = self.source.cli.clone();
-        let stats = Arc::clone(&self.stats);
+        self.array.pending_op = Some(op.clone());
+        request.op = Some(op);
         let (tx, rx) = channel();
         let spawned = std::thread::Builder::new()
             .name("beamcraft-array-cmd".into())
             .spawn(move || {
-                let res = command::run(&cli, &args, command::DEADLINE, &stats).and_then(|out| {
-                    let reply = decode(&out.stdout)?;
-                    rejection(&reply, out.code)
-                        .map_or_else(|| Ok(format!("Array created ({count_str} copies).")), Err)
-                });
-                let _ = tx.send(res);
+                let result = (|| {
+                    let worker = command::model_worker()?;
+                    let control = command::control_for(Cancellation::default())?;
+                    let count = array_parts_at(&worker, request, &control)?;
+                    Ok(format!("Array created ({count} copies)."))
+                })();
+                let _ = tx.send(result);
             });
         match spawned {
             Ok(_) => {
@@ -280,19 +227,24 @@ impl App {
             Ok(res) => res,
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => Err(ToolError::local(
-                "CLI_FAILED",
-                "The array command ended without a result.",
+                "OUTCOME_UNKNOWN",
+                "The array edit ended without a result.",
             )),
         };
         self.array.commit_job = None;
         match result {
             Ok(msg) => {
+                self.array.pending_op = None;
                 self.array.note = Some(Ok(msg));
                 self.reload();
             }
             Err(error) => {
                 if error.code == "OUTCOME_UNKNOWN" {
+                    // The operation identity stays pending: resubmitting the same array
+                    // resolves the committed operation instead of writing a second one.
                     self.reload();
+                } else {
+                    self.array.pending_op = None;
                 }
                 self.array.note = Some(Err(error.to_string()));
             }
@@ -308,6 +260,7 @@ impl App {
             self.start_array_commit();
         }
         if done.cancel {
+            self.array.pending_op = None;
             self.set_bench(super::workbench::Bench::Select);
         }
     }
@@ -340,8 +293,8 @@ impl App {
                         }
                     });
             });
-            super::field(ui, "Copies count", &mut self.array.count, 90.0);
-            super::field(ui, "Name prefix", &mut self.array.name, 130.0);
+            super::field(ui, "Copies count", &mut self.array.count);
+            super::field(ui, "Name prefix", &mut self.array.name);
         });
 
         kit::section(ui, "array", "Geometry", true, |ui| match self.array.kind {
@@ -350,63 +303,63 @@ impl App {
                     .into_iter()
                     .zip(&mut self.array.direction)
                 {
-                    super::field(ui, label, val, 110.0);
+                    super::field(ui, label, val);
                 }
-                super::field(ui, "Spacing, mm", &mut self.array.spacing, 110.0);
+                super::field(ui, "Spacing, mm", &mut self.array.spacing);
             }
             ArrayKind::Polar => {
                 for (label, val) in ["Center X, mm", "Center Y, mm", "Center Z, mm"]
                     .into_iter()
                     .zip(&mut self.array.point)
                 {
-                    super::field(ui, label, val, 110.0);
+                    super::field(ui, label, val);
                 }
                 for (label, val) in ["Axis X", "Axis Y", "Axis Z"]
                     .into_iter()
                     .zip(&mut self.array.axis)
                 {
-                    super::field(ui, label, val, 110.0);
+                    super::field(ui, label, val);
                 }
-                super::field(ui, "Step angle, °", &mut self.array.angle_deg, 110.0);
+                super::field(ui, "Step angle, °", &mut self.array.angle_deg);
             }
         });
     }
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use std::path::Path;
+
+    const ID: &str = "019a7bf0-0000-7000-8000-000000000001";
 
     #[test]
-    fn array_builders_match_cli_contract() {
-        let store = Path::new("m");
-        let dir = ["1".to_owned(), "0".to_owned(), "0".to_owned()];
+    fn both_array_patterns_prepare_typed_steps() {
+        let mut panel = Panel::empty();
+        panel.name = " Bay ".into();
+        panel.count = "4".into();
+        panel.spacing = "6000".into();
+        let linear = panel.prepare(Path::new("m"), Some(ID), ID).unwrap();
+        assert_eq!(linear.count, 4);
+        assert_eq!(linear.actor.as_deref(), Some(ID));
+        assert_eq!(linear.name.as_deref(), Some("Bay"));
         assert_eq!(
-            linear_args(store, Some("act"), "p1", "4", &dir, "6000", "Bay").unwrap(),
-            [
-                "array-linear",
-                "--store",
-                "m",
-                "--id",
-                "p1",
-                "--count",
-                "4",
-                "--direction",
-                "1,0,0",
-                "--spacing",
-                "6000",
-                "--name",
-                "Bay",
-                "--actor-id",
-                "act"
-            ]
+            linear.step,
+            ArrayStep::Linear {
+                direction: [1.0, 0.0, 0.0],
+                spacing_mm: 6000.0
+            }
         );
-        let pt = ["0".to_owned(), "0".to_owned(), "0".to_owned()];
-        let ax = ["0".to_owned(), "0".to_owned(), "1".to_owned()];
-        let polar = polar_args(store, None, "p1", "6", &pt, &ax, "60", "").unwrap();
-        assert_eq!(polar[0], "array-polar");
-        assert_eq!(polar[6], "6");
+        panel.kind = ArrayKind::Polar;
+        panel.angle_deg = "60".into();
+        let polar = panel.prepare(Path::new("m"), None, ID).unwrap();
+        assert_eq!(
+            polar.step,
+            ArrayStep::Polar {
+                point_mm: [0.0; 3],
+                axis: [0.0, 0.0, 1.0],
+                angle_rad: 60.0_f64.to_radians()
+            }
+        );
     }
 }

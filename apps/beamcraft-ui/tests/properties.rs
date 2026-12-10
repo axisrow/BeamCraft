@@ -6,8 +6,8 @@
 //! reply parsing, run against the real `beamcraft` binary, saves exactly what the same
 //! `update-element` typed by hand saves; a stale reading is detected against the head the
 //! window reads and is never edited; an engine refusal reaches the panel with the CLI's code and
-//! publishes nothing; Publish is the CLI's `publish-workspace`, and its refusals are shown.
-//! The CLI binary next to this package's binary is required; missing prerequisites fail
+//! publishes nothing. Publish uses the model worker with the same workspace rules as the CLI.
+//! The CLI and worker binaries next to this package's binary are required; missing prerequisites fail
 //! (`cargo test --workspace` builds it).
 
 #![allow(
@@ -18,16 +18,15 @@
 )]
 
 use beamcraft_engine::query::pick::SelectionFilter;
+use beamcraft_host::control::Cancellation;
 use beamcraft_json::{Json, Limits};
 use beamcraft_ui::command;
 use beamcraft_ui::edit::Ray;
 use beamcraft_ui::props::{Properties, State};
 use beamcraft_ui::publish::{Phase, Publisher};
-use beamcraft_ui::source;
-use beamcraft_ui::stats::Stats;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -216,33 +215,23 @@ fn head(cli: &Path, store: &Path) -> String {
     )
 }
 
-/// What the panel does: read the details, fill the form, preview, commit.
+/// Reads properties, fills the form, previews and commits the typed operation.
 fn edit_properties(
-    cli: &Path,
+    worker: &Path,
     store: &Path,
     id: &str,
     fill: impl FnOnce(&mut Properties),
-) -> (
-    Result<beamcraft_ui::edit::Edited, beamcraft_ui::tools::ToolError>,
-    Vec<String>,
-) {
+) -> Result<beamcraft_ui::edit::Edited, beamcraft_ui::tools::ToolError> {
     let mut props = Properties::default();
-    props.load(
-        id,
-        command::element_details(cli, store, id, &Stats::default()),
-    );
-    props.observe_head(
-        command::definitions(cli, store, &Stats::default())
-            .unwrap()
-            .head,
-    );
-    assert_eq!(props.state(), Some(State::Current));
+    let details = command::element_details(worker, store, id)?;
+    props.observe_head(Some(details.revision.clone()));
+    props.load(id, Ok(details));
     fill(&mut props);
     props.preview(store).unwrap();
     let edit = props.begin_commit(store).unwrap();
-    let result = command::commit_property(cli, &edit, &Stats::default());
+    let result = command::commit_property(worker, edit);
     props.finish();
-    (result, edit.args)
+    result
 }
 
 #[test]
@@ -252,8 +241,8 @@ fn a_click_selects_what_is_on_screen_with_one_element_lookup() {
     let store = stores.ui();
     fixture(&cli, &store);
     // A pick through the plate's centre from above hits it; a ray into the sky does not. The
-    // window's own path is `select`: the engine's pick on the snapshot it shows, then one
-    // `inspect-elements --element` for the editor's light report and the panel's full properties.
+    // The viewport picks on its snapshot and requests the light report and full properties
+    // together from the worker.
     let reply = ok(&cli, &["inspect-elements", "--store", s(&store)]);
     let element = &at(&reply, &["snapshot", "elements"]).array().unwrap()[0];
     let corner = |json: &Json| -> [f64; 3] {
@@ -268,16 +257,17 @@ fn a_click_selects_what_is_on_screen_with_one_element_lookup() {
     let max = corner(at(element, &["world_max_mm"]));
     let centre = [(min[0] + max[0]) / 2.0, (min[1] + max[1]) / 2.0];
     let ray = |origin: [f64; 3], direction: [f64; 3]| Ray { origin, direction };
-    let stats = Stats::default();
-    let snapshot = source::load(&cli, &store, &stats).unwrap();
-    let cancel = AtomicBool::new(false);
+    let snapshot = support::load_store(&store).unwrap();
+    let installed = support::worker_for(&cli);
+    let worker = stores.root.join(installed.file_name().unwrap());
+    std::fs::copy(installed, &worker).unwrap();
+    let cancel = Cancellation::default();
     let selected = command::select(
-        &cli,
+        &worker,
         &store,
         &snapshot,
         &ray([centre[0], centre[1], max[2] + 1000.0], [0.0, 0.0, -1.0]),
         &cancel,
-        &stats,
         SelectionFilter::ALL,
         None,
         None,
@@ -291,18 +281,44 @@ fn a_click_selects_what_is_on_screen_with_one_element_lookup() {
     // The two halves of the lookup read one reply and agree with a separate lookup.
     assert_eq!(
         selected.details,
-        command::element_details(&cli, &store, PLATE, &Stats::default())
+        command::element_details(&worker, &store, PLATE)
     );
-    assert_eq!(selected.details.unwrap().info(), info);
+    let details = selected.details.unwrap();
+    assert_eq!(details.info(), info);
+    let accepted = at(&reply, &["plates"])
+        .array()
+        .unwrap()
+        .iter()
+        .find(|entry| text(entry, &["element_id"]) == PLATE)
+        .unwrap();
+    assert_eq!(
+        details.thickness_mm,
+        Some(
+            at(accepted, &["dimensions_mm", "thickness"])
+                .float()
+                .unwrap()
+        )
+    );
+    assert_eq!(
+        details.quantities.volume_mm3,
+        Some(
+            at(accepted, &["quantities", "volume", "mm3"])
+                .float()
+                .unwrap()
+        )
+    );
+    assert_eq!(
+        details.revision.manifest_digest,
+        snapshot.pin().revision().to_string()
+    );
     // A ray into the sky hits nothing.
     assert!(
         command::select(
-            &cli,
+            &worker,
             &store,
             &snapshot,
             &ray([centre[0], centre[1], max[2] + 1000.0], [0.0, 0.0, 1.0]),
             &cancel,
-            &stats,
             SelectionFilter::ALL,
             None,
             None,
@@ -313,15 +329,10 @@ fn a_click_selects_what_is_on_screen_with_one_element_lookup() {
     );
     // A missing element is NOT_FOUND for both halves of the lookup, for an id no revision can
     // hold alike.
-    let gone = command::element_details(
-        &cli,
-        &store,
-        "019a7bf0-0000-7000-8000-0000000000ff",
-        &Stats::default(),
-    );
+    let gone = command::element_details(&worker, &store, "019a7bf0-0000-7000-8000-0000000000ff");
     assert_eq!(gone.unwrap_err().code, "NOT_FOUND");
     assert_eq!(
-        command::element_info(&cli, &store, "gone", &Stats::default())
+        command::element_info(&worker, &store, "gone")
             .unwrap_err()
             .code,
         "NOT_FOUND"
@@ -340,20 +351,37 @@ fn a_property_edit_saves_exactly_what_update_element_by_hand_saves() {
         element(&cli, &stores.hand(), PLATE)
     );
 
-    // A plate: every editable property at once.
-    let (result, args) = edit_properties(&cli, &stores.ui(), PLATE, |p| {
+    let installed = support::worker_for(&cli);
+    let worker = stores.root.join(installed.file_name().unwrap());
+    std::fs::copy(installed, &worker).unwrap();
+    assert!(!stores.root.join(cli.file_name().unwrap()).exists());
+    let edited = edit_properties(&worker, &stores.ui(), PLATE, |p| {
         p.form.name = "Gusset".into();
         p.form.material = Some(ui.heavy.clone());
         p.form.thickness = "12.5".into();
         p.form.translation = ["100".into(), "-20.5".into(), "300".into()];
-    });
-    let edited = result.unwrap();
+    })
+    .unwrap();
     assert_eq!(edited.element_id.as_deref(), Some(PLATE));
-    // The same command typed by hand, on the other store.
-    let mut by_hand_args: Vec<&str> = args.iter().map(String::as_str).collect();
     let hand_store = stores.hand();
-    *by_hand_args.get_mut(2).unwrap() = s(&hand_store);
-    let typed = ok(&cli, &by_hand_args);
+    let typed = ok(
+        &cli,
+        &[
+            "update-element",
+            "--store",
+            s(&hand_store),
+            "--id",
+            PLATE,
+            "--name",
+            "Gusset",
+            "--material-digest",
+            &ui.heavy,
+            "--thickness",
+            "12.5",
+            "--translation",
+            "100,-20.5,300",
+        ],
+    );
     assert_eq!(text(&typed, &["outcome"]), "element_updated");
     assert_eq!(
         element(&cli, &stores.ui(), PLATE),
@@ -364,35 +392,56 @@ fn a_property_edit_saves_exactly_what_update_element_by_hand_saves() {
         text(&typed, &["revision", "sequence"])
     );
     // The new values are the engine's, not the form's: read back.
-    let details = command::element_details(&cli, &stores.ui(), PLATE, &Stats::default()).unwrap();
+    let details =
+        command::element_details(&support::worker_for(&cli), &stores.ui(), PLATE).unwrap();
     assert_eq!(details.name, "Gusset");
     assert_eq!(details.thickness_mm, Some(12.5));
     assert_eq!(details.translation_mm, [100.0, -20.5, 300.0]);
     assert_eq!(details.material.as_deref(), Some(ui.heavy.as_str()));
     assert_eq!(details.quantities.mass_status.as_deref(), Some("current"));
 
-    // A member: name, material (none to a definition) and position.
-    let (result, args) = edit_properties(&cli, &stores.ui(), BEAM, |p| {
+    // Apply the same member changes in both adapters.
+    edit_properties(&worker, &stores.ui(), BEAM, |p| {
         p.form.name = "Beam 7".into();
         p.form.material = Some(ui.steel.clone());
         p.form.translation = ["0".into(), "250".into(), "0".into()];
-    });
-    result.unwrap();
-    let mut by_hand_args: Vec<&str> = args.iter().map(String::as_str).collect();
-    *by_hand_args.get_mut(2).unwrap() = s(&hand_store);
-    ok(&cli, &by_hand_args);
+    })
+    .unwrap();
+    ok(
+        &cli,
+        &[
+            "update-element",
+            "--store",
+            s(&hand_store),
+            "--id",
+            BEAM,
+            "--name",
+            "Beam 7",
+            "--material-digest",
+            &ui.steel,
+            "--translation",
+            "0,250,0",
+        ],
+    );
     assert_eq!(
         element(&cli, &stores.ui(), BEAM),
         element(&cli, &stores.hand(), BEAM)
     );
 
-    // Clearing the material is the engine's explicit `none`.
-    let (result, args) = edit_properties(&cli, &stores.ui(), PLATE, |p| p.form.material = None);
-    result.unwrap();
-    assert!(args.windows(2).any(|w| w == ["--material-digest", "none"]));
-    let mut by_hand_args: Vec<&str> = args.iter().map(String::as_str).collect();
-    *by_hand_args.get_mut(2).unwrap() = s(&hand_store);
-    ok(&cli, &by_hand_args);
+    // An explicit cleared material is preserved across the worker transport.
+    edit_properties(&worker, &stores.ui(), PLATE, |p| p.form.material = None).unwrap();
+    ok(
+        &cli,
+        &[
+            "update-element",
+            "--store",
+            s(&hand_store),
+            "--id",
+            PLATE,
+            "--material-digest",
+            "none",
+        ],
+    );
     assert_eq!(
         element(&cli, &stores.ui(), PLATE),
         element(&cli, &stores.hand(), PLATE)
@@ -408,12 +457,9 @@ fn a_reading_older_than_the_head_is_stale_and_is_never_edited() {
     let mut props = Properties::default();
     props.load(
         PLATE,
-        command::element_details(&cli, &ui, PLATE, &Stats::default()),
+        command::element_details(&support::worker_for(&cli), &ui, PLATE),
     );
-    let listed = command::definitions(&cli, &ui, &Stats::default())
-        .unwrap()
-        .head
-        .unwrap();
+    let listed = support::definitions(&ui).unwrap().head.unwrap();
     // The reading and the listing name the same revision.
     let read = props.details().unwrap().revision.clone();
     assert_eq!(read, listed);
@@ -435,11 +481,7 @@ fn a_reading_older_than_the_head_is_stale_and_is_never_edited() {
             "Elsewhere",
         ],
     );
-    props.observe_head(
-        command::definitions(&cli, &ui, &Stats::default())
-            .unwrap()
-            .head,
-    );
+    props.observe_head(support::definitions(&ui).unwrap().head);
     let Some(State::Stale { read, head: newest }) = props.state() else {
         panic!("expected stale");
     };
@@ -454,7 +496,7 @@ fn a_reading_older_than_the_head_is_stale_and_is_never_edited() {
     // Re-reading makes it current again.
     props.load(
         PLATE,
-        command::element_details(&cli, &ui, PLATE, &Stats::default()),
+        command::element_details(&support::worker_for(&cli), &ui, PLATE),
     );
     assert_eq!(props.state(), Some(State::Current));
     assert_eq!(head(&cli, &ui), before, "reading publishes nothing");
@@ -471,7 +513,7 @@ fn an_unreadable_element_is_unknown_and_an_engine_refusal_publishes_nothing() {
     let mut props = Properties::default();
     props.load(
         missing,
-        command::element_details(&cli, &ui, missing, &Stats::default()),
+        command::element_details(&support::worker_for(&cli), &ui, missing),
     );
     assert!(matches!(props.state(), Some(State::Unknown { .. })));
     assert!(props.details().is_none());
@@ -480,22 +522,31 @@ fn an_unreadable_element_is_unknown_and_an_engine_refusal_publishes_nothing() {
     let mut props = Properties::default();
     props.load(
         PLATE,
-        command::element_details(&cli, &nowhere, PLATE, &Stats::default()),
+        command::element_details(&support::worker_for(&cli), &nowhere, PLATE),
     );
     assert!(matches!(props.state(), Some(State::Unknown { .. })));
 
     // A material the store does not define passes the window's checks and is the engine's refusal.
     let before = head(&cli, &ui);
     let unknown_material = "0".repeat(64);
-    let (result, args) = edit_properties(&cli, &ui, PLATE, |p| {
+    let error = edit_properties(&support::worker_for(&cli), &ui, PLATE, |p| {
         p.form.material = Some(unknown_material.clone());
-    });
-    let error = result.unwrap_err();
-    let mut by_hand_args: Vec<&str> = args.iter().map(String::as_str).collect();
+    })
+    .unwrap_err();
     let hand = stores.hand();
     fixture(&cli, &hand);
-    *by_hand_args.get_mut(2).unwrap() = s(&hand);
-    let (code, body) = by_hand(&cli, &by_hand_args);
+    let (code, body) = by_hand(
+        &cli,
+        &[
+            "update-element",
+            "--store",
+            s(&hand),
+            "--id",
+            PLATE,
+            "--material-digest",
+            &unknown_material,
+        ],
+    );
     assert_ne!(code, 0);
     assert_eq!(error.code, text(&body, &["code"]));
     assert_eq!(error.message, text(&body, &["message"]));
@@ -503,9 +554,17 @@ fn an_unreadable_element_is_unknown_and_an_engine_refusal_publishes_nothing() {
 }
 
 #[test]
-fn publish_is_workspace_publish_and_its_refusals_are_shown() {
+fn workspace_publication_runs_with_only_the_worker_and_shows_its_refusals() {
     let Some(cli) = cli() else { return };
     let stores = Stores::new();
+    let worker_name = format!("beamcraft-usd-worker{}", std::env::consts::EXE_SUFFIX);
+    let worker = stores.root.join(&worker_name);
+    std::fs::copy(cli.with_file_name(&worker_name), &worker).unwrap();
+    assert!(
+        !worker
+            .with_file_name(format!("beamcraft{}", std::env::consts::EXE_SUFFIX))
+            .exists()
+    );
     let published = stores.ui();
     fixture(&cli, &published);
     let workspace = stores.workspace();
@@ -520,14 +579,13 @@ fn publish_is_workspace_publish_and_its_refusals_are_shown() {
         ],
     );
     let mut publisher = Publisher::new(Some(published.clone()), Some(workspace.clone()));
-    let status =
-        command::workspace_status(&cli, &published, &workspace, &Stats::default()).unwrap();
+    let status = command::workspace_status(&worker, publisher.operation_target().unwrap()).unwrap();
     assert_eq!(status.unsent_revisions, 0);
 
     // Nothing to publish is the engine's refusal, shown; the dialog ran the command once.
     publisher.request().unwrap();
-    let args = publisher.confirm().unwrap();
-    let refused = command::publish(&cli, &args, &Stats::default()).unwrap_err();
+    let target = publisher.confirm().unwrap();
+    let refused = command::publish(&worker, target).unwrap_err();
     assert_eq!(refused.code, "INVALID_ARGUMENT");
     let refused_message = refused.message.clone();
     publisher.finish(Err(refused));
@@ -538,15 +596,16 @@ fn publish_is_workspace_publish_and_its_refusals_are_shown() {
 
     // An edit made in the workspace through the properties editor, then published.
     let published_before = element(&cli, &published, PLATE);
-    let (result, _) = edit_properties(&cli, &workspace, PLATE, |p| p.form.name = "Edited".into());
+    let result = edit_properties(&worker, &workspace, PLATE, |p| {
+        p.form.name = "Edited".into()
+    });
     result.unwrap();
     assert_eq!(element(&cli, &published, PLATE), published_before);
-    let status =
-        command::workspace_status(&cli, &published, &workspace, &Stats::default()).unwrap();
+    let status = command::workspace_status(&worker, publisher.operation_target().unwrap()).unwrap();
     assert_eq!((status.unsent_revisions, status.base_is_current), (1, true));
     publisher.request().unwrap();
-    let args = publisher.confirm().unwrap();
-    let done = command::publish(&cli, &args, &Stats::default()).unwrap();
+    let target = publisher.confirm().unwrap();
+    let done = command::publish(&worker, target).unwrap();
     assert!(!done.replayed);
     publisher.finish(Ok(done.clone()));
     assert!(publisher.note.clone().unwrap().is_ok());
@@ -563,7 +622,7 @@ fn publish_is_workspace_publish_and_its_refusals_are_shown() {
 
     // The published head moves behind the workspace's back: a second publish is refused and only
     // displayed; nothing is merged and the published head stays where it was.
-    let (result, _) = edit_properties(&cli, &workspace, BEAM, |p| p.form.name = "Mine".into());
+    let result = edit_properties(&worker, &workspace, BEAM, |p| p.form.name = "Mine".into());
     result.unwrap();
     ok(
         &cli,
@@ -577,13 +636,12 @@ fn publish_is_workspace_publish_and_its_refusals_are_shown() {
             "Theirs",
         ],
     );
-    let status =
-        command::workspace_status(&cli, &published, &workspace, &Stats::default()).unwrap();
+    let status = command::workspace_status(&worker, publisher.operation_target().unwrap()).unwrap();
     assert!(!status.base_is_current);
     let before = head(&cli, &published);
     publisher.request().unwrap();
-    let args = publisher.confirm().unwrap();
-    let refused = command::publish(&cli, &args, &Stats::default()).unwrap_err();
+    let target = publisher.confirm().unwrap();
+    let refused = command::publish(&worker, target).unwrap_err();
     assert_eq!(refused.code, "BASE_REVISION_MISMATCH");
     let refused_message = refused.message.clone();
     publisher.finish(Err(refused));
@@ -615,7 +673,7 @@ fn named_level_assignment_changes_only_the_relationship_and_can_be_reset_or_remo
         ],
     );
     let before = ok(&cli, &["inspect-elements", "--store", s(&store)]);
-    let details = command::element_details(&cli, &store, PLATE, &Stats::default()).unwrap();
+    let details = command::element_details(&support::worker_for(&cli), &store, PLATE).unwrap();
     assert_eq!(
         details.levels,
         vec![(level.into(), "First floor".into(), 3500.0)]
@@ -628,11 +686,11 @@ fn named_level_assignment_changes_only_the_relationship_and_can_be_reset_or_remo
     draft.load(PLATE, Ok(details)); // Reset reloads values, never executes a command.
     assert_eq!(draft.form.level, None);
     assert_eq!(head(&cli, &store), pin);
-    let (assigned, args) = edit_properties(&cli, &store, PLATE, |props| {
+    let worker = support::worker_for(&cli);
+    edit_properties(&worker, &store, PLATE, |props| {
         props.form.level = Some(level.into())
-    });
-    assigned.unwrap();
-    assert!(args.windows(2).any(|pair| pair == ["--level", level]));
+    })
+    .unwrap();
     let after = ok(&cli, &["inspect-elements", "--store", s(&store)]);
     let plate = |reply: &Json| {
         at(reply, &["plates"])
@@ -653,13 +711,82 @@ fn named_level_assignment_changes_only_the_relationship_and_can_be_reset_or_remo
             "assigning a level must preserve {key}"
         );
     }
-    edit_properties(&cli, &store, PLATE, |props| props.form.level = None)
-        .0
-        .unwrap();
+    edit_properties(&worker, &store, PLATE, |props| props.form.level = None).unwrap();
     assert_eq!(
-        command::element_details(&cli, &store, PLATE, &Stats::default())
+        command::element_details(&support::worker_for(&cli), &store, PLATE)
             .unwrap()
             .level,
         None
     );
+}
+
+#[test]
+fn a_typed_property_batch_publishes_once_and_abandons_a_refused_edit() {
+    use beamcraft_commands::worker::{
+        Properties as Patch, PropertyBatch, PropertyChange, UpdatePart, property_batch_at,
+    };
+    use beamcraft_host::control::Control;
+    use beamcraft_model::{ErrorCode, id::ElementId};
+
+    let cli = cli().expect("built beamcraft CLI");
+    let worker = support::worker_for(&cli);
+    let stores = Stores::new();
+    let store = stores.ui();
+    fixture(&cli, &store);
+    let details = |id| command::element_details(&worker, &store, id).unwrap();
+    let before = details(PLATE);
+    let update = |id, class| {
+        PropertyChange::Part(Box::new(UpdatePart {
+            store: store.clone(),
+            actor: None,
+            id: ElementId::parse(id).unwrap(),
+            properties: Patch {
+                class: Some(class),
+                ..Patch::default()
+            },
+        }))
+    };
+    let batch = |expected_manifest, changes| PropertyBatch {
+        store: store.clone(),
+        expected_manifest,
+        changes,
+    };
+    let control = || Control::new(Some(120_000), Cancellation::default()).unwrap();
+    let accepted = property_batch_at(
+        &worker,
+        batch(
+            before.revision.manifest_digest.clone(),
+            vec![update(PLATE, 7), update(BEAM, 8)],
+        ),
+        &control(),
+    )
+    .unwrap();
+    assert_eq!(accepted.sequence, before.revision.sequence + 1);
+    assert_eq!(details(PLATE).class, 7);
+    assert_eq!(details(BEAM).class, 8);
+
+    let refused = property_batch_at(
+        &worker,
+        batch(
+            accepted.manifest.clone(),
+            vec![
+                update(PLATE, 9),
+                update("019a7bf0-0000-7000-8000-00000000b099", 10),
+            ],
+        ),
+        &control(),
+    )
+    .unwrap_err();
+    assert_eq!(refused.code, ErrorCode::NotFound);
+    assert_eq!(details(PLATE).class, 7);
+    assert_eq!(details(PLATE).revision.sequence, accepted.sequence);
+
+    let stale = property_batch_at(
+        &worker,
+        batch(before.revision.manifest_digest, vec![update(PLATE, 11)]),
+        &control(),
+    )
+    .unwrap_err();
+    assert_eq!(stale.code, ErrorCode::BaseRevisionMismatch);
+    assert_eq!(details(PLATE).class, 7);
 }

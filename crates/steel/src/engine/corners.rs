@@ -11,7 +11,7 @@
 //! [`ARC_CHORD_DEVIATION_MM`] (the rule of the round hole, F06 A-2 D-2), with at least two
 //! segments and the end points exactly on the tangent points.
 
-use crate::model::command::{CornerTreatment, PlateCorner};
+use crate::model::command::{CornerStyle, CornerTreatment, PlateCorner};
 use beamcraft_model::command::CommandError;
 use beamcraft_model::error::ErrorCode;
 
@@ -40,20 +40,46 @@ pub fn treated_outline(
     points: &[[f64; 3]],
     corners: &[PlateCorner],
 ) -> Result<(Vec<[f64; 2]>, f64), CommandError> {
+    let profile = treated_profile(points, corners)?;
+    Ok((profile.points, profile.deviation))
+}
+
+pub(super) struct TreatedProfile {
+    pub points: Vec<[f64; 2]>,
+    pub offsets: Vec<[f64; 2]>,
+    pub deviation: f64,
+}
+
+pub(super) fn treated_profile(
+    points: &[[f64; 3]],
+    corners: &[PlateCorner],
+) -> Result<TreatedProfile, CommandError> {
     if corners.is_empty() {
-        return Ok((points.iter().map(|[x, y, _]| [*x, *y]).collect(), 0.0));
+        return Ok(TreatedProfile {
+            points: points.iter().map(|[x, y, _]| [*x, *y]).collect(),
+            offsets: Vec::new(),
+            deviation: 0.0,
+        });
     }
     let count = points.len();
     if count < 3 {
         return Err(refused("a treated contour needs at least three vertices"));
     }
+    let cap = beamcraft_geom::tolerance::CONTOUR_POINT_CAP;
+    if count > cap || corners.len() > count {
+        return Err(point_limit());
+    }
     // One treatment slot per vertex; the admission already refused duplicates and out-of-range
     // vertices, so an unexpected entry here is an input rejection, never a panic.
     let mut treatments = vec![None; count];
     for corner in corners {
+        corner.validate()?;
         let Some(slot) = treatments.get_mut(corner.vertex) else {
             return Err(refused("corner names no vertex of the contour"));
         };
+        if slot.is_some() {
+            return Err(refused("more than one treatment names the same corner"));
+        }
         *slot = Some(corner.treatment);
     }
     let xy = |i: usize| -> Option<[f64; 2]> { points.get(i).map(|p| [p[0], p[1]]) };
@@ -72,13 +98,20 @@ pub fn treated_outline(
     // chamfer, or the tangent points and interior arc points of a rounding.
     let mut replacements: Vec<Vec<[f64; 2]>> = Vec::with_capacity(count);
     let mut consumed = vec![[0.0; 2]; count];
+    let mut circles = vec![None; count];
     let mut max_deviation = 0.0_f64;
+    let mut replacement_count = count;
     for (i, treatment) in treatments.iter().enumerate() {
         let Some(treatment) = *treatment else {
             replacements.push(Vec::new());
             continue;
         };
         let vertex = xy(i).ok_or_else(refused_index)?;
+        let (style, [d1_mm, d2_mm], _) = treatment.components();
+        if style == CornerStyle::Sharp {
+            replacements.push(Vec::new());
+            continue;
+        }
         let previous = xy((i + count - 1) % count).ok_or_else(refused_index)?;
         let next = xy((i + 1) % count).ok_or_else(refused_index)?;
         // The directions of travel through the vertex: `arriving` along the previous edge,
@@ -98,8 +131,9 @@ pub fn treated_outline(
         // The interior angle between the two edges at the vertex, in (0, pi).
         let dot = arriving[0] * leaving[0] + arriving[1] * leaving[1];
         let phi = core::f64::consts::PI - cross.abs().atan2(dot);
-        match treatment {
-            CornerTreatment::Chamfer { d1_mm, d2_mm } => {
+        match style {
+            CornerStyle::Sharp => replacements.push(Vec::new()),
+            CornerStyle::Chamfer => {
                 if let Some(slot) = consumed.get_mut(i) {
                     *slot = [d1_mm, d2_mm];
                 } else {
@@ -116,7 +150,8 @@ pub fn treated_outline(
                     ],
                 ]);
             }
-            CornerTreatment::Round { radius_mm } => {
+            CornerStyle::Round => {
+                let radius_mm = d1_mm;
                 // Elementary plane geometry: the tangent length from the angle between the two
                 // edges, the centre on the bisector at the radius' offset distance.
                 let tangent = radius_mm / (phi / 2.0).tan();
@@ -193,6 +228,31 @@ pub fn treated_outline(
                 let deviation = radius_mm * (1.0 - (sweep / (2.0 * segments as f64)).cos());
                 max_deviation = max_deviation.max(deviation);
             }
+            CornerStyle::ArcPoint => {
+                let circle = Circle::through(previous, vertex, next)
+                    .ok_or_else(|| refused("the three arc points do not define a circle"))?;
+                *circles.get_mut(i).ok_or_else(refused_index)? = Some(circle);
+                replacements.push(Vec::new());
+            }
+            _ => {
+                let (replacement, lengths, deviation) = shaped_corner(
+                    style,
+                    vertex,
+                    [-arriving[0], -arriving[1]],
+                    leaving,
+                    d1_mm,
+                    d2_mm,
+                )?;
+                *consumed.get_mut(i).ok_or_else(refused_index)? = lengths;
+                replacements.push(replacement);
+                max_deviation = max_deviation.max(deviation);
+            }
+        }
+        replacement_count += replacements
+            .last()
+            .map_or(0, |points| points.len().saturating_sub(1));
+        if replacement_count > cap {
+            return Err(point_limit());
         }
     }
     // The consumed lengths at the two ends of one edge must add up to less than the edge
@@ -214,22 +274,235 @@ pub fn treated_outline(
         }
     }
     let mut outline = Vec::with_capacity(count);
+    let mut offsets = Vec::with_capacity(count);
+    let dz_at = |index| {
+        treatments
+            .get(index)
+            .copied()
+            .flatten()
+            .map_or([0.0; 2], |t: CornerTreatment| t.components().2)
+    };
     for (i, replacement) in replacements.into_iter().enumerate() {
+        let dz = dz_at(i);
         if replacement.is_empty() {
             outline.push(xy(i).ok_or_else(refused_index)?);
+            offsets.push(dz);
         } else {
+            offsets.extend(std::iter::repeat_n(dz, replacement.len()));
             outline.extend_from_slice(&replacement);
         }
+        let j = (i + 1) % count;
+        let first = circles.get(i).copied().flatten();
+        let second = circles.get(j).copied().flatten();
+        if let Some(circle) = first.or(second) {
+            if let (Some(first), Some(second)) = (first, second)
+                && !first.agrees(second)
+            {
+                return Err(refused("adjacent arc points must define the same circle"));
+            }
+            if consumed.get(i).is_some_and(|c| c[1] != 0.0)
+                || consumed.get(j).is_some_and(|c| c[0] != 0.0)
+            {
+                return Err(refused(
+                    "an arc point and an edge setback cannot share an edge",
+                ));
+            }
+            let a = xy(i).ok_or_else(refused_index)?;
+            let b = xy(j).ok_or_else(refused_index)?;
+            let (arc, deviation) = circle.arc(a, b, circle.direction)?;
+            let segments = arc.len() - 1;
+            let next_dz = dz_at(j);
+            for (step, point) in arc.into_iter().enumerate().skip(1).take(segments - 1) {
+                let fraction = step as f64 / segments as f64;
+                outline.push(point);
+                offsets.push(std::array::from_fn(|axis| {
+                    dz.get(axis).copied().unwrap_or_default() * (1.0 - fraction)
+                        + next_dz.get(axis).copied().unwrap_or_default() * fraction
+                }));
+            }
+            max_deviation = max_deviation.max(deviation);
+        }
+        if outline.len() > cap {
+            return Err(point_limit());
+        }
     }
-    if outline.len() > beamcraft_geom::tolerance::CONTOUR_POINT_CAP {
-        return Err(CommandError::new(
-            ErrorCode::LimitExceeded,
-            "corner",
-            "the treated contour needs more points than the contour cap",
-        )
-        .with_rule("DV-LIM-001"));
+    Ok(TreatedProfile {
+        points: outline,
+        offsets,
+        deviation: max_deviation,
+    })
+}
+
+fn point_limit() -> CommandError {
+    CommandError::new(
+        ErrorCode::LimitExceeded,
+        "corner",
+        "the treated contour needs more points than the contour cap",
+    )
+    .with_rule("DV-LIM-001")
+}
+
+fn cross([ax, ay]: [f64; 2], [bx, by]: [f64; 2]) -> f64 {
+    ax * by - ay * bx
+}
+
+fn delta([ax, ay]: [f64; 2], [bx, by]: [f64; 2]) -> [f64; 2] {
+    [ax - bx, ay - by]
+}
+
+fn along([x, y]: [f64; 2], [dx, dy]: [f64; 2], distance: f64) -> [f64; 2] {
+    [x + distance * dx, y + distance * dy]
+}
+
+#[derive(Clone, Copy)]
+struct Circle {
+    centre: [f64; 2],
+    radius: f64,
+    direction: f64,
+}
+
+impl Circle {
+    fn through(first: [f64; 2], middle: [f64; 2], last: [f64; 2]) -> Option<Self> {
+        let b = delta(middle, first);
+        let c = delta(last, first);
+        let determinant = 2.0 * cross(b, c);
+        if determinant == 0.0 {
+            return None;
+        }
+        let bb = b[0] * b[0] + b[1] * b[1];
+        let cc = c[0] * c[0] + c[1] * c[1];
+        let offset = [
+            (c[1] * bb - b[1] * cc) / determinant,
+            (b[0] * cc - c[0] * bb) / determinant,
+        ];
+        let radius = offset[0].hypot(offset[1]);
+        radius.is_finite().then_some(Self {
+            centre: along(first, offset, 1.0),
+            radius,
+            direction: determinant.signum(),
+        })
     }
-    Ok((outline, max_deviation))
+
+    fn agrees(self, other: Self) -> bool {
+        let [dx, dy] = delta(self.centre, other.centre);
+        let tolerance = 1e-9 * self.radius.max(other.radius);
+        dx.hypot(dy) <= tolerance
+            && (self.radius - other.radius).abs() <= tolerance
+            && self.direction == other.direction
+    }
+
+    fn arc(
+        self,
+        start: [f64; 2],
+        end: [f64; 2],
+        direction: f64,
+    ) -> Result<(Vec<[f64; 2]>, f64), CommandError> {
+        let angle = |point| {
+            let [x, y] = delta(point, self.centre);
+            y.atan2(x)
+        };
+        let first = angle(start);
+        let sweep = (direction * (angle(end) - first)).rem_euclid(core::f64::consts::TAU);
+        let max_step = if self.radius > ARC_CHORD_DEVIATION_MM {
+            2.0 * (1.0 - ARC_CHORD_DEVIATION_MM / self.radius).acos()
+        } else {
+            core::f64::consts::PI
+        };
+        let segments = (sweep / max_step).ceil().max(2.0);
+        if !segments.is_finite() || segments >= beamcraft_geom::tolerance::CONTOUR_POINT_CAP as f64
+        {
+            return Err(point_limit());
+        }
+        let segments = segments as usize;
+        let mut points = Vec::with_capacity(segments + 1);
+        points.push(start);
+        for i in 1..segments {
+            let angle = first + direction * sweep * i as f64 / segments as f64;
+            points.push(along(self.centre, [angle.cos(), angle.sin()], self.radius));
+        }
+        points.push(end);
+        let deviation = self.radius * (1.0 - (sweep / (2.0 * segments as f64)).cos());
+        Ok((points, deviation))
+    }
+}
+
+type CornerOutline = (Vec<[f64; 2]>, [f64; 2], f64);
+
+fn shaped_corner(
+    style: CornerStyle,
+    vertex: [f64; 2],
+    previous: [f64; 2],
+    next: [f64; 2],
+    d1: f64,
+    d2: f64,
+) -> Result<CornerOutline, CommandError> {
+    let start = along(vertex, previous, d1);
+    let end = along(
+        vertex,
+        next,
+        if style == CornerStyle::Arc { d1 } else { d2 },
+    );
+    let direction = cross(previous, next).signum();
+    match style {
+        CornerStyle::Square | CornerStyle::SquareParallel => {
+            let (a, b) = if style == CornerStyle::Square {
+                ([-previous[1], previous[0]], [-next[1], next[0]])
+            } else {
+                (next, previous)
+            };
+            let middle = along(start, a, cross(delta(end, start), b) / cross(a, b));
+            Ok((vec![start, middle, end], [d1, d2], 0.0))
+        }
+        CornerStyle::Arc => {
+            let (arc, deviation) = (Circle {
+                centre: vertex,
+                radius: d1,
+                direction,
+            })
+            .arc(start, end, direction)?;
+            Ok((arc, [d1; 2], deviation))
+        }
+        CornerStyle::LineArc => {
+            let radius = d1.min(d2);
+            let distance = d1.max(d2);
+            let (near, far, basis, sweep, reverse) = if d1 <= d2 {
+                (start, end, next, direction, false)
+            } else {
+                (end, start, previous, -direction, true)
+            };
+            let angle = (radius / distance).acos();
+            let [x, y] = basis;
+            let tangent = along(
+                vertex,
+                [
+                    x * angle.cos() + sweep * y * angle.sin(),
+                    y * angle.cos() - sweep * x * angle.sin(),
+                ],
+                radius,
+            );
+            let away = cross(delta(near, vertex), delta(tangent, vertex)) * sweep;
+            if away <= 0.0 {
+                return Err(refused(
+                    "the arc radius and line distance do not fit this corner angle",
+                ));
+            }
+            let circle = Circle {
+                centre: vertex,
+                radius,
+                direction: sweep,
+            };
+            let (mut points, deviation) =
+                circle.arc(near, if d1 == d2 { far } else { tangent }, sweep)?;
+            if d1 != d2 {
+                points.push(far);
+            }
+            if reverse {
+                points.reverse();
+            }
+            Ok((points, [d1, d2], deviation))
+        }
+        _ => Err(refused("unsupported corner outline")),
+    }
 }
 
 #[cfg(test)]

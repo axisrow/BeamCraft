@@ -1,253 +1,58 @@
 // SPDX-License-Identifier: MPL-2.0
 // SPDX-FileCopyrightText: 2026 Apibim
 
-//! Running a `beamcraft` CLI command in a separate process for the create tools. The UI commits
-//! through the same command a user types, so the accepted revision is the engine's, never a copy
-//! made here. Output is read with a cap and the process is killed after a deadline; a read-only
-//! lookup is also killed as soon as its answer is no longer wanted.
+//! Supervised typed model operations for native tools.
 
-use crate::edit::{
-    Edit, EditKind, Edited, ElementInfo, Ray, inspect_element_args, parse_edited,
-    parse_element_info,
-};
-use crate::props::{Details, PropertyEdit, parse_details};
-use crate::publish::{Published, Status, parse_published, parse_status, status_args};
-use crate::stats::Stats;
-use crate::tools::{
-    Created, Definitions, Prepared, ToolError, definitions_args, parse_created, parse_definitions,
-};
+use crate::edit::{Edit, EditKind, Edited, ElementInfo, Ray};
+use crate::props::{Details, PropertyEdit};
+use crate::publish::{Published, Status};
+use crate::tools::{Created, Prepared, ToolError};
 use beamcraft_engine::ViewSnapshot;
 use beamcraft_engine::query::pick::SelectionFilter;
+use beamcraft_host::control::{Cancellation, Control};
 use beamcraft_model::id::ElementId;
-use std::io::Read;
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
 
-/// The longest a command may run before it is killed.
-pub const DEADLINE: Duration = Duration::from_secs(120);
-
-/// The most standard output read from one command.
-pub const MAX_OUTPUT: usize = 4 * 1024 * 1024;
-
-/// The cancel flag of a query nobody gives up.
-static NEVER: AtomicBool = AtomicBool::new(false);
-
-/// A finished process: its exit status (`None` when it was ended by a signal) and its output.
-#[derive(Debug)]
-pub struct Output {
-    /// The exit status.
-    pub code: Option<i32>,
-    /// Standard output, capped at [`MAX_OUTPUT`].
-    pub stdout: Vec<u8>,
+/// Commits a prepared part through the model worker.
+pub fn commit(worker: &Path, prepared: Prepared) -> Result<Created, ToolError> {
+    let control = control_for(Cancellation::default())?;
+    let part = beamcraft_commands::worker::create_part_at(worker, prepared.request, &control)?;
+    Ok(Created::from_part(prepared.kind, part))
 }
 
-/// Counts a running CLI process for the perf counters until it is dropped.
-struct Active<'a>(&'a Stats);
-
-impl<'a> Active<'a> {
-    fn new(stats: &'a Stats) -> Self {
-        stats.cli_runs.add(1);
-        stats.cli_active.add(1);
-        Self(stats)
-    }
-}
-
-impl Drop for Active<'_> {
-    fn drop(&mut self) {
-        self.0.cli_active.decrement();
-    }
-}
-
-fn drain(
-    stream: Option<impl Read + Send + 'static>,
-    cap: usize,
-) -> std::thread::JoinHandle<Vec<u8>> {
-    std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        if let Some(stream) = stream {
-            let cap = u64::try_from(cap).unwrap_or(u64::MAX);
-            let mut limited = stream.take(cap.saturating_add(1));
-            if limited.read_to_end(&mut bytes).is_err() {
-                bytes.clear();
-            }
-            // Keep reading so the child never blocks on a full pipe.
-            let _ = std::io::copy(&mut limited.into_inner(), &mut std::io::sink());
-        }
-        bytes
-    })
-}
-
-/// Runs `cli args...` and waits for it, at most `deadline`; output is capped at [`MAX_OUTPUT`].
-pub fn run(
-    cli: &Path,
-    args: &[String],
-    deadline: Duration,
-    stats: &Stats,
-) -> Result<Output, ToolError> {
-    run_capped(cli, args, deadline, MAX_OUTPUT, stats)
-}
-
-/// Like [`run`] with an explicit output cap (more than `cap` bytes of output is an error).
-pub fn run_capped(
-    cli: &Path,
-    args: &[String],
-    deadline: Duration,
-    cap: usize,
-    stats: &Stats,
-) -> Result<Output, ToolError> {
-    run_cancellable(cli, args, deadline, cap, &NEVER, stats)
-}
-
-/// Like [`run_capped`], and given up as soon as `cancel` is set: the process is killed (or never
-/// started) and the answer is `CANCELLED`. Only for read-only queries, whose answer can simply be
-/// dropped; a change command is never cancelled.
-#[allow(clippy::too_many_arguments)]
-pub fn run_cancellable(
-    cli: &Path,
-    args: &[String],
-    deadline: Duration,
-    cap: usize,
-    cancel: &AtomicBool,
-    stats: &Stats,
-) -> Result<Output, ToolError> {
-    let cancelled = || {
-        ToolError::local(
-            "CANCELLED",
-            "the lookup was no longer wanted and was stopped",
-        )
+/// Runs one reviewed part edit or history step through the model worker.
+pub fn commit_edit(worker: &Path, edit: Edit) -> Result<Edited, ToolError> {
+    use beamcraft_commands::worker::{
+        copy_part_at, delete_element_at, step_history_at, update_part_at,
     };
-    if cancel.load(Ordering::Relaxed) {
-        return Err(cancelled());
-    }
-    let mut command = Command::new(cli);
-    command
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        // CREATE_NO_WINDOW: no console window flashes for the console-subsystem CLI.
-        command.creation_flags(0x0800_0000);
-    }
-    let mut child = command.spawn().map_err(|e| {
-        ToolError::local(
-            "CLI_UNAVAILABLE",
-            format!("the beamcraft CLI could not be started ({})", e.kind()),
-        )
-    })?;
-    let _active = Active::new(stats);
-    let reader = drain(child.stdout.take(), cap);
-    let started = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                stats.cli_ns.add_duration(started.elapsed());
-                break status;
-            }
-            Ok(None) if cancel.load(Ordering::Relaxed) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                stats.cli_ns.add_duration(started.elapsed());
-                stats.cli_killed.add(1);
-                let _ = reader.join();
-                return Err(cancelled());
-            }
-            Ok(None) if started.elapsed() < deadline => {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                stats.cli_ns.add_duration(started.elapsed());
-                let _ = reader.join();
-                return Err(ToolError::local(
-                    "OUTCOME_UNKNOWN",
-                    "the CLI did not finish in time and was stopped (reload to see whether the change was accepted)",
-                ));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                return Err(ToolError::local(
-                    "CLI_FAILED",
-                    format!("waiting for the CLI failed ({})", e.kind()),
-                ));
-            }
+
+    let control = control_for(Cancellation::default())?;
+    let kind = edit.kind();
+    let change = match edit {
+        Edit::Move(request) => update_part_at(worker, *request, &control)?,
+        Edit::Copy(request) => copy_part_at(worker, request, &control)?,
+        Edit::Delete(request) => delete_element_at(worker, request, &control)?,
+        Edit::History(request) => {
+            let step = step_history_at(worker, request, &control)?;
+            return Ok(Edited {
+                kind,
+                element_id: None,
+                manifest_digest: step.revision.manifest,
+                sequence: step.revision.sequence,
+                replayed: step.replayed,
+            });
         }
     };
-    let stdout = reader.join().unwrap_or_default();
-    if stdout.len() > cap {
-        return Err(ToolError::local(
-            "CLI_FAILED",
-            "the CLI reply exceeds the size limit",
-        ));
+    Ok(Edited::from_change(kind, change))
+}
+
+/// Applies selected edits in order, with one revision per accepted edit.
+pub fn commit_many(worker: &Path, edits: Vec<Edit>) -> Result<Edited, ToolError> {
+    let mut last = None;
+    for edit in edits {
+        last = Some(commit_edit(worker, edit)?);
     }
-    Ok(Output {
-        code: status.code(),
-        stdout,
-    })
-}
-
-/// Runs a previewed create command and reads its reply.
-pub fn commit(cli: &Path, prepared: &Prepared, stats: &Stats) -> Result<Created, ToolError> {
-    let output = run(cli, &prepared.args, DEADLINE, stats)?;
-    parse_created(prepared.kind, output.code, &output.stdout)
-}
-
-/// Lists the profile and material definitions of the store's accepted revision.
-pub fn definitions(cli: &Path, store: &Path, stats: &Stats) -> Result<Definitions, ToolError> {
-    let output = run(cli, &definitions_args(store), DEADLINE, stats)?;
-    parse_definitions(output.code, &output.stdout)
-}
-
-/// Runs a previewed edit (or an undo or redo) and reads its reply.
-pub fn commit_edit(cli: &Path, edit: &Edit, stats: &Stats) -> Result<Edited, ToolError> {
-    let output = run(cli, &edit.args, DEADLINE, stats)?;
-    parse_edited(edit.kind, output.code, &output.stdout)
-}
-
-/// Runs `commands` one after another and reports the last accepted revision; the first refusal
-/// stops the run and is returned. A session batch would make them one revision, but the engine's
-/// batch draft cannot yet edit an element that is already in the head, so each is its own step.
-pub fn commit_many(
-    cli: &Path,
-    kind: EditKind,
-    commands: &[Vec<String>],
-    stats: &Stats,
-) -> Result<Edited, ToolError> {
-    let mut last = Err(ToolError::local("INVALID_ARGUMENT", "nothing is selected"));
-    for args in commands {
-        let output = run(cli, args, DEADLINE, stats)?;
-        if matches!(
-            args.first().map(String::as_str),
-            Some("explode-assembly" | "set-main-part")
-        ) {
-            let reply = crate::tools::decode(&output.stdout)?;
-            if let Some(err) = crate::tools::rejection(&reply, output.code) {
-                return Err(err);
-            }
-            if let Ok(revision) = reply.get("revision")
-                && let (Some(manifest_digest), Some(sequence)) = (
-                    crate::tools::text(revision, "manifest_digest"),
-                    revision.get("sequence").and_then(|s| s.unsigned()).ok(),
-                )
-            {
-                last = Ok(Edited {
-                    kind,
-                    element_id: None,
-                    manifest_digest,
-                    sequence,
-                    replayed: false,
-                });
-            }
-        } else {
-            last = Ok(parse_edited(kind, output.code, &output.stdout)?);
-        }
-    }
-    last
+    last.ok_or_else(|| ToolError::local("INVALID_ARGUMENT", "nothing is selected"))
 }
 
 /// What a click found: the element id the engine's `pick` returned and, apart from it, whether
@@ -273,55 +78,34 @@ impl Selected {
     }
 }
 
-/// Looks up one element of the accepted revision.
-pub fn element_info(
-    cli: &Path,
-    store: &Path,
-    id: &str,
-    stats: &Stats,
-) -> Result<ElementInfo, ToolError> {
-    lookup(cli, store, id, &NEVER, stats).0
+/// Looks up an element of the accepted revision.
+pub fn element_info(worker: &Path, store: &Path, id: &str) -> Result<ElementInfo, ToolError> {
+    element_details(worker, store, id).map(|details| details.info())
 }
 
-/// Reads the properties of one element of the accepted revision, with the revision they come from.
-pub fn element_details(
-    cli: &Path,
-    store: &Path,
-    id: &str,
-    stats: &Stats,
-) -> Result<Details, ToolError> {
-    lookup(cli, store, id, &NEVER, stats).1
+/// Reads properties of a part from the accepted revision.
+pub fn element_details(worker: &Path, store: &Path, id: &str) -> Result<Details, ToolError> {
+    lookup(worker, store, id, &Cancellation::default())
 }
 
-/// [`element_info`] and [`element_details`] of one element from one `inspect-elements --element ID`:
-/// one process and one inspection, with a reply of one element whatever the size of the model.
-/// `cancel` gives it up ([`run_cancellable`]).
+/// Reads the selected properties in one cancellable worker request.
 pub fn lookup(
-    cli: &Path,
+    worker: &Path,
     store: &Path,
     id: &str,
-    cancel: &AtomicBool,
-    stats: &Stats,
-) -> (Result<ElementInfo, ToolError>, Result<Details, ToolError>) {
-    // An id no revision can hold is not in this one (the CLI would refuse it as malformed).
-    if ElementId::parse(id).is_err() {
-        let gone = ToolError::local("NOT_FOUND", "the element is not in the accepted revision");
-        return (Err(gone.clone()), Err(gone));
-    }
-    match run_cancellable(
-        cli,
-        &inspect_element_args(store, id),
-        DEADLINE,
-        MAX_OUTPUT,
-        cancel,
-        stats,
-    ) {
-        Ok(output) => (
-            parse_element_info(id, output.code, &output.stdout),
-            parse_details(id, output.code, &output.stdout),
-        ),
-        Err(e) => (Err(e.clone()), Err(e)),
-    }
+    cancel: &Cancellation,
+) -> Result<Details, ToolError> {
+    let id = ElementId::parse(id).map_err(|_| {
+        ToolError::local("NOT_FOUND", "the element is not in the accepted revision")
+    })?;
+    let control = control_for(cancel.clone())?;
+    let part = beamcraft_commands::worker::part_details_at(
+        worker,
+        &store.to_string_lossy(),
+        id,
+        &control,
+    )?;
+    Ok(part.into())
 }
 
 /// Picks along `ray` on `snapshot`, the snapshot the window shows, in this process: the
@@ -369,17 +153,14 @@ pub fn pick_id(
     Ok(picked)
 }
 
-/// Selects along `ray`: the engine's pick on `snapshot`, the snapshot the window shows, in this
-/// process, then [`lookup`] of the element it hit. A click costs one CLI process and one
-/// inspection; `cancel` gives the lookup up.
+/// Picks on the visible snapshot, then reads the hit's properties through the worker.
 #[allow(clippy::too_many_arguments)]
 pub fn select(
-    cli: &Path,
+    worker: &Path,
     store: &Path,
     snapshot: &ViewSnapshot,
     ray: &Ray,
-    cancel: &AtomicBool,
-    stats: &Stats,
+    cancel: &Cancellation,
     selection: SelectionFilter,
     view: Option<&beamcraft_engine::views::ModelView>,
     hidden: Option<&std::collections::BTreeSet<beamcraft_engine::ElementId>>,
@@ -388,34 +169,82 @@ pub fn select(
     let Some(id) = pick_id(snapshot, ray, selection, view, hidden, cut, false)? else {
         return Ok(None);
     };
-    let (info, details) = lookup(cli, store, &id, cancel, stats);
-    Ok(Some(Selected { id, info, details }))
+    let details = lookup(worker, store, &id, cancel);
+    Ok(Some(Selected::from_details(id, details)))
 }
 
-/// Runs a previewed property edit (`update-element`) and reads its reply.
-pub fn commit_property(
-    cli: &Path,
-    edit: &PropertyEdit,
-    stats: &Stats,
-) -> Result<Edited, ToolError> {
-    let output = run(cli, &edit.args, DEADLINE, stats)?;
-    // The reply of `update-element` is the one a move reads: outcome `element_updated`.
-    parse_edited(EditKind::Move, output.code, &output.stdout)
+/// Commits the typed changes of a property form.
+pub fn commit_property(worker: &Path, edit: PropertyEdit) -> Result<Edited, ToolError> {
+    let control = control_for(Cancellation::default())?;
+    let update = beamcraft_commands::worker::update_part_at(worker, edit.request, &control)?;
+    Ok(Edited::from_change(EditKind::Move, update))
 }
 
-/// Runs a confirmed `publish-workspace` and reads its reply.
-pub fn publish(cli: &Path, args: &[String], stats: &Stats) -> Result<Published, ToolError> {
-    let output = run(cli, args, DEADLINE, stats)?;
-    parse_published(output.code, &output.stdout)
+pub(crate) fn model_worker() -> Result<std::path::PathBuf, ToolError> {
+    crate::source::worker_executable()
+        .map_err(|error| ToolError::local("BACKEND_UNAVAILABLE", error.to_string()))
 }
 
-/// Reads `inspect-workspace` for a published store and a workspace directory.
+pub(crate) fn commit_properties(
+    worker: &Path,
+    store: &Path,
+    base: String,
+    changes: Vec<beamcraft_commands::worker::PropertyChange>,
+) -> Result<String, ToolError> {
+    let count = changes.len();
+    if count == 0 {
+        return Ok("The selected properties already have these values.".into());
+    }
+    commit_property_batch(worker, store, base, changes)?;
+    Ok(match count {
+        1 => "Properties updated on 1 element.".into(),
+        count => format!("Properties updated on {count} elements."),
+    })
+}
+
+pub(crate) fn commit_property_batch(
+    worker: &Path,
+    store: &Path,
+    base: String,
+    changes: Vec<beamcraft_commands::worker::PropertyChange>,
+) -> Result<crate::props::RevisionStamp, ToolError> {
+    let control = control_for(Cancellation::default())?;
+    let batch = beamcraft_commands::worker::PropertyBatch {
+        store: store.to_path_buf(),
+        expected_manifest: base,
+        changes,
+    };
+    Ok(beamcraft_commands::worker::property_batch_at(worker, batch, &control)?.into())
+}
+
+pub(crate) fn control_for(cancellation: Cancellation) -> Result<Control, ToolError> {
+    Control::new(Some(120_000), cancellation)
+        .map_err(beamcraft_commands::worker::Failure::from)
+        .map_err(ToolError::from)
+}
+
+/// Runs a confirmed workspace publication.
+pub fn publish(
+    worker: &Path,
+    target: beamcraft_commands::workspace::Target,
+) -> Result<Published, ToolError> {
+    Ok(beamcraft_commands::worker::workspace_publish(
+        worker,
+        target,
+        &control_for(Cancellation::default())?,
+    )?
+    .into())
+}
+
+/// Reads status for a published store and a workspace directory.
 pub fn workspace_status(
-    cli: &Path,
-    published: &Path,
-    workspace: &Path,
-    stats: &Stats,
+    worker: &Path,
+    target: beamcraft_commands::workspace::Target,
 ) -> Result<Status, ToolError> {
-    let output = run(cli, &status_args(published, workspace), DEADLINE, stats)?;
-    parse_status(output.code, &output.stdout)
+    Ok(beamcraft_commands::worker::workspace_status(
+        worker,
+        target,
+        &control_for(Cancellation::default())?,
+    )?
+    .into())
 }

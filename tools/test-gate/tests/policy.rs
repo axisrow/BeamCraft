@@ -133,7 +133,10 @@ fn integration_receipt_matches_content_not_the_merge_method_commit_id() {
 
 #[test]
 fn cli_selection_is_whole_package_and_requires_explicit_ui_independence() {
-    assert_eq!(Scope::Cli.cargo_args(), &["-p", "beamcraft-cli"]);
+    assert_eq!(
+        Scope::Cli.cargo_args(),
+        &["-p", "beamcraft-cli", "-p", "beamcraft-usd-worker"]
+    );
     assert_eq!(Scope::Full.cargo_args(), &["--workspace"]);
     assert!(report::cli_paths([
         "apps/beamcraft-cli/src/new_command.rs",

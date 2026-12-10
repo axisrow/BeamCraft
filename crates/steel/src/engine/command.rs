@@ -40,6 +40,7 @@ use beamcraft_engine::solid::SolidMesh;
 use beamcraft_geom::tolerance::TOLERANCE_POLICY_VERSION;
 use beamcraft_kernel::diagnostic::Failure;
 use beamcraft_kernel::measure::analytic_mass_kg;
+use beamcraft_kernel::ops::seal::{Candidate, Expect, OpKind, seal};
 use beamcraft_kernel::ops::{
     Body, CutPlane, HoleCutter, Keep, OpCode, OpFailure, OpResult, oblique_through_hole, plane_cut,
     through_hole,
@@ -66,6 +67,10 @@ pub const CONTOUR_VOLUME_ALGORITHM: &str = "kernel-g05-contour-plate-volume/1;to
 /// chord deviation, so an analytical area of the rounded shape is never claimed.
 pub const TREATED_VOLUME_ALGORITHM: &str =
     "kernel-a12-corner-treatment-volume/1;tolerance-policy-3";
+
+/// Midpoint of the certified solid's volume enclosure for a plate with raised or lowered corners.
+pub const OFFSET_CORNER_VOLUME_ALGORITHM: &str =
+    "kernel-plate-corner-offset-volume/1;tolerance-policy-3";
 
 /// Version label of the volume algorithm of a plate with through holes: the midpoint of the G06
 /// enclosure of the certified result of the G09 hole operation.
@@ -338,6 +343,8 @@ pub struct PlateBody {
     /// Whether a corner treatment was applied to the authored contour (A12.2). A treated plate
     /// never takes the canonical box path, even when the sharp contour is the origin rectangle.
     pub corner_treated: bool,
+    /// Whether a corner shifts either face in local Z.
+    pub corner_offsets: bool,
     /// Whether the body is the G13 loft of a bent plate (A10): the authored contour is then the
     /// developed mid-surface outline, and `outline_mm` reports the unfold.
     pub bent: bool,
@@ -362,6 +369,8 @@ impl PlateBody {
             HOLED_VOLUME_ALGORITHM
         } else if self.result.is_some() {
             VOLUME_ALGORITHM
+        } else if self.corner_offsets {
+            OFFSET_CORNER_VOLUME_ALGORITHM
         } else if self.corner_treated {
             TREATED_VOLUME_ALGORITHM
         } else {
@@ -704,6 +713,7 @@ pub fn evaluate_plate(authored: &AuthoredPlate) -> Result<PlateBody, CommandErro
                 hole_count: holes.len(),
                 cut_applied: !authored.cuts.is_empty(),
                 corner_treated: false,
+                corner_offsets: false,
                 bent: false,
                 outline_mm: Vec::new(),
                 arc_deviation_mm: 0.0,
@@ -808,6 +818,7 @@ pub fn evaluate_plate(authored: &AuthoredPlate) -> Result<PlateBody, CommandErro
                 hole_count: 0,
                 cut_applied: !authored.cuts.is_empty(),
                 corner_treated: false,
+                corner_offsets: false,
                 bent: false,
                 outline_mm: Vec::new(),
                 arc_deviation_mm: 0.0,
@@ -852,25 +863,46 @@ fn evaluate_contour(authored: &AuthoredPlate) -> Result<PlateBody, CommandError>
             "only a contour in the plane z = 0 is evaluated in this slice",
         ));
     }
-    let (outline, arc_deviation) =
-        crate::engine::corners::treated_outline(&authored.contour_points_mm, &authored.corners)?;
+    let profile =
+        crate::engine::corners::treated_profile(&authored.contour_points_mm, &authored.corners)?;
+    let outline = profile.points;
+    let arc_deviation = profile.deviation;
     let outer: Vec<Point2> = outline.iter().map(|[x, y]| Point2::new(*x, *y)).collect();
     let extrusion = extrude(&outer, &[], authored.thickness_mm).map_err(|f| map_profile(&f))?;
     let offset = side_offset(authored);
-    let shifted = laid_off(
-        extrusion.mesh().blob(),
-        extrusion.mesh().face_table(),
-        &extrusion
-            .mesh()
-            .face_normals()
-            .iter()
-            .map(|n| n.map(|v| [v.x(), v.y(), v.z()]))
-            .collect::<Vec<_>>(),
-        extrusion.tolerance(),
-        extrusion.volume_mm3(),
-        offset,
-        [0.0, 0.0, 1.0],
-    )?;
+    let offsets = profile.offsets;
+    let has_corner_offsets = offsets.iter().any(|offsets| *offsets != [0.0; 2]);
+    let holes = authored.hole_prisms_in_replay_order();
+    if !holes.is_empty() && offsets.windows(2).any(|pair| pair.first() != pair.get(1)) {
+        return Err(CommandError::new(
+            ErrorCode::UnsupportedGeometry,
+            "corner",
+            "through holes require constant upper and lower face heights",
+        ));
+    }
+    let shifted = if has_corner_offsets {
+        Some(offset_corner_body(
+            &extrusion,
+            &offsets,
+            offset,
+            authored.thickness_mm,
+        )?)
+    } else {
+        laid_off(
+            extrusion.mesh().blob(),
+            extrusion.mesh().face_table(),
+            &extrusion
+                .mesh()
+                .face_normals()
+                .iter()
+                .map(|n| n.map(|v| [v.x(), v.y(), v.z()]))
+                .collect::<Vec<_>>(),
+            extrusion.tolerance(),
+            extrusion.volume_mm3(),
+            offset,
+            [0.0, 0.0, 1.0],
+        )?
+    };
     let base = match shifted.as_ref() {
         Some((_, mesh)) => mesh.clone(),
         None => SolidMesh::from_extrusion(&extrusion).ok_or_else(|| {
@@ -881,15 +913,32 @@ fn evaluate_contour(authored: &AuthoredPlate) -> Result<PlateBody, CommandError>
             )
         })?,
     };
-    let holes = authored.hole_prisms_in_replay_order();
+    let gross_volume = base.volume_mm3();
+    let (z_min, z_max) = if has_corner_offsets {
+        offsets.iter().fold(
+            (offset, offset + authored.thickness_mm),
+            |(lo, hi), [upper, lower]| {
+                (
+                    lo.min(offset + *lower),
+                    hi.max(offset + authored.thickness_mm + *upper),
+                )
+            },
+        )
+    } else {
+        (offset, offset + authored.thickness_mm)
+    };
     let solid = apply_holes_and_cut(
         || match &shifted {
             Some((body, _)) => Ok(body.clone()),
             None => Body::from_extrusion(&extrusion),
         },
         base,
-        authored.thickness_mm,
-        offset,
+        if has_corner_offsets {
+            z_max - z_min
+        } else {
+            authored.thickness_mm
+        },
+        z_min,
         &holes,
         &authored.cuts,
     )?;
@@ -900,7 +949,7 @@ fn evaluate_contour(authored: &AuthoredPlate) -> Result<PlateBody, CommandError>
     };
     Ok(PlateBody {
         result: None,
-        gross_volume_mm3: extrusion.volume_mm3(),
+        gross_volume_mm3: gross_volume,
         solid,
         width_mm: extent(|p| p.x),
         length_mm: extent(|p| p.y),
@@ -908,10 +957,94 @@ fn evaluate_contour(authored: &AuthoredPlate) -> Result<PlateBody, CommandError>
         hole_count: holes.len(),
         cut_applied: !authored.cuts.is_empty(),
         corner_treated: !authored.corners.is_empty(),
+        corner_offsets: has_corner_offsets,
         bent: false,
         outline_mm: outline.clone(),
         arc_deviation_mm: arc_deviation,
     })
+}
+
+fn offset_corner_body(
+    extrusion: &beamcraft_kernel::profile::Extrusion,
+    offsets: &[[f64; 2]],
+    base: f64,
+    thickness: f64,
+) -> Result<(Body, SolidMesh), CommandError> {
+    let invalid_offsets = || {
+        CommandError::new(
+            ErrorCode::InvalidArgument,
+            "corner",
+            "corner offsets require positive thickness at every contour point",
+        )
+    };
+    let mesh = extrusion.mesh();
+    let count = offsets.len();
+    if mesh.vertices().len() != count.saturating_mul(2)
+        || offsets
+            .iter()
+            .any(|[upper, lower]| thickness + upper - lower <= 0.0)
+    {
+        return Err(invalid_offsets());
+    }
+    // The extrusion supplies the same non-overlapping XY triangulation on each face.
+    // Lifting its two copies with positive thickness preserves a single closed shell.
+    let vertices = mesh
+        .vertices()
+        .iter()
+        .zip(offsets.iter().chain(offsets))
+        .enumerate()
+        .map(|(index, (point, [upper, lower]))| {
+            let z = if index < count {
+                base + *lower
+            } else {
+                base + thickness + *upper
+            };
+            [point.x, point.y, z]
+        })
+        .collect();
+    let normals = mesh
+        .face_roles()
+        .iter()
+        .zip(mesh.face_normals())
+        .map(|(role, normal)| {
+            use beamcraft_kernel::profile::FaceRole;
+            match role {
+                FaceRole::TopCap if offsets.iter().any(|dz| dz[0] != 0.0) => None,
+                FaceRole::BottomCap if offsets.iter().any(|dz| dz[1] != 0.0) => None,
+                _ => normal.map(|v| [v.x(), v.y(), v.z()]),
+            }
+        })
+        .collect();
+    let candidate = Candidate {
+        vertices,
+        triangles: mesh.triangles().to_vec(),
+        faces: mesh.triangle_faces().to_vec(),
+        face_ids: mesh.face_table().to_vec(),
+        normals,
+    };
+    let result = seal(
+        candidate,
+        extrusion.tolerance(),
+        &beamcraft_kernel::ops::OpLimits::DEFAULT,
+        Expect {
+            kind: OpKind::PlateCornerOffsets,
+            euler: Some(2),
+            genus: Some(0),
+            analytic_volume: None,
+            plane_deviation_mm: None,
+            stats: Default::default(),
+        },
+        &mut |_| false,
+    )
+    .map_err(|failure| {
+        CommandError::new(
+            failure.code.f04_code(),
+            "corner",
+            "the offset corner solid could not be certified",
+        )
+    })?;
+    let solid = SolidMesh::from_operation(&result);
+    Ok((result.into_body(), solid))
 }
 
 /// Millimetres by which a hole cutter reaches past both faces of the plate.

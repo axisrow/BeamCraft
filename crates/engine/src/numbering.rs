@@ -183,6 +183,16 @@ pub enum GroupKind {
     Assembly,
 }
 
+impl GroupKind {
+    /// The element kind token used to present a group.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Part(kind) => kind.as_str(),
+            Self::Assembly => "assembly",
+        }
+    }
+}
+
 /// Status of a group (the stored-number statuses belong to A09).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {

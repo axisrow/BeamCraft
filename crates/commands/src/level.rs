@@ -24,15 +24,15 @@ use crate::plate::{check_footprint, number, prior_op_with, property, replay_summ
 use crate::publication::{PublishRequest, changed_layers, publish_revision};
 use beamcraft_engine::footprint::Footprint;
 use beamcraft_engine::level::{HolderKind, LevelRecord, Levels};
-use beamcraft_host::revision::{CommitHook, CommitOutcome, RevisionError, RevisionStore, Uuid7};
+use beamcraft_host::revision::{CommitHook, CommitOutcome, RevisionError, RevisionStore};
 use beamcraft_layer_engine::authored::{
     Change, Element, Placement as LayerPlacement, Prepare, Shape, schema_identity, validate_layers,
 };
 use beamcraft_layer_engine::{Control, OpenRequest, Prim, Reader};
 use beamcraft_model::command::{CommandError, CreateLevel, UpdateLevel};
 use beamcraft_model::error::ErrorCode;
-use beamcraft_model::id::{ElementId, OpId, ProjectId, RevisionId, WorkspaceId};
-use beamcraft_model::level::CreateLevels;
+use beamcraft_model::id::{ElementId, ProjectId, WorkspaceId};
+use beamcraft_model::level::{CreateLevels, level_elevations};
 use session::Refusal;
 use session::pipeline::{
     Base, RevisionSummary, base_of, control, digest_of, host_uuid, integrity, load_base, open_base,
@@ -42,19 +42,7 @@ use std::collections::BTreeMap;
 use steel::engine::transaction::PriorOp;
 
 /// Identities of one D2 call beyond the command itself.
-#[derive(Debug, Clone)]
-pub struct LevelContext {
-    /// The logical operation.
-    pub op_id: OpId,
-    /// Identity of the revision this call creates.
-    pub revision_id: RevisionId,
-    /// The acting user (trusted context).
-    pub actor: Uuid7,
-    /// Project of a store that has no revision yet; its first revision records it.
-    pub project: ProjectId,
-    /// Workspace of a store that has no revision yet.
-    pub workspace: WorkspaceId,
-}
+pub type LevelContext = crate::CommandContext;
 
 /// One level of the head.
 #[derive(Debug, Clone, PartialEq)]
@@ -345,6 +333,20 @@ pub fn create_level(
         changed_layers,
         levels: levels(store)?,
         moved: Vec::new(),
+    })
+}
+
+/// Builds the level series and assigns an identity to each admitted elevation.
+pub fn level_series(
+    elevations: &str,
+    names: &str,
+    mut fresh: impl FnMut() -> Result<ElementId, Refusal>,
+) -> Result<CreateLevels, Refusal> {
+    let count = level_elevations(elevations)?.len();
+    Ok(CreateLevels {
+        new_ids: (0..count).map(|_| fresh()).collect::<Result<_, _>>()?,
+        elevations: elevations.to_owned(),
+        names: names.to_owned(),
     })
 }
 

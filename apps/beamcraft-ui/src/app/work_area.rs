@@ -212,7 +212,7 @@ fn paint_pivot(
 
 /// Draws the area-selection rectangle: solid left to right (inside), dashed right to left
 /// (crossing).
-fn paint_area(ui: &egui::Ui, rect: egui::Rect, area: egui::Rect, crossing: bool) {
+pub(super) fn paint_area(ui: &egui::Ui, rect: egui::Rect, area: egui::Rect, crossing: bool) {
     let painter = ui.painter_at(rect);
     let stroke = Stroke::new(1.0, theme::BRAND);
     painter.rect_filled(area, 0.0, theme::BRAND.gamma_multiply(0.08));
@@ -330,6 +330,8 @@ impl App {
             }
         }
         self.drop_grid_edit();
+        self.pending_selection_clicks.clear();
+        self.reset_part_properties();
         match many.last().cloned() {
             Some(last) => {
                 self.editor.select_id(last);
@@ -1013,7 +1015,9 @@ impl App {
         };
         // A contour grip holding the pointer takes the primary drag from the camera (V18): a
         // trackpad's primary drag would otherwise orbit while the grip is being dragged.
-        let grip_holds_pointer = self.contour.holds_pointer() || self.member_grips.holds_pointer();
+        let grip_holds_pointer = self.contour.holds_pointer()
+            || self.member_grips.holds_pointer()
+            || self.point_selection.holds_pointer();
         let (orbit, pan) = if grip_holds_pointer {
             ([0.0; 2], [0.0; 2])
         } else {
@@ -1151,8 +1155,48 @@ impl App {
         } else {
             crate::render::LIGHT_BACKGROUND
         };
+        let grids = self
+            .loaded
+            .as_ref()
+            .filter(|_| {
+                pane.grids
+                    && shown.is_none_or(|view| view.shows_kind(beamcraft_engine::ElementKind::Grid))
+            })
+            .map(|loaded| {
+                let elevations: Vec<_> = self
+                    .tools
+                    .definitions
+                    .levels
+                    .iter()
+                    .map(|level| level.elevation_mm)
+                    .collect();
+                self.grid_scene.display(
+                    response.rect,
+                    &view,
+                    loaded.summary.origin_mm,
+                    self.grid_edit
+                        .as_ref()
+                        .map_or(&[][..], |edit| edit.selected.as_slice()),
+                    shown,
+                    &elevations,
+                )
+            });
+        let depth_tested_grids = pane.target.renderer().is_some()
+            && matches!(pane.mode, RenderMode::Shaded | RenderMode::Grey);
         if let Some(renderer) = pane.target.renderer_mut() {
             renderer.background = background;
+            if depth_tested_grids && let Some(grids) = &grids {
+                let colour =
+                    crate::grid::guide_colour(theme::Palette::current(ui)).to_srgba_unmultiplied();
+                renderer.set_guides(
+                    &self.state.device,
+                    &self.state.queue,
+                    grids.guides(display_origin),
+                    colour,
+                );
+            } else {
+                renderer.clear_guides();
+            }
         }
         if let Some(l) = &self.loaded {
             if own_scene {
@@ -1284,22 +1328,14 @@ impl App {
                     ),
                 );
             }
-            if pane.grids && shown.is_none_or(|v| v.shows_kind(beamcraft_engine::ElementKind::Grid))
-            {
+            if let Some(grids) = &grids {
                 let bubbles = self.grid_scene.paint(
                     ui,
                     response.rect,
                     &view,
                     l.summary.origin_mm,
-                    self.grid_edit.as_ref().map(|edit| edit.id.as_str()),
-                    shown,
-                    &self
-                        .tools
-                        .definitions
-                        .levels
-                        .iter()
-                        .map(|level| level.elevation_mm)
-                        .collect::<Vec<_>>(),
+                    grids,
+                    depth_tested_grids,
                 );
                 crate::levels::paint_sections(
                     ui,
@@ -1309,7 +1345,7 @@ impl App {
                     self.grid_scene.bounds(&l.summary),
                     &self.tools.definitions.levels,
                     crate::levels::SectionMarks {
-                        selected: self.level_panel.selected_id(),
+                        selected: Some(self.level_panel.selected_ids()),
                         avoid: &bubbles,
                     },
                 );
@@ -1377,7 +1413,14 @@ impl App {
                 // pickers (weld pairs, annotations) would lose their clicks to a grip, and while
                 // the selection's reading is stale — a grip off the moved plate floats (issue
                 // 569 item 12).
-                if let Some(contour) = selected.contour.as_ref()
+                if ids.len() > 1 || self.has_selected_points() {
+                    self.paint_selected_part_points(
+                        &painter,
+                        response.rect,
+                        &view,
+                        l.summary.origin_mm,
+                    );
+                } else if let Some(contour) = selected.contour.as_ref()
                     && !self.contour_grips_dormant()
                 {
                     contour_grips::paint(
@@ -1388,8 +1431,9 @@ impl App {
                         contour,
                         &self.contour,
                     );
+                } else {
+                    self.paint_member_grips(&painter, response.rect, &view, l.summary.origin_mm);
                 }
-                self.paint_member_grips(&painter, response.rect, &view, l.summary.origin_mm);
             } else {
                 self.selection_edges = Default::default();
             }
@@ -1446,16 +1490,24 @@ impl App {
         let swallow = self.views.focus_press == Some(draw.key) && !self.focus_click_selects();
         let response = &draw.response;
         let view = &draw.view;
+        let ctrl = ui.input(|input| input.modifiers.ctrl);
         let mut picked = None;
         let mut picked_grid = None;
         let mut picked_level = None;
         // The contour grips (V18) see the pointer before any click: a grip drag is not a
-        // selection or a camera move, and its release commits one contour edit. The corner
-        // editor's window belongs to the active pane too.
-        let grip_hold = !swallow
-            && (self.member_grip_input(ui, response, view)
-                | self.contour_input(ui, response, view));
-        self.contour_editor_ui(ui.ctx());
+        // selection or a camera move, and its release commits one contour edit.
+        let point_hold = !swallow && self.point_selection_input(ui, response, view);
+        if !point_hold
+            && !swallow
+            && self.two_point.is_none()
+            && response.clicked_by(egui::PointerButton::Primary)
+        {
+            self.clear_point_selection();
+        }
+        let grip_hold = point_hold
+            || (!swallow
+                && (self.member_grip_input(ui, response, view)
+                    | self.contour_input(ui, response, view)));
         let finished_creation = !grip_hold && self.finish_creation_gesture(response, view);
         // A closure gesture consumes the click before it can append another point.
         if !swallow
@@ -1487,10 +1539,12 @@ impl App {
                 .find(|p| p.key == draw.key)
                 .and_then(|p| p.view)
                 .and_then(|id| self.views.book.get(&id));
-            if !self.beam_mode
+            if (!ctrl || self.grid_edit.is_some())
+                && !self.beam_mode
                 && !self.plate_mode
                 && self.views.picking.is_none()
                 && self.grid_line.click.is_none()
+                && self.two_point.is_none()
                 && self.grids_shown()
                 && shown.is_none_or(|v| v.shows_kind(beamcraft_engine::ElementKind::Grid))
                 && self
@@ -1513,6 +1567,7 @@ impl App {
             // A level drawn edge-on in a section is drawn with the grid guides; clicking its
             // line or caption opens its properties, as clicking a grid bubble does.
             if picked_grid.is_none()
+                && (!ctrl || self.bench == workbench::Bench::Levels)
                 && !self.beam_mode
                 && !self.plate_mode
                 && self.views.picking.is_none()
@@ -1760,11 +1815,19 @@ impl App {
         }
         if let Some(id) = picked_grid {
             if !self.other_command_running() {
-                self.select_grid(&id);
+                if ctrl {
+                    self.toggle_selected_grid(&id);
+                } else {
+                    self.select_grid(&id);
+                }
             }
         } else if let Some(id) = picked_level {
             if !self.other_command_running() {
-                self.select_level(&id);
+                if ctrl {
+                    self.select_level_with_modifier(&id, true);
+                } else {
+                    self.select_level(&id);
+                }
             }
         } else if let Some(ray) = picked {
             if self.views.picking.is_some() {
@@ -1828,9 +1891,7 @@ impl App {
             } else if self.bench == workbench::Bench::Bolt {
                 self.bolt_click(ray);
             } else if !self.other_command_running() {
-                // A click picks one element: the area selection ends.
-                self.selected_many.clear();
-                self.start_select(ray);
+                self.start_select_with_modifier(ray, ctrl);
             }
         }
     }
@@ -2046,7 +2107,7 @@ mod tests {
             .and_then(|j| j.string().ok())
             .map(str::to_owned)
             .unwrap_or_else(|| panic!("the group lists its id"));
-        let snapshot = crate::source::load(&cli, &store, &crate::stats::Stats::default()).unwrap();
+        let snapshot = crate::source::load_store(&store).unwrap();
         let id = beamcraft_engine::ElementId::parse(&group).unwrap();
         assert!(
             beamcraft_engine::query::feature::element_edges(&snapshot, &id).is_err(),

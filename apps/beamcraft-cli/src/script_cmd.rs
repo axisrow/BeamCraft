@@ -15,16 +15,15 @@
 use beamcraft_host::revision::RevisionStore;
 use beamcraft_host::storage::BlobStore;
 use beamcraft_json::{Json, Limits};
+use beamcraft_model::digest::ContentDigest;
 use session::Refusal;
-use session::draft;
-use std::collections::BTreeSet;
 use std::ffi::OsString;
 
 /// Longest script file `run-script` reads; larger input is refused, never truncated.
 const MAX_SCRIPT_BYTES: usize = 32 * 1024 * 1024;
 
 /// The two options `run-script` itself takes.
-const SCRIPT_OPTIONS: &[&str] = &["--store", "--file"];
+const SCRIPT_OPTIONS: &[&str] = &["--store", "--file", "--atomic-base"];
 
 /// Runs the script to the end. The process exit is 0 for a script that executed (a
 /// command-level refusal is an entry of the summary, not a process status, as in a
@@ -58,12 +57,10 @@ pub fn execute(args: &[OsString]) -> std::process::ExitCode {
     };
     // Bound by name: `let _` would drop the lease (and the lock) right here.
     let _lease = lease;
-    let mut session = crate::session_cmd::Session {
-        store: &store,
-        root: options.store,
-        batch_ops: BTreeSet::new(),
-        guard: None,
-    };
+    let mut session = crate::session_cmd::Session::new(&store, options.store);
+    if let Some(base) = options.atomic_base {
+        return execute_atomic(&mut session, script, base);
+    }
     let mut replies = Vec::new();
     let mut failed = 0u64;
     let mut total_commands;
@@ -81,9 +78,7 @@ pub fn execute(args: &[OsString]) -> std::process::ExitCode {
     total_commands = replies.len() as u64;
     // A script that ends with an open batch abandons it, exactly as a session's EOF does:
     // nothing was on disk, so there is nothing to recover and the summary says so.
-    if let Some(commands) = draft::take().map(|state| state.commands.len()) {
-        session.batch_ops.clear();
-        session.guard = None;
+    if let Some(commands) = session.abandon_batch() {
         total_commands += 1;
         replies.push(Json::object([
             ("exit", Json::uint(0)),
@@ -126,6 +121,47 @@ pub fn execute(args: &[OsString]) -> std::process::ExitCode {
     std::process::ExitCode::SUCCESS
 }
 
+/// Runs eligible commands against a single pinned draft and publishes once. No line is
+/// dispatched after a failure, even if the session already abandoned the draft.
+fn execute_atomic(
+    session: &mut crate::session_cmd::Session<'_>,
+    script: Vec<Vec<String>>,
+    base: ContentDigest,
+) -> std::process::ExitCode {
+    use beamcraft_commands::{batch, registry};
+    if script.is_empty()
+        || script.iter().any(|tokens| {
+            tokens.first().is_none_or(|word| {
+                registry::route(&OsString::from(word))
+                    .is_none_or(|route| !batch::batchable(route, word))
+            })
+        })
+    {
+        return print_refusal(&invalid_script(
+            "an atomic script requires batchable commands",
+        ));
+    }
+    if let Err(refusal) = session.batch_open_at(Some(base)) {
+        return print_refusal(&refusal);
+    }
+    for tokens in script {
+        for (reply, exit) in session.run_line(tokens) {
+            if exit != 0 {
+                return print_atomic_result(&reply, exit);
+            }
+        }
+    }
+    let (reply, exit) = session.batch_commit(&[]);
+    print_atomic_result(&reply, exit)
+}
+
+fn print_atomic_result(reply: &Json, exit: u8) -> std::process::ExitCode {
+    if crate::session_cmd::print_json(reply).is_err() {
+        return std::process::ExitCode::from(3);
+    }
+    std::process::ExitCode::from(exit)
+}
+
 /// The whole-script summary envelope over the replies kept so far.
 fn script_envelope(replies: &[Json], total: u64, failed: u64, omitted: u64) -> Json {
     let mut fields = Json::Object(Default::default());
@@ -145,12 +181,14 @@ fn script_envelope(replies: &[Json], total: u64, failed: u64, omitted: u64) -> J
 struct ScriptOptions {
     store: String,
     file: String,
+    atomic_base: Option<ContentDigest>,
 }
 
 fn script_options(args: &[OsString]) -> Result<ScriptOptions, Refusal> {
     let (pairs, remainder) = args.as_chunks::<2>();
     let mut store = None;
     let mut file = None;
+    let mut atomic_base = None;
     for [key, value] in pairs {
         let key = key
             .to_str()
@@ -160,13 +198,15 @@ fn script_options(args: &[OsString]) -> Result<ScriptOptions, Refusal> {
             .ok_or_else(|| invalid_script("options are not text"))?;
         if !SCRIPT_OPTIONS.contains(&key) {
             return Err(invalid_script(
-                "unknown run-script option; run-script takes only --store and --file",
+                "unknown run-script option; use --store, --file and optionally --atomic-base",
             ));
         }
         let slot = if key == "--store" {
             &mut store
-        } else {
+        } else if key == "--file" {
             &mut file
+        } else {
+            &mut atomic_base
         };
         if slot.replace(value.to_owned()).is_some() {
             return Err(invalid_script("an option is given twice"));
@@ -177,7 +217,16 @@ fn script_options(args: &[OsString]) -> Result<ScriptOptions, Refusal> {
     }
     let store = store.ok_or_else(|| invalid_script("--store is required"))?;
     let file = file.ok_or_else(|| invalid_script("--file is required"))?;
-    Ok(ScriptOptions { store, file })
+    let atomic_base = atomic_base
+        .as_deref()
+        .map(str::parse)
+        .transpose()
+        .map_err(|_| invalid_script("--atomic-base requires a manifest digest"))?;
+    Ok(ScriptOptions {
+        store,
+        file,
+        atomic_base,
+    })
 }
 
 /// Reads and shapes the script: a JSON array of command lines, each an array of the

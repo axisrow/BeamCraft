@@ -5,12 +5,13 @@
 //! commands never write a model store; the store is only read, to resolve a view plane from the
 //! model's grids, levels, parts, assemblies or faces.
 
-use beamcraft_commands::assembly::{AssemblyView, assemblies};
-use beamcraft_commands::plate::{Inspection, inspect};
 use beamcraft_commands::source_file::read_file;
+use beamcraft_commands::view::construction::{
+    AssemblySides, PlannedView as Planned, StoreConstruction, ViewModel, join,
+};
 use beamcraft_engine::presets::{PresetBook, ViewPreset};
 use beamcraft_engine::views::{
-    self, AxisPick, LevelChoice, ModelView, PartSide, Projection, ViewBook, WorkArea,
+    self, AxisPick, ModelView, PartSide, Projection, ViewBook, WorkArea,
 };
 use beamcraft_engine::work_plane::WorkPlane;
 use beamcraft_engine::{KindFilter, RenderMode, Representation};
@@ -25,7 +26,7 @@ use beamcraft_model::error::ErrorCode;
 use beamcraft_model::id::{ElementId, Uuid7};
 use session::Refusal;
 use session::views_layer;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -631,94 +632,12 @@ fn saved(outcome: &str, book: &ViewBook, ids: &[Uuid7]) -> Run<Json> {
     ]))
 }
 
-/// The read-only model facts a store-backed plane needs, read once.
-struct Model {
-    inspection: Inspection,
-    assemblies: Vec<AssemblyView>,
-}
-
-fn open_model(options: &BTreeMap<&str, &str>) -> Run<Model> {
+fn open_model(options: &BTreeMap<&str, &str>) -> Run<ViewModel> {
     let root = options
         .get("--store")
         .ok_or_else(|| invalid("--store is required to resolve this view from the model"))?;
     let blobs = BlobStore::new(root).map_err(|e| refusal(e.code(), "store root is not usable"))?;
-    let store = RevisionStore::new(blobs);
-    Ok(Model {
-        inspection: inspect(&store)?,
-        assemblies: assemblies(&store)?,
-    })
-}
-
-impl Model {
-    fn levels(&self) -> Vec<LevelChoice> {
-        self.inspection
-            .levels
-            .levels()
-            .map(|(id, record)| LevelChoice {
-                id: *id,
-                name: record.name.clone(),
-                elevation_mm: record.elevation_mm,
-            })
-            .collect()
-    }
-
-    fn grid(&self, selector: &str) -> Run<&beamcraft_model::grid::Grid> {
-        beamcraft_engine::grid_query::resolve_grid(&self.inspection.grids, selector)
-            .map_err(from_engine)
-    }
-
-    /// Every part of an assembly and of its nested assemblies, the main part first. A part id
-    /// stands for the assembly it belongs to.
-    fn assembly_parts(&self, id: &ElementId) -> Run<Vec<ElementId>> {
-        let root = if self.assemblies.iter().any(|a| a.id == *id) {
-            *id
-        } else {
-            self.assemblies
-                .iter()
-                .find(|a| a.parts.contains(id))
-                .map(|a| a.id)
-                .ok_or_else(|| refusal(ErrorCode::NotFound, "the element is in no assembly"))?
-        };
-        let main = self
-            .assemblies
-            .iter()
-            .find(|a| a.id == root)
-            .and_then(|a| a.main);
-        let mut seen = BTreeSet::new();
-        let mut parts = BTreeSet::new();
-        let mut queue = VecDeque::from([root]);
-        while let Some(next) = queue.pop_front() {
-            if !seen.insert(next) || seen.len() > views::MAX_GROUP_PARTS {
-                if seen.len() > views::MAX_GROUP_PARTS {
-                    return Err(refusal(
-                        ErrorCode::LimitExceeded,
-                        "the assembly has too many members",
-                    ));
-                }
-                continue;
-            }
-            if let Some(assembly) = self.assemblies.iter().find(|a| a.id == next) {
-                parts.extend(assembly.parts.iter().copied());
-                queue.extend(
-                    self.assemblies
-                        .iter()
-                        .filter(|a| a.parent == Some(next))
-                        .map(|a| a.id),
-                );
-            }
-        }
-        let mut ordered: Vec<ElementId> = main.into_iter().filter(|m| parts.contains(m)).collect();
-        ordered.extend(parts.into_iter().filter(|p| Some(*p) != main));
-        Ok(ordered)
-    }
-}
-
-/// One planned view: its name and plane, and a framing height when the model gives one.
-struct Planned {
-    name: String,
-    plane: WorkPlane,
-    span: Option<f64>,
-    projection: Option<Projection>,
+    ViewModel::read(&RevisionStore::new(blobs))
 }
 
 fn single(name: &str, plane: WorkPlane) -> Vec<Planned> {
@@ -864,36 +783,31 @@ fn plan(options: &BTreeMap<&str, &str>, name: &str, batch: bool) -> Run<Option<V
                 }
             }
         }
-        "--level" => {
-            let levels = open_model(options)?.levels();
-            let level = views::find_level(&levels, get("--level").unwrap_or_default())
-                .map_err(from_engine)?;
-            single(name, views::level_plane(level).map_err(from_engine)?)
-        }
+        "--level" => open_model(options)?.plan(
+            name,
+            &StoreConstruction::Level(get("--level").unwrap_or_default().to_owned()),
+        )?,
         "--levels" => {
             batch_only(true)?;
-            let levels = open_model(options)?.levels();
-            let pick = AxisPick::parse(get("--levels").unwrap_or_default()).map_err(from_engine)?;
-            views::level_batch(&levels, pick)
-                .into_iter()
-                .map(|level| {
-                    Ok(Planned {
-                        name: join(name, &level.name),
-                        plane: views::level_plane(level).map_err(from_engine)?,
-                        span: None,
-                        projection: None,
-                    })
-                })
-                .collect::<Run<_>>()?
-        }
-        "--element" | "--assembly" => {
             let model = open_model(options)?;
-            let id = element_id(get(mode).unwrap_or_default())?;
-            let parts = if *mode == "--assembly" {
-                model.assembly_parts(&id)?
+            let pick = AxisPick::parse(get("--levels").unwrap_or_default()).map_err(from_engine)?;
+            model.plan(name, &StoreConstruction::Levels(pick))?
+        }
+        "--assembly" => {
+            let model = open_model(options)?;
+            let part = element_id(get("--assembly").unwrap_or_default())?;
+            let side = get("--side").unwrap_or("3d");
+            let sides = if side == "four" {
+                batch_only(true)?;
+                AssemblySides::Four
             } else {
-                vec![id]
+                AssemblySides::One(PartSide::parse(side).map_err(from_engine)?)
             };
+            model.plan(name, &StoreConstruction::Assembly { part, sides })?
+        }
+        "--element" => {
+            let model = open_model(options)?;
+            let id = element_id(get("--element").unwrap_or_default())?;
             let side = get("--side").unwrap_or("3d");
             let four = side == "four";
             let sides = if four {
@@ -902,16 +816,11 @@ fn plan(options: &BTreeMap<&str, &str>, name: &str, batch: bool) -> Run<Option<V
             } else {
                 vec![PartSide::parse(side).map_err(from_engine)?]
             };
-            let snapshot = &model.inspection.snapshot;
             sides
                 .into_iter()
                 .map(|side| {
-                    let (plane, span) = if *mode == "--assembly" {
-                        views::group_plane(snapshot, &parts, side)
-                    } else {
-                        views::part_plane(snapshot, &id, side)
-                    }
-                    .map_err(from_engine)?;
+                    let (plane, span) = views::part_plane(&model.inspection.snapshot, &id, side)
+                        .map_err(from_engine)?;
                     Ok(Planned {
                         name: if four {
                             join(name, side.as_str())
@@ -944,15 +853,6 @@ fn plan(options: &BTreeMap<&str, &str>, name: &str, batch: bool) -> Run<Option<V
         }
     };
     Ok(Some(planned))
-}
-
-fn join(prefix: &str, label: &str) -> String {
-    let prefix = prefix.trim();
-    if prefix.is_empty() {
-        label.to_owned()
-    } else {
-        format!("{prefix} {label}")
-    }
 }
 
 /// Applies the display-property options to `view`.
