@@ -24,7 +24,7 @@ the designations South African stockists actually list as stocked.
 | Source | Role | Retrieved |
 |---|---|---|
 | BS EN 10365:2017 (public text copy, ispolnitelnaya.ru) | the declared edition: every shipped dimension, area and mass (tables 7 and 8) | 2026-12-11 |
-| ArcelorMittal Orange Book, UB table | dimension, area and root-radius cross-check | 2026-12-11 |
+| ArcelorMittal Orange Book, UB and UC tables | dimension, area and root-radius cross-check | 2026-12-11 |
 | British Steel universal beams datasheet | dimension and root-radius cross-check | 2026-12-11 |
 | optimalbeam.com per-section pages | dimension and area cross-check | 2026-12-11 |
 | EMSTEEL Heavy Sections catalogue, 2025 | the UB/UC range cross-check; its radii are the producer's own and do not ship | 2026-12-11 |
@@ -90,11 +90,20 @@ anticipated and the packs' shared convention (`IPE300`, `W310x60`).
   0.13 kg/m over the whole set (the tests bound it at 0.55).
 - **Root radius.** EN 10365 clause 5 leaves the radii to the manufacturers and prints none,
   so every row carries the radius reproducing its published area — the convention the
-  `europe` pack's HL rows already use. The solved values (7.2 to 15.3 mm) sit between the two
-  producer prints that bracket them: British Steel's datasheet prints 7.6 to 12.7 mm by
-  serial-size group and ArcelorMittal's Orange Book prints 8.0 to 13.0 mm per row, and no
-  producer radius ships as a standard value. The D3 declared-area check therefore stays at
-  or under 0.02 percent on every row and no `declared_area_warning` fires.
+  `europe` pack's HL rows already use. What the producer prints say about that choice:
+  - *UB rows.* The solved values (7.4 to 12.9 mm) track both prints closely: British Steel's
+    UB datasheet prints 7.6 to 12.7 mm by serial-size group and the Orange Book prints
+    8.0 to 13.0 mm per row — the solved extremes fall within 0.3 mm of a print on both ends.
+  - *UC rows.* The Orange Book prints 8.0, 10.0, 13.0 and 20.0 mm by group. The solved values
+    (7.2 to 15.3 mm) sit within 0.8 mm of the 152, 203 and 254 groups' prints; the 305
+    group's 20.0 mm print disagrees with the same table's own area column — a 20 mm root
+    reproduces about 125 cm2 where the published area of UC 305x305x97 is 123.4 cm2, which a
+    15 mm root reproduces exactly — so there the published area governs and no producer
+    radius ships.
+  - By construction the D3 declared-area check stays at or under 0.02 percent on every row
+    and no `declared_area_warning` fires; the shipped radii are exact for the D3 closed form
+    and approximate against any real roll, which is what «the radius reproducing the
+    published area» means.
 - **Not carried.** The UBP bearing-pile series (deferred until a local assortment is
   verified), the PFC channels (the next slice; the 2026-12-06 comment's PFC 200x75 divergence
   from the UK print is exactly why they are not aliased in), the IPEAA sections (a distinct
