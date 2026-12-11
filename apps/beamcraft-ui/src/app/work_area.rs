@@ -1890,6 +1890,8 @@ impl App {
                 self.assembly_click(ray);
             } else if self.bench == workbench::Bench::Bolt {
                 self.bolt_click(ray);
+            } else if self.bench == workbench::Bench::Pass {
+                self.pass_click(ray);
             } else if !self.other_command_running() {
                 self.start_select_with_modifier(ray, ctrl);
             }
