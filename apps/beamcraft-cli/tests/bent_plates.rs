@@ -725,6 +725,28 @@ fn a_fold_refuses_a_plate_whose_holes_a_bolt_group_owns() {
     assert_eq!(list(&plate_of(&f, &twin), "bends").len(), 1);
 }
 
+/// The fold reads the records of the bolt groups of the head and none of their world geometry:
+/// a plate with a contour out of `z = 0`, which the bolt slice refuses to serve, does not stop
+/// another plate from folding.
+#[test]
+fn a_fold_beside_a_framed_plate_commits() {
+    let f = support::StoreFixture::new("a10-fold-beside-a-framed-plate");
+    ok(
+        &f,
+        "create-plate",
+        &[
+            "--name",
+            "Framed",
+            "--contour",
+            "0,0,0;200,0,100;200,100,100;0,100,0",
+            "--thickness",
+            "10",
+        ],
+    );
+    let id = folded(&f, "Folded");
+    assert_eq!(list(&plate_of(&f, &id), "bends").len(), 1);
+}
+
 const PASS_OP: &str = "019a7bf0-0000-7000-8000-0000000000c1";
 const PASS_HOST_OP: &str = "019a7bf0-0000-7000-8000-0000000000d1";
 const PASS_OP_2: &str = "019a7bf0-0000-7000-8000-0000000000c2";
