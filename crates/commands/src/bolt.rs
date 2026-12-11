@@ -602,17 +602,11 @@ fn model_of(request: &OpenRequest, control: &Control) -> Result<Model, Refusal> 
     let mut reader = Reader::default();
     let opened = reader.open(request.clone(), control)?;
     let prims = read_prims(&reader, &opened.context, control)?;
-    let by_path: BTreeMap<&str, ElementId> = prims
-        .iter()
-        .filter_map(|p| {
-            let id = ElementId::parse(p.element_id.as_deref()?).ok()?;
-            Some((p.path.as_str(), id))
-        })
-        .collect();
+    let (parts, bolts, groups) = records_of(&prims)?;
     let mut model = Model {
-        parts: Parts::default(),
-        bolts: Vec::new(),
-        groups: Vec::new(),
+        parts,
+        bolts,
+        groups,
         definitions: BTreeMap::new(),
         bounds: BTreeMap::new(),
         placements: BTreeMap::new(),
@@ -622,7 +616,38 @@ fn model_of(request: &OpenRequest, control: &Control) -> Result<Model, Refusal> 
         folded: std::collections::BTreeSet::new(),
         member_inputs: BTreeMap::new(),
     };
-    for prim in &prims {
+    let decoded = decode(&reader, &opened, control)?;
+    let (bounds, faces, placements, members, slabs, folded, member_inputs) =
+        world_geometry(&decoded)?;
+    model.bounds = bounds;
+    model.slabs = slabs;
+    model.folded = folded;
+    model.faces = faces;
+    model.placements = placements;
+    model.members = members;
+    model.member_inputs = member_inputs;
+    model.definitions = decoded.definitions;
+    Ok(model)
+}
+
+/// The records of one head before any plate geometry: the kind of every part, the placed A05
+/// bolts and the A14.3 groups, from the element records alone. A caller that needs only what
+/// a group lists and its hole mode takes none of the world geometry of the plates along, and
+/// so none of the ceiling of the bolt slice (a framed plate refuses a group).
+pub(crate) fn records_of(
+    prims: &[beamcraft_layer_engine::Prim],
+) -> Result<(Parts, Vec<BoltView>, Vec<BoltGroupView>), Refusal> {
+    let by_path: BTreeMap<&str, ElementId> = prims
+        .iter()
+        .filter_map(|p| {
+            let id = ElementId::parse(p.element_id.as_deref()?).ok()?;
+            Some((p.path.as_str(), id))
+        })
+        .collect();
+    let mut parts = Parts::default();
+    let mut bolts = Vec::new();
+    let mut groups = Vec::new();
+    for prim in prims {
         let Some(id) = by_path.get(prim.path.as_str()).copied() else {
             continue;
         };
@@ -646,31 +671,20 @@ fn model_of(request: &OpenRequest, control: &Control) -> Result<Model, Refusal> 
             // The definition digest discriminates an A14.3 group from an A05 annotation group;
             // the structural validator has already refused a mixed property set.
             Some("connection") if property(prim, "steel:bolt:fastener").is_some() => {
-                model.groups.push(bolt_group_of(prim, id, &by_path)?);
+                groups.push(bolt_group_of(prim, id, &by_path)?);
                 PartKind::Other
             }
             Some("connection") => {
-                model.bolts.push(bolt_of(prim, id, &by_path)?);
+                bolts.push(bolt_of(prim, id, &by_path)?);
                 PartKind::Other
             }
             _ => PartKind::Other,
         };
-        model.parts.insert(id, kind);
+        parts.insert(id, kind);
     }
-    model.bolts.sort_by_key(|b| b.id);
-    model.groups.sort_by_key(|g| g.id);
-    let decoded = decode(&reader, &opened, control)?;
-    let (bounds, faces, placements, members, slabs, folded, member_inputs) =
-        world_geometry(&decoded)?;
-    model.bounds = bounds;
-    model.slabs = slabs;
-    model.folded = folded;
-    model.faces = faces;
-    model.placements = placements;
-    model.members = members;
-    model.member_inputs = member_inputs;
-    model.definitions = decoded.definitions;
-    Ok(model)
+    bolts.sort_by_key(|b| b.id);
+    groups.sort_by_key(|g| g.id);
+    Ok((parts, bolts, groups))
 }
 
 /// The bolt group `id` as the operation committed at `sequence` created it: present in that

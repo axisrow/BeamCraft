@@ -128,16 +128,43 @@ pub fn bend_plate_record(
         expected,
         ..
     } = base;
-    let (plates, definitions, instances) = {
+    let (plates, definitions, instances, groups) = {
         let mut reader = Reader::default();
         let opened = reader.open(base_request.clone(), &control)?;
+        // The bolt groups of this head from their records alone: the fold reads which parts a
+        // group lists and its hole mode, and takes none of the world geometry of the bolt slice,
+        // whose ceiling (a framed plate refuses a group) is not the fold's.
+        let groups = crate::bolt::records_of(&crate::assembly::read_prims(
+            &reader,
+            &opened.context,
+            &control,
+        )?)?
+        .2;
         let decoded = decode(&reader, &opened, &control)?;
         let (plates, _) = evaluate_decoded(&decoded)?;
-        (plates, decoded.definitions, decoded.instances)
+        (plates, decoded.definitions, decoded.instances, groups)
     };
     let Some(record) = plates.iter().find(|r| r.authored.id == command.target_id) else {
         return Err(not_found());
     };
+    // A group that generates holes does not serve a folded plate (A10), whether or not it owns
+    // a record on it: the plate folds once no such group lists it or an instance of its
+    // definition, which the fold takes along. The engine refuses it while a group owns one of
+    // its records, with the same rule.
+    let bent_together = instances.group(command.target_id)?;
+    if groups.iter().any(|group| {
+        group.spec.hole_mode == "generate"
+            && group.parts.iter().any(|part| bent_together.contains(part))
+    }) {
+        return Err(beamcraft_model::command::CommandError::new(
+            ErrorCode::DependencyConflict,
+            "target_id",
+            "a bolt group that generates holes lists the plate; set its hole mode to none \
+             before folding the plate",
+        )
+        .with_rule("DV-REL-009")
+        .into());
+    }
     // Every operation id of the project, from all record vocabularies and their retirement
     // histories: a retired identity is never reusable, as in `apply_cut`.
     let used: Vec<OpId> = plates

@@ -124,10 +124,12 @@ boolean on the curved body, no B-Rep and no general solid modelling is involved.
   plate, and the deprecated create-authored holes. A bolt group that generates holes does not
   drill a folded plate: its decision reads the developed outline's box in the flat, which is
   not where the folded material lies (`UNSUPPORTED_GEOMETRY`, field `hole_mode`). The other
-  way round, `bend-plate` refuses a plate while a bolt group owns one of its hole records
-  (`DEPENDENCY_CONFLICT`, `DV-REL-009`): the group regenerates its holes on the flat plate it
-  listed and could not serve the folded one. A copied part carries its records unowned, as
-  before, and folds.
+  way round, `bend-plate` refuses a plate while a bolt group that generates holes lists it or
+  an instance of its definition (`DEPENDENCY_CONFLICT`, `DV-REL-009`), whether or not the group
+  owns one of its hole records: the group regenerates its holes on the flat plates it listed
+  and could not serve a folded one, and a plate it listed without drilling is in that state
+  once folded. The engine refuses the owned records; the adapter reads the groups. A copied
+  part carries its records unowned, as before, and folds.
 * **Consequences.** `add-hole`, `update-hole` and `remove-hole` address a bent plate's records
   in developed coordinates; `bend-plate` on a drilled plate serves the hand-placed holes that
   fall in flat runs; `copy-element` carries the records with fresh identities, as for any
@@ -141,9 +143,13 @@ vertical leg on both of its faces, cut two records of one run together and pin e
 on a blank whose fold line is not axis-aligned every ring vertex of two holes is found at its
 authored place on the developed blank. The kernel tests (`strip_hole.rs`) run the cut on a flat
 strip directly: two holes in one seal, and a face that is not the authored strip refusing. The
-CLI end-to-end tests run `add-hole`, `remove-hole` and bolt groups against the real binary. The
-directional pass of section 7 selects its portions on this foundation; native UI invocation is
-a later slice.
+CLI end-to-end tests run `add-hole`, `remove-hole` and bolt groups against the real binary: a
+fold is refused while a generating group owns a plate's records, lists a plate without drilling
+it, or lists an instance of its definition, and is served once the group gives its holes up.
+The directional pass of section 7 selects its portions on this foundation; native UI invocation
+is a later slice. The bolt panel of the native UI leaves a folded plate undecided in its
+preview and still draws the generated holes of the other parts; the commit refuses. That
+belongs to the UI slice.
 
 ## 7. The directional pass: `cut-by-pass` (upstream #769, item 6a)
 
@@ -168,10 +174,11 @@ beamcraft cut-by-pass --store ROOT --id UUID --operation-id UUID --point X,Y,Z
   rectangle of the run decides both ways: the chord of a cut run must stay inside the run, so
   the pass does not slip into a bend region on its way in or out or leave through an edge of
   the blank; and a run whose mid-surface the axis crosses outside the run still refuses when
-  that chord lies partly inside it. A pass that meets the material of a bend region anywhere
-  over its length refuses; that test narrows the parameter interval of the pass with each
-  condition on the true arcs, for either way the fold turns, and with its place along the fold
-  direction.
+  the part of that chord within the length of the pass lies partly inside it. A pass that meets
+  the material of a bend region anywhere over its length refuses; that test narrows the
+  parameter interval of the pass with each condition on the true arcs, for either way the fold
+  turns, and with its place along the fold direction; a pass along the fold direction from
+  inside the hollow of a bend meets nothing.
 * **The cut lands on the developed blank.** Each cut run takes one round hole centred where
   the axis crosses its mid-surface and cut normal to the run by the strip cut of section 6 —
   the bolt workflow's shape and its ceiling (A14.4): a pass more than 60 degrees off a run's
@@ -203,7 +210,9 @@ centres, a derived record identity, two prisms) and every refusal with its code,
 message — among them the pass that cuts one leg and meets the second through its far edge. The
 same diagonal cuts both legs of a fold that turns the other way while a pass through that fold's
 bend region refuses, and a pass with a component along the fold direction is placed at its
-drifted crossing while the bend test reads where the pass is along the fold. Swapping the two
+drifted crossing while the bend test reads where the pass is along the fold. A pass nearly
+parallel to a portion beyond its free edge that stops short of it, and a pass along the fold
+direction from inside the hollow of a bend, meet nothing and say so. Swapping the two
 sweep-sign conditions of the bend test, or dropping its narrowing along the fold direction,
 fails these tests. The CLI end-to-end tests run the command against the real binary: a local
 pass with its exact centre and prism volume and its replay; the deeper diagonal with its
