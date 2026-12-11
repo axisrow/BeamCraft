@@ -4,6 +4,25 @@ Decisions that shape the plan, newest first. Each names its date and, where one 
 document that records it in detail. A later decision overrides an earlier one where they differ.
 Open questions are at the end.
 
+## 2026-12-11
+
+- **The South Africa pack adds the locally stocked UB and UC series beside its IPE series.**
+  Owner decision on [#714](https://github.com/Apibim-com/BeamCraft/issues/714), adopting the
+  direction the 2026-12-06 maintainer-thread comment recorded: keep the shipped IPE rows, add
+  UB and UC sizes verified against South African suppliers first, treat PFC as a separate later
+  slice, defer UBP until a local assortment is verified, and retain the SANS 50025:2009 grade
+  sets as the material baseline. The series question the 2026-11-23 slice left open — BS UB/UC
+  designations, EN re-designations, or both — collapses into one declared standard: the
+  2026-12-11 research pass on the issue found UB, UC, UBP, PFC and J all carried by
+  EN 10365 (2017 edition, the same declared standard as the pack's IPE rows), so a «BS 4
+  origin» is needed neither for naming nor for admission. The slice ships the EN 10365:2017 UB
+  and UC rows the South African stockists list as stocked (verified against Argon Steel,
+  Stewarts & Lloyds and Macsteel Trading; the ON REQUEST and enquiry-only rows stay out), and
+  a designation outside that stocked list stays `NOT_FOUND`. IPEAA stays excluded: a distinct
+  section of the same nominal size whose mass is 17 to 22 percent lighter, so it can never
+  alias onto an IPE row and needs its own admitted source or absence. The EN 10025:2019
+  edition question stays open, exactly as it is.
+
 ## 2026-11-30
 
 - **Restore process isolation for model operations in both native clients.** Issue
@@ -975,4 +994,4 @@ For the `check-model` harness (design in issue #634, contract in
 | 12 | Which DIN or ISO numbers make the first fastener set and who enters the values (bolt amendment O-B2a) | A14.1 |
 | 13 | Whole sub-assembly nested instead of a conflict when a workshop weld meets a part already in an assembly (weld amendment O-W1) | A06.2, A16 |
 | 14 | Whether bolts and welds are numbered, and where defaults for omitted command arguments live (project, user or both) | A09 follow-up |
-| 15 | Whether the South Africa pack adds the BS UB/UC series (with UBP and PFC) beside its IPE series, and whether its grades follow the 2019 revisions of EN 10025 | #714 |
+| 15 | Whether the South Africa pack's grades follow the 2019 revisions of EN 10025 (the series half is decided: the 2026-12-11 decision adds the locally stocked EN 10365 UB and UC series beside the IPE rows, PFC a later slice, UBP deferred, IPEAA excluded) | #714 |
