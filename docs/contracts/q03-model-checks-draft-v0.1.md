@@ -837,3 +837,30 @@ taking `--store`, `--workspace-dir` or `--model-store`, as well as the project c
 commit, script and early export routes. Real-binary coverage of the #559 reproduction
 exercises part creation and deletion, trim, assembly membership, authored records, revision
 reads, session and batch updates, publication, and IFC and view exports.
+
+### 14.1 Delivering a checked task screenshot
+
+The task launcher supplies the approved inputs to the builder before it prepares the script.
+It invokes `beamcraft run-script --store ROOT --file COMMANDS.json --task-screenshot FILE.png`
+and uses this command's result for delivery. For #559 the approved inputs name both ribs
+and require 10 mm inner corner cuts with a 1 mm tolerance.
+
+Before executing any script line, the command validates the approval and checks that its
+project ID matches the initialized store. Missing or invalid approval returns a rejection
+with `checks.status: "unknown"` (reason `TASK_APPROVAL_MISSING` when both settings are absent).
+A valid specification for another project returns `red` with `TASK_PROJECT_MISMATCH`.
+Both refusals exit 2.
+
+After the script, the command checks the whole committed result and includes the final
+`checks` summary in the script reply. That summary names the checked revision, manifest
+digest and approved specification digest. A final verdict of `red` or `unknown`, a refused
+script command, or a batch abandoned at the end of the script exits 2 before rendering.
+The committed revisions and their diagnostics are available for correction.
+
+For a successful script with a `green` verdict, the native renderer checks the loaded view
+snapshot against the checked manifest digest before writing the PNG. It draws the snapshot
+with the default camera, catalogue colours and grids from that snapshot. The screenshot
+result appears under `task_screenshot`; a mismatch refuses with `BASE_REVISION_MISMATCH` and
+creates no PNG. Exit 0 in this mode requires a saved screenshot for the checked revision.
+The launcher delivers the PNG together with its check result. Ordinary scripts, saves,
+publication and diagnostic exports retain their check and exit behaviour.
