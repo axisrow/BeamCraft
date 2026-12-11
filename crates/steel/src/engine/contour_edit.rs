@@ -12,7 +12,7 @@
 //! vertex ids); edge `i` joins vertex `i` and vertex `i + 1`, the last joins back to the first.
 
 use crate::model::command::{CornerTreatment, PlateCorner};
-use beamcraft_geom::tolerance::COORDINATE_CAP_MM;
+use beamcraft_geom::tolerance::{CONTOUR_POINT_CAP, COORDINATE_CAP_MM};
 use beamcraft_model::command::CommandError;
 use beamcraft_model::error::ErrorCode;
 
@@ -65,7 +65,8 @@ pub fn move_vertex(
 }
 
 /// Moves both end vertices of edge `edge` by the same in-plane vector; the two neighbouring
-/// edges follow. The treatments of the two end vertices move with their vertices.
+/// edges follow. If the drag reverses the contour, restores its required winding and remaps
+/// every corner treatment to the same physical vertex and neighbouring edges.
 pub fn move_edge(
     points: &[[f64; 3]],
     corners: &[PlateCorner],
@@ -77,14 +78,45 @@ pub fn move_edge(
         return Err(out_of_range("edge"));
     }
     let count = points.len();
+    if count > CONTOUR_POINT_CAP || corners.len() > CONTOUR_POINT_CAP {
+        return Err(CommandError::new(
+            ErrorCode::LimitExceeded,
+            "contour_points_mm",
+            "too many contour points or corner treatments",
+        ));
+    }
     let mut next = points.to_vec();
-    for index in [edge, (edge + 1) % count] {
+    for index in [edge, edge.saturating_add(1) % count] {
         if let Some(point) = next.get_mut(index) {
             point[0] += delta_mm[0];
             point[1] += delta_mm[1];
         }
     }
-    Ok((next, corners.to_vec()))
+    if !crate::kernel::plate_contour::is_clockwise(&next)? {
+        return Ok((next, corners.to_vec()));
+    }
+    // Preserve the first point. Reversing the remaining cycle exchanges each corner's
+    // previous and next edges, but leaves the offsets of the plate's two faces in place.
+    if let Some((_, tail)) = next.split_first_mut() {
+        tail.reverse();
+    }
+    let mut corners = corners.to_vec();
+    for corner in &mut corners {
+        if corner.vertex != 0 {
+            corner.vertex = count
+                .checked_sub(corner.vertex)
+                .filter(|&vertex| vertex != 0)
+                .ok_or_else(|| out_of_range("corners"))?;
+        }
+        let (style, [previous, next], offsets) = corner.treatment.components();
+        if style.dimension_count() == 2
+            && let Some(treatment) = CornerTreatment::new(style, [next, previous], offsets)
+        {
+            corner.treatment = treatment;
+        }
+    }
+    corners.sort_unstable_by_key(|corner| corner.vertex);
+    Ok((next, corners))
 }
 
 /// Splits edge `edge` with a new sharp vertex at the given point. The treatments of the
@@ -263,6 +295,54 @@ mod tests {
         assert_eq!(
             move_edge(&points, &corners, 4, [0.0; 2]).unwrap_err().code,
             ErrorCode::InvalidArgument
+        );
+    }
+
+    #[test]
+    fn crossing_the_opposite_edge_repairs_winding_and_keeps_asymmetric_corners_attached() {
+        let (points, corners) = treated();
+        let (moved, remapped) = move_edge(&points, &corners, 3, [1600.0, 0.0]).unwrap();
+        assert_eq!(
+            moved,
+            [
+                [1600.0, 0.0, 0.0],
+                [1600.0, 1000.0, 0.0],
+                [1000.0, 1000.0, 0.0],
+                [1000.0, 0.0, 0.0],
+            ]
+        );
+        assert_eq!(
+            remapped,
+            [
+                PlateCorner {
+                    vertex: 1,
+                    treatment: Round { radius_mm: 40.0 },
+                },
+                PlateCorner {
+                    vertex: 3,
+                    treatment: Chamfer {
+                        d1_mm: 50.0,
+                        d2_mm: 100.0
+                    },
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_self_crossing_edge_move_is_still_rejected_by_admission() {
+        let points = [
+            [0.0, 0.0, 0.0],
+            [1000.0, 0.0, 0.0],
+            [1000.0, 600.0, 0.0],
+            [0.0, 1000.0, 0.0],
+        ];
+        let (moved, _) = move_edge(&points, &[], 0, [0.0, 900.0]).unwrap();
+        assert_eq!(
+            crate::kernel::plate_contour::admit(&moved, 12.0)
+                .unwrap_err()
+                .message,
+            crate::kernel::plate_contour::FAULT_BAD_TOPOLOGY
         );
     }
 

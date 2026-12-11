@@ -226,6 +226,13 @@ fn push_corners(bytes: &mut Vec<u8>, corners: &[PlateCorner]) {
                 bytes.push(2);
                 float(bytes, radius_mm);
             }
+            profile => {
+                let (code, values) = profile.profile_key();
+                bytes.push(code);
+                for value in values {
+                    float(bytes, value);
+                }
+            }
         }
     }
 }

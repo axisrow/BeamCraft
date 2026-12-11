@@ -11,9 +11,9 @@
     clippy::panic
 )]
 
+use beamcraft_commands::worker::EditLevel;
 use beamcraft_json::{Json, Limits};
 use beamcraft_ui::levels::{self, LevelForm, NewLevelsForm};
-use beamcraft_ui::stats::Stats;
 use beamcraft_ui::tools::LevelChoice;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -105,8 +105,8 @@ impl Fixture {
             .collect()
     }
 
-    fn commit(&self, args: &[String]) -> Result<usize, beamcraft_ui::tools::ToolError> {
-        levels::commit(&self.cli, args, &Stats::default())
+    fn commit(&self, request: EditLevel) -> Result<usize, beamcraft_ui::tools::ToolError> {
+        levels::commit(&crate::support::worker_for(&self.cli), request)
     }
 }
 
@@ -132,8 +132,7 @@ fn a_level_is_created_edited_undone_and_deleted_through_the_form() {
         elevations: "3000".into(),
         names: String::new(),
     };
-    f.commit(&one.prepare(&store, Some(ACTOR)).unwrap())
-        .unwrap();
+    f.commit(one.prepare(&store, Some(ACTOR)).unwrap()).unwrap();
     let created = f.levels().remove(0);
     assert_eq!(
         (created.name.as_str(), created.elevation_mm),
@@ -141,7 +140,7 @@ fn a_level_is_created_edited_undone_and_deleted_through_the_form() {
     );
 
     f.commit(
-        &form("Storey 1", "3300.5")
+        form("Storey 1", "3300.5")
             .prepare_update(&created, &store, Some(ACTOR))
             .unwrap(),
     )
@@ -162,7 +161,7 @@ fn a_level_is_created_edited_undone_and_deleted_through_the_form() {
     let before = f.head();
     assert_ne!(
         f.commit(
-            &form("Storey 1", "1e12")
+            form("Storey 1", "1e12")
                 .prepare_update(&edited, &store, Some(ACTOR))
                 .unwrap(),
         )
@@ -172,7 +171,7 @@ fn a_level_is_created_edited_undone_and_deleted_through_the_form() {
     );
     assert_eq!(f.head(), before, "a refusal writes nothing");
 
-    f.commit(&levels::prepare_delete(&edited, &store, Some(ACTOR)).unwrap())
+    f.commit(levels::prepare_delete(&edited, &store, Some(ACTOR)).unwrap())
         .unwrap();
     assert!(f.levels().is_empty());
     f.history("undo-workspace");
@@ -188,7 +187,7 @@ fn a_spaced_batch_of_levels_is_one_revision_and_one_undo_unit() {
         names: "Basement, Ground".into(),
     };
     let preview = batch.preview(&f.levels()).unwrap();
-    f.commit(&batch.prepare(&store, Some(ACTOR)).unwrap())
+    f.commit(batch.prepare(&store, Some(ACTOR)).unwrap())
         .unwrap();
     let mut created: Vec<(String, f64)> = f
         .levels()
@@ -234,7 +233,7 @@ fn a_column_on_a_moved_level_follows_it_and_one_undo_restores_both() {
         .string()
         .unwrap()
         .to_owned();
-    f.ok(&[
+    let column = f.ok(&[
         "create-member",
         "--store",
         store_text,
@@ -257,13 +256,13 @@ fn a_column_on_a_moved_level_follows_it_and_one_undo_restores_both() {
         elevations: "3000".into(),
         names: String::new(),
     };
-    f.commit(&batch.prepare(&store, Some(ACTOR)).unwrap())
+    f.commit(batch.prepare(&store, Some(ACTOR)).unwrap())
         .unwrap();
     let level = f.levels().remove(0);
     let mut moved = LevelForm::of(&level);
     moved.elevation = "3600".into();
     let followed = f
-        .commit(&moved.prepare_update(&level, &store, Some(ACTOR)).unwrap())
+        .commit(moved.prepare_update(&level, &store, Some(ACTOR)).unwrap())
         .unwrap();
     assert_eq!(followed, 1);
     assert_eq!(top(), 3600.0);
@@ -272,4 +271,28 @@ fn a_column_on_a_moved_level_follows_it_and_one_undo_restores_both() {
     f.history("undo-workspace");
     assert_eq!(top(), 3000.0, "one undo restores the column");
     assert_eq!(f.levels()[0].elevation_mm, 3000.0, "and the level");
+
+    let id = column
+        .get("member")
+        .unwrap()
+        .get("element_id")
+        .unwrap()
+        .string()
+        .unwrap();
+    f.ok(&[
+        "update-element",
+        "--store",
+        store_text,
+        "--id",
+        id,
+        "--level",
+        &level.id,
+    ]);
+    let head = f.head();
+    let error = f
+        .commit(levels::prepare_delete(&level, &store, Some(ACTOR)).unwrap())
+        .unwrap_err();
+    assert_eq!(error.code, "DEPENDENCY_CONFLICT");
+    assert!(error.message.contains("another level"));
+    assert_eq!(f.head(), head);
 }

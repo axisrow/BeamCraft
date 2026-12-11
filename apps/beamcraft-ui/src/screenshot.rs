@@ -3,7 +3,7 @@
 
 //! One offscreen viewport screenshot of a scene as a PNG file: the same renderer the window
 //! draws with, headless, with the camera fitted over the whole scene and its project grids
-//! like the `Fit model` action. The grid lines and labels are painted over the render by the
+//! like the `Fit model` action. Grid lines share the model depth pass and their labels use the
 //! window's own grid painter through a headless egui pass (issue 543). The pixels come back
 //! through the renderer's own readback and are encoded by the `image` crate; the file is
 //! created new, never overwritten.
@@ -12,7 +12,7 @@ use crate::Error;
 use crate::camera::Camera;
 use crate::camera::View;
 use crate::cut_plane::ClipGpu;
-use crate::grid::GridScene;
+use crate::grid::{GridDisplay, GridScene};
 use crate::render::{Gpu, LIGHT_BACKGROUND, Renderer, Uploaded, wait};
 use crate::scene::Scene;
 use crate::stats::Stats;
@@ -34,7 +34,7 @@ pub struct Screenshot {
     pub samples: u32,
     /// Elements drawn.
     pub elements: usize,
-    /// Project grid lines painted over the render.
+    /// Project grid lines supplied to the render.
     pub grid_lines: usize,
     /// Pixels that differ from the background colour.
     pub lit_pixels: u64,
@@ -66,8 +66,17 @@ pub enum Background {
     Light,
 }
 
+impl Background {
+    fn theme(self) -> egui::Theme {
+        match self {
+            Self::Dark => egui::Theme::Dark,
+            Self::Light => egui::Theme::Light,
+        }
+    }
+}
+
 /// Renders `scene` once at `size`, fits the camera over the scene and the `grids`, paints the
-/// grid lines and labels over it, paints the resolved D06 `annotations` the way the window's
+/// grid lines with their model depth and overlays labels and resolved D06 `annotations` as the window's
 /// viewport does, and writes the PNG to `out`, which must not exist. `samples` is 1 or 4;
 /// `None` is the adapter's default. `background` picks the clear colour the renderer starts
 /// its frame from and the theme the overlays are painted in.
@@ -105,6 +114,17 @@ pub fn capture(
         camera.set_projection(ortho);
     }
     let view = camera.view(aspect)?;
+    let rect =
+        egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(size[0] as f32, size[1] as f32));
+    let grid_display = grids.display(rect, &view, scene.origin_mm, &[], None, &[]);
+    let colour = crate::grid::guide_colour(crate::theme::Palette::of(background.theme()))
+        .to_srgba_unmultiplied();
+    renderer.set_guides(
+        &gpu.device,
+        &gpu.queue,
+        grid_display.guides(scene.origin_mm),
+        colour,
+    );
     let index = renderer.draw(
         &gpu.device,
         &gpu.queue,
@@ -120,6 +140,7 @@ pub fn capture(
             &gpu,
             &renderer,
             grids,
+            &grid_display,
             scene,
             &view,
             size,
@@ -182,7 +203,7 @@ pub fn capture(
 }
 
 /// Paints the overlays over the resolved render with the window's own painters: the grid
-/// guides through [`GridScene::paint`] and the resolved D06 annotations through the
+/// labels through [`GridScene::paint`] and the resolved D06 annotations through the
 /// annotation panel's painter — one headless egui frame at one pixel per point, tessellated
 /// and drawn by `egui_wgpu` into the renderer's own target with the render kept
 /// (`LoadOp::Load`).
@@ -191,6 +212,7 @@ fn paint_overlays(
     gpu: &Gpu,
     renderer: &Renderer,
     grids: &GridScene,
+    grid_display: &GridDisplay,
     scene: &Scene,
     view: &View,
     size: [u32; 2],
@@ -203,10 +225,7 @@ fn paint_overlays(
     // labels, so a missing asset degrades the font instead of failing the screenshot.
     let _ = crate::app::inter(&ctx);
     crate::theme::install(&ctx);
-    ctx.set_theme(match background {
-        Background::Dark => egui::Theme::Dark,
-        Background::Light => egui::Theme::Light,
-    });
+    ctx.set_theme(background.theme());
     let rect =
         egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(size[0] as f32, size[1] as f32));
     let input = egui::RawInput {
@@ -222,9 +241,7 @@ fn paint_overlays(
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
                 .show(ui, |ui| {
-                    // No saved view here: the CLI screenshot poses the camera itself, so no
-                    // depth slab filters the guides.
-                    grids.paint(ui, rect, view, scene.origin_mm, None, None, &[]);
+                    grids.paint(ui, rect, view, scene.origin_mm, grid_display, true);
                     if !annotations.is_empty() {
                         crate::app::annotation_panel::paint(
                             ui,

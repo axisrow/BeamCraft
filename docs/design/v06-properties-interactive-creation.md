@@ -58,7 +58,7 @@ created, and view state does not write a revision.
 
 ## Verification and boundaries
 
-Native-adapter acceptance drives plate/member controllers through real CLI processes, including
+Native-adapter acceptance drives plate/member controllers through the model worker, including
 empty-model creation, cancellation, a final point that starts saving, and UI text without raw
 commands. Real-binary suites compare a concave plate on a rotated work plane with a direct CLI
 request and independent expected volume; a crossing contour publishes nothing and retains its

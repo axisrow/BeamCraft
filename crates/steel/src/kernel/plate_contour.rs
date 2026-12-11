@@ -5,7 +5,7 @@
 //! Exact binary64 rational signs decide area, winding, topology and rectangle support;
 //! the scaled distance band decides planarity admission without moving any input point.
 
-use beamcraft_geom::tolerance::Tolerance;
+use beamcraft_geom::tolerance::{CONTOUR_POINT_CAP, Tolerance};
 use beamcraft_geom::{Frame3, MathError, Point3, Vec3};
 use beamcraft_kernel::PlateResult;
 use beamcraft_kernel::bigint::{Big, Overflow};
@@ -123,10 +123,8 @@ fn rectangle(points: &[[f64; 3]], exponent: i32) -> Result<bool, Overflow> {
     Ok(dot(&ab, &ad)?.sign() == 0)
 }
 
-/// Admits F04's ordered contour before deciding supported evaluation. No input is repaired.
-/// Count and coordinate caps precede allocation; exact work is bounded by 1024 points.
-pub fn admit(points: &[[f64; 3]], thickness: f64) -> Result<PlateContour, CommandError> {
-    if points.len() > 1024 {
+fn check_input(points: &[[f64; 3]], thickness: Option<f64>) -> Result<(), CommandError> {
+    if points.len() > CONTOUR_POINT_CAP {
         return Err(CommandError::new(
             ErrorCode::LimitExceeded,
             "contour_points_mm",
@@ -136,12 +134,55 @@ pub fn admit(points: &[[f64; 3]], thickness: f64) -> Result<PlateContour, Comman
     if points.len() < 3 {
         return Err(invalid("contour needs at least three points"));
     }
-    if !thickness.is_finite() || points.iter().flatten().any(|v| !v.is_finite()) {
+    if thickness.is_some_and(|value| !value.is_finite())
+        || points.iter().flatten().any(|v| !v.is_finite())
+    {
         return Err(math(MathError::NonFinite));
     }
-    if points.iter().flatten().any(|v| v.abs() > 1e9) || thickness > 1e6 {
+    if points.iter().flatten().any(|v| v.abs() > 1e9) || thickness.is_some_and(|value| value > 1e6)
+    {
         return Err(math(MathError::AboveLimit));
     }
+    Ok(())
+}
+
+fn ordered_area(points: &[[f64; 3]]) -> Result<([Big; 3], usize, i32), CommandError> {
+    let first = *points.first().ok_or_else(uncertain)?;
+    let exponent = min_exponent(points.iter().flatten().copied());
+    let mut area = [Big::ZERO, Big::ZERO, Big::ZERO];
+    for (a, b) in points.iter().zip(points.iter().cycle().skip(1)) {
+        let cross = triangle_cross(exponent, first, *a, *b).map_err(|_| uncertain())?;
+        for (sum, term) in area.iter_mut().zip(cross) {
+            *sum = sum.add(&term).map_err(|_| uncertain())?;
+        }
+    }
+    // Start at Z and replace only on a strict increase: ties prefer Z, then Y, then X.
+    let mut dominant = 2usize;
+    for axis in [1usize, 0] {
+        if area
+            .get(axis)
+            .ok_or_else(uncertain)?
+            .cmp_mag(area.get(dominant).ok_or_else(uncertain)?)
+            == Ordering::Greater
+        {
+            dominant = axis;
+        }
+    }
+    Ok((area, dominant, exponent))
+}
+
+/// Whether the contour would be clockwise under the plate admission convention. Zero area
+/// and other invalid topology are diagnosed by admission itself.
+pub(crate) fn is_clockwise(points: &[[f64; 3]]) -> Result<bool, CommandError> {
+    check_input(points, None)?;
+    let (area, dominant, _) = ordered_area(points)?;
+    Ok(area.get(dominant).ok_or_else(uncertain)?.sign() < 0)
+}
+
+/// Admits F04's ordered contour before deciding supported evaluation. No input is repaired.
+/// Count and coordinate caps precede allocation; exact work is bounded by 1024 points.
+pub fn admit(points: &[[f64; 3]], thickness: f64) -> Result<PlateContour, CommandError> {
+    check_input(points, Some(thickness))?;
     let raw: Vec<_> = points
         .iter()
         .map(|[x, y, z]| Point3::new(*x, *y, *z))
@@ -165,26 +206,7 @@ pub fn admit(points: &[[f64; 3]], thickness: f64) -> Result<PlateContour, Comman
     }
     let first = *points.first().ok_or_else(uncertain)?;
     let origin = *raw.first().ok_or_else(uncertain)?;
-    let exponent = min_exponent(points.iter().flatten().copied());
-    let mut area = [Big::ZERO, Big::ZERO, Big::ZERO];
-    for (a, b) in points.iter().zip(points.iter().cycle().skip(1)) {
-        let cross = triangle_cross(exponent, first, *a, *b).map_err(|_| uncertain())?;
-        for (sum, term) in area.iter_mut().zip(cross) {
-            *sum = sum.add(&term).map_err(|_| uncertain())?;
-        }
-    }
-    // Start at Z and replace only on a strict increase: ties prefer Z, then Y, then X.
-    let mut dominant = 2usize;
-    for k in [1usize, 0] {
-        if area
-            .get(k)
-            .ok_or_else(uncertain)?
-            .cmp_mag(area.get(dominant).ok_or_else(uncertain)?)
-            == Ordering::Greater
-        {
-            dominant = k;
-        }
-    }
+    let (area, dominant, exponent) = ordered_area(points)?;
     let sign = area.get(dominant).ok_or_else(uncertain)?.sign();
     if sign == 0 {
         return Err(invalid(FAULT_ZERO_AREA));

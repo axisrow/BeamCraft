@@ -412,7 +412,7 @@ pub fn prop_row<R>(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> R) -> 
 pub fn prop_button(ui: &mut Ui, label: &str, text: &str) -> bool {
     prop_row(ui, label, |ui| {
         let palette = Palette::current(ui);
-        let width = (ui.available_width() - SPACE_XS).max(30.0);
+        let width = ui.available_width();
         // One line, cut with an ellipsis and whole on hover: a long summary such as
         // "Edit… (0 filters, 1 hidden)" wrapped onto a second line past the row height.
         ui.add_sized(
@@ -429,13 +429,12 @@ pub fn prop_button(ui: &mut Ui, label: &str, text: &str) -> bool {
 
 /// A text property in a table row: the field fills the value cell.
 pub fn prop_text(ui: &mut Ui, label: &str, text: &mut String) -> Response {
-    prop_row(ui, label, |ui| {
-        ui.add(
-            egui::TextEdit::singleline(text)
-                .desired_width((ui.available_width() - SPACE_XS).max(30.0))
-                .char_limit(4096),
-        )
-    })
+    prop_text_edit(ui, label, egui::TextEdit::singleline(text).char_limit(4096))
+}
+
+/// A configured text editor filling the value cell of a property row.
+pub fn prop_text_edit(ui: &mut Ui, label: &str, edit: egui::TextEdit<'_>) -> Response {
+    prop_row(ui, label, |ui| ui.add(edit.desired_width(f32::INFINITY)))
 }
 
 /// A yes/no property in a table row.
@@ -457,7 +456,7 @@ pub fn prop_choice<T: PartialEq + Copy>(
             .find(|(c, _)| c == value)
             .map_or("", |(_, name)| name);
         egui::ComboBox::from_id_salt(id)
-            .width((ui.available_width() - SPACE_XS).max(30.0))
+            .width(ui.available_width())
             .selected_text(shown)
             .truncate()
             .show_ui(ui, |ui| {
@@ -660,6 +659,26 @@ mod tests {
             .count();
         output.drop_without_applying_deltas();
         assert_eq!(dots, 1);
+    }
+
+    #[test]
+    fn a_property_text_editor_fills_the_value_cell_at_each_panel_width() {
+        let ctx = egui::Context::default();
+        let mut value = String::from("3000");
+        for width in [265.0, 400.0, 580.0] {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 400.0))),
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                let left = ui.cursor().left();
+                let right = left + ui.available_width() - FIT;
+                let editor = prop_text(ui, "Height, mm", &mut value);
+                assert!((editor.rect.left() - (left + LABEL_WIDTH + SPACE_XS)).abs() < 1.0);
+                assert!((editor.rect.right() - right).abs() < 1.0);
+            })
+            .drop_without_applying_deltas();
+        }
     }
 
     #[test]

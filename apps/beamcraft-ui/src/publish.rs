@@ -1,87 +1,37 @@
 // SPDX-License-Identifier: MPL-2.0
 // SPDX-FileCopyrightText: 2026 Apibim
 
-//! V06.1 workspace publication, as pure logic: the Publish action is the argument list of the
-//! CLI's `publish-workspace`, confirmed first, and the reply becomes a result or the engine's own
-//! refusal. The window computes no verdict about publishability: a refusal (a moved published
-//! head is `BASE_REVISION_MISMATCH`, an unchanged draft is `INVALID_ARGUMENT`) is only displayed
-//! with its stable code and message. There is no merge, rebase or conflict resolution here
-//! (C03 to C06 are deferred).
+//! Workspace publication confirmation and presentation. The window displays the model worker's
+//! result or refusal. A missing write reply leaves the result unknown until the workspace is read.
 //!
 //! The workspace does not record where the published store is, so the window needs `--published
 //! ROOT` next to `--workspace DIR` to publish; without both, Publish is off and says why.
 
-use crate::edit::sequence_of;
 use crate::props::RevisionStamp;
-use crate::tools::{ToolError, decode, rejection, text};
-use beamcraft_json::Json;
+use crate::tools::ToolError;
+use beamcraft_commands::worker::{WorkspacePublished, WorkspaceStatus};
+use beamcraft_commands::workspace::Target;
 use std::path::{Path, PathBuf};
-
-/// The arguments of `publish-workspace` for a published store and a workspace directory.
-pub fn publish_args(published: &Path, workspace: &Path) -> Vec<String> {
-    vec![
-        "publish-workspace".into(),
-        "--store".into(),
-        published.to_string_lossy().into_owned(),
-        "--workspace-dir".into(),
-        workspace.to_string_lossy().into_owned(),
-    ]
-}
-
-/// The arguments of `inspect-workspace` for a published store and a workspace directory.
-pub fn status_args(published: &Path, workspace: &Path) -> Vec<String> {
-    vec![
-        "inspect-workspace".into(),
-        "--store".into(),
-        published.to_string_lossy().into_owned(),
-        "--workspace-dir".into(),
-        workspace.to_string_lossy().into_owned(),
-    ]
-}
 
 /// What an accepted publication reports.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Published {
     /// The published revision that holds the draft's content.
     pub revision: RevisionStamp,
-    /// True when the CLI answered an already applied publication again.
+    /// True when an already applied publication was replayed.
     pub replayed: bool,
 }
 
-/// Reads the reply of `publish-workspace`: the published revision or the engine's refusal.
-pub fn parse_published(exit_code: Option<i32>, stdout: &[u8]) -> Result<Published, ToolError> {
-    let reply = match decode(stdout) {
-        Ok(reply) => reply,
-        Err(unreadable) => {
-            return Err(match exit_code {
-                Some(0) => unreadable,
-                _ => ToolError::local("CLI_FAILED", "the CLI failed without a JSON reply"),
-            });
+impl From<WorkspacePublished> for Published {
+    fn from(published: WorkspacePublished) -> Self {
+        Self {
+            revision: published.revision.into(),
+            replayed: published.replayed,
         }
-    };
-    if let Some(error) = rejection(&reply, exit_code) {
-        return Err(error);
     }
-    let outcome = text(&reply, "outcome").unwrap_or_default();
-    let replayed = outcome == "workspace_publish_replayed";
-    if !replayed && outcome != "workspace_published" {
-        return Err(ToolError::local(
-            "UNREADABLE_REPLY",
-            format!(
-                "unexpected outcome \"{}\"",
-                outcome.chars().take(40).collect::<String>()
-            ),
-        ));
-    }
-    let revision = reply
-        .get("revision")
-        .ok()
-        .and_then(RevisionStamp::from_json)
-        .ok_or_else(|| ToolError::local("UNREADABLE_REPLY", "the CLI reply lacks a field"))?;
-    Ok(Published { revision, replayed })
 }
 
-/// What `inspect-workspace` reports, as the engine states it.
+/// Publication status from the engine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Status {
     /// False when the published head moved since the workspace was forked (a publish is then
@@ -110,33 +60,15 @@ impl Status {
     }
 }
 
-/// Reads the reply of `inspect-workspace`.
-pub fn parse_status(exit_code: Option<i32>, stdout: &[u8]) -> Result<Status, ToolError> {
-    let reply = decode(stdout)?;
-    if let Some(error) = rejection(&reply, exit_code) {
-        return Err(error);
+impl From<WorkspaceStatus> for Status {
+    fn from(status: WorkspaceStatus) -> Self {
+        Self {
+            base_is_current: status.base_is_current,
+            unsent_revisions: status.unsent_revisions,
+            draft_sequence: status.draft_sequence,
+            published_sequence: status.published_sequence,
+        }
     }
-    let unreadable = || ToolError::local("UNREADABLE_REPLY", "the CLI reply lacks a field");
-    let workspace = reply.get("workspace").map_err(|_| unreadable())?;
-    let sequence = |key: &str| {
-        workspace
-            .get(key)
-            .ok()
-            .and_then(sequence_of)
-            .ok_or_else(unreadable)
-    };
-    let base_is_current = match workspace.get("base_is_current") {
-        Ok(Json::Bool(flag)) => *flag,
-        _ => return Err(unreadable()),
-    };
-    Ok(Status {
-        base_is_current,
-        unsent_revisions: text(workspace, "unsent_revisions")
-            .and_then(|s| s.parse().ok())
-            .ok_or_else(unreadable)?,
-        draft_sequence: sequence("draft_head")?,
-        published_sequence: sequence("published_head")?,
-    })
 }
 
 /// Where a publication is in its confirm, run, result cycle.
@@ -146,7 +78,7 @@ pub enum Phase {
     Idle,
     /// The confirm dialog is open; nothing has run.
     Confirming,
-    /// `publish-workspace` is running.
+    /// Publication is running.
     Running,
 }
 
@@ -209,22 +141,24 @@ impl Publisher {
         }
     }
 
-    /// The command the dialog would run, for display.
-    pub fn args(&self) -> Option<Vec<String>> {
+    /// The model stores for an operation on the workspace.
+    pub fn operation_target(&self) -> Option<Target> {
         let (published, workspace) = self.target().ok()?;
-        Some(publish_args(published, workspace))
+        Some(Target {
+            published: published.to_path_buf(),
+            workspace: workspace.to_path_buf(),
+        })
     }
 
-    /// Confirms the dialog: returns the command to run and moves to `Running`. Only a confirmed
-    /// dialog runs anything.
-    pub fn confirm(&mut self) -> Option<Vec<String>> {
+    /// Confirms the dialog, returning the model stores to publish and moving to `Running`.
+    pub fn confirm(&mut self) -> Option<Target> {
         if self.phase != Phase::Confirming {
             return None;
         }
-        let args = self.args()?;
+        let target = self.operation_target()?;
         self.phase = Phase::Running;
         self.note = None;
-        Some(args)
+        Some(target)
     }
 
     /// Ends the run and records its result or the engine's refusal.
@@ -239,6 +173,9 @@ impl Publisher {
                 "Published the workspace as revision {}.",
                 published.revision.label()
             )),
+            Err(error) if error.code == "OUTCOME_UNKNOWN" => {
+                Err(format!("Publication outcome is unknown: {error}"))
+            }
             Err(error) => Err(format!(
                 "Publication refused, nothing was published: {error}"
             )),
@@ -269,23 +206,15 @@ mod tests {
         Publisher::new(Some("P".into()), Some("W".into()))
     }
 
-    fn published_reply(outcome: &str) -> Vec<u8> {
-        format!(
-            "{{\"outcome\":\"{outcome}\",\"revision\":{{\"revision_id\":\"r7\",\"sequence\":\"7\",\"manifest_digest\":\"0123456789abcdef\"}}}}"
-        )
-        .into_bytes()
-    }
-
-    #[test]
-    fn the_command_is_workspace_publish_with_both_directories() {
-        assert_eq!(
-            publish_args(Path::new("P"), Path::new("W")),
-            ["publish-workspace", "--store", "P", "--workspace-dir", "W"]
-        );
-        assert_eq!(
-            status_args(Path::new("P"), Path::new("W")).first().unwrap(),
-            "inspect-workspace"
-        );
+    fn publication(replayed: bool) -> Published {
+        Published {
+            revision: RevisionStamp {
+                revision_id: "r7".into(),
+                sequence: 7,
+                manifest_digest: "0123456789abcdef".into(),
+            },
+            replayed,
+        }
     }
 
     #[test]
@@ -316,52 +245,49 @@ mod tests {
         assert_eq!(p.phase(), Phase::Idle);
         assert!(p.confirm().is_none());
         p.request().unwrap();
-        let args = p.confirm().unwrap();
-        assert_eq!(args.first().unwrap(), "publish-workspace");
+        assert_eq!(
+            p.confirm().unwrap(),
+            Target {
+                published: "P".into(),
+                workspace: "W".into(),
+            }
+        );
         assert_eq!(p.phase(), Phase::Running);
         assert!(p.confirm().is_none(), "no second run while running");
         assert!(p.request().is_err());
         p.cancel();
         assert_eq!(p.phase(), Phase::Running, "cancel does not stop a run");
-        p.finish(parse_published(
-            Some(0),
-            &published_reply("workspace_published"),
-        ));
+        p.finish(Ok(publication(false)));
         assert_eq!(p.phase(), Phase::Idle);
         assert!(p.note.clone().unwrap().unwrap().starts_with("Published"));
     }
 
     #[test]
-    fn a_published_reply_is_read_and_a_forged_outcome_is_not() {
-        let done = parse_published(Some(0), &published_reply("workspace_published")).unwrap();
-        assert_eq!(done.revision.sequence, 7);
-        assert!(!done.replayed);
-        let again =
-            parse_published(Some(0), &published_reply("workspace_publish_replayed")).unwrap();
-        assert!(again.replayed);
-        let forged = parse_published(Some(0), &published_reply("element_updated")).unwrap_err();
-        assert_eq!(forged.code, "UNREADABLE_REPLY");
-        assert_eq!(
-            parse_published(Some(0), b"{\"outcome\":\"workspace_published\"}")
-                .unwrap_err()
-                .code,
-            "UNREADABLE_REPLY"
+    fn the_panel_distinguishes_replay_and_an_unknown_publication_outcome() {
+        let mut p = both();
+        p.finish(Ok(publication(true)));
+        assert!(
+            p.note
+                .take()
+                .unwrap()
+                .unwrap()
+                .starts_with("Already published")
         );
+        p.finish(Err(ToolError::local(
+            "OUTCOME_UNKNOWN",
+            "reload the workspace",
+        )));
         assert_eq!(
-            parse_published(Some(1), b"oops").unwrap_err().code,
-            "CLI_FAILED"
+            p.note.take().unwrap().unwrap_err(),
+            "Publication outcome is unknown: reload the workspace"
         );
     }
 
     #[test]
     fn a_refusal_shows_the_message_without_the_code_and_changes_nothing_else() {
-        let refusal = br#"{"outcome":"rejected","code":"BASE_REVISION_MISMATCH","message":"the published head moved since the workspace was forked"}"#;
-        let error = parse_published(Some(2), refusal).unwrap_err();
-        assert_eq!(error.code, "BASE_REVISION_MISMATCH");
-        // A zero exit cannot hide a rejection.
-        assert_eq!(
-            parse_published(Some(0), refusal).unwrap_err().code,
-            "BASE_REVISION_MISMATCH"
+        let error = ToolError::local(
+            "BASE_REVISION_MISMATCH",
+            "the published head moved since the workspace was forked",
         );
         let mut p = both();
         p.request().unwrap();
@@ -379,27 +305,24 @@ mod tests {
 
     #[test]
     fn the_status_is_read_as_reported() {
-        let reply = br#"{"outcome":"workspace_status","workspace":{"base_is_current":false,"unsent_revisions":"2","draft_head":{"revision_id":"d","sequence":"5","manifest_digest":"x"},"published_head":{"revision_id":"p","sequence":"4","manifest_digest":"y"}}}"#;
-        let status = parse_status(Some(0), reply).unwrap();
-        assert_eq!(
-            status,
-            Status {
-                base_is_current: false,
-                unsent_revisions: 2,
-                draft_sequence: 5,
-                published_sequence: 4
-            }
-        );
+        let mut p = both();
+        p.set_status(Ok(WorkspaceStatus {
+            base_is_current: false,
+            unsent_revisions: 2,
+            draft_sequence: 5,
+            published_sequence: 4,
+        }
+        .into()));
+        let status = p.status.as_ref().unwrap();
         assert!(status.summary().contains("moved since the fork"));
         assert_eq!(
-            parse_status(Some(0), br#"{"workspace":{"base_is_current":true}}"#)
-                .unwrap_err()
-                .code,
-            "UNREADABLE_REPLY"
+            (
+                status.unsent_revisions,
+                status.draft_sequence,
+                status.published_sequence
+            ),
+            (2, 5, 4)
         );
-        let mut p = both();
-        p.set_status(Ok(status));
-        assert!(p.status.is_some());
         p.set_status(Err(ToolError::local("NOT_FOUND", "x")));
         assert!(p.status.is_none() && p.note.is_some());
     }

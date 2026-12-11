@@ -12,13 +12,13 @@
 //! reads (a test harness, a queued build step) amortizes the process start, the store open
 //! and the revision-chain verification of many commands into one invocation.
 //! A task screenshot adds approval preflight and a full check of the committed result.
+//! An atomic script pins the head digest and publishes all batchable edits as one revision.
 
 use beamcraft_host::revision::RevisionStore;
 use beamcraft_host::storage::BlobStore;
 use beamcraft_json::{Json, Limits};
+use beamcraft_model::digest::ContentDigest;
 use session::Refusal;
-use session::draft;
-use std::collections::BTreeSet;
 use std::ffi::OsString;
 
 /// Longest script file `run-script` reads; larger input is refused, never truncated.
@@ -62,12 +62,10 @@ pub fn execute(args: &[OsString]) -> std::process::ExitCode {
     };
     // Bound by name: `let _` would drop the lease (and the lock) right here.
     let _lease = lease;
-    let mut session = crate::session_cmd::Session {
-        store: &store,
-        root: options.store,
-        batch_ops: BTreeSet::new(),
-        guard: None,
-    };
+    let mut session = crate::session_cmd::Session::new(&store, options.store.clone());
+    if let Some(base) = options.atomic_base {
+        return execute_atomic(&mut session, script, base);
+    }
     let mut replies = Vec::new();
     let mut failed = 0u64;
     let mut refused = false;
@@ -85,10 +83,8 @@ pub fn execute(args: &[OsString]) -> std::process::ExitCode {
     }
     // A script that ends with an open batch abandons it, exactly as a session's EOF does:
     // nothing was on disk, so there is nothing to recover and the summary says so.
-    let abandoned = draft::take().map(|state| state.commands.len());
+    let abandoned = session.abandon_batch();
     if let Some(commands) = abandoned {
-        session.batch_ops.clear();
-        session.guard = None;
         replies.push(Json::object([
             ("exit", Json::uint(0)),
             (
@@ -116,25 +112,66 @@ pub fn execute(args: &[OsString]) -> std::process::ExitCode {
             } else {
                 None
             };
-            complete_task(&session, &out, reason, summary)
+            complete_task(&store, &options.store, &out, reason, summary)
         }
         None => (summary, 0),
     };
     print_reply(&script_envelope(summary, replies), exit)
 }
 
+/// Runs eligible commands against a single pinned draft and publishes once. No line is
+/// dispatched after a failure, even if the session already abandoned the draft.
+fn execute_atomic(
+    session: &mut crate::session_cmd::Session<'_>,
+    script: Vec<Vec<String>>,
+    base: ContentDigest,
+) -> std::process::ExitCode {
+    use beamcraft_commands::{batch, registry};
+    if script.is_empty()
+        || script.iter().any(|tokens| {
+            tokens.first().is_none_or(|word| {
+                registry::route(&OsString::from(word))
+                    .is_none_or(|route| !batch::batchable(route, word))
+            })
+        })
+    {
+        return print_refusal(&invalid_script(
+            "an atomic script requires batchable commands",
+        ));
+    }
+    if let Err(refusal) = session.batch_open_at(Some(base)) {
+        return print_refusal(&refusal);
+    }
+    for tokens in script {
+        for (reply, exit) in session.run_line(tokens) {
+            if exit != 0 {
+                return print_atomic_result(&reply, exit);
+            }
+        }
+    }
+    let (reply, exit) = session.batch_commit(&[]);
+    print_atomic_result(&reply, exit)
+}
+
+fn print_atomic_result(reply: &Json, exit: u8) -> std::process::ExitCode {
+    if crate::session_cmd::print_json(reply).is_err() {
+        return std::process::ExitCode::from(3);
+    }
+    std::process::ExitCode::from(exit)
+}
+
 fn complete_task(
-    session: &crate::session_cmd::Session<'_>,
+    store: &RevisionStore,
+    root: &str,
     out: &str,
     refused: Option<&'static str>,
     mut summary: Json,
 ) -> (Json, u8) {
-    let (checks, pin) = crate::check_cmd::task_delivery_check(session.store);
+    let (checks, pin) = crate::check_cmd::task_delivery_check(store);
     let (screenshot, exit) = match (refused, pin) {
         (Some(reason), _) => (crate::session_cmd::refusal_json(&invalid_script(reason)), 2),
         (None, Some(pin)) => {
-            let args =
-                ["screenshot-view", "--store", &session.root, "--out", out].map(OsString::from);
+            let args = ["screenshot-view", "--store", root, "--out", out].map(OsString::from);
             crate::view_screenshot::execute(&args, Some(pin))
         }
         (None, None) => return (crate::check_cmd::insert_checks(summary, checks), 2),
@@ -176,6 +213,7 @@ struct ScriptOptions {
     store: String,
     file: String,
     task_screenshot: Option<String>,
+    atomic_base: Option<ContentDigest>,
 }
 
 fn script_options(args: &[OsString]) -> Result<ScriptOptions, Refusal> {
@@ -183,6 +221,7 @@ fn script_options(args: &[OsString]) -> Result<ScriptOptions, Refusal> {
     let mut store = None;
     let mut file = None;
     let mut task_screenshot = None;
+    let mut atomic_base = None;
     for [key, value] in pairs {
         let key = key
             .to_str()
@@ -197,7 +236,12 @@ fn script_options(args: &[OsString]) -> Result<ScriptOptions, Refusal> {
             "--task-screenshot" => {
                 return Err(invalid_script("the screenshot path is not bounded"));
             }
-            _ => return Err(invalid_script("unknown run-script option")),
+            "--atomic-base" => &mut atomic_base,
+            _ => {
+                return Err(invalid_script(
+                    "unknown run-script option; use --store, --file and optionally --task-screenshot or --atomic-base",
+                ));
+            }
         };
         if slot.replace(value.to_owned()).is_some() {
             return Err(invalid_script("an option is given twice"));
@@ -208,10 +252,21 @@ fn script_options(args: &[OsString]) -> Result<ScriptOptions, Refusal> {
     }
     let store = store.ok_or_else(|| invalid_script("--store is required"))?;
     let file = file.ok_or_else(|| invalid_script("--file is required"))?;
+    if task_screenshot.is_some() && atomic_base.is_some() {
+        return Err(invalid_script(
+            "the task screenshot mode does not combine with --atomic-base",
+        ));
+    }
+    let atomic_base = atomic_base
+        .as_deref()
+        .map(str::parse)
+        .transpose()
+        .map_err(|_| invalid_script("--atomic-base requires a manifest digest"))?;
     Ok(ScriptOptions {
         store,
         file,
         task_screenshot,
+        atomic_base,
     })
 }
 

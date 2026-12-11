@@ -23,8 +23,11 @@ use beamcraft_model::digest::ContentDigest;
 use beamcraft_model::error::ErrorCode;
 use beamcraft_model::id::{ElementId, ProjectId, WorkspaceId};
 use session::Refusal;
-use session::pipeline::{control, integrity, load_base, open_base};
+use session::pipeline::{base_of, control, integrity, load_base, open_base};
 use std::collections::BTreeMap;
+
+/// Largest persisted V14 rule, in bytes.
+pub const MAX_RULE_BYTES: usize = 65_536;
 
 fn invalid(message: &'static str) -> Refusal {
     Refusal {
@@ -63,7 +66,11 @@ pub fn read(store: &RevisionStore) -> Result<Model, Refusal> {
     let damaged = |_| integrity("head manifest identity is not a UUIDv7");
     let project = ProjectId::parse(content.project().as_str()).map_err(damaged)?;
     let workspace = WorkspaceId::parse(content.workspace().as_str()).map_err(damaged)?;
-    let (_, base) = load_base(store, &project, &workspace)?;
+    let base = if session::draft::is_open() {
+        load_base(store, &project, &workspace)?.1
+    } else {
+        base_of(&revision)?
+    };
     let request = open_base(&base)?;
     let attrs = crate::attribute::attr_model_of(&request, &control())?;
     let prims = prims_of(&request)?;

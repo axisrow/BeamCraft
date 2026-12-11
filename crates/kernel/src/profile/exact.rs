@@ -171,7 +171,7 @@ fn cross_exact(ax: &Int, ay: &Int, bx: &Int, by: &Int, cx: &Int, cy: &Int) -> Op
 }
 
 /// Exact sign of `(b - a) x (c - a)`: positive when `c` is left of `a -> b`.
-pub(crate) fn orient2d(a: Point2, b: Point2, c: Point2) -> Result<Ordering, Uncertain> {
+pub fn orient2d(a: Point2, b: Point2, c: Point2) -> Result<Ordering, Uncertain> {
     // Filter: each operand difference, product and the final subtraction
     // contributes one relative rounding error u, so |error| <= 3.01u(|l|+|r|) <= 4u(|l|+|r|).
     let left = (b.x - a.x) * (c.y - a.y);
@@ -203,7 +203,7 @@ pub(crate) fn orient2d_exact(a: Point2, b: Point2, c: Point2) -> Result<Ordering
 }
 
 /// Exact sign of the shoelace area of a closed polygon (positive: counter-clockwise).
-pub(crate) fn signed_area_sign(points: &[Point2]) -> Result<Ordering, Uncertain> {
+pub fn signed_area_sign(points: &[Point2]) -> Result<Ordering, Uncertain> {
     let Some(first) = points.first() else {
         return Ok(Ordering::Equal);
     };

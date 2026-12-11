@@ -19,8 +19,6 @@
 
 use crate::plate_cmd::{definitions_json, id_error, inspection_json};
 use crate::report::report;
-use beamcraft_commands::plate::inspect;
-use beamcraft_host::{revision::RevisionStore, storage::BlobStore};
 use beamcraft_json::Json;
 use beamcraft_model::error::ErrorCode;
 use beamcraft_model::id::ElementId;
@@ -175,118 +173,136 @@ fn run(args: &[OsString]) -> Result<Output, Refusal> {
         return run_source(source, out);
     }
     let store = store.ok_or_else(|| invalid("--store is required"))?;
-    // The repro of the IFC display issue names this refusal: a path that is a file and not
-    // a store says so, instead of a bare integrity error.
-    if std::fs::metadata(store)
-        .map(|meta| !meta.is_dir())
-        .unwrap_or(false)
-    {
-        return Err(invalid(
-            "the store root is a file and not a store; render an IFC file with --source FILE",
-        ));
+    if !framed {
+        return run_store(store, out);
     }
-    let blobs = BlobStore::new(store).map_err(|e| Refusal {
-        rule_id: None,
-        code: e.code(),
-        message: "store root is not usable",
-    })?;
-    let revision_store = RevisionStore::new(blobs);
-    let inspection = inspect(&revision_store)?;
-    // A plate kept without geometry (D-7 degenerate drafts, K1 unsupported planes) has no
-    // body to draw: the snapshot leaves it out and the reply names it, so one bad contour
-    // never makes the whole revision unviewable (issue 545). Numbering, BOM and IFC still
-    // refuse such a revision.
-    let skipped_plates = Json::Array(
-        inspection
-            .unsupported_plates
-            .iter()
-            .map(|plate| Json::text(plate.authored.id.to_string()))
-            .collect(),
-    );
-    if let Some(error) = inspection.reference_view_error {
-        return Err(error);
+    let inspection = beamcraft_commands::view::inspect_store(store)?;
+    let bundle = beamcraft_commands::view::bundle(&inspection)?;
+    // The store is named so the project's environment profiles are listed beside the model's.
+    let listing = BTreeMap::from([("--store", *store)]);
+    let definitions = with_definitions.then(|| printed(definitions_json(&inspection, &listing)));
+    let element = with_element.map(|id| printed(inspection_json(&inspection, Some(id))));
+    let mut head = if with_grids {
+        GRID_FRAME_MAGIC
+    } else {
+        FRAME_MAGIC
     }
-    let snapshot = &inspection.snapshot;
-    let bundle = snapshot.to_bundle().map_err(|e| Refusal {
-        rule_id: None,
-        code: e.f04_code(),
-        message: "the view snapshot could not be bundled",
-    })?;
-    if framed {
-        // The store is named so the project's environment profiles are listed beside the model's.
-        let listing = BTreeMap::from([("--store", *store)]);
-        let definitions =
-            with_definitions.then(|| printed(definitions_json(&inspection, &listing)));
-        let element = with_element.map(|id| printed(inspection_json(&inspection, Some(id))));
-        let mut head = if with_grids {
-            GRID_FRAME_MAGIC
+    .to_vec();
+    section(&mut head, definitions.as_deref())?;
+    section(&mut head, element.as_deref())?;
+    if with_grids {
+        let grids = printed(beamcraft_commands::view::guides(&inspection).and_then(render_guides));
+        section(&mut head, Some(&grids))?;
+    }
+    if crate::check_cmd::task_configured() {
+        report_task_checks(store, &inspection.revision.revision_id);
+    }
+    Ok(Output::Framed { head, bundle })
+}
+
+fn render_guides(guides: beamcraft_commands::view::ViewGuides) -> Result<Json, Refusal> {
+    let grids = crate::grid_cmd::grid_views_json(&guides.grids)?;
+    let member_axes = guides
+        .member_axes
+        .into_iter()
+        .map(|axis| {
+            let points = axis
+                .points
+                .into_iter()
+                .map(crate::plate_cmd::triple)
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(Json::object([
+                ("element_id", Json::text(axis.id.to_string())),
+                ("points_mm", Json::Array(points)),
+            ]))
+        })
+        .collect::<Result<Vec<_>, Refusal>>()?;
+    let part_classes = guides
+        .classes
+        .into_iter()
+        .map(|record| {
+            Json::object([
+                ("element_id", Json::text(record.id.to_string())),
+                ("class", Json::Number(record.class.to_string())),
+            ])
+        })
+        .collect();
+    Ok(Json::object([
+        ("outcome", Json::text("grids")),
+        ("grids", grids),
+        ("member_axes", Json::Array(member_axes)),
+        ("part_classes", Json::Array(part_classes)),
+    ]))
+}
+
+fn worker_refusal(error: beamcraft_commands::worker::Failure) -> Output {
+    let diagnostics = error
+        .rule_id
+        .into_iter()
+        .map(|rule| {
+            Json::object([
+                ("rule_id", Json::text(rule)),
+                ("severity", Json::text("error")),
+                ("code", Json::text(error.code.as_str())),
+                ("message", Json::text(error.message.as_str())),
+            ])
+        })
+        .collect();
+    Output::Json(
+        Json::object([
+            ("outcome", Json::text("rejected")),
+            ("code", Json::text(error.code.as_str())),
+            ("message", Json::text(error.message)),
+            ("observed_context", Json::Null),
+            ("diagnostics", Json::Array(diagnostics)),
+        ]),
+        if error.code == ErrorCode::BackendUnavailable {
+            3
         } else {
-            FRAME_MAGIC
-        }
-        .to_vec();
-        section(&mut head, definitions.as_deref())?;
-        section(&mut head, element.as_deref())?;
-        if with_grids {
-            let grids = printed(
-                crate::grid_cmd::views_json(&inspection.grids).and_then(|grids| {
-                    let axes = steel::engine::snap::member_snap_axes(&inspection.members)
-                        .map_err(|_| invalid("member snap reference limit exceeded"))?;
-                    let axes = axes
-                        .iter()
-                        .map(|axis| {
-                            let points = axis
-                                .points_mm
-                                .iter()
-                                .map(|point| {
-                                    point
-                                        .iter()
-                                        .map(|v| crate::plate_cmd::num(*v))
-                                        .collect::<Result<Vec<_>, _>>()
-                                        .map(Json::Array)
-                                })
-                                .collect::<Result<Vec<_>, _>>()?;
-                            Ok(Json::object([
-                                ("element_id", Json::text(axis.element_id.to_string())),
-                                ("points_mm", Json::Array(points)),
-                            ]))
-                        })
-                        .collect::<Result<Vec<_>, Refusal>>()?;
-                    let part_classes = inspection
-                        .elements
-                        .iter()
-                        .filter_map(|(id, meta)| {
-                            (!meta.deactivated)
-                                .then_some(meta.class)
-                                .flatten()
-                                .map(|class| {
-                                    Json::object([
-                                        ("element_id", Json::text(id.to_string())),
-                                        ("class", Json::Number(class.to_string())),
-                                    ])
-                                })
-                        })
-                        .collect::<Vec<_>>();
-                    Ok(Json::object([
-                        ("outcome", Json::text("grids")),
-                        ("grids", grids),
-                        ("member_axes", Json::Array(axes)),
-                        ("part_classes", Json::Array(part_classes)),
-                    ]))
-                }),
-            );
-            section(&mut head, Some(&grids))?;
-        }
+            2
+        },
+    )
+}
+
+fn run_store(store: &str, out: &str) -> Result<Output, Refusal> {
+    let beamcraft_commands::worker::StoreView { bundle, facts, .. } =
+        match beamcraft_commands::worker::store_view(store, None) {
+            Ok(view) => view,
+            Err(error) => return Ok(worker_refusal(error)),
+        };
+    if out == "-" {
         if crate::check_cmd::task_configured() {
-            report_task_checks(&revision_store, &inspection.revision.revision_id);
-        }
-        return Ok(Output::Framed { head, bundle });
-    }
-    if *out == "-" {
-        if crate::check_cmd::task_configured() {
-            report_task_checks(&revision_store, &inspection.revision.revision_id);
+            report_task_checks(store, &facts.revision_id);
         }
         return Ok(Output::Raw(bundle));
     }
+    write_bundle(out, &bundle)?;
+    Ok(Output::Json(
+        Json::object([
+            ("outcome", Json::text("view_exported")),
+            ("revision_id", Json::text(facts.revision_id)),
+            ("token", Json::text(facts.token)),
+            ("elements", Json::text(facts.elements.to_string())),
+            ("meshes", Json::text(facts.meshes.to_string())),
+            ("bytes", Json::text(bundle.len().to_string())),
+            (
+                "skipped_plates",
+                Json::Array(facts.skipped_plates.into_iter().map(Json::text).collect()),
+            ),
+        ]),
+        0,
+    ))
+}
+
+/// The follow-up model checks of one store root, reported when a task configured them.
+/// An operational failure reports the checks as unavailable, never green.
+fn report_task_checks(store: &str, revision_id: &str) {
+    let result = Json::object([("revision_id", Json::text(revision_id))]);
+    let checks = crate::check_cmd::summary_for_root(store, &result);
+    crate::check_cmd::write_task_report(checks);
+}
+
+fn write_bundle(out: &str, bundle: &[u8]) -> Result<(), Refusal> {
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -296,41 +312,24 @@ fn run(args: &[OsString]) -> Result<Output, Refusal> {
             code: ErrorCode::InvalidArgument,
             message: "the output file exists or cannot be created",
         })?;
-    file.write_all(&bundle)
+    file.write_all(bundle)
         .and_then(|()| file.sync_all())
         .map_err(|_| Refusal {
             rule_id: None,
             code: ErrorCode::BackendUnavailable,
             message: "the bundle could not be written",
-        })?;
-    Ok(Output::Json(
-        Json::object([
-            ("outcome", Json::text("view_exported")),
-            (
-                "revision_id",
-                Json::text(inspection.revision.revision_id.clone()),
-            ),
-            ("token", Json::text(snapshot.token().as_str())),
-            ("elements", Json::text(snapshot.len().to_string())),
-            ("meshes", Json::text(snapshot.meshes().len().to_string())),
-            ("bytes", Json::text(bundle.len().to_string())),
-            ("skipped_plates", skipped_plates),
-        ]),
-        0,
-    ))
+        })
 }
 
-fn report_task_checks(store: &RevisionStore, revision_id: &str) {
-    let result = Json::object([("revision_id", Json::text(revision_id))]);
-    let checks = crate::check_cmd::summary_for_store(store, &result);
-    crate::check_cmd::write_task_report(checks);
-}
-
-/// The bundle of a source IFC file ([`crate::ifc_view`]): raw bytes for `--out -`, else a
+/// The bundle of a source IFC file ([`beamcraft_commands::ifc_view`]): raw bytes for `--out -`, else a
 /// new file and the JSON summary. The reply keeps the source facts beside the snapshot
 /// facts, so the file a picture came from is named in the same answer.
 fn run_source(source: &str, out: &str) -> Result<Output, Refusal> {
-    let (bundle, facts) = crate::ifc_view::bundle(source)?;
+    let view = match beamcraft_commands::worker::foreign_view(source, false, None) {
+        Ok(view) => view,
+        Err(error) => return Ok(worker_refusal(error)),
+    };
+    let beamcraft_commands::worker::ForeignView { bundle, facts, .. } = view;
     if out == "-" {
         if crate::check_cmd::task_configured() {
             crate::check_cmd::write_task_report(crate::check_cmd::task_unknown(
@@ -339,22 +338,7 @@ fn run_source(source: &str, out: &str) -> Result<Output, Refusal> {
         }
         return Ok(Output::Raw(bundle));
     }
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(out)
-        .map_err(|_| Refusal {
-            rule_id: None,
-            code: ErrorCode::InvalidArgument,
-            message: "the output file exists or cannot be created",
-        })?;
-    file.write_all(&bundle)
-        .and_then(|()| file.sync_all())
-        .map_err(|_| Refusal {
-            rule_id: None,
-            code: ErrorCode::BackendUnavailable,
-            message: "the bundle could not be written",
-        })?;
+    write_bundle(out, &bundle)?;
     Ok(Output::Json(
         Json::object([
             ("outcome", Json::text("view_exported")),

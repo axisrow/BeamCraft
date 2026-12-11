@@ -1100,13 +1100,15 @@ pub enum SnapKind {
     /// The nearest point of a construction object's helper plane (T02).
     ConstructionPlane,
     /// The foot of the perpendicular from the last picked point ([`SnapContext::from`]) on a
-    /// member reference axis or a grid segment.
+    /// member reference axis, physical edge or grid segment.
     Perpendicular,
+    /// A point on the common boundary of two model bodies.
+    Intersection,
 }
 
 impl SnapKind {
     /// Every kind, in rank order: the order the snap panel lists them in.
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::Vertex,
         Self::AxisEnd,
         Self::Axis,
@@ -1123,6 +1125,7 @@ impl SnapKind {
         Self::ConstructionCircle,
         Self::ConstructionPlane,
         Self::Perpendicular,
+        Self::Intersection,
     ];
 
     /// The wire token.
@@ -1144,6 +1147,7 @@ impl SnapKind {
             Self::ConstructionCircle => "construction_circle",
             Self::ConstructionPlane => "construction_plane",
             Self::Perpendicular => "perpendicular",
+            Self::Intersection => "intersection",
         }
     }
 
@@ -1166,6 +1170,7 @@ impl SnapKind {
             "construction_circle" => Some(Self::ConstructionCircle),
             "construction_plane" => Some(Self::ConstructionPlane),
             "perpendicular" => Some(Self::Perpendicular),
+            "intersection" => Some(Self::Intersection),
             _ => None,
         }
     }
@@ -1188,6 +1193,7 @@ impl SnapKind {
             Self::ConstructionCircle => 13,
             Self::ConstructionPlane => 14,
             Self::Perpendicular => 15,
+            Self::Intersection => 16,
         }
     }
 
@@ -1313,6 +1319,7 @@ enum SnapOrigin {
 }
 
 /// Pinned construction-coordinate context. Source/type gates apply before truncation.
+#[derive(Clone, Copy)]
 pub struct SnapContext<'a> {
     /// Complete visible grid set; no magnetic relationship is created.
     pub grids: &'a [beamcraft_model::grid::Grid],
@@ -1322,6 +1329,9 @@ pub struct SnapContext<'a> {
     pub construction: &'a [beamcraft_model::construction::ConstructionObject],
     /// Restrict candidates to this working plane, preserving their exact coordinates.
     pub plane: Option<crate::work_plane::WorkPlane>,
+    /// In a face-on view, consider physical edges and member axes at any depth.
+    /// The perpendicular is measured in this plane, but hits retain their world coordinates.
+    pub line_projection: Option<crate::work_plane::WorkPlane>,
     /// Optional cursor ray: accept a cone around the pointer instead of a sphere around a point.
     pub cursor: Option<SnapCursor>,
     /// Which geometry families may supply candidates.
@@ -1339,6 +1349,7 @@ impl Default for SnapContext<'_> {
             member_axes: &[],
             construction: &[],
             plane: None,
+            line_projection: None,
             cursor: None,
             sources: SnapSources::default(),
             nearest: true,
@@ -1347,6 +1358,13 @@ impl Default for SnapContext<'_> {
     }
 }
 impl SnapContext<'_> {
+    fn line_context(&self) -> Self {
+        Self {
+            plane: self.plane.filter(|_| self.line_projection.is_none()),
+            ..*self
+        }
+    }
+
     fn allows(&self, kind: SnapKind, origin: SnapOrigin) -> bool {
         let source = match origin {
             SnapOrigin::Geometry => self.sources.geometry,
@@ -1448,15 +1466,39 @@ fn closest_in_plane(p: V3, a: V3, b: V3, context: &SnapContext<'_>) -> Option<(V
         }
     }
     if let Some(cursor) = context.cursor {
-        let (_, point, _) = segment_segment(
-            cursor.origin,
-            add(cursor.origin, scale(cursor.direction, MAX_T_MM)),
-            a,
-            b,
-        );
+        let (_, point, _) = segment_segment(cursor.origin, scale(cursor.direction, MAX_T_MM), a, b);
         return Some(closest_on_segment(point, a, b));
     }
     Some(closest_on_segment(p, a, b))
+}
+
+/// Finds the point nearest the cursor on a precomputed joint. A plane admits points lying on
+/// it, including where the joint crosses it. Equal projected distances prefer the near joint.
+pub fn snap_intersection(
+    segments: &[crate::query::intersection::DisplaySegment],
+    cursor: SnapCursor,
+    plane: Option<crate::work_plane::WorkPlane>,
+    visible: impl Fn(&crate::query::intersection::DisplaySegment, V3) -> bool,
+) -> Option<V3> {
+    let context = SnapContext {
+        cursor: Some(cursor),
+        plane,
+        ..Default::default()
+    };
+    segments
+        .iter()
+        .filter_map(|segment| {
+            let [a, b] = segment.points;
+            let (point, _) = closest_in_plane(cursor.origin, a, b, &context)?;
+            let distance = snap_distance(cursor.origin, point, 0.0, &context)?;
+            if !visible(segment, point) {
+                return None;
+            }
+            let depth = dot(sub(point, cursor.origin), cursor.direction);
+            Some((point, quantum(distance), depth))
+        })
+        .min_by(|(_, a, za), (_, b, zb)| a.total_cmp(b).then_with(|| za.total_cmp(zb)))
+        .map(|(point, _, _)| point.map(clean_snap_mm))
 }
 
 fn snap_order(a: &SnapCandidate, b: &SnapCandidate) -> Ordering {
@@ -1566,6 +1608,7 @@ fn snap_bodies(
     }
     let p = query.point_mm;
     let band = query.radius_mm + EPS_PICK_MM;
+    let line_context = context.line_context();
     let mut candidates = Vec::new();
     let mut truncated = false;
     let mut skipped = Vec::new();
@@ -1589,7 +1632,11 @@ fn snap_bodies(
             if !(distance.is_finite() && finite(point)) {
                 return Err(uncertain());
             }
-            if let Some(distance) = snap_distance(p, point, band, context) {
+            let candidate_context = match kind {
+                SnapKind::Axis | SnapKind::Edge | SnapKind::Perpendicular => &line_context,
+                _ => context,
+            };
+            if let Some(distance) = snap_distance(p, point, band, candidate_context) {
                 candidates.push(SnapCandidate {
                     grid: None,
                     element_id: entry.id,
@@ -1613,6 +1660,18 @@ fn snap_bodies(
             }
             for edge in features.edges {
                 let [a, b] = edge.ends;
+                if query.kinds.contains(&SnapKind::Perpendicular)
+                    && let Some((point, s)) = context
+                        .from
+                        .and_then(|from| perpendicular_foot(from, a, b, context.line_projection))
+                {
+                    push(
+                        SnapKind::Perpendicular,
+                        Some(edge.id.clone()),
+                        Some(s),
+                        point,
+                    )?;
+                }
                 if query.kinds.contains(&SnapKind::Midpoint) {
                     push(
                         SnapKind::Midpoint,
@@ -1622,7 +1681,7 @@ fn snap_bodies(
                     )?;
                 }
                 if query.kinds.contains(&SnapKind::Edge)
-                    && let Some((point, s)) = closest_in_plane(p, a, b, context)
+                    && let Some((point, s)) = closest_in_plane(p, a, b, &line_context)
                 {
                     push(SnapKind::Edge, Some(edge.id), Some(s), point)?;
                 }
@@ -1644,6 +1703,13 @@ fn snap_bodies(
         for role in 0..12 {
             let [a, b] = features.edge(role).ok_or_else(uncertain)?;
             let id = features.id(FeatureKind::Edge, role).ok_or_else(uncertain)?;
+            if query.kinds.contains(&SnapKind::Perpendicular)
+                && let Some((point, s)) = context
+                    .from
+                    .and_then(|from| perpendicular_foot(from, a, b, context.line_projection))
+            {
+                push(SnapKind::Perpendicular, Some(id.clone()), Some(s), point)?;
+            }
             if query.kinds.contains(&SnapKind::Midpoint) {
                 push(
                     SnapKind::Midpoint,
@@ -1653,7 +1719,7 @@ fn snap_bodies(
                 )?;
             }
             if query.kinds.contains(&SnapKind::Edge)
-                && let Some((point, s)) = closest_in_plane(p, a, b, context)
+                && let Some((point, s)) = closest_in_plane(p, a, b, &line_context)
             {
                 push(SnapKind::Edge, Some(id), Some(s), point)?;
             }
@@ -1667,7 +1733,7 @@ fn snap_bodies(
                 push(SnapKind::AxisEnd, None, Some(1.0), end)?;
             }
             if query.kinds.contains(&SnapKind::Axis)
-                && let Some((point, s)) = closest_in_plane(p, start, end, context)
+                && let Some((point, s)) = closest_in_plane(p, start, end, &line_context)
             {
                 push(SnapKind::Axis, None, Some(s), point)?;
             }
@@ -1692,7 +1758,12 @@ fn snap_bodies(
                 if !context.allows(kind, SnapOrigin::Reference) {
                     return;
                 }
-                if let Some(distance) = snap_distance(p, point, band, context) {
+                let candidate_context = if kind == SnapKind::Axis {
+                    &line_context
+                } else {
+                    context
+                };
+                if let Some(distance) = snap_distance(p, point, band, candidate_context) {
                     candidates.push(SnapCandidate {
                         grid: None,
                         element_id: axis.element_id,
@@ -1714,7 +1785,7 @@ fn snap_bodies(
                 }
             }
             if query.kinds.contains(&SnapKind::Axis)
-                && let Some((point, s)) = closest_in_plane(p, *a, *b, context)
+                && let Some((point, s)) = closest_in_plane(p, *a, *b, &line_context)
             {
                 push_axis(SnapKind::Axis, point, s);
             }
@@ -1973,13 +2044,22 @@ pub fn snap_with_context(
 
 /// The foot of the perpendicular from `from` on `[a, b]`, with its parameter along the segment,
 /// when it falls inside the segment.
-fn perpendicular_foot(from: V3, a: V3, b: V3) -> Option<(V3, f64)> {
+fn perpendicular_foot(
+    from: V3,
+    a: V3,
+    b: V3,
+    projection: Option<crate::work_plane::WorkPlane>,
+) -> Option<(V3, f64)> {
     let d = sub(b, a);
-    let length = dot(d, d);
-    if !(length > 0.0 && length.is_finite()) {
+    let along = projection.map_or(d, |plane| {
+        let n = plane.normal();
+        sub(d, scale(n, dot(d, n)))
+    });
+    let length = dot(along, along);
+    if !(length > EPS_PICK_MM * EPS_PICK_MM && length.is_finite()) {
         return None;
     }
-    let t = dot(sub(from, a), d) / length;
+    let t = dot(sub(from, a), along) / length;
     (0.0..=1.0).contains(&t).then(|| (add(a, scale(d, t)), t))
 }
 
@@ -1995,8 +2075,14 @@ fn perpendicular_candidates(
     if !from.iter().all(|v| v.is_finite()) {
         return Err(input());
     }
-    let push = |result: &mut SnapResult, element_id, grid, foot, t| {
-        if let Some(distance) = snap_distance(query.point_mm, foot, band, context) {
+    let line_context = context.line_context();
+    let push = |result: &mut SnapResult, element_id, grid: Option<GridSnapIdentity>, foot, t| {
+        let candidate_context = if grid.is_some() {
+            context
+        } else {
+            &line_context
+        };
+        if let Some(distance) = snap_distance(query.point_mm, foot, band, candidate_context) {
             result.candidates.push(SnapCandidate {
                 grid,
                 element_id,
@@ -2014,7 +2100,7 @@ fn perpendicular_candidates(
                 let (Some(a), Some(b)) = (pair.first(), pair.get(1)) else {
                     continue;
                 };
-                if let Some((foot, t)) = perpendicular_foot(from, *a, *b) {
+                if let Some((foot, t)) = perpendicular_foot(from, *a, *b, context.line_projection) {
                     push(result, axis.element_id, None, foot, t);
                 }
             }
@@ -2029,7 +2115,7 @@ fn perpendicular_candidates(
                 let [ax, ay] = local_to_world(grid, line.start);
                 let [bx, by] = local_to_world(grid, line.end);
                 let z = from[2];
-                if let Some((foot, t)) = perpendicular_foot(from, [ax, ay, z], [bx, by, z]) {
+                if let Some((foot, t)) = perpendicular_foot(from, [ax, ay, z], [bx, by, z], None) {
                     let identity = GridSnapIdentity {
                         axis_id: line.axis_id,
                         other_axis_id: None,

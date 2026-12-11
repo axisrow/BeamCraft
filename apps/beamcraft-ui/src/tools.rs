@@ -1,16 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 // SPDX-FileCopyrightText: 2026 Apibim
 
-//! V05.1 create tools, as pure logic: the entered parameters become the argument list of the same
-//! `beamcraft create-plate` / `create-member` commands the CLI user types, and the CLI's JSON
-//! reply becomes a result or an error to show. Nothing here touches a window, a GPU or a process,
-//! so all of it is unit-testable; [`crate::command`] runs the process.
-//!
-//! The UI never computes engineering geometry. It checks only that a number is a finite decimal
-//! and that required choices are made, then forwards the text. Every rule about shapes, limits,
-//! profiles and materials stays in the engine, and its refusal (a stable code and a message) is
-//! kept intact; the UI shows the message without its technical code prefix.
+//! Plate and member forms, placement input and creation results. The forms prepare typed
+//! operations for the model worker. The engine owns geometry admission and returns stable refusals.
 
+pub use beamcraft_commands::part_creation::StraightKind as MemberKind;
+use beamcraft_commands::part_creation::{Member, NewPart, Outline, Profile, Shape};
+#[cfg(test)]
 use beamcraft_json::{Json, Limits};
 use std::fmt;
 use std::path::Path;
@@ -28,42 +24,6 @@ pub enum ToolKind {
     Plate,
     /// A straight beam or column (`create-member`).
     Member,
-}
-
-impl ToolKind {
-    /// The CLI command this tool runs.
-    pub fn command(self) -> &'static str {
-        match self {
-            Self::Plate => "create-plate",
-            Self::Member => "create-member",
-        }
-    }
-
-    fn noun(self) -> &'static str {
-        match self {
-            Self::Plate => "plate",
-            Self::Member => "member",
-        }
-    }
-}
-
-/// The member kinds the CLI accepts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MemberKind {
-    /// `--kind beam`.
-    Beam,
-    /// `--kind column`.
-    Column,
-}
-
-impl MemberKind {
-    /// The value of `--kind`.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Beam => "beam",
-            Self::Column => "column",
-        }
-    }
 }
 
 /// A refused form field: shown next to the tool, nothing is run.
@@ -216,32 +176,16 @@ pub fn orientation_or_identity(text: &str) -> Option<[f64; 4]> {
         .ok()
 }
 
-/// One command, ready to run: the arguments after the binary name and a display summary.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One typed creation, ready to submit to the model worker.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Prepared {
-    /// The tool.
+    /// The active tool.
     pub kind: ToolKind,
-    /// The arguments exactly as passed to the CLI, starting with the command name.
-    pub args: Vec<String>,
+    /// Part parameters and their target store.
+    pub request: NewPart,
 }
 
-impl Prepared {
-    /// The argument list, one JSON string per line. It is not a shell command line: no shell
-    /// quoting rule is claimed, and every argument (spaces, quotes, backslashes, control
-    /// characters) is shown unambiguously as the process receives it.
-    pub fn argument_list(&self) -> String {
-        let mut list = String::new();
-        for arg in &self.args {
-            if !list.is_empty() {
-                list.push('\n');
-            }
-            list.push_str(&crate::json_string(arg));
-        }
-        list
-    }
-}
-
-fn number(field: &'static str, text: &str) -> Result<String, FormError> {
+fn number(field: &'static str, text: &str) -> Result<f64, FormError> {
     let text = text.trim();
     if text.is_empty() || text.len() > 32 {
         return Err(FormError {
@@ -250,7 +194,7 @@ fn number(field: &'static str, text: &str) -> Result<String, FormError> {
         });
     }
     match text.parse::<f64>() {
-        Ok(value) if value.is_finite() => Ok(text.to_owned()),
+        Ok(value) if value.is_finite() => Ok(value),
         // Say why the text does not parse: a decimal comma is the usual reason, and the value
         // itself may well be finite.
         Ok(_) => Err(FormError {
@@ -266,101 +210,85 @@ fn number(field: &'static str, text: &str) -> Result<String, FormError> {
 
 fn point(field: &'static str, parts: &[String; 3]) -> Result<String, FormError> {
     let [x, y, z] = parts;
-    Ok(format!(
-        "{},{},{}",
-        number(field, x)?,
-        number(field, y)?,
-        number(field, z)?
-    ))
+    for part in parts {
+        number(field, part)?;
+    }
+    Ok(format!("{},{},{}", x.trim(), y.trim(), z.trim()))
 }
 
-/// `X,Y,Z,W`, each a finite decimal: the quaternion form of `--orientation-xyzw`.
-fn quaternion(field: &'static str, text: &str) -> Result<String, FormError> {
-    let text = text.trim();
-    let parts: Vec<&str> = text.split(',').map(str::trim).collect();
-    if parts.len() != 4 {
+fn quaternion(field: &'static str, text: &str) -> Result<[f64; 4], FormError> {
+    let parts: Vec<_> = text.split(',').take(5).collect();
+    let [x, y, z, w] = parts.as_slice() else {
         return Err(FormError {
             field,
             message: "enter four numbers X,Y,Z,W".into(),
         });
-    }
-    for part in &parts {
-        number(field, part)?;
-    }
-    Ok(text.to_owned())
+    };
+    Ok([
+        number(field, x)?,
+        number(field, y)?,
+        number(field, z)?,
+        number(field, w)?,
+    ])
 }
 
-fn push_name(args: &mut Vec<String>, name: &str) -> Result<(), FormError> {
-    let name = name.trim();
-    // The engine admits labels by byte length; counting characters let a Cyrillic name pass
-    // the field and Preview and fail at Commit.
-    if name.len() > MAX_TEXT {
+fn name(text: &str) -> Result<Option<String>, FormError> {
+    let text = text.trim();
+    if text.len() > MAX_TEXT {
         return Err(FormError {
             field: "Name",
             message: format!("at most {MAX_TEXT} bytes"),
         });
     }
-    if !name.is_empty() {
-        args.extend(["--name".into(), name.to_owned()]);
-    }
-    Ok(())
+    Ok((!text.is_empty()).then(|| text.to_owned()))
 }
 
-/// Appends `--actor-id` when the window records an author.
-pub(crate) fn push_actor(args: &mut Vec<String>, actor: Option<&str>) {
-    if let Some(actor) = actor {
-        args.extend(["--actor-id".into(), actor.to_owned()]);
+fn part_class(text: &str) -> Result<i32, FormError> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(0);
     }
-}
-
-fn push_material(args: &mut Vec<String>, material: Option<&String>) {
-    if let Some(digest) = material {
-        args.extend(["--material-digest".into(), digest.clone()]);
-    }
+    text.parse().map_err(|_| FormError {
+        field: "Class",
+        message: "enter an integer in the int32 range".into(),
+    })
 }
 
 impl PlateForm {
-    /// The `create-plate` command for this form on `store`.
+    /// Prepares a plate input from the current form.
     pub fn prepare(&self, store: &Path) -> Result<Prepared, FormError> {
-        let mut args = vec![
-            "create-plate".to_owned(),
-            "--store".into(),
-            store.to_string_lossy().into_owned(),
-        ];
-        if self.contour.is_empty() {
-            args.extend([
-                "--width".into(),
-                number("Width", &self.width)?,
-                "--length".into(),
-                number("Length", &self.length)?,
-            ]);
+        let outline = if self.contour.is_empty() {
+            Outline::Rectangle {
+                width_mm: number("Width", &self.width)?,
+                length_mm: number("Length", &self.length)?,
+            }
         } else {
-            // The CLI adapter admits at most 4096 bytes in one argument.
             if self.contour.len() > 4096 {
                 return Err(FormError {
                     field: "Contour",
                     message: "The contour exceeds the supported coordinate text limit (4096 bytes). Use fewer vertices or simpler coordinates.".into(),
                 });
             }
-            args.extend(["--contour".into(), self.contour.clone()]);
-            args.extend(["--normalize-winding".into(), "true".into()]);
-        }
-        args.extend(["--thickness".into(), number("Thickness", &self.thickness)?]);
-        if !matches!(self.thickness_side.as_str(), "" | "top") {
-            args.extend(["--thickness-side".into(), self.thickness_side.clone()]);
-        }
-        push_name(&mut args, &self.name)?;
-        if !self.class.trim().is_empty() {
-            let class = self.class.trim().parse::<i32>().map_err(|_| FormError {
-                field: "Class",
-                message: "enter an integer in the int32 range".into(),
-            })?;
-            args.extend(["--class".into(), class.to_string()]);
-        }
-        push_material(&mut args, self.material.as_ref());
+            Outline::Contour(self.contour.clone())
+        };
+        let thickness_mm = number("Thickness", &self.thickness)?;
+        let thickness_side = (!matches!(self.thickness_side.as_str(), "" | "top"))
+            .then(|| self.thickness_side.clone());
         Ok(Prepared {
             kind: ToolKind::Plate,
-            args,
+            request: NewPart {
+                store: store.to_path_buf(),
+                actor: None,
+                name: name(&self.name)?,
+                class: part_class(&self.class)?,
+                material: self.material.clone(),
+                plane: None,
+                shape: Shape::Plate {
+                    outline,
+                    thickness_mm,
+                    thickness_side,
+                },
+            },
         })
     }
 }
@@ -442,52 +370,40 @@ impl MemberForm {
             field: "Profile",
             message: "choose a profile definition of the store".into(),
         })?;
-        let mut args = vec![
-            "create-member".to_owned(),
-            "--store".into(),
-            store.to_string_lossy().into_owned(),
-            "--kind".into(),
-            self.kind.as_str().into(),
-            "--start".into(),
-            start,
-            "--end".into(),
-            end,
-            if profile.starts_with(BY_NAME) {
-                "--profile"
-            } else {
-                "--profile-digest"
-            }
-            .into(),
-            profile.strip_prefix(BY_NAME).unwrap_or(profile).to_owned(),
-        ];
-        push_name(&mut args, &self.name)?;
-        if !self.class.trim().is_empty() {
-            let class = self.class.trim().parse::<i32>().map_err(|_| FormError {
-                field: "Class",
-                message: "enter an integer in the int32 range".into(),
-            })?;
-            args.extend(["--class".into(), class.to_string()]);
-        }
-        push_material(&mut args, self.material.as_ref());
-        // An empty field keeps the flag absent, so the planar form builds exactly the command it
-        // always did; the engine owns every rule about rolls and quaternions.
-        if self.axis_lock != beamcraft_engine::coordinate::AxisLock::None {
-            args.extend(["--axis-lock".into(), self.axis_lock.token().into()]);
-        }
-        self.push_position(&mut args)?;
-        if let Some(radians) = self.roll_radians()? {
-            args.extend(["--roll".into(), radians.to_string()]);
-        }
+        let profile = match profile.strip_prefix(BY_NAME) {
+            Some(name) => Profile::Named(name.to_owned()),
+            None => Profile::Pinned(profile.clone()),
+        };
         let orientation = self.orientation.trim();
-        if !orientation.is_empty() {
-            args.extend([
-                "--orientation-xyzw".into(),
-                quaternion("Orientation", orientation)?,
-            ]);
+        if plane.is_some() && !orientation.is_empty() {
+            return Err(FormError {
+                field: "Work plane",
+                message: "clear the explicit orientation before using a work plane".into(),
+            });
         }
+        let orientation_xyzw = (!orientation.is_empty())
+            .then(|| quaternion("Orientation", orientation))
+            .transpose()?;
         Ok(Prepared {
             kind: ToolKind::Member,
-            args,
+            request: NewPart {
+                store: store.to_path_buf(),
+                actor: None,
+                name: name(&self.name)?,
+                class: part_class(&self.class)?,
+                material: self.material.clone(),
+                plane: plane.map(Into::into),
+                shape: Shape::Member(Member {
+                    kind: self.kind,
+                    start,
+                    end,
+                    axis_lock: self.axis_lock.token().to_owned(),
+                    profile,
+                    roll_rad: self.roll_radians()?,
+                    orientation_xyzw,
+                    position: self.section_placement()?.map(Into::into),
+                }),
+            },
         })
     }
 
@@ -508,66 +424,25 @@ impl MemberForm {
         Ok(Some(degrees.to_radians()))
     }
 
-    /// Adds the position on the axis. The default position adds nothing; any other replaces the
-    /// position whole, so all six values are sent.
-    fn push_position(&self, args: &mut Vec<String>) -> Result<(), FormError> {
-        let default = Self::default();
-        let position = |f: &Self| {
-            [
-                f.plane.trim().to_owned(),
-                f.plane_offset.trim().to_owned(),
-                f.depth.trim().to_owned(),
-                f.depth_offset.trim().to_owned(),
-                f.start_offset.trim().to_owned(),
-                f.end_offset.trim().to_owned(),
-            ]
-        };
-        if position(self) == position(&default) {
-            return Ok(());
-        }
-        for (flag, label, value) in [
-            (
-                "--section-plane-offset",
-                "On plane offset",
-                &self.plane_offset,
-            ),
-            (
-                "--section-depth-offset",
-                "At depth offset",
-                &self.depth_offset,
-            ),
-            ("--start-offset", "Start offset", &self.start_offset),
-            ("--end-offset", "End offset", &self.end_offset),
-        ] {
-            args.extend([flag.to_owned(), number(label, value.trim())?]);
-        }
-        args.extend([
-            "--section-plane".to_owned(),
-            self.plane.clone(),
-            "--section-depth".to_owned(),
-            self.depth.clone(),
-        ]);
-        Ok(())
+    fn position_fields(&self) -> [&str; 6] {
+        [
+            self.plane.trim(),
+            self.plane_offset.trim(),
+            self.depth.trim(),
+            self.depth_offset.trim(),
+            self.start_offset.trim(),
+            self.end_offset.trim(),
+        ]
     }
 
-    /// The position on the axis as the engine authors it from the flags `push_position` sends:
-    /// `None` for the default position (no flag), otherwise the whole position. The ghost uses
-    /// it, so the preview sits where Commit puts the member.
+    /// The authored section position. The ghost and the committed part use the same terms.
     pub fn section_placement(
         &self,
     ) -> Result<Option<steel::model::command::SectionPlacement>, FormError> {
         use steel::model::command::{SectionDepthPosition, SectionPlanePosition};
-        let mut flags = Vec::new();
-        self.push_position(&mut flags)?;
-        if flags.is_empty() {
+        if self.position_fields() == Self::default().position_fields() {
             return Ok(None);
         }
-        let value = |label, text: &str| -> Result<f64, FormError> {
-            number(label, text)?.parse::<f64>().map_err(|_| FormError {
-                field: label,
-                message: "enter a number".into(),
-            })
-        };
         let plane = SectionPlanePosition::parse(self.plane.trim()).ok_or_else(|| FormError {
             field: "On plane",
             message: "choose left, centre or right".into(),
@@ -578,11 +453,11 @@ impl MemberForm {
         })?;
         Ok(Some(steel::model::command::SectionPlacement {
             plane,
-            plane_offset_mm: value("On plane offset", &self.plane_offset)?,
+            plane_offset_mm: number("On plane offset", &self.plane_offset)?,
             depth,
-            depth_offset_mm: value("At depth offset", &self.depth_offset)?,
-            start_offset_mm: value("Start offset", &self.start_offset)?,
-            end_offset_mm: value("End offset", &self.end_offset)?,
+            depth_offset_mm: number("At depth offset", &self.depth_offset)?,
+            start_offset_mm: number("Start offset", &self.start_offset)?,
+            end_offset_mm: number("End offset", &self.end_offset)?,
         }))
     }
 
@@ -600,14 +475,19 @@ impl MemberForm {
     }
 }
 
-/// A refusal or failure of a command, with the CLI's stable code.
+/// A refusal or failure of a model operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolError {
-    /// The CLI's stable error code (for example `INVALID_ARGUMENT`), or a local one
-    /// (`UNREADABLE_REPLY`, `CLI_FAILED`).
+    /// A stable operation code such as `INVALID_ARGUMENT`, or a local adapter error code.
     pub code: String,
-    /// The CLI's message.
+    /// A displayable diagnostic.
     pub message: String,
+}
+
+impl From<beamcraft_commands::worker::Failure> for ToolError {
+    fn from(error: beamcraft_commands::worker::Failure) -> Self {
+        Self::local(error.code.as_str(), error.message)
+    }
 }
 
 impl fmt::Display for ToolError {
@@ -649,11 +529,13 @@ pub struct Created {
     pub replayed: bool,
 }
 
+#[cfg(test)]
 pub(crate) fn decode(stdout: &[u8]) -> Result<Json, ToolError> {
     beamcraft_json::decode(stdout, &Limits::DEFAULT)
         .map_err(|_| ToolError::local("UNREADABLE_REPLY", "the CLI reply is not valid JSON"))
 }
 
+#[cfg(test)]
 pub(crate) fn text(json: &Json, key: &str) -> Option<String> {
     json.get(key)
         .ok()
@@ -662,6 +544,7 @@ pub(crate) fn text(json: &Json, key: &str) -> Option<String> {
 }
 
 /// The refusal in a reply, if the reply is one.
+#[cfg(test)]
 pub(crate) fn rejection(reply: &Json, exit_code: Option<i32>) -> Option<ToolError> {
     let outcome = text(reply, "outcome");
     let rejected = matches!(outcome.as_deref(), Some("rejected" | "outcome_unknown"));
@@ -682,59 +565,23 @@ pub(crate) fn rejection(reply: &Json, exit_code: Option<i32>) -> Option<ToolErro
     Some(ToolError { code, message })
 }
 
-/// Reads the reply of a create command: the created element or the CLI's refusal.
-pub fn parse_created(
-    kind: ToolKind,
-    exit_code: Option<i32>,
-    stdout: &[u8],
-) -> Result<Created, ToolError> {
-    let reply = match decode(stdout) {
-        Ok(reply) => reply,
-        Err(unreadable) => {
-            return Err(match exit_code {
-                Some(0) => unreadable,
-                _ => ToolError::local("CLI_FAILED", "the CLI failed without a JSON reply"),
-            });
+impl Created {
+    pub(crate) fn from_part(
+        kind: ToolKind,
+        part: beamcraft_commands::part_creation::CreatedPart,
+    ) -> Self {
+        Self {
+            kind,
+            element_id: part.id.to_string(),
+            name: part.name,
+            mesh_digest: part.mesh_digest,
+            volume_mm3: part.volume_mm3,
+            revision_id: part.revision.id,
+            manifest_digest: part.revision.manifest,
+            sequence: part.revision.sequence,
+            replayed: part.replayed,
         }
-    };
-    if let Some(error) = rejection(&reply, exit_code) {
-        return Err(error);
     }
-    let noun = kind.noun();
-    let outcome = text(&reply, "outcome").unwrap_or_default();
-    let replayed = outcome == format!("{noun}_replayed");
-    if !replayed && outcome != format!("{noun}_created") {
-        return Err(ToolError::local(
-            "UNREADABLE_REPLY",
-            format!(
-                "unexpected outcome \"{}\"",
-                outcome.chars().take(40).collect::<String>()
-            ),
-        ));
-    }
-    let unreadable = || ToolError::local("UNREADABLE_REPLY", "the CLI reply lacks a field");
-    let element = reply.get(noun).map_err(|_| unreadable())?;
-    let revision = reply.get("revision").map_err(|_| unreadable())?;
-    let volume = element
-        .get("quantities")
-        .and_then(|q| q.get("volume"))
-        .ok()
-        .filter(|v| text(v, "status").as_deref() == Some("current"))
-        .and_then(|v| v.get("mm3").ok())
-        .and_then(|v| v.float().ok());
-    Ok(Created {
-        kind,
-        element_id: text(element, "element_id").ok_or_else(unreadable)?,
-        name: text(element, "name").unwrap_or_default(),
-        mesh_digest: text(element, "mesh_digest"),
-        volume_mm3: volume,
-        revision_id: text(revision, "revision_id").ok_or_else(unreadable)?,
-        manifest_digest: text(revision, "manifest_digest").ok_or_else(unreadable)?,
-        sequence: text(revision, "sequence")
-            .and_then(|s| s.parse().ok())
-            .ok_or_else(unreadable)?,
-        replayed,
-    })
 }
 
 /// One definition of the store that a form can choose.
@@ -869,220 +716,95 @@ pub struct Definitions {
     pub head: Option<RevisionStamp>,
 }
 
-/// The arguments of the command that lists the definitions of `store`.
-pub fn definitions_args(store: &Path) -> Vec<String> {
-    vec![
-        "definitions".into(),
-        "--store".into(),
-        store.to_string_lossy().into_owned(),
-    ]
+impl Definitions {
+    /// Builds the window's choices from the catalogue pinned with its model snapshot.
+    pub fn from_catalog(catalog: beamcraft_commands::catalog::Catalog) -> Self {
+        let mut definitions = Self {
+            view_filters: catalog.filters(),
+            view_presets: catalog.view_presets(),
+            head: Some(RevisionStamp {
+                revision_id: catalog.revision.id,
+                manifest_digest: catalog.revision.manifest,
+                sequence: catalog.revision.sequence,
+            }),
+            ..Self::default()
+        };
+        for profile in catalog.profiles {
+            let [width, height] = profile.extent_mm;
+            let (digest, label) = if profile.from_environment {
+                (
+                    format!("{BY_NAME}{}", profile.identity),
+                    profile.name.clone(),
+                )
+            } else {
+                let label = format!(
+                    "{} {width} x {height} mm ({})",
+                    profile.name,
+                    short(&profile.identity)
+                );
+                (profile.identity, label)
+            };
+            definitions.profile_meta.insert(
+                digest.clone(),
+                ProfileMeta {
+                    designation: profile.name,
+                    family: profile.family,
+                    standard: profile.standard,
+                    extent_mm: Some(profile.extent_mm),
+                    parameters_mm: profile.parameters_mm.into_iter().collect(),
+                    area_mm2: profile.area_mm2,
+                    mass_per_meter_kg: profile.mass_per_meter_kg,
+                    from_environment: profile.from_environment,
+                },
+            );
+            definitions.profiles.push(Choice {
+                digest,
+                label,
+                rect_mm: Some(profile.extent_mm),
+            });
+        }
+        definitions.materials = catalog
+            .materials
+            .into_iter()
+            .map(|material| Choice {
+                label: format!("{} ({})", material.name, short(&material.digest)),
+                digest: material.digest,
+                rect_mm: None,
+            })
+            .collect();
+        definitions.presets = catalog
+            .part_presets
+            .into_iter()
+            .map(|preset| PartPreset {
+                id: preset.id,
+                kind: preset.kind,
+                name: preset.name,
+                class: preset.class,
+                material: preset.material,
+                profile: preset.profile,
+                thickness_mm: preset.thickness_mm,
+            })
+            .collect();
+        definitions.levels = catalog
+            .levels
+            .into_iter()
+            .map(|level| LevelChoice {
+                id: level.id,
+                name: level.name,
+                elevation_mm: level.elevation_mm,
+                elements: 0,
+            })
+            .collect();
+        definitions
+    }
 }
 
-/// The most definitions listed in the panel.
-pub const MAX_CHOICES: usize = 1000;
-
 /// Prefix of a profile choice that is only in the project's environment, not in the model yet:
-/// the rest is its designation, which the CLI defines in the model when the member is created.
+/// the rest is its designation, resolved when the member is created.
 pub const BY_NAME: &str = "name:";
 
 fn short(digest: &str) -> &str {
     digest.get(..8).unwrap_or(digest)
-}
-
-fn dimension(definition: &Json, key: &str) -> Option<String> {
-    definition
-        .get(key)
-        .ok()
-        .and_then(|v| v.float().ok())
-        .map(|v| format!("{v}"))
-}
-
-fn extract_profile_meta(
-    entry: &Json,
-    designation: String,
-    family: String,
-    from_environment: bool,
-) -> (ProfileMeta, Option<[f64; 2]>) {
-    let w = entry.get("width_mm").ok().and_then(|v| v.float().ok());
-    let h = entry.get("height_mm").ok().and_then(|v| v.float().ok());
-    let extent_mm = w.zip(h).map(|(w, h)| [w, h]);
-    let mut parameters_mm = Vec::new();
-    if let Ok(Json::Object(map)) = entry.get("parameters_mm") {
-        for (k, v) in map {
-            if let Ok(val) = v.float() {
-                parameters_mm.push((k.clone(), val));
-            }
-        }
-    } else if let Some([w, h]) = extent_mm
-        && family == "rectangle"
-    {
-        parameters_mm.push(("b".into(), w));
-        parameters_mm.push(("h".into(), h));
-    }
-    let meta = ProfileMeta {
-        designation,
-        family,
-        standard: text(entry, "standard").filter(|s| !s.is_empty()),
-        extent_mm,
-        parameters_mm,
-        area_mm2: entry.get("area_mm2").ok().and_then(|v| v.float().ok()),
-        mass_per_meter_kg: entry
-            .get("mass_per_meter_kg")
-            .ok()
-            .and_then(|v| v.float().ok()),
-        from_environment,
-    };
-    (meta, extent_mm)
-}
-
-/// Reads the reply of `definitions`. Every definition that is not a material is offered as a
-/// profile; whether the engine accepts a kind for a member is the engine's decision.
-pub fn parse_definitions(exit_code: Option<i32>, stdout: &[u8]) -> Result<Definitions, ToolError> {
-    let reply = decode(stdout)?;
-    if let Some(error) = rejection(&reply, exit_code) {
-        return Err(error);
-    }
-    let unreadable = || ToolError::local("UNREADABLE_REPLY", "the CLI reply lacks a field");
-    let mut out = Definitions {
-        head: reply
-            .get("revision")
-            .ok()
-            .and_then(RevisionStamp::from_json),
-        ..Definitions::default()
-    };
-    // Profiles of the project's environment that the model does not define yet; the CLI defines
-    // one when a member is created from it.
-    let environment: Vec<Choice> = reply
-        .get("environment_profiles")
-        .and_then(Json::array)
-        .map(|list| {
-            list.iter()
-                .filter_map(|entry| {
-                    let designation = text(entry, "designation")?;
-                    let family = text(entry, "kind").unwrap_or_else(|| "i_shape".into());
-                    let digest = format!("{BY_NAME}{designation}");
-                    let (meta, extent) =
-                        extract_profile_meta(entry, designation.clone(), family, true);
-                    out.profile_meta.insert(digest.clone(), meta);
-                    Some(Choice {
-                        label: designation,
-                        digest,
-                        rect_mm: extent,
-                    })
-                })
-                .take(MAX_CHOICES)
-                .collect()
-        })
-        .unwrap_or_default();
-    out.presets = reply
-        .get("environment_presets")
-        .and_then(Json::array)
-        .map(|list| {
-            list.iter()
-                .take(MAX_CHOICES)
-                .filter_map(|entry| {
-                    Some(PartPreset {
-                        id: text(entry, "id")?,
-                        kind: text(entry, "kind")?,
-                        name: text(entry, "name")?,
-                        class: match entry.get("class") {
-                            Ok(Json::Number(spelling)) => spelling.parse().unwrap_or(0),
-                            _ => 0,
-                        },
-                        material: text(entry, "material"),
-                        profile: text(entry, "profile"),
-                        thickness_mm: dimension(entry, "thickness_mm")
-                            .and_then(|t| t.parse::<f64>().ok()),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    // An entry that does not read is skipped: the environment's presets are offers, not state.
-    let listed = |key: &str| -> Vec<Json> {
-        reply
-            .get(key)
-            .and_then(Json::array)
-            .map(|list| list.iter().take(MAX_CHOICES).cloned().collect())
-            .unwrap_or_default()
-    };
-    out.view_filters = listed("environment_view_filters")
-        .iter()
-        .filter_map(|j| beamcraft_host::views::filter_from_json(j).ok())
-        .collect();
-    out.view_presets = listed("environment_view_presets")
-        .iter()
-        .filter_map(|j| beamcraft_host::presets::preset_from_json(j).ok())
-        .collect();
-    out.levels = reply
-        .get("levels")
-        .and_then(Json::array)
-        .map(|list| {
-            list.iter()
-                .take(MAX_CHOICES)
-                .filter_map(|entry| {
-                    Some(LevelChoice {
-                        id: text(entry, "id")?,
-                        name: text(entry, "name")?,
-                        elevation_mm: dimension(entry, "elevation_mm")?.parse().ok()?,
-                        elements: entry
-                            .get("elements")
-                            .ok()
-                            .and_then(|list| list.array().ok())
-                            .map_or(0, <[Json]>::len),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    for definition in reply
-        .get("definitions")
-        .and_then(Json::array)
-        .map_err(|_| unreadable())?
-        .iter()
-        .take(MAX_CHOICES)
-    {
-        let digest = text(definition, "digest").ok_or_else(unreadable)?;
-        let kind = text(definition, "kind").ok_or_else(unreadable)?;
-        // The readable name the engine stores with the definition (A07.2) leads the label;
-        // definitions published before it fall back to the grade or designation they have.
-        let display = text(definition, "display_name").filter(|n| !n.is_empty());
-        if kind == "material" {
-            let grade = display
-                .or_else(|| text(definition, "grade"))
-                .unwrap_or_else(|| "material".into());
-            out.materials.push(Choice {
-                label: format!("{grade} ({})", short(&digest)),
-                digest,
-                rect_mm: None,
-            });
-        } else if kind != "fastener" {
-            // A fastener definition is not a section: the profile dropdown (v05-1 decision 4)
-            // and the menu's profile catalog list profiles only. The bolt catalog carries the
-            // fasteners.
-            let name = display
-                .or_else(|| text(definition, "designation"))
-                .unwrap_or_else(|| kind.clone());
-            let (width, height) = (
-                dimension(definition, "width_mm"),
-                dimension(definition, "height_mm"),
-            );
-            let size = match (&width, &height) {
-                (Some(w), Some(h)) => format!(" {w} x {h} mm"),
-                _ => String::new(),
-            };
-            let (meta, rect_mm) =
-                extract_profile_meta(definition, name.clone(), kind.clone(), false);
-            out.profile_meta.insert(digest.clone(), meta);
-            out.profiles.push(Choice {
-                label: format!("{name}{size} ({})", short(&digest)),
-                digest,
-                rect_mm,
-            });
-        }
-    }
-    out.profiles.extend(environment);
-    Ok(out)
 }
 
 /// The tools panel's state machine: edit, preview (stage one command), commit or cancel.
@@ -1271,21 +993,10 @@ impl Tools {
             ToolKind::Plate => self.plate.prepare(store),
             ToolKind::Member => self.member.prepare_in_plane(store, self.plane),
         }?;
-        let plane = if self.active == ToolKind::Plate {
-            self.plate_plane.or(self.plane)
-        } else {
-            self.plane
-        };
-        if let Some(plane) = plane {
-            if self.active == ToolKind::Member && !self.member.orientation.trim().is_empty() {
-                return Err(FormError {
-                    field: "Work plane",
-                    message: "clear the explicit orientation before using a work plane".into(),
-                });
-            }
-            prepared.args.extend(["--plane".into(), plane.expression()]);
+        if self.active == ToolKind::Plate {
+            prepared.request.plane = self.plate_plane.or(self.plane).map(Into::into);
         }
-        push_actor(&mut prepared.args, self.actor.as_deref());
+        prepared.request.actor.clone_from(&self.actor);
         Ok(prepared)
     }
 
@@ -1373,10 +1084,17 @@ mod tests {
         }
     }
 
+    fn member_input(prepared: Prepared) -> Member {
+        let Shape::Member(member) = prepared.request.shape else {
+            panic!("expected a prepared member");
+        };
+        member
+    }
+
     const DIGEST: &str = "5d660dddce23e62c2544f796a80fd32de3725defa13dee514572833f0d886cb1";
 
     #[test]
-    fn numeric_input_keeps_cli_expressions_and_uses_the_shared_engine_validation() {
+    fn numeric_input_preserves_coordinate_expressions_and_uses_engine_validation() {
         use beamcraft_engine::coordinate::{AxisLock, resolve};
         let mut form = MemberForm {
             profile: Some("profile".into()),
@@ -1385,14 +1103,13 @@ mod tests {
             axis_lock: AxisLock::Y,
             ..MemberForm::default()
         };
-        let prepared = form.prepare(Path::new("S")).unwrap();
-        let option = |name| prepared.args.windows(2).find(|w| w[0] == name).unwrap()[1].clone();
-        let start = resolve(&option("--start"), [0.; 3], AxisLock::None).unwrap();
+        let prepared = member_input(form.prepare(Path::new("S")).unwrap());
+        let start = resolve(&prepared.start, [0.; 3], AxisLock::None).unwrap();
         assert_eq!(
             resolve(
-                &option("--end"),
+                &prepared.end,
                 start,
-                AxisLock::parse(&option("--axis-lock")).unwrap()
+                AxisLock::parse(&prepared.axis_lock).unwrap()
             )
             .unwrap(),
             [100., 600., 300.]
@@ -1404,62 +1121,49 @@ mod tests {
     }
 
     #[test]
-    fn review_contour_cannot_exceed_cli_argument_budget() {
+    fn review_contour_cannot_exceed_its_text_budget() {
         let mut form = plate();
         form.contour = "0,0;".repeat(1024) + "1";
         assert!(form.prepare(store()).is_err());
     }
 
     #[test]
-    fn a_thickness_side_is_sent_only_when_it_is_not_the_default() {
+    fn a_thickness_side_is_supplied_when_it_differs_from_the_default() {
         let mut form = plate();
-        for side in ["", "top"] {
+        for (side, expected) in [("", None), ("top", None), ("bottom", Some("bottom"))] {
             form.thickness_side = side.into();
-            let args = form.prepare(store()).unwrap().args;
-            assert!(!args.iter().any(|a| a == "--thickness-side"), "{side:?}");
+            let Shape::Plate { thickness_side, .. } = form.prepare(store()).unwrap().request.shape
+            else {
+                panic!("expected a plate");
+            };
+            assert_eq!(thickness_side.as_deref(), expected);
         }
-        form.thickness_side = "bottom".into();
-        let args = form.prepare(store()).unwrap().args;
-        let at = args.iter().position(|a| a == "--thickness-side").unwrap();
-        assert_eq!(args.get(at + 1).map(String::as_str), Some("bottom"));
     }
 
     #[test]
-    fn a_plate_maps_to_the_cli_arguments() {
+    fn a_plate_maps_to_typed_dimensions_and_material() {
         let mut form = plate();
-        let args = form.prepare(store()).unwrap().args;
-        assert_eq!(
-            args,
-            [
-                "create-plate",
-                "--store",
-                "S",
-                "--width",
-                "1000",
-                "--length",
-                "500",
-                "--thickness",
-                "10"
-            ]
-        );
         form.name = "  P1 ".into();
         form.material = Some(DIGEST.into());
-        let args = form.prepare(store()).unwrap().args;
+        let request = form.prepare(store()).unwrap().request;
+        assert_eq!(request.store, Path::new("S"));
+        assert_eq!(request.name.as_deref(), Some("P1"));
+        assert_eq!(request.material.as_deref(), Some(DIGEST));
         assert_eq!(
-            args.get(9..),
-            Some(
-                &[
-                    "--name".to_owned(),
-                    "P1".into(),
-                    "--material-digest".into(),
-                    DIGEST.into()
-                ][..]
-            )
+            request.shape,
+            Shape::Plate {
+                outline: Outline::Rectangle {
+                    width_mm: 1000.0,
+                    length_mm: 500.0
+                },
+                thickness_mm: 10.0,
+                thickness_side: None,
+            }
         );
     }
 
     #[test]
-    fn a_member_maps_to_the_cli_arguments() {
+    fn a_member_maps_to_typed_endpoints_and_profile() {
         let mut form = MemberForm {
             kind: MemberKind::Column,
             end: ["0".into(), "0".into(), "3000.5".into()],
@@ -1468,25 +1172,12 @@ mod tests {
         };
         let prepared = form.prepare(store()).unwrap();
         assert_eq!(prepared.kind, ToolKind::Member);
-        assert_eq!(
-            prepared.args,
-            [
-                "create-member",
-                "--store",
-                "S",
-                "--kind",
-                "column",
-                "--start",
-                "0,0,0",
-                "--end",
-                "0,0,3000.5",
-                "--profile-digest",
-                DIGEST
-            ]
-        );
+        let member = member_input(prepared);
+        assert_eq!(member.kind, MemberKind::Column);
+        assert_eq!((&*member.start, &*member.end), ("0,0,0", "0,0,3000.5"));
+        assert_eq!(member.profile, Profile::Pinned(DIGEST.into()));
         form.profile = None;
-        let error = form.prepare(store()).unwrap_err();
-        assert_eq!(error.field, "Profile");
+        assert_eq!(form.prepare(store()).unwrap_err().field, "Profile");
     }
 
     #[test]
@@ -1510,24 +1201,17 @@ mod tests {
             profile: Some(DIGEST.into()),
             ..MemberForm::default()
         };
-        // The planar default keeps today's exact argument list: no roll, no orientation.
-        let args = form.prepare(store()).unwrap().args;
-        assert!(!args.contains(&"--roll".to_owned()));
-        assert!(!args.contains(&"--orientation-xyzw".to_owned()));
+        let defaults = member_input(form.prepare(store()).unwrap());
+        assert!(defaults.roll_rad.is_none());
+        assert!(defaults.orientation_xyzw.is_none());
         form.roll = " 45 ".into();
         form.orientation = "0,0,0.7071067811865476,0.7071067811865476".into();
-        let args = form.prepare(store()).unwrap().args;
-        assert!(!args.contains(&"--section-plane".to_owned()));
+        let authored = member_input(form.prepare(store()).unwrap());
+        assert!(authored.position.is_none());
+        assert_eq!(authored.roll_rad, Some(45.0_f64.to_radians()));
         assert_eq!(
-            args.get(args.len() - 4..),
-            Some(
-                &[
-                    "--roll".to_owned(),
-                    45.0_f64.to_radians().to_string(),
-                    "--orientation-xyzw".to_owned(),
-                    "0,0,0.7071067811865476,0.7071067811865476".into()
-                ][..]
-            )
+            authored.orientation_xyzw,
+            orientation_or_identity(&form.orientation)
         );
         let error_of = |roll: &str, orientation: &str| {
             MemberForm {
@@ -1552,15 +1236,13 @@ mod tests {
         };
         form.plane = "left".into();
         form.start_offset = "25.5".into();
-        let args = form.prepare(store()).unwrap().args;
-        let value = |flag: &str| {
-            let at = args.iter().position(|a| a == flag).unwrap();
-            args[at + 1].clone()
-        };
-        assert_eq!(value("--section-plane"), "left");
-        assert_eq!(value("--section-depth"), "centre");
-        assert_eq!(value("--section-plane-offset"), "0");
-        assert_eq!(value("--start-offset"), "25.5");
+        let position = member_input(form.prepare(store()).unwrap())
+            .position
+            .unwrap();
+        assert_eq!(position.plane, "left");
+        assert_eq!(position.depth, "centre");
+        assert_eq!(position.plane_offset_mm, 0.0);
+        assert_eq!(position.start_offset_mm, 25.5);
         form.end_offset = "x".into();
         assert_eq!(form.prepare(store()).unwrap_err().field, "End offset");
     }
@@ -1609,10 +1291,9 @@ mod tests {
             ["4000".to_owned(), "0".to_owned(), "4000".to_owned()]
         );
         form.profile = Some(DIGEST.into());
-        let args = form.prepare(store()).unwrap().args;
-        let at = |flag: &str| args.iter().position(|a| a == flag).unwrap() + 1;
-        assert_eq!(args[at("--start")], "0,-0.25,1000000");
-        assert_eq!(args[at("--end")], "4000,0,4000");
+        let member = member_input(form.prepare(store()).unwrap());
+        assert_eq!(member.start, "0,-0.25,1000000");
+        assert_eq!(member.end, "4000,0,4000");
     }
 
     #[test]
@@ -1651,19 +1332,21 @@ mod tests {
 
     #[test]
     fn a_profile_of_the_environment_is_offered_and_created_by_name() {
-        let reply = br#"{"definition_count":0,"definitions":[],"environment_profiles":[{"designation":"I-300x150","kind":"i_shape"}],"outcome":"definitions"}"#;
-        let definitions = parse_definitions(Some(0), reply).unwrap();
-        assert_eq!(definitions.profiles.len(), 1);
-        assert_eq!(definitions.profiles[0].digest, "name:I-300x150");
-        assert_eq!(definitions.profiles[0].label, "I-300x150");
+        let definitions = Definitions {
+            profiles: vec![Choice {
+                digest: "name:I-300x150".into(),
+                label: "I-300x150".into(),
+                rect_mm: Some([150.0, 300.0]),
+            }],
+            ..Definitions::default()
+        };
 
         let mut tools = Tools::default();
         tools.member.profile = Some("name:I-300x150".into());
         assert_eq!(tools.apply_definitions(Ok(definitions)), None);
         assert_eq!(tools.member.profile.as_deref(), Some("name:I-300x150"));
-        let args = tools.member.prepare(store()).unwrap().args;
-        assert!(args.windows(2).any(|w| w == ["--profile", "I-300x150"]));
-        assert!(!args.iter().any(|a| a == "--profile-digest"));
+        let member = member_input(tools.member.prepare(store()).unwrap());
+        assert_eq!(member.profile, Profile::Named("I-300x150".into()));
 
         // Once a member defined it, the model lists it with a digest and the selection follows.
         let defined = Definitions {
@@ -1680,9 +1363,23 @@ mod tests {
 
     #[test]
     fn a_column_top_follows_the_level_or_the_height() {
-        let reply = br#"{"definition_count":0,"definitions":[],"levels":[{"id":"L1","name":"Roof","elevation_mm":6000},{"id":"L0","name":"Floor","elevation_mm":0}],"outcome":"definitions"}"#;
-        let definitions = parse_definitions(Some(0), reply).unwrap();
-        assert_eq!(definitions.levels.len(), 2);
+        let definitions = Definitions {
+            levels: vec![
+                LevelChoice {
+                    id: "L1".into(),
+                    name: "Roof".into(),
+                    elevation_mm: 6000.0,
+                    elements: 0,
+                },
+                LevelChoice {
+                    id: "L0".into(),
+                    name: "Floor".into(),
+                    elevation_mm: 0.0,
+                    elements: 0,
+                },
+            ],
+            ..Definitions::default()
+        };
         let mut form = MemberForm {
             kind: MemberKind::Column,
             ..MemberForm::default()
@@ -1724,12 +1421,48 @@ mod tests {
 
     #[test]
     fn a_new_part_starts_from_the_default_preset_of_its_kind() {
-        let reply = br#"{"definition_count":1,"definitions":[{"digest":"m1","kind":"material","display_name":"Steel","density_kg_m3":7850}],"environment_profiles":[{"designation":"H-200x200","kind":"i_shape"}],"environment_presets":[
-            {"id":"Column","kind":"column","name":"Column","class":1,"material":"Steel","profile":"H-200x200","thickness_mm":null},
-            {"id":"Plate","kind":"plate","name":"Plate","class":3,"material":"Steel","profile":null,"thickness_mm":12},
-            {"id":"Plate_Thin","kind":"plate","name":"Thin","class":4,"material":null,"profile":null,"thickness_mm":6}],"outcome":"definitions"}"#;
-        let definitions = parse_definitions(Some(0), reply).unwrap();
-        assert_eq!(definitions.presets.len(), 3);
+        let definitions = Definitions {
+            profiles: vec![Choice {
+                digest: "name:H-200x200".into(),
+                label: "H-200x200".into(),
+                rect_mm: None,
+            }],
+            materials: vec![Choice {
+                digest: "m1".into(),
+                label: "Steel".into(),
+                rect_mm: None,
+            }],
+            presets: vec![
+                PartPreset {
+                    id: "Column".into(),
+                    kind: "column".into(),
+                    name: "Column".into(),
+                    class: 1,
+                    material: Some("Steel".into()),
+                    profile: Some("H-200x200".into()),
+                    thickness_mm: None,
+                },
+                PartPreset {
+                    id: "Plate".into(),
+                    kind: "plate".into(),
+                    name: "Plate".into(),
+                    class: 3,
+                    material: Some("Steel".into()),
+                    profile: None,
+                    thickness_mm: Some(12.0),
+                },
+                PartPreset {
+                    id: "Plate_Thin".into(),
+                    kind: "plate".into(),
+                    name: "Thin".into(),
+                    class: 4,
+                    material: None,
+                    profile: None,
+                    thickness_mm: Some(6.0),
+                },
+            ],
+            ..Definitions::default()
+        };
 
         let mut tools = Tools::default();
         // Asked before the listing arrived: applied as soon as it does.
@@ -1742,9 +1475,12 @@ mod tests {
         assert_eq!(tools.member.class, "1");
         assert_eq!(tools.member.profile.as_deref(), Some("name:H-200x200"));
         assert!(tools.member.material.is_some());
-        let args = tools.member.prepare(store()).unwrap().args;
-        assert!(args.windows(2).any(|w| w == ["--profile", "H-200x200"]));
-        assert!(args.windows(2).any(|w| w == ["--class", "1"]));
+        let prepared = tools.member.prepare(store()).unwrap();
+        assert_eq!(prepared.request.class, 1);
+        assert_eq!(
+            member_input(prepared).profile,
+            Profile::Named("H-200x200".into())
+        );
 
         tools.active = ToolKind::Plate;
         tools.use_preset("plate", None);
@@ -1832,154 +1568,6 @@ mod tests {
             message: "no revision".into(),
         };
         assert_eq!(tools.apply_definitions(Err(empty)), None);
-    }
-
-    #[test]
-    fn the_argument_list_round_trips_every_argument() {
-        let mut form = plate();
-        form.name = "Plate \"A\" \\ $x `y` 'z' é\nend".into();
-        let prepared = form.prepare(Path::new("my store\\a b")).unwrap();
-        let shown = prepared.argument_list();
-        assert_eq!(shown.lines().count(), prepared.args.len());
-        let array = format!("[{}]", shown.replace('\n', ","));
-        let decoded = beamcraft_json::decode(array.as_bytes(), &Limits::DEFAULT).unwrap();
-        let back: Vec<&str> = decoded
-            .array()
-            .unwrap()
-            .iter()
-            .map(|a| a.string().unwrap())
-            .collect();
-        assert_eq!(back, prepared.args);
-        assert!(shown.contains("\"Plate \\\"A\\\" \\\\ $x"));
-    }
-
-    const CREATED: &str = r#"{"footprint":{},"op_id":"o","outcome":"plate_created","plate":{"element_id":"e1","mesh_digest":"m1","name":"P1","quantities":{"mass":{"status":"unknown"},"volume":{"mm3":200000,"status":"current"}}},"revision":{"manifest_digest":"d1","revision_id":"r1","sequence":"3"}}"#;
-
-    #[test]
-    fn a_created_reply_is_read() {
-        let created = parse_created(ToolKind::Plate, Some(0), CREATED.as_bytes()).unwrap();
-        assert_eq!(created.element_id, "e1");
-        assert_eq!(created.name, "P1");
-        assert_eq!(created.mesh_digest, Some("m1".to_owned()));
-        assert_eq!(created.volume_mm3, Some(200_000.0));
-        assert_eq!(created.revision_id, "r1");
-        assert_eq!(created.manifest_digest, "d1");
-        assert_eq!(created.sequence, 3);
-        assert!(!created.replayed);
-        // A member reply is not a plate reply.
-        let error = parse_created(ToolKind::Member, Some(0), CREATED.as_bytes()).unwrap_err();
-        assert_eq!(error.code, "UNREADABLE_REPLY");
-    }
-
-    #[test]
-    fn a_degenerate_created_reply_has_no_mesh_or_volume() {
-        let reply = CREATED
-            .replace("\"mesh_digest\":\"m1\"", "\"mesh_digest\":null")
-            .replace(
-                "\"mm3\":200000,\"status\":\"current\"",
-                "\"mm3\":null,\"status\":\"degenerate\"",
-            );
-        let created = parse_created(ToolKind::Plate, Some(0), reply.as_bytes()).unwrap();
-        assert_eq!(created.mesh_digest, None);
-        assert_eq!(created.volume_mm3, None);
-    }
-
-    #[test]
-    fn a_stale_volume_is_not_shown_as_current() {
-        let reply = CREATED.replace("\"current\"", "\"stale\"");
-        let created = parse_created(ToolKind::Plate, Some(0), reply.as_bytes()).unwrap();
-        assert_eq!(created.volume_mm3, None);
-    }
-
-    #[test]
-    fn a_refusal_keeps_the_code_and_message() {
-        let reply = r#"{"code":"INVALID_ARGUMENT","diagnostics":[],"message":"dimension is not positive","observed_context":null,"outcome":"rejected"}"#;
-        let error = parse_created(ToolKind::Plate, Some(2), reply.as_bytes()).unwrap_err();
-        assert_eq!(error.code, "INVALID_ARGUMENT");
-        assert_eq!(error.message, "dimension is not positive");
-        assert_eq!(error.to_string(), "dimension is not positive");
-        // Even a zero exit status cannot turn a rejection into a success.
-        assert!(parse_created(ToolKind::Plate, Some(0), reply.as_bytes()).is_err());
-    }
-
-    #[test]
-    fn an_unknown_outcome_says_so() {
-        let reply = r#"{"code":"OUTCOME_UNKNOWN","message":"commit not confirmed","outcome":"outcome_unknown"}"#;
-        let error = parse_created(ToolKind::Plate, Some(4), reply.as_bytes()).unwrap_err();
-        assert_eq!(error.code, "OUTCOME_UNKNOWN");
-        assert!(error.message.contains("reload"));
-    }
-
-    #[test]
-    fn garbage_and_failures_are_errors_never_successes() {
-        for (code, bytes) in [
-            (Some(0), &b""[..]),
-            (Some(0), b"not json"),
-            (Some(2), b"not json"),
-            (None, b"{}"),
-            (Some(1), CREATED.as_bytes()),
-            (Some(0), b"{\"outcome\":\"plate_created\"}"),
-        ] {
-            assert!(
-                parse_created(ToolKind::Plate, code, bytes).is_err(),
-                "{code:?} {bytes:?}"
-            );
-        }
-        // A forged code is not echoed.
-        let reply = r#"{"code":"drop <b>","message":"m","outcome":"rejected"}"#;
-        let error = parse_created(ToolKind::Plate, Some(2), reply.as_bytes()).unwrap_err();
-        assert_eq!(error.code, "CLI_FAILED");
-    }
-
-    #[test]
-    fn definitions_split_into_profiles_and_materials() {
-        // A07.2 definitions carry a stored display name; it leads the label.
-        let reply = format!(
-            r#"{{"definition_count":2,"definitions":[{{"density_kg_m3":7850,"digest":"{m}","display_name":"Structural steel","grade":"S355","kind":"material","used_by":[]}},{{"digest":"{DIGEST}","display_name":"Roof beams","height_mm":300,"kind":"rectangle","width_mm":200,"used_by":[]}}],"outcome":"definitions"}}"#,
-            m = "36281e26dd4affda6b39d884fe8a8bb04deb71684215741c188dac0806710ba9"
-        );
-        let definitions = parse_definitions(Some(0), reply.as_bytes()).unwrap();
-        assert_eq!(definitions.materials.len(), 1);
-        assert_eq!(definitions.profiles.len(), 1);
-        assert_eq!(definitions.profiles[0].digest, DIGEST);
-        // The rectangle dimensions also feed the display-only ghost preview.
-        assert_eq!(definitions.profiles[0].rect_mm, Some([200.0, 300.0]));
-        assert_eq!(definitions.materials[0].rect_mm, None);
-        assert_eq!(
-            definitions.profiles[0].label,
-            "Roof beams 200 x 300 mm (5d660ddd)"
-        );
-        assert_eq!(
-            definitions.materials[0].label,
-            "Structural steel (36281e26)"
-        );
-        // Definitions published before A07.2 have no display name: the designation or grade
-        // and the kind still label them.
-        let unnamed = format!(
-            r#"{{"definition_count":2,"definitions":[{{"density_kg_m3":7850,"digest":"{m}","display_name":null,"grade":"S355","kind":"material","used_by":[]}},{{"digest":"{DIGEST}","display_name":null,"height_mm":300,"kind":"rectangle","width_mm":200,"used_by":[]}}],"outcome":"definitions"}}"#,
-            m = "36281e26dd4affda6b39d884fe8a8bb04deb71684215741c188dac0806710ba9"
-        );
-        let definitions = parse_definitions(Some(0), unnamed.as_bytes()).unwrap();
-        assert_eq!(
-            definitions.profiles[0].label,
-            "rectangle 200 x 300 mm (5d660ddd)"
-        );
-        assert_eq!(definitions.materials[0].label, "S355 (36281e26)");
-        let error = parse_definitions(
-            Some(2),
-            br#"{"code":"NOT_FOUND","message":"no revision","outcome":"rejected"}"#,
-        )
-        .unwrap_err();
-        assert_eq!(error.code, "NOT_FOUND");
-        assert_eq!(definitions_args(store()), ["definitions", "--store", "S"]);
-        // No revision object in the reply: the head is unknown, not invented.
-        assert_eq!(definitions.head, None);
-        let with_head = r#"{"definitions":[],"outcome":"definitions","revision":{"revision_id":"r9","sequence":"9","manifest_digest":"abc"}}"#;
-        let head = parse_definitions(Some(0), with_head.as_bytes())
-            .unwrap()
-            .head
-            .unwrap();
-        assert_eq!((head.sequence, head.manifest_digest.as_str()), (9, "abc"));
     }
 
     #[test]

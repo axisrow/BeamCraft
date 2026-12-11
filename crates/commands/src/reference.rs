@@ -59,6 +59,7 @@ use beamcraft_model::reference::{
     AttachReference, CorrectReferenceUnits, ForeignTarget, MAX_SOURCE_BYTES, MoveReference,
     UpdateReferenceSource, WriteForeign, check_source_path,
 };
+use serde::{Deserialize, Serialize};
 use session::Refusal;
 use session::pipeline::{
     Base, RevisionSummary, control, digest_of, has_head, host_uuid, integrity, load_base,
@@ -110,6 +111,54 @@ pub struct Wrapper {
     pub layer: String,
     /// The foreign prims composed below the wrapper, in the source layer's own namespace.
     pub foreign: Vec<ForeignPrim>,
+}
+
+/// The compact reference record displayed in a model browser.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Summary {
+    /// The wrapper's identity.
+    #[serde(with = "crate::view::identity")]
+    pub id: ElementId,
+    /// Its model label.
+    pub name: String,
+    /// Virtual name of the pinned external layer.
+    pub layer: String,
+    /// Source format token.
+    pub format: String,
+    /// Resolved unit interpretation status.
+    pub units_status: String,
+    /// Number of foreign prims under the wrapper.
+    pub prim_count: usize,
+    /// Wrapper placement in millimetres.
+    pub translation_mm: [f64; 3],
+}
+
+impl From<&Wrapper> for Summary {
+    fn from(wrapper: &Wrapper) -> Self {
+        Self {
+            id: wrapper.record.id,
+            name: wrapper.record.name.clone(),
+            layer: wrapper.layer.clone(),
+            format: wrapper.record.source.format.as_str().to_owned(),
+            units_status: wrapper.status.as_str().to_owned(),
+            prim_count: wrapper.foreign.len(),
+            translation_mm: wrapper.record.placement.translation_mm,
+        }
+    }
+}
+
+/// The absolute wrapper placement for a translation and a plan rotation in degrees.
+pub fn plan_placement(translation_mm: [f64; 3], degrees: f64) -> Result<Placement, Refusal> {
+    if !degrees.is_finite() || degrees.abs() > 3600.0 {
+        return Err(Refusal::invalid(
+            "the rotation is not a number of degrees within 3600",
+        ));
+    }
+    let half = degrees.to_radians() / 2.0;
+    Ok(Placement {
+        translation_mm,
+        orientation_xyzw: [0.0, 0.0, half.sin(), half.cos()],
+    })
 }
 
 /// Result of `attach_reference`.

@@ -19,10 +19,49 @@ use beamcraft_layer_engine::{
 };
 use beamcraft_model::digest::{ContentDigest, Sha256};
 use beamcraft_model::error::ErrorCode;
-use beamcraft_model::id::{ProjectId, WorkspaceId};
+use beamcraft_model::id::{OpId, ProjectId, WorkspaceId};
 use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
+
+/// Generates a command's default identity. An explicit operation id makes the result stable
+/// for that operation and slot, even when a committed result was lost before acknowledgement.
+/// Without an operation id the caller supplies a fresh identity.
+pub fn default_command_id(
+    op_id: Option<OpId>,
+    slot: &str,
+    fresh: &mut dyn FnMut() -> Result<beamcraft_model::id::Uuid7, Refusal>,
+) -> Result<beamcraft_model::id::Uuid7, Refusal> {
+    match op_id.and_then(|op| derived_id(&op, slot)) {
+        Some(id) => Ok(id),
+        None => fresh(),
+    }
+}
+
+/// The UUIDv7 [`default_command_id`] derives from an op id and a slot; `None` only if hashing refused
+/// the (bounded) message, which a slot name cannot cause.
+fn derived_id(op: &OpId, slot: &str) -> Option<beamcraft_model::id::Uuid7> {
+    let mut hasher = Sha256::new();
+    hasher.update(b"beamcraft:default-id:v1\0").ok()?;
+    hasher.update(op.as_bytes()).ok()?;
+    hasher.update(slot.as_bytes()).ok()?;
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 16];
+    for (out, (index, byte)) in bytes.iter_mut().zip(digest.as_bytes().iter().enumerate()) {
+        *out = if index < 6 {
+            op.as_bytes().get(index).copied().unwrap_or(0)
+        } else {
+            *byte
+        };
+    }
+    if let Some(version) = bytes.get_mut(6) {
+        *version = 0x70 | (*version & 0x0f);
+    }
+    if let Some(variant) = bytes.get_mut(8) {
+        *variant = 0x80 | (*variant & 0x3f);
+    }
+    beamcraft_model::id::Uuid7::from_bytes(bytes).ok()
+}
 
 /// Virtual name of the root layer.
 pub const ROOT_LAYER: &str = "root.usda";

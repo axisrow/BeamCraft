@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Measure CLI + UI compilation without reusing target artifacts or compiler wrappers.
+# Measure compilation of the shipped executables without reusing target artifacts or compiler wrappers.
 set -euo pipefail
 
 usage() {
@@ -43,7 +43,7 @@ mkdir "$output"
 output="$(cd "$output" && pwd -P)"
 mkdir "$output/target"
 
-args=(build --locked --timings -p beamcraft-cli -p beamcraft-ui)
+args=(build --locked --timings -p beamcraft-cli -p beamcraft-ui -p beamcraft-usd-worker)
 if [ "$profile" = release ]; then
     args+=(--release)
 else

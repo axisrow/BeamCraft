@@ -8,8 +8,7 @@
 use crate::command_context::{self, CONTEXT_OPTIONS};
 use crate::plate_cmd::{footprint_json, id_error, revision_json};
 use beamcraft_commands::assembly::{
-    AssemblyChange, AssemblyContext, AssemblyView, assemblies, attach, create_assembly, detach,
-    explode, set_main_part,
+    AssemblyChange, AssemblyContext, AssemblyView, Edit, assemblies,
 };
 use beamcraft_host::{
     ids::IdSource,
@@ -17,9 +16,6 @@ use beamcraft_host::{
     storage::BlobStore,
 };
 use beamcraft_json::Json;
-use beamcraft_model::command::{
-    AttachToAssembly, CreateAssembly, DetachFromAssembly, ExplodeAssembly, SetAssemblyMainPart,
-};
 use beamcraft_model::error::ErrorCode;
 use beamcraft_model::id::{ElementId, OpId};
 use session::Refusal;
@@ -59,7 +55,7 @@ fn run(args: &[OsString]) -> Run<Json> {
         "detach-from-assembly" => &["--store", "--id"],
         "set-main-part" => &["--store", "--id", "--assembly-id"],
         "explode-assembly" => &["--store", "--id"],
-        "assemblies" => &["--store"],
+        "assemblies" => &["--store", "--offset", "--limit"],
         _ => return Err(invalid("unknown command")),
     };
     if !tail.len().is_multiple_of(2) || tail.len() > 40 {
@@ -85,10 +81,48 @@ fn run(args: &[OsString]) -> Run<Json> {
     let store = RevisionStore::new(blobs);
     let _claim = crate::plate_cmd::check_project_option(&store, &options)?;
     if *command == "assemblies" {
-        return Ok(Json::object([
-            ("outcome", Json::text("assemblies")),
-            ("assemblies", views_json(&assemblies(&store)?)),
-        ]));
+        let views = assemblies(&store)?;
+        let total = views.len();
+        let paged = options.contains_key("--offset") || options.contains_key("--limit");
+        if !paged {
+            return crate::plate_cmd::whole_listing(
+                Json::object([
+                    ("outcome", Json::text("assemblies")),
+                    ("assemblies", views_json(&views)),
+                ]),
+                "the whole assembly listing exceeds the output budget: page it with --offset and --limit",
+            );
+        }
+        let (offset, limit) = crate::plate_cmd::page_of(&options)?;
+        let available = total.saturating_sub(offset);
+        return crate::plate_cmd::fit_page(available, limit, |count| {
+            let next = offset.saturating_add(count);
+            Ok(Json::object([
+                ("outcome", Json::text("assemblies")),
+                ("assembly_count", Json::uint(total as u64)),
+                ("offset", Json::uint(offset as u64)),
+                ("page_size", Json::uint(count as u64)),
+                (
+                    "next_offset",
+                    if next < total {
+                        Json::uint(next as u64)
+                    } else {
+                        Json::Null
+                    },
+                ),
+                (
+                    "assemblies",
+                    Json::Array(
+                        views
+                            .iter()
+                            .skip(offset)
+                            .take(count)
+                            .map(assembly_entry)
+                            .collect(),
+                    ),
+                ),
+            ]))
+        });
     }
     let mut source = IdSource::system();
     let mut fresh = || {
@@ -110,7 +144,7 @@ fn run(args: &[OsString]) -> Run<Json> {
         project: common.project,
         workspace: common.workspace,
     };
-    let (outcome, subject, change) = match *command {
+    let (outcome, edit) = match *command {
         "create-assembly" => {
             let new_id = match given("--new-id") {
                 Some(text) => ElementId::parse(text).map_err(id_error)?,
@@ -120,73 +154,69 @@ fn run(args: &[OsString]) -> Run<Json> {
                     &mut fresh,
                 )?),
             };
-            let command = CreateAssembly {
-                new_id,
-                name: given("--name")
-                    .ok_or_else(|| invalid("--name is required"))?
-                    .to_owned(),
-            };
-            let change = create_assembly(&store, &context, &command, &mut NoFault)?;
-            ("assembly_created", new_id, change)
+            (
+                "assembly_created",
+                Edit::Create {
+                    id: new_id,
+                    name: given("--name")
+                        .ok_or_else(|| invalid("--name is required"))?
+                        .to_owned(),
+                },
+            )
         }
-        "attach-to-assembly" => {
-            let command = AttachToAssembly {
-                part_id: element("--id", "--id is required")?,
-                assembly_id: element("--assembly-id", "--assembly-id is required")?,
-            };
-            let change = attach(&store, &context, &command, &mut NoFault)?;
-            ("part_attached", command.part_id, change)
-        }
-        "set-main-part" => {
-            let command = SetAssemblyMainPart {
-                assembly_id: element("--assembly-id", "--assembly-id is required")?,
-                part_id: element("--id", "--id is required")?,
-            };
-            let change = set_main_part(&store, &context, &command, &mut NoFault)?;
-            ("main_part_set", command.assembly_id, change)
-        }
-        "explode-assembly" => {
-            let command = ExplodeAssembly {
-                assembly_id: element("--id", "--id is required")?,
-            };
-            let change = explode(&store, &context, &command, &mut NoFault)?;
-            ("assembly_exploded", command.assembly_id, change)
-        }
-        _ => {
-            let command = DetachFromAssembly {
-                part_id: element("--id", "--id is required")?,
-            };
-            let change = detach(&store, &context, &command, &mut NoFault)?;
-            ("part_detached", command.part_id, change)
-        }
+        "attach-to-assembly" => (
+            "part_attached",
+            Edit::Attach {
+                part: element("--id", "--id is required")?,
+                assembly: element("--assembly-id", "--assembly-id is required")?,
+            },
+        ),
+        "set-main-part" => (
+            "main_part_set",
+            Edit::SetMain {
+                assembly: element("--assembly-id", "--assembly-id is required")?,
+                part: element("--id", "--id is required")?,
+            },
+        ),
+        "explode-assembly" => (
+            "assembly_exploded",
+            Edit::Explode {
+                id: element("--id", "--id is required")?,
+            },
+        ),
+        _ => (
+            "part_detached",
+            Edit::Detach {
+                part: element("--id", "--id is required")?,
+            },
+        ),
     };
-    Ok(change_json(outcome, subject, context.op_id, &change))
+    let change = edit.commit(&store, &context, &mut NoFault)?;
+    Ok(change_json(outcome, edit.subject(), context.op_id, &change))
+}
+
+/// One assembly view as JSON: its parts, parent and main part.
+fn assembly_entry(v: &AssemblyView) -> Json {
+    Json::object([
+        ("id", Json::text(v.id.to_string())),
+        ("name", Json::text(v.name.clone())),
+        (
+            "part_of",
+            v.parent.map_or(Json::Null, |p| Json::text(p.to_string())),
+        ),
+        (
+            "parts",
+            Json::Array(v.parts.iter().map(|p| Json::text(p.to_string())).collect()),
+        ),
+        (
+            "main",
+            v.main.map_or(Json::Null, |p| Json::text(p.to_string())),
+        ),
+    ])
 }
 
 fn views_json(views: &[AssemblyView]) -> Json {
-    Json::Array(
-        views
-            .iter()
-            .map(|v| {
-                Json::object([
-                    ("id", Json::text(v.id.to_string())),
-                    ("name", Json::text(v.name.clone())),
-                    (
-                        "part_of",
-                        v.parent.map_or(Json::Null, |p| Json::text(p.to_string())),
-                    ),
-                    (
-                        "parts",
-                        Json::Array(v.parts.iter().map(|p| Json::text(p.to_string())).collect()),
-                    ),
-                    (
-                        "main",
-                        v.main.map_or(Json::Null, |p| Json::text(p.to_string())),
-                    ),
-                ])
-            })
-            .collect(),
-    )
+    Json::Array(views.iter().map(assembly_entry).collect())
 }
 
 fn change_json(outcome: &str, subject: ElementId, op_id: OpId, change: &AssemblyChange) -> Json {

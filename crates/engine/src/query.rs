@@ -13,6 +13,7 @@ pub mod bounds;
 pub mod bundle;
 pub mod changes;
 pub mod feature;
+pub mod intersection;
 pub mod mesh;
 pub mod pick;
 pub mod selection;

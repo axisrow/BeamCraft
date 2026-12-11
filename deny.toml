@@ -83,6 +83,11 @@ version = "0.0.1"
 allow = ["MPL-2.0"]
 
 [[licenses.exceptions]]
+name = "beamcraft-usd-worker"
+version = "0.0.1"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
 name = "beamcraft-cli"
 version = "0.0.1"
 allow = ["MPL-2.0"]
@@ -114,15 +119,15 @@ allow = ["MPL-2.0"]
 multiple-versions = "allow"
 wildcards = "deny"
 allow-wildcard-paths = true
+# The patched eframe passes its wgpu Device and Queue to BeamCraft's renderer.
+deny = [{ crate = "wgpu", deny-multiple-versions = true }]
 
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
-# Issue #149: admit the BeamCraft patch fork of eframe 0.37.0 (the unattributed default
-# icon removed, AGENTS.md §1). The exact rev is pinned in the root Cargo.toml
-# [patch.crates-io]; the provenance and the diff against the crates.io archive are
-# recorded in the fork's PATCH.md. required-git-spec forces a rev pin; cargo-deny matches
-# the URL, not the revision.
+# Admit the BeamCraft fork of eframe and its egui-wgpu 0.37.0 dependency. The fork removes
+# the unattributed default icon (#149) and adapts both crates to wgpu 31. The root manifest
+# pins the revision, and the fork's PATCH.md records the upstream archives and the patch.
 allow-git = ["https://github.com/Apibim-com/eframe"]
 required-git-spec = "rev"
 

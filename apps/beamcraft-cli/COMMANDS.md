@@ -72,8 +72,8 @@ write.
 ```text
 create-plate --store ROOT --thickness MM [--width MM] [--length MM]
     [--contour X,Y[,Z];X,Y[,Z];...] [--normalize-winding true|false]
-    [--thickness-side top|middle|bottom] [--corners V=chamfer:D1[,D2];V=round:R;...] [--name TEXT]
-    [--class INT32] [--plane OX,OY,OZ,XX,XY,XZ,YX,YY,YZ] [--translation X,Y,Z]
+    [--thickness-side top|middle|bottom] [--corners V=SHAPE[:DIMENSIONS][@DZ1,DZ2];...]
+    [--name TEXT] [--class INT32] [--plane OX,OY,OZ,XX,XY,XZ,YX,YY,YZ] [--translation X,Y,Z]
     [--orientation-xyzw X,Y,Z,W] [--origin-at-grid GRID:LABEL,LABEL] [--z MM] [--level UUID]
     [--offset MM] [--material-digest SHA256] [--material TEXT] [--hole-rect X,Y,W,H;X,Y,W,H;...]
     [--hole-round X,Y,D;X,Y,D;...] [--hole-segments N] [--new-id UUID] [--op-id UUID]
@@ -289,7 +289,7 @@ write.
 ```text
 update-element --store ROOT --id UUID [--name TEXT] [--class INT32] [--profile-digest SHA256]
     [--profile TEXT] [--material-digest SHA256|none] [--thickness MM]
-    [--thickness-side top|middle|bottom] [--corners V=chamfer:D1[,D2];V=round:R|none]
+    [--thickness-side top|middle|bottom] [--corners V=SHAPE[:DIMENSIONS][@DZ1,DZ2];...|none]
     [--contour X,Y[,Z];X,Y[,Z];...] [--axis-point X,Y,Z;X,Y,Z;...] [--roll RAD]
     [--section-plane left|centre|right] [--section-plane-offset MM]
     [--section-depth front|centre|back] [--section-depth-offset MM] [--start-offset MM]
@@ -340,7 +340,7 @@ delete-plate-vertex --store ROOT --id UUID --vertex N [--op-id UUID] [--revision
 write.
 
 ```text
-set-plate-corner --store ROOT --id UUID --vertex N --corner chamfer:D1[,D2]|round:R|sharp
+set-plate-corner --store ROOT --id UUID --vertex N --corner SHAPE[:DIMENSIONS][@DZ1,DZ2]
     [--op-id UUID] [--revision-id UUID] [--actor-id UUID] [--project-id UUID]
     [--workspace-id UUID]
 ```
@@ -449,6 +449,16 @@ write.
 bend-plate --store ROOT --id UUID --operation-id UUID --kind fold|roll --point-a X,Y,Z
     --point-b X,Y,Z --radius MM [--radius-b MM] [--angle-rad RAD] [--op-id UUID]
     [--revision-id UUID] [--actor-id UUID] [--project-id UUID] [--workspace-id UUID]
+```
+
+### cut-by-pass
+
+write.
+
+```text
+cut-by-pass --store ROOT --id UUID --operation-id UUID --point X,Y,Z --direction X,Y,Z --depth MM
+    --diameter MM [--op-id UUID] [--revision-id UUID] [--actor-id UUID] [--project-id UUID]
+    [--workspace-id UUID]
 ```
 
 ## delete
@@ -1773,5 +1783,5 @@ batch-abort
 write.
 
 ```text
-run-script --store ROOT --file FILE [--task-screenshot FILE]
+run-script --store ROOT --file FILE [--task-screenshot FILE] [--atomic-base SHA256]
 ```

@@ -19,8 +19,8 @@ use crate::plate_cmd::{
 };
 use crate::report::report;
 use beamcraft_commands::library::{
-    EnvironmentCopyLost, FirmFileRefused, LAYER_LIBRARY, LibraryEntry, LibraryInfo, Lookup,
-    Namespace, NewLibrary, RejectedEntry, Shadowed, Source, add_entry, load_fastener, open_lookup,
+    EnvironmentCopyLost, FirmFileRefused, LibraryEntry, LibraryInfo, Lookup, Namespace, NewLibrary,
+    RejectedEntry, Shadowed, Source, add_entry, open_fastener_lookup, open_lookup,
     project_library_chain,
 };
 use beamcraft_json::Json;
@@ -286,16 +286,7 @@ fn run(args: &[OsString]) -> Run<Json> {
                 "--fastener-library is an alternative to --library, --environment, --user-library and --project",
             ));
         }
-        let library = load_fastener(path)?;
-        (
-            Lookup::new(vec![Source {
-                path: (*path).to_owned(),
-                library,
-                layer: LAYER_LIBRARY,
-            }]),
-            None,
-            Vec::new(),
-        )
+        (open_fastener_lookup(path)?, None, Vec::new())
     } else {
         let opened = open_lookup(
             options.get("--library").copied(),

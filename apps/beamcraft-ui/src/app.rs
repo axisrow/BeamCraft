@@ -20,6 +20,8 @@ mod grid_panel;
 mod level_panel;
 mod member_grips;
 mod numbering_panel;
+mod part_properties;
+mod point_selection;
 mod profile_catalog;
 mod reference_panel;
 mod switches;
@@ -28,11 +30,22 @@ mod weld_panel;
 mod work_area;
 mod workbench;
 
+enum PropertyOutcome {
+    Note(String),
+    SelectionMoved(String),
+    Corners {
+        base: String,
+        revision: RevisionStamp,
+        count: usize,
+    },
+}
+
 use crate::camera::{Camera, View};
 use crate::command::Selected;
-use crate::edit::{EditKind, Edited, Editor, Epoch, Target, ground_point, ray_through};
+use crate::dialog::{FileChoice, Picker};
+use crate::edit::{Edit, EditKind, Edited, Editor, Epoch, Target, ground_point, ray_through};
 use crate::perf::{Observed, PerfRun, Phase as PerfPhase, RefreshTiming, Request};
-use crate::props::{Properties, State};
+use crate::props::{Properties, RevisionStamp, State};
 use crate::publish::{Phase, Published, Publisher, Status};
 use crate::render::{Renderer, Uploaded};
 use crate::scene::{GhostMesh, SceneSummary};
@@ -42,12 +55,12 @@ use crate::tools::{BeamPlace, Choice, Created, MAX_TEXT, ToolError, ToolKind, To
 use crate::{Error, check_font, command, json_string, source};
 use beamcraft_engine::ViewSnapshot;
 use beamcraft_engine::element::ElementId;
+use beamcraft_host::control::Cancellation;
 use beamcraft_model::command::Placement;
 use session::settings::{self, CameraPreference, Settings};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 use steel::engine::member::{AuthoredMember, ProfileInfo};
@@ -65,8 +78,6 @@ pub struct Source {
     /// The received IFC file the window shows instead of a store (`--source`): one read-only
     /// display bundle, nothing written anywhere (issue 614).
     pub ifc_source: Option<PathBuf>,
-    /// The `beamcraft` CLI that exports the snapshot.
-    pub cli: PathBuf,
     /// The personal workspace directory when the window was opened on one (`--workspace`): it is
     /// then also `store`, and undo and redo act on it.
     pub workspace: Option<PathBuf>,
@@ -75,8 +86,7 @@ pub struct Source {
     /// The viewport's MSAA sample count, 1 or 4; `None` is the adapter's default
     /// ([`crate::render::samples_for`]).
     pub samples: Option<u32>,
-    /// The author identity (UUIDv7) recorded as the actor of the window's edits; `None` lets the
-    /// CLI make one per command.
+    /// The author identity recorded with edits. The worker supplies one when omitted.
     pub actor: Option<String>,
     /// The environment chosen at start, shown in the header.
     pub environment: Option<String>,
@@ -120,6 +130,15 @@ pub(crate) struct TwoPoint {
     /// The origin point, once picked.
     pub(crate) from: Option<[f64; 3]>,
     endpoint: Option<(String, crate::edit::AxisEnd)>,
+    points: Option<point_selection::SelectedPoints>,
+}
+
+#[derive(Clone, Copy)]
+enum Browse {
+    OpenIfc,
+    Reference,
+    ExportViewPresets,
+    ImportViewPresets,
 }
 
 /// The window state.
@@ -185,7 +204,7 @@ pub struct App {
     /// Why the last definitions refresh failed; kept apart from `tool_note` so neither hides the other.
     refresh_error: Option<String>,
     editor: Editor,
-    edit_job: Option<Receiver<Result<Edited, ToolError>>>,
+    edit_job: Option<EditJob>,
     select_job: Option<SelectJob>,
     select_epoch: Epoch,
     /// The result of the last select, edit, undo or redo.
@@ -198,8 +217,11 @@ pub struct App {
     pub(crate) two_point: Option<TwoPoint>,
     /// Where an area-selection drag started.
     area_start: Option<egui::Pos2>,
-    /// The elements an area selection took; the primary one is `editor.selected`.
+    point_selection: point_selection::State,
+    /// The elements a multi-selection took; the primary one is `editor.selected`.
     selected_many: Vec<String>,
+    pending_selection_clicks: std::collections::VecDeque<crate::edit::Ray>,
+    part_properties: Option<part_properties::Read>,
     /// The outline of the area selection, keyed by its ids and the snapshot token.
     many_edges: (String, Vec<[[f64; 3]; 2]>),
     /// The active viewport input binding preset. A window starts on the side-panel choice
@@ -207,7 +229,7 @@ pub struct App {
     /// (`Trackpad` on macOS, `Mouse` elsewhere); a click in the side panel saves the choice.
     preset: Preset,
     props: Properties,
-    props_job: Option<Receiver<Result<Edited, ToolError>>>,
+    props_job: Option<Receiver<Result<PropertyOutcome, ToolError>>>,
     /// The result of the last property Preview, Cancel or Commit.
     props_note: Option<Result<String, String>>,
     /// The D05 sheet editor: hand placement of a drawing document's views.
@@ -281,6 +303,7 @@ pub struct App {
     /// The menu's Export page: the IFC form, kept while the window lives so a typed path
     /// survives leaving the page.
     menu_export: export_panel::Form,
+    picker: Picker<Browse>,
     /// A model the window should switch to, set by the menu's New and Open; Shell reads it
     /// after the frame.
     pub(crate) open_request: Option<PathBuf>,
@@ -365,10 +388,16 @@ fn note_loaded(stats: &Stats, loaded: &Loaded) {
 struct SelectJob {
     asked: u64,
     rx: Receiver<Result<Option<Selected>, ToolError>>,
-    cancel: Arc<AtomicBool>,
+    cancel: Cancellation,
     /// The window re-reads the selection after an edit: the user asked for nothing, so its
     /// answer keeps the edit's outcome in the status line and shows no "Looking up…".
     refresh: bool,
+    toggle: bool,
+}
+
+struct EditJob {
+    rx: Receiver<Result<Edited, ToolError>>,
+    may_commit_partially: bool,
 }
 
 /// A set evaluation in flight (V17): the set it colours, its receiver and the flag that gives
@@ -378,7 +407,7 @@ struct SelectJob {
 struct ColourJob {
     set: String,
     rx: Receiver<Result<crate::colour_sets::Overlay, String>>,
-    cancel: Arc<AtomicBool>,
+    cancel: Cancellation,
     auto: bool,
 }
 
@@ -596,6 +625,9 @@ fn choice_combo(
     let selected = current
         .as_ref()
         .map(|digest| {
+            if digest == crate::props::MIXED_VALUE {
+                return "Mixed".into();
+            }
             choices.iter().find(|c| &c.digest == digest).map_or_else(
                 || "Definition unavailable".to_owned(),
                 |c| definition_choice_label(c, choices),
@@ -605,7 +637,7 @@ fn choice_combo(
     // The label sits in the properties grid's label column, as with the text fields.
     crate::kit::prop_row(ui, label, |ui| {
         egui::ComboBox::from_id_salt(id)
-            .width((ui.available_width() - crate::kit::FIT).max(80.0))
+            .width(ui.available_width())
             .truncate()
             .selected_text(selected)
             .show_ui(ui, |ui| {
@@ -635,6 +667,9 @@ pub(super) fn profile_row(
     let selected = current
         .as_ref()
         .map(|digest| {
+            if digest == crate::props::MIXED_VALUE {
+                return "Mixed".into();
+            }
             choices.iter().find(|c| &c.digest == digest).map_or_else(
                 || "Definition unavailable".to_owned(),
                 |c| definition_choice_label(c, choices),
@@ -643,9 +678,10 @@ pub(super) fn profile_row(
         .unwrap_or_else(|| if required { "choose…" } else { "none" }.to_owned());
     crate::kit::prop_row(ui, "Profile", |ui| {
         ui.horizontal(|ui| {
-            let btn_space = 32.0;
+            let button_width = 26.0;
+            let bounds = ui.available_width() - button_width - ui.spacing().item_spacing.x;
             egui::ComboBox::from_id_salt(id)
-                .width((ui.available_width() - crate::kit::FIT - btn_space).max(60.0))
+                .width(bounds.max(0.0))
                 .truncate()
                 .selected_text(selected)
                 .show_ui(ui, |ui| {
@@ -661,7 +697,10 @@ pub(super) fn profile_row(
                     }
                 });
             if ui
-                .button("…")
+                .add_sized(
+                    [button_width, ui.spacing().interact_size.y],
+                    egui::Button::new("…"),
+                )
                 .on_hover_text("Open Profile Catalogue (browse, preview & create profiles)")
                 .clicked()
             {
@@ -785,24 +824,21 @@ fn display_round(value: f64) -> String {
     format!("{:.1}", (value * 10.0).round() / 10.0)
 }
 
-/// One text property: the label in the properties grid's label column, the field filling the
-/// value column (`width` is the most it takes, so a short number stays short).
-fn field(ui: &mut egui::Ui, label: &str, text: &mut String, width: f32) {
-    crate::kit::prop_row(ui, label, |ui| {
-        ui.add(
-            egui::TextEdit::singleline(text)
-                .desired_width(
-                    width
-                        .max(160.0)
-                        .min((ui.available_width() - crate::kit::FIT).max(40.0)),
-                )
-                .char_limit(MAX_TEXT),
-        );
-    });
+/// A property field with the modelling tool's text limit.
+fn field(ui: &mut egui::Ui, label: &str, text: &mut String) {
+    crate::kit::prop_text_edit(
+        ui,
+        label,
+        egui::TextEdit::singleline(text).char_limit(MAX_TEXT),
+    );
 }
 
 /// Shared Class input + live USD/viewport class colour swatch (Tekla-style feedback).
 pub(super) fn class_field(ui: &mut egui::Ui, text: &mut String) {
+    class_field_with_hint(ui, text, "");
+}
+
+fn class_field_with_hint(ui: &mut egui::Ui, text: &mut String, hint: &str) {
     crate::kit::prop_row(ui, "Class", |ui| {
         let parsed = text.trim();
         let class = if parsed.is_empty() {
@@ -818,15 +854,16 @@ pub(super) fn class_field(ui: &mut egui::Ui, text: &mut String) {
             Err(_) => None,
         };
         ui.horizontal(|ui| {
-            let swatch_space = 24.0;
+            let swatch_size = 16.0;
+            let width = ui.available_width() - swatch_size - ui.spacing().item_spacing.x;
             ui.add(
                 egui::TextEdit::singleline(text)
-                    .desired_width(
-                        (ui.available_width() - crate::kit::FIT - swatch_space).clamp(40.0, 140.0),
-                    )
+                    .desired_width(width.max(0.0))
+                    .hint_text(hint)
                     .char_limit(MAX_TEXT),
             );
-            let (rect, resp) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+            let (rect, resp) =
+                ui.allocate_exact_size(egui::Vec2::splat(swatch_size), egui::Sense::hover());
             if let Some((c, fill)) = swatch {
                 let slot = u64::from(c.unsigned_abs()) % 8;
                 ui.painter().rect_filled(rect, 3.0, fill);
@@ -1269,6 +1306,7 @@ impl App {
             menu_note: None,
             menu_new: crate::library::NewModelForm::new(),
             menu_models: crate::library::ModelPicker::new(),
+            picker: Picker::default(),
             menu_export: export_panel::Form::new(),
             open_request: None,
             open_source_request: None,
@@ -1321,7 +1359,10 @@ impl App {
             rotation_locked: false,
             two_point: None,
             area_start: None,
+            point_selection: point_selection::State::default(),
             selected_many: Vec::new(),
+            pending_selection_clicks: Default::default(),
+            part_properties: None,
             many_edges: Default::default(),
             preset,
             props: Properties::default(),
@@ -1396,7 +1437,7 @@ impl App {
         self.menu_open = false;
     }
 
-    /// The source of the model `open_request` asks for: this window's CLI, samples, author,
+    /// The source of the model `open_request` asks for: this window's samples, author,
     /// environment and configuration, on a store opened from the library (no workspace, no
     /// publish target, as the start page opens one). Takes the request, except while a command
     /// of this window runs: the request then waits, so no command result is dropped with it.
@@ -1409,7 +1450,6 @@ impl App {
             return Some(Source {
                 store: file.clone(),
                 ifc_source: Some(file),
-                cli: self.source.cli.clone(),
                 workspace: None,
                 published: None,
                 samples: self.source.samples,
@@ -1423,7 +1463,6 @@ impl App {
         Some(Source {
             store,
             ifc_source: None,
-            cli: self.source.cli.clone(),
             workspace: None,
             published: None,
             samples: self.source.samples,
@@ -1462,7 +1501,7 @@ impl App {
         &self.state
     }
 
-    /// Starts a refresh on a worker thread (the CLI queries and the scene build); the result is
+    /// Starts a refresh on a worker thread (the model query and the scene build); the result is
     /// applied by `poll_reload`. A refresh asked for while one runs is queued, so it still reads
     /// the store after whatever just changed it.
     fn reload(&mut self) {
@@ -1470,7 +1509,7 @@ impl App {
             self.reload_queued = true;
             return;
         }
-        let (cli, store) = (self.source.cli.clone(), self.source.store.clone());
+        let store = self.source.store.clone();
         // The overlay is shared with the worker so the new scene is coloured as it is built;
         // the window keeps the same Arc to recognise a stale delivery when the set changes.
         let overlay = self.colour.as_ref().map(|(_, overlay)| Arc::clone(overlay));
@@ -1481,17 +1520,14 @@ impl App {
             resident: l.uploaded.resident(),
         });
         let (tx, rx) = std::sync::mpsc::channel();
-        let stats = Arc::clone(&self.stats);
-        // A source file refreshes from the file itself; a store from the framed store export.
+        // A source file refreshes from the file itself; a store from the verified head.
         let source_file = self.source.ifc_source.clone();
         let spawned = std::thread::Builder::new()
             .name("beamcraft-reload".into())
             .spawn(move || {
                 let reloaded = match &source_file {
-                    Some(file) => {
-                        source::reload_source(&cli, file, &known, overlay.as_deref(), &stats)
-                    }
-                    None => source::reload(&cli, &store, &known, overlay.as_deref(), &stats),
+                    Some(file) => source::reload_source(file, &known, overlay.as_deref()),
+                    None => source::refresh_store(&store, &known, overlay.as_deref()),
                 };
                 let _ = tx.send(reloaded);
             });
@@ -1828,16 +1864,14 @@ impl App {
     }
 
     /// Registers a lookup under a new epoch; returns the flag that gives it up.
-    fn begin_select(
-        &mut self,
-        rx: Receiver<Result<Option<Selected>, ToolError>>,
-    ) -> Arc<AtomicBool> {
-        let cancel = Arc::new(AtomicBool::new(false));
+    fn begin_select(&mut self, rx: Receiver<Result<Option<Selected>, ToolError>>) -> Cancellation {
+        let cancel = Cancellation::default();
         self.select_job = Some(SelectJob {
             asked: self.select_epoch.advance(),
             rx,
-            cancel: Arc::clone(&cancel),
+            cancel: cancel.clone(),
             refresh: false,
+            toggle: false,
         });
         cancel
     }
@@ -1845,19 +1879,36 @@ impl App {
     /// Starts a click selection on a worker: the engine's `pick` along the ray, then the details
     /// of the element it hit, from one lookup ([`command::select`]) on the snapshot on screen.
     fn start_select(&mut self, ray: crate::edit::Ray) {
+        self.start_select_with_modifier(ray, false);
+    }
+
+    fn start_select_with_modifier(&mut self, ray: crate::edit::Ray, toggle: bool) {
         self.drop_grid_edit();
-        if self.select_job.is_some() {
-            return;
+        if toggle {
+            if self.select_job.is_some() {
+                if self.pending_selection_clicks.len() < 32 {
+                    self.pending_selection_clicks.push_back(ray);
+                }
+                return;
+            }
+        } else {
+            self.pending_selection_clicks.clear();
+            self.invalidate_select();
         }
         // The pick runs on the snapshot on screen, so a click selects what the user sees.
         let Some(snapshot) = self.loaded.as_ref().map(|l| Arc::clone(&l.snapshot)) else {
             // Nothing to hit: the click lands on empty space.
-            self.empty_click();
+            if !toggle {
+                self.empty_click();
+            }
             return;
         };
-        let (cli, store) = (self.source.cli.clone(), self.source.store.clone());
+        let store = self.source.store.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         let cancel = self.begin_select(rx);
+        if let Some(job) = &mut self.select_job {
+            job.toggle = toggle;
+        }
         let selection = if self.selection.assembly_select_mode() {
             self.selection
                 .filter()
@@ -1933,18 +1984,21 @@ impl App {
         let spawned = std::thread::Builder::new()
             .name("beamcraft-pick".into())
             .spawn(move || {
-                let _ = tx.send(command::select(
-                    &cli,
-                    &store,
-                    &snapshot,
-                    &ray,
-                    &cancel,
-                    &stats,
-                    selection,
-                    view.as_ref(),
-                    overlay.as_ref().map(|o| o.hidden()),
-                    cut.as_ref(),
-                ));
+                let _read = stats.select_reads.track();
+                let picked = command::model_worker().and_then(|worker| {
+                    command::select(
+                        &worker,
+                        &store,
+                        &snapshot,
+                        &ray,
+                        &cancel,
+                        selection,
+                        view.as_ref(),
+                        overlay.as_ref().map(|o| o.hidden()),
+                        cut.as_ref(),
+                    )
+                });
+                let _ = tx.send(picked);
             });
         if spawned.is_err() {
             self.select_job = None;
@@ -1953,17 +2007,21 @@ impl App {
     }
 
     /// Drops any lookup in flight: its result is no longer wanted (Esc, an accepted edit, a
-    /// newer lookup), so its CLI process is stopped as well (issue 26, finding 9).
+    /// newer lookup), so its worker process is stopped as well (issue 26, finding 9).
     fn invalidate_select(&mut self) {
         self.select_epoch.advance();
         if let Some(job) = self.select_job.take() {
-            job.cancel.store(true, Ordering::Relaxed);
+            job.cancel.cancel();
         }
     }
 
     fn poll_select(&mut self) {
         let Some(SelectJob {
-            asked, rx, refresh, ..
+            asked,
+            rx,
+            refresh,
+            toggle,
+            ..
         }) = &self.select_job
         else {
             return;
@@ -1973,6 +2031,7 @@ impl App {
         // sentence "Undid the last change." vanished the moment the re-read answered (the 562
         // recheck). A user's own pick still clears it.
         let keep_note = *refresh;
+        let toggle = *toggle;
         let result = match rx.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return,
@@ -2000,7 +2059,11 @@ impl App {
             self.stats.select_errors.add(1);
         }
         match result {
+            Ok(None) if toggle => {}
             Ok(None) => {
+                self.selected_many.clear();
+                self.reset_part_properties();
+                self.clear_contour_corner();
                 self.editor.deselect();
                 self.props.clear();
                 if !keep_note {
@@ -2009,6 +2072,36 @@ impl App {
                 self.empty_click();
             }
             Ok(Some(Selected { id, info, details })) => {
+                if toggle {
+                    self.clear_contour_corner();
+                    self.reset_part_properties();
+                    let mut ids = self.selection_ids();
+                    if let Some(at) = ids.iter().position(|selected| *selected == id) {
+                        ids.remove(at);
+                        self.selected_many = ids;
+                        if self
+                            .editor
+                            .selected()
+                            .is_some_and(|primary| primary.id == id)
+                        {
+                            self.props.clear();
+                            if let Some(last) = self.selected_many.last().cloned() {
+                                self.editor.select_id(last);
+                                self.refresh_selection();
+                            } else {
+                                self.editor.deselect();
+                                self.empty_click();
+                            }
+                        }
+                        return;
+                    }
+                    ids.push(id.clone());
+                    self.selected_many = ids;
+                } else if !keep_note {
+                    self.clear_contour_corner();
+                    self.selected_many.clear();
+                    self.reset_part_properties();
+                }
                 // A picked part shows its own properties. Only a new view's form stays open:
                 // its picks and name are not recoverable. The levels list is closed like the
                 // view panel: nothing on it is lost.
@@ -2051,13 +2144,18 @@ impl App {
                     self.props_note = None;
                 }
                 self.props.load(&id, details);
-                if self.selection.assembly_select_mode()
+                self.refresh_contour_corner();
+                if !toggle
+                    && self.selection.assembly_select_mode()
                     && let Some(row) = self.assembly_for_part(&id).cloned()
                 {
                     self.apply_assembly_highlight(&row);
                 }
             }
-            Err(e) => self.edit_note = Some(Err(e.to_string())),
+            Err(e) => {
+                self.clear_contour_corner();
+                self.edit_note = Some(Err(e.to_string()));
+            }
         }
     }
 
@@ -2108,101 +2206,42 @@ impl App {
 
     /// Runs one edit command on a worker thread; the editor is already marked busy.
     fn spawn_edit(&mut self, edit: crate::edit::Edit) {
-        let cli = self.source.cli.clone();
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.edit_job = Some(rx);
-        self.edit_note = None;
-        let stats = Arc::clone(&self.stats);
-        let spawned = std::thread::Builder::new()
-            .name("beamcraft-edit".into())
-            .spawn(move || {
-                let _ = tx.send(command::commit_edit(&cli, &edit, &stats));
-            });
-        if spawned.is_err() {
-            self.edit_job = None;
-            self.editor.finish();
-            self.edit_note = Some(Err("the edit thread could not be started".into()));
-        }
+        self.spawn_edit_task(false, move || {
+            command::commit_edit(&command::model_worker()?, edit)
+        });
     }
 
-    /// Runs the commands of a selection of several elements on a worker, one after another; the
-    /// reply arrives like any edit's.
-    fn spawn_batch(&mut self, kind: EditKind, commands: Vec<Vec<String>>) {
+    /// Runs the commands of a selection of several elements in order.
+    fn spawn_batch(&mut self, edits: Vec<crate::edit::Edit>) {
         if !self.editor.begin_batch() {
             return;
         }
-        let cli = self.source.cli.clone();
+        self.spawn_edit_task(true, move || {
+            command::commit_many(&command::model_worker()?, edits)
+        });
+    }
+
+    fn spawn_edit_task(
+        &mut self,
+        may_commit_partially: bool,
+        task: impl FnOnce() -> Result<Edited, ToolError> + Send + 'static,
+    ) {
         let (tx, rx) = std::sync::mpsc::channel();
-        self.edit_job = Some(rx);
+        self.edit_job = Some(EditJob {
+            rx,
+            may_commit_partially,
+        });
         self.edit_note = None;
-        let stats = Arc::clone(&self.stats);
         let spawned = std::thread::Builder::new()
-            .name("beamcraft-batch".into())
+            .name("beamcraft-edit".into())
             .spawn(move || {
-                let _ = tx.send(command::commit_many(&cli, kind, &commands, &stats));
+                let _ = tx.send(task());
             });
         if spawned.is_err() {
             self.edit_job = None;
             self.editor.finish();
             self.edit_note = Some(Err("the edit thread could not be started".into()));
         }
-    }
-
-    /// Builds CLI steps to delete `ids`, automatically handling assembly rules:
-    /// - if an assembly keeps <= 1 part (e.g. deleting either part of a 2-part assembly, or
-    ///   deleting the entire assembly), dissolve it first via `explode-assembly`;
-    /// - if an assembly keeps >= 2 parts and its main part is deleted, reassign `set-main-part`
-    ///   to a remaining part first.
-    fn build_delete_commands(
-        &self,
-        ids: &[String],
-        target: crate::edit::Target<'_>,
-    ) -> Vec<Vec<String>> {
-        let mut commands = Vec::new();
-        let mut exploded_assemblies = std::collections::BTreeSet::new();
-        for asm in &self.assembly.list {
-            let touches_asm = ids.iter().any(|id| {
-                id == &asm.id
-                    || asm.main.as_deref() == Some(id.as_str())
-                    || asm.parts.iter().any(|p| p == id)
-            });
-            if !touches_asm {
-                continue;
-            }
-            let remaining: Vec<&String> = asm
-                .parts
-                .iter()
-                .filter(|p| !ids.iter().any(|id| id == *p))
-                .collect();
-            if ids.iter().any(|id| id == &asm.id) || remaining.len() <= 1 {
-                if let Ok(args) = assembly_panel::explode_args(
-                    target.store,
-                    self.source.actor.as_deref(),
-                    &asm.id,
-                ) {
-                    commands.push(args);
-                    exploded_assemblies.insert(asm.id.clone());
-                }
-            } else if let Some(main_id) = asm.main.as_deref()
-                && ids.iter().any(|id| id == main_id)
-                && let Some(next_main) = remaining.first()
-                && let Ok(args) = assembly_panel::set_main_args(
-                    target.store,
-                    self.source.actor.as_deref(),
-                    &asm.id,
-                    next_main,
-                )
-            {
-                commands.push(args);
-            }
-        }
-        for id in ids {
-            if exploded_assemblies.contains(id) {
-                continue;
-            }
-            commands.push(self.editor.delete_args(id.clone(), target));
-        }
-        commands
     }
 
     /// Delete the current grid, part, or assembly unit using the same engine commands as the CLI.
@@ -2217,6 +2256,9 @@ impl App {
         if self.other_command_running() {
             return;
         }
+        if self.grid_edit.is_none() && self.delete_point_selection() {
+            return;
+        }
         if let Some(edit) = &self.grid_edit {
             self.editor.select_id(edit.id.clone());
         }
@@ -2224,20 +2266,39 @@ impl App {
         if ids.is_empty() {
             return;
         }
-        let target = crate::edit::Target {
-            store: &self.source.store,
-            workspace: self.source.workspace.as_deref(),
+        let parsed = ids
+            .iter()
+            .map(|id| ElementId::parse(id))
+            .collect::<Result<Vec<_>, _>>();
+        let ids = match parsed {
+            Ok(ids) => ids,
+            Err(error) => {
+                self.edit_note = Some(Err(error.to_string()));
+                return;
+            }
         };
-        let commands = self.build_delete_commands(&ids, target);
-        if commands.len() == 1 && ids.len() == 1 && self.editor.selected().is_some() {
-            self.start_edit(Some(EditKind::Delete));
-        } else if !commands.is_empty() {
-            self.spawn_batch(EditKind::Delete, commands);
+        if !self.editor.begin_batch() {
+            return;
         }
+        let request = beamcraft_commands::worker::DeleteSelection {
+            store: self.source.store.clone(),
+            actor: self.source.actor.clone(),
+            ids,
+        };
+        self.spawn_edit_task(true, move || {
+            let worker = command::model_worker()?;
+            let control = command::control_for(Cancellation::default())?;
+            let change =
+                beamcraft_commands::worker::delete_selection_at(&worker, request, &control)?;
+            Ok(Edited::from_change(EditKind::Delete, change))
+        });
     }
 
     /// Arms a copy or move by two points for the selection.
     fn arm_two_point(&mut self, kind: EditKind) {
+        if kind == EditKind::Move && self.arm_selected_points_move() {
+            return;
+        }
         if self.editor.selected().is_none() {
             self.edit_note = Some(Err("Select an element first.".into()));
             return;
@@ -2253,6 +2314,7 @@ impl App {
                 kind,
                 from: Some(axis.world(end)),
                 endpoint: Some((selected.id.clone(), end)),
+                points: None,
             });
             self.edit_note = Some(Ok(format!(
                 "Move {} point: pick its destination or enter an offset (e.g. X-800).",
@@ -2264,6 +2326,7 @@ impl App {
             kind,
             from: None,
             endpoint: None,
+            points: None,
         });
         self.edit_note = Some(Ok(format!(
             "{}: pick the origin point (Esc cancels).",
@@ -2318,6 +2381,10 @@ impl App {
             ));
             return;
         }
+        if let Some(points) = armed.points {
+            self.commit_selected_points_move(&points, from, point);
+            return;
+        }
         let target = crate::edit::Target {
             store: &self.source.store,
             workspace: self.source.workspace.as_deref(),
@@ -2341,15 +2408,40 @@ impl App {
         }
         let ids = self.selection_ids();
         if ids.len() > 1 {
-            let commands: Result<Vec<_>, _> = ids
+            if armed.kind == EditKind::Move && from == point {
+                return;
+            }
+            let count = ids.len();
+            let edits: Result<Vec<_>, _> = ids
                 .into_iter()
                 .map(|id| {
                     self.editor
-                        .two_point_args(armed.kind, id, from, point, target)
+                        .two_point_edit(armed.kind, &id, from, point, target)
                 })
                 .collect();
-            match commands {
-                Ok(commands) => self.spawn_batch(armed.kind, commands),
+            match edits {
+                Ok(edits) if armed.kind == EditKind::Move => {
+                    let changes = edits
+                        .into_iter()
+                        .filter_map(|edit| match edit {
+                            Edit::Move(change) => {
+                                Some(beamcraft_commands::worker::PropertyChange::Part(change))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    if let Some(head) = self.props.head_stamp() {
+                        self.spawn_selection_move(
+                            head.manifest_digest.clone(),
+                            changes,
+                            format!("Moved {count} elements."),
+                        );
+                    } else {
+                        self.edit_note =
+                            Some(Err("Wait for the current model revision to load.".into()));
+                    }
+                }
+                Ok(edits) => self.spawn_batch(edits),
                 Err(error) => self.edit_note = Some(Err(error.to_string())),
             }
             return;
@@ -2365,7 +2457,19 @@ impl App {
         if !ctx.egui_wants_keyboard_input()
             && !self.menu_open
             && self.publisher.phase() != Phase::Confirming
-            && ctx.input(|input| input.key_pressed(egui::Key::Delete))
+            && ctx.input(|input| {
+                input.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        egui::Event::Key {
+                            key: egui::Key::Delete,
+                            pressed: true,
+                            repeat: false,
+                            ..
+                        }
+                    )
+                })
+            })
         {
             self.delete_selection();
         }
@@ -2404,7 +2508,7 @@ impl App {
                 let move_ = i.consume_key(egui::Modifiers::COMMAND, egui::Key::M);
                 (copy, move_)
             });
-            if copy || move_ {
+            if (copy || move_) && (!move_ || !self.arm_contour_vertex_move()) {
                 self.arm_two_point(if move_ {
                     EditKind::Move
                 } else {
@@ -2446,14 +2550,15 @@ impl App {
     }
 
     fn poll_edit(&mut self) {
-        let Some(rx) = &self.edit_job else { return };
-        let result = match rx.try_recv() {
+        let Some(job) = &self.edit_job else { return };
+        let may_commit_partially = job.may_commit_partially;
+        let result = match job.rx.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => Err(ToolError {
-                code: "CLI_FAILED".into(),
-                message: "the edit thread ended without a result".into(),
-            }),
+            Err(TryRecvError::Disconnected) => Err(ToolError::local(
+                "OUTCOME_UNKNOWN",
+                "the edit thread ended without a result",
+            )),
         };
         self.edit_job = None;
         self.editor.finish();
@@ -2493,7 +2598,7 @@ impl App {
                     self.grid_note = Some(Err(e.to_string()));
                     self.editor.deselect();
                 }
-                if e.code == "OUTCOME_UNKNOWN" {
+                if may_commit_partially || e.code == "OUTCOME_UNKNOWN" {
                     self.invalidate_select();
                     self.reload();
                     self.refresh_selection();
@@ -2511,7 +2616,7 @@ impl App {
         };
         // This lookup replaces any one in flight.
         self.invalidate_select();
-        let (cli, store) = (self.source.cli.clone(), self.source.store.clone());
+        let store = self.source.store.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         let cancel = self.begin_select(rx);
         if let Some(job) = self.select_job.as_mut() {
@@ -2521,17 +2626,15 @@ impl App {
         let spawned = std::thread::Builder::new()
             .name("beamcraft-info".into())
             .spawn(move || {
-                let (info, details) = command::lookup(&cli, &store, &id, &cancel, &stats);
+                let _read = stats.select_reads.track();
+                let details = command::model_worker()
+                    .and_then(|worker| command::lookup(&worker, &store, &id, &cancel));
                 // An element the revision no longer holds clears the selection; any other
                 // failure keeps it selected without details, so the move form is emptied
                 // rather than left with the position from before the edit.
-                let reply = match info {
+                let reply = match &details {
                     Err(e) if e.code == "NOT_FOUND" => None,
-                    info => Some(Selected {
-                        id: id.clone(),
-                        info,
-                        details,
-                    }),
+                    _ => Some(Selected::from_details(id, details)),
                 };
                 let _ = tx.send(Ok(reply));
             });
@@ -2544,10 +2647,10 @@ impl App {
     /// publish and edit actions never run at the same time.
     fn other_command_running(&self) -> bool {
         self.other_command_running_pre_colour()
+            || self.picker.pending()
             // The automatic default evaluation is read-only background work (issue 526): it
             // holds no lane, so opening a store never makes the tools refuse.
             || self.colour_job.as_ref().is_some_and(|job| !job.auto)
-            || self.annotation.list_job.is_some()
             || self.annotation.commit_job.is_some()
             || self.weld.commit_job.is_some()
             || self.fit.commit_job.is_some()
@@ -2561,7 +2664,7 @@ impl App {
             || self.array.commit_job.is_some()
     }
 
-    /// Starts the committed property edit on a worker: the same `update-element` the CLI runs.
+    /// Starts the property write on the model worker.
     fn start_property_commit(&mut self) {
         if self.other_command_running() {
             self.props_note = Some(Err(
@@ -2572,15 +2675,42 @@ impl App {
         let Some(edit) = self.props.begin_commit(&self.source.store) else {
             return;
         };
-        let cli = self.source.cli.clone();
+        self.spawn_property_job(move |worker| {
+            command::commit_property(worker, edit).map(|_| "Properties updated.".into())
+        });
+    }
+
+    fn spawn_property_job(
+        &mut self,
+        run: impl FnOnce(&Path) -> Result<String, ToolError> + Send + 'static,
+    ) {
+        self.spawn_property_job_with_outcome(move |worker| run(worker).map(PropertyOutcome::Note));
+    }
+
+    fn spawn_selection_move(
+        &mut self,
+        base: String,
+        changes: Vec<beamcraft_commands::worker::PropertyChange>,
+        note: String,
+    ) {
+        let store = self.source.store.clone();
+        self.spawn_property_job_with_outcome(move |worker| {
+            command::commit_property_batch(worker, &store, base, changes)
+                .map(|_| PropertyOutcome::SelectionMoved(note))
+        });
+    }
+
+    fn spawn_property_job_with_outcome(
+        &mut self,
+        run: impl FnOnce(&Path) -> Result<PropertyOutcome, ToolError> + Send + 'static,
+    ) {
         let (tx, rx) = std::sync::mpsc::channel();
         self.props_job = Some(rx);
         self.props_note = None;
-        let stats = Arc::clone(&self.stats);
         let spawned = std::thread::Builder::new()
             .name("beamcraft-properties".into())
             .spawn(move || {
-                let _ = tx.send(command::commit_property(&cli, &edit, &stats));
+                let _ = tx.send(command::model_worker().and_then(|worker| run(&worker)));
             });
         if spawned.is_err() {
             self.props_job = None;
@@ -2595,23 +2725,50 @@ impl App {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => Err(ToolError {
-                code: "CLI_FAILED".into(),
+                code: "OUTCOME_UNKNOWN".into(),
                 message: "the command thread ended without a result".into(),
             }),
         };
         self.props_job = None;
         self.props.finish();
         match result {
-            Ok(done) => {
+            Ok(outcome) => {
+                let note = match outcome {
+                    PropertyOutcome::Note(note) => note,
+                    PropertyOutcome::SelectionMoved(note) => {
+                        self.keep_camera = true;
+                        self.editor.clear_axis_point();
+                        note
+                    }
+                    PropertyOutcome::Corners {
+                        base,
+                        revision,
+                        count,
+                    } => {
+                        self.point_selection.accept_corner_edit(&base, revision);
+                        format!("Updated {count} plate corners.")
+                    }
+                };
                 self.invalidate_select();
                 self.reload();
-                let _ = done;
-                self.props_note = Some(Ok("Properties updated.".into()));
+                self.part_properties = None;
+                if self.bench == workbench::Bench::Levels {
+                    self.level_panel.finish_bulk_edit();
+                }
+                self.finish_grid_bulk_edit();
+                self.finish_bulk_bolt_edit();
+                self.props_note = Some(Ok(note));
                 self.refresh_selection();
                 self.refresh_status();
             }
             Err(e) => {
-                if e.code == "OUTCOME_UNKNOWN" {
+                if e.code == "INVALID_ARGUMENT" && self.has_selected_corner_properties() {
+                    self.reset_selected_corner_properties();
+                }
+                if matches!(
+                    e.code.as_str(),
+                    "OUTCOME_UNKNOWN" | "BASE_REVISION_MISMATCH"
+                ) {
                     self.invalidate_select();
                     self.reload();
                     self.refresh_selection();
@@ -2624,23 +2781,21 @@ impl App {
 
     /// Reads the workspace status on a worker when the window can publish.
     fn refresh_status(&mut self) {
-        let Ok((published, workspace)) = self.publisher.target() else {
+        let Some(target) = self.publisher.operation_target() else {
             return;
         };
         if self.status_job.is_some() {
             self.status_queued = true;
             return;
         }
-        let (published, workspace) = (published.to_path_buf(), workspace.to_path_buf());
-        let cli = self.source.cli.clone();
         let (tx, rx) = std::sync::mpsc::channel();
-        let stats = Arc::clone(&self.stats);
         let spawned = std::thread::Builder::new()
             .name("beamcraft-status".into())
             .spawn(move || {
-                let _ = tx.send(command::workspace_status(
-                    &cli, &published, &workspace, &stats,
-                ));
+                let _ = tx.send(
+                    command::model_worker()
+                        .and_then(|worker| command::workspace_status(&worker, target)),
+                );
             });
         if spawned.is_ok() {
             self.status_job = Some(rx);
@@ -2653,7 +2808,7 @@ impl App {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => Err(ToolError {
-                code: "CLI_FAILED".into(),
+                code: "BACKEND_UNAVAILABLE".into(),
                 message: "the status thread ended without a result".into(),
             }),
         };
@@ -2664,7 +2819,7 @@ impl App {
         }
     }
 
-    /// Runs the confirmed `publish-workspace` on a worker.
+    /// Runs the confirmed publication on a worker.
     fn start_publish(&mut self) {
         if self.other_command_running() {
             self.publisher.cancel();
@@ -2673,22 +2828,22 @@ impl App {
             ));
             return;
         }
-        let Some(args) = self.publisher.confirm() else {
+        let Some(target) = self.publisher.confirm() else {
             return;
         };
-        let cli = self.source.cli.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         self.publish_job = Some(rx);
-        let stats = Arc::clone(&self.stats);
         let spawned = std::thread::Builder::new()
             .name("beamcraft-publish".into())
             .spawn(move || {
-                let _ = tx.send(command::publish(&cli, &args, &stats));
+                let _ = tx.send(
+                    command::model_worker().and_then(|worker| command::publish(&worker, target)),
+                );
             });
         if spawned.is_err() {
             self.publish_job = None;
             self.publisher.finish(Err(ToolError::local(
-                "CLI_UNAVAILABLE",
+                "BACKEND_UNAVAILABLE",
                 "the publish thread could not be started",
             )));
         }
@@ -2700,7 +2855,7 @@ impl App {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => Err(ToolError {
-                code: "CLI_FAILED".into(),
+                code: "OUTCOME_UNKNOWN".into(),
                 message: "the publish thread ended without a result".into(),
             }),
         };
@@ -2738,7 +2893,7 @@ impl App {
                     .bolt
                     .groups
                     .iter()
-                    .find(|group| group.id == id)
+                    .find(|group| group.id == wanted)
                     .map(|group| group.name.clone())
                     .unwrap_or_default();
                 Some(("bolt group", name))
@@ -2850,7 +3005,10 @@ impl App {
         {
             members.insert(0, main.clone());
         }
-        self.selected_many = members;
+        if self.selected_many != members {
+            self.reset_part_properties();
+            self.selected_many = members;
+        }
         self.assembly.selected_assembly = Some(row.id.clone());
     }
 
@@ -2877,6 +3035,22 @@ impl App {
     fn props_panel(&mut self, ui: &mut egui::Ui) {
         if self.source.read_only() {
             self.foreign_props_panel(ui);
+            return;
+        }
+        if self.has_selected_corner_properties() {
+            self.draw_selected_corner_properties(ui);
+            return;
+        }
+        let ids = self.selection_ids();
+        if ids.len() > 1 {
+            if ids.iter().all(|id| {
+                self.unreadable_kind(id)
+                    .is_some_and(|(kind, _)| kind == "bolt group")
+            }) {
+                self.multiple_bolt_properties(ui, &ids);
+            } else {
+                self.multiple_part_properties(ui, &ids);
+            }
             return;
         }
         let Some(_id) = self.props.selected().map(str::to_owned) else {
@@ -2955,6 +3129,10 @@ impl App {
         {
             self.reread();
         }
+        if self.has_corner_properties() {
+            self.corner_properties(ui, editable && !busy);
+            return;
+        }
         if let Some(details) = self.props.details().cloned() {
             if let Some((_, count)) = &details.shared_definition {
                 ui.label(format!("Shape and material edits affect all {count} shared parts. Name, position and level affect this part."));
@@ -2994,167 +3172,42 @@ impl App {
                     });
                 });
             }
-            // Borrowed beside the form (disjoint fields), never copied: the panel is laid out in
-            // every frame the window draws.
-            let materials = &self.tools.definitions.materials;
-            let mut open_profile = false;
-            ui.add_enabled_ui(editable && !busy, |ui| {
-                let base = self.props.baseline().clone();
-                let mark =
-                    |ui: &egui::Ui, changed: bool| crate::kit::mark_next_changed(ui, changed);
-                crate::kit::section(ui, "part", "Identity", true, |ui| {
-                    mark(ui, self.props.form.name != base.name);
-                    field(ui, "Name", &mut self.props.form.name, 170.0);
-                    mark(ui, self.props.form.class != base.class);
-                    class_field(ui, &mut self.props.form.class);
-                });
-                crate::kit::section(ui, "part", "Numbering series", false, |ui| {
-                    match details.kind.as_str() {
-                        "plate" => {
-                            field(ui, "Part prefix", &mut self.numbering.plate_prefix, 80.0);
-                            field(ui, "Start number", &mut self.numbering.plate_start, 80.0);
-                        }
-                        "column" => {
-                            field(ui, "Part prefix", &mut self.numbering.column_prefix, 80.0);
-                            field(ui, "Start number", &mut self.numbering.column_start, 80.0);
-                        }
-                        _ => {
-                            field(ui, "Part prefix", &mut self.numbering.beam_prefix, 80.0);
-                            field(ui, "Start number", &mut self.numbering.beam_start, 80.0);
-                        }
-                    }
-                });
-                crate::kit::section(ui, "part", "Section and material", true, |ui| {
-                    if !details.is_plate() {
-                        // A member's profile is chosen from the model's and the project
-                        // environment's profiles; the engine rebuilds the body and the mass
-                        // (`update-element`).
-                        mark(ui, self.props.form.profile != base.profile);
-                        if profile_row(
-                            ui,
-                            "props-profile",
-                            &mut self.props.form.profile,
-                            &self.tools.definitions.profiles,
-                            false,
-                        ) {
-                            open_profile = true;
-                        }
-                    }
-                    mark(ui, self.props.form.material != base.material);
-                    choice_combo(
+            let base = self.props.baseline().clone();
+            let open_profile = ui
+                .add_enabled_ui(editable && !busy, |ui| {
+                    crate::kit::section(ui, "part", "Numbering series", false, |ui| {
+                        let (prefix, start) = match details.kind.as_str() {
+                            "plate" => (
+                                &mut self.numbering.plate_prefix,
+                                &mut self.numbering.plate_start,
+                            ),
+                            "column" => (
+                                &mut self.numbering.column_prefix,
+                                &mut self.numbering.column_start,
+                            ),
+                            _ => (
+                                &mut self.numbering.beam_prefix,
+                                &mut self.numbering.beam_start,
+                            ),
+                        };
+                        field(ui, "Part prefix", prefix);
+                        field(ui, "Start number", start);
+                    });
+                    part_properties::draw(
                         ui,
-                        "props-material",
-                        "Material",
-                        &mut self.props.form.material,
-                        materials,
-                        false,
-                    );
-                    if details.is_plate() {
-                        mark(ui, self.props.form.thickness != base.thickness);
-                        field(ui, "Thickness, mm", &mut self.props.form.thickness, 80.0);
-                        mark(ui, self.props.form.thickness_side != base.thickness_side);
-                        creation_panel::token_combo(
-                            ui,
-                            "props-thickness-side",
-                            "Thickness from",
-                            &mut self.props.form.thickness_side,
-                            creation_panel::THICKNESS_SIDES,
-                        );
-                    }
-                });
-                if !details.is_plate() {
-                    // As a CAD position dialog: where the section sits on the axis, how it is
-                    // turned about it, and how far its ends stand off the axis points.
-                    crate::kit::section(ui, "part", "Position", true, |ui| {
-                        let form = &mut self.props.form;
-                        mark(ui, form.plane != base.plane);
-                        crate::kit::prop_row(ui, "On plane", |ui| {
-                            egui::ComboBox::from_id_salt("props-plane")
-                                .width((ui.available_width() - crate::kit::FIT).max(60.0))
-                                .selected_text(match form.plane.as_str() {
-                                    "left" => "Left",
-                                    "right" => "Right",
-                                    _ => "Middle",
-                                })
-                                .show_ui(ui, |ui| {
-                                    for (token, name) in
-                                        [("left", "Left"), ("centre", "Middle"), ("right", "Right")]
-                                    {
-                                        ui.selectable_value(
-                                            &mut form.plane,
-                                            token.to_owned(),
-                                            name,
-                                        );
-                                    }
-                                });
-                        });
-                        mark(ui, form.plane_offset != base.plane_offset);
-                        field(ui, "On plane offset, mm", &mut form.plane_offset, 120.0);
-                        mark(ui, form.roll_deg != base.roll_deg);
-                        field(ui, "Rotation, °", &mut form.roll_deg, 120.0);
-                        mark(ui, form.depth != base.depth);
-                        crate::kit::prop_row(ui, "At depth", |ui| {
-                            egui::ComboBox::from_id_salt("props-depth")
-                                .width((ui.available_width() - crate::kit::FIT).max(60.0))
-                                .selected_text(match form.depth.as_str() {
-                                    "front" => "Front",
-                                    "back" => "Behind",
-                                    _ => "Middle",
-                                })
-                                .show_ui(ui, |ui| {
-                                    for (token, name) in [
-                                        ("front", "Front"),
-                                        ("centre", "Middle"),
-                                        ("back", "Behind"),
-                                    ] {
-                                        ui.selectable_value(
-                                            &mut form.depth,
-                                            token.to_owned(),
-                                            name,
-                                        );
-                                    }
-                                });
-                        });
-                        mark(ui, form.depth_offset != base.depth_offset);
-                        field(ui, "At depth offset, mm", &mut form.depth_offset, 120.0);
-                        mark(ui, form.start_offset != base.start_offset);
-                        field(ui, "Start offset, mm", &mut form.start_offset, 120.0);
-                        mark(ui, form.end_offset != base.end_offset);
-                        field(ui, "End offset, mm", &mut form.end_offset, 120.0);
-                    });
-                }
-                crate::kit::section(ui, "part", "Placement", true, |ui| {
-                    let level_label = self.props.form.level.as_ref().map_or_else(
-                        || LEVEL_NONE.into(),
-                        |id| level_choice_label(id, &details.levels),
-                    );
-                    mark(ui, self.props.form.level != base.level);
-                    crate::kit::prop_row(ui, "Level", |ui| {
-                        egui::ComboBox::from_id_salt("props-level")
-                            .width((ui.available_width() - crate::kit::FIT).max(80.0))
-                            .truncate()
-                            .selected_text(level_label)
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut self.props.form.level, None, LEVEL_NONE);
-                                for (id, _, _) in &details.levels {
-                                    ui.selectable_value(
-                                        &mut self.props.form.level,
-                                        Some(id.clone()),
-                                        level_choice_label(id, &details.levels),
-                                    );
-                                }
-                            });
-                    });
-                    for ((axis, value), was) in ["X, mm", "Y, mm", "Z, mm"]
-                        .into_iter()
-                        .zip(&mut self.props.form.translation)
-                        .zip(&base.translation)
-                    {
-                        mark(ui, value != was);
-                        field(ui, axis, value, 170.0);
-                    }
-                });
-            });
+                        &mut self.props.form,
+                        &base,
+                        part_properties::Fields {
+                            plate: details.is_plate(),
+                            profile: !details.is_plate(),
+                            position: !details.is_plate(),
+                            mixed: false,
+                        },
+                        &self.tools.definitions,
+                        &details.levels,
+                    )
+                })
+                .inner;
             if open_profile {
                 self.open_profile_catalog(profile_catalog::ProfileTarget::Properties);
             }
@@ -3216,35 +3269,122 @@ impl App {
         // The outcome of an edit is told in the status bar (`App::status_note`).
     }
 
+    fn reset_part_properties(&mut self) {
+        self.point_selection = point_selection::State::default();
+        self.part_properties = None;
+        self.finish_bulk_bolt_edit();
+        if self.profile_catalog.target == profile_catalog::ProfileTarget::PartSelection {
+            self.profile_catalog.open = false;
+            self.profile_catalog.pending_select_digest = None;
+        }
+    }
+
+    fn clear_multi_selection(&mut self) {
+        self.pending_selection_clicks.clear();
+        self.selected_many.clear();
+        self.reset_part_properties();
+    }
+
     fn property_actions(&mut self, ui: &mut egui::Ui) {
-        let editable =
-            self.props.head_known() && matches!(self.props.state(), Some(State::Current));
-        let busy = self.props.busy() || self.other_command_running();
+        let ids = self.selection_ids();
+        let bulk = ids.len() > 1;
+        let group_corners = self.has_selected_corner_properties();
+        let single_corner = !group_corners && !bulk && self.has_corner_properties();
+        let corner_edit = self.corner_property_edit().filter(|_| single_corner);
+        let editable = if group_corners {
+            self.select_job.is_none()
+        } else if bulk {
+            self.part_properties
+                .as_ref()
+                .and_then(|read| read.loaded.as_ref())
+                .and_then(|result| result.as_ref().ok())
+                .is_some_and(|properties| {
+                    self.props.head_stamp() == Some(&properties.revision)
+                        && properties.form != properties.baseline
+                })
+        } else {
+            self.props.head_known() && matches!(self.props.state(), Some(State::Current))
+        } && (!single_corner || self.corner_properties_ready());
+        let can_apply = if group_corners {
+            self.selected_corner_properties_changed()
+        } else {
+            !single_corner || corner_edit.is_some()
+        };
+        let busy = self.props.busy()
+            || self.other_command_running()
+            || (bulk && self.select_job.is_some());
         let mut apply = false;
         let mut reset = false;
         ui.columns(2, |columns| {
-            for (column, (kind, label, pressed)) in columns.iter_mut().zip([
-                (crate::theme::Kind::Primary, "Apply", &mut apply),
-                (crate::theme::Kind::Secondary, "Reset", &mut reset),
+            for (column, (kind, label, pressed, enabled)) in columns.iter_mut().zip([
+                (crate::theme::Kind::Primary, "Apply", &mut apply, can_apply),
+                (crate::theme::Kind::Secondary, "Reset", &mut reset, true),
             ]) {
                 *pressed = column
                     .with_layout(
                         egui::Layout::top_down_justified(egui::Align::Center),
-                        |ui| crate::theme::button(ui, kind, label, editable && !busy).clicked(),
+                        |ui| {
+                            crate::theme::button(ui, kind, label, editable && !busy && enabled)
+                                .clicked()
+                        },
                     )
                     .inner;
             }
         });
+        if group_corners {
+            if apply {
+                self.apply_selected_corner_properties();
+            }
+            if reset {
+                self.reset_selected_corner_properties();
+            }
+            return;
+        }
+        if single_corner {
+            if apply && let Some(edit) = corner_edit {
+                self.start_contour_commit(edit);
+            }
+            if reset {
+                self.reset_corner_properties();
+            }
+            return;
+        }
         if apply {
-            match self.props.preview(&self.source.store) {
-                Ok(_) => self.start_property_commit(),
-                Err(error) => {
-                    self.props.cancel();
-                    self.props_note = Some(Err(error.to_string()));
+            if bulk {
+                let prepared = self
+                    .part_properties
+                    .as_ref()
+                    .and_then(|read| read.loaded.as_ref())
+                    .and_then(|result| result.as_ref().ok())
+                    .map(|properties| {
+                        properties
+                            .prepare(&self.source.store, self.source.actor.as_deref())
+                            .map(|edits| (properties.revision.manifest_digest.clone(), edits))
+                    });
+                match prepared {
+                    Some(Ok((base, edits))) => {
+                        let store = self.source.store.clone();
+                        self.spawn_property_job(move |worker| {
+                            command::commit_properties(worker, &store, base, edits)
+                        });
+                    }
+                    Some(Err(error)) => self.props_note = Some(Err(error.to_string())),
+                    None => {}
+                }
+            } else {
+                match self.props.preview(&self.source.store) {
+                    Ok(_) => self.start_property_commit(),
+                    Err(error) => {
+                        self.props.cancel();
+                        self.props_note = Some(Err(error.to_string()));
+                    }
                 }
             }
         }
-        if reset && let Some(details) = self.props.details().cloned() {
+        if reset && bulk {
+            self.reset_part_properties();
+            self.props_note = None;
+        } else if reset && let Some(details) = self.props.details().cloned() {
             let id = details.id.clone();
             self.props.load(&id, Ok(details));
             self.props_note = None;
@@ -3537,13 +3677,12 @@ impl App {
             return;
         }
         // Built-in synchronous overlays (`Catalogue` from element kinds and `Part classes` from
-        // the inspection's `steel:class` map) apply on the spot with no CLI round trip.
+        // the inspection's `steel:class` map) apply directly from the snapshot.
         let instant = name == crate::colour_sets::CATALOGUE_SET_NAME
             || (name == crate::colour_sets::CLASS_SET_NAME
                 && !self.source.read_only()
                 && !self.grid_scene.part_classes.is_empty());
         if instant {
-            self.colour_touched = true;
             let Some(loaded) = self.loaded.as_ref() else {
                 return;
             };
@@ -3552,6 +3691,7 @@ impl App {
                 .unwrap_or_default();
             if derived.is_empty() {
                 if !auto {
+                    self.colour_touched = true;
                     self.colour_note = Some(Err(format!(
                         "no element in `{name}` matches: nothing to colour"
                     )));
@@ -3560,6 +3700,7 @@ impl App {
                 self.recolour();
                 return;
             }
+            self.colour_touched = true;
             self.colour_note = Some(Ok(format!(
                 "`{name}` colours {} element(s).",
                 derived.len()
@@ -3581,17 +3722,23 @@ impl App {
         let Some(set) = self.colour_sets.find(name).cloned() else {
             return;
         };
-        let (cli, store) = (self.source.cli.clone(), self.source.store.clone());
-        let cancel = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&cancel);
-        let stats = Arc::clone(&self.stats);
+        let store = self.source.store.clone();
+        let manifest = self
+            .loaded
+            .as_ref()
+            .map(|loaded| loaded.snapshot.pin().revision());
+        let cancel = Cancellation::default();
+        let flag = cancel.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name("beamcraft-colour".into())
             .spawn(move || {
-                let _ = tx.send(crate::colour_sets::evaluate(
-                    &cli, &store, &set, &flag, &stats,
-                ));
+                let result = command::model_worker()
+                    .and_then(|worker| {
+                        crate::colour_sets::evaluate(&worker, &store, &set, manifest, &flag)
+                    })
+                    .map_err(|error| format!("{}: {}", error.code, error.message));
+                let _ = tx.send(result);
             });
         match spawned {
             Ok(_) => {
@@ -3646,7 +3793,7 @@ impl App {
     /// catalogue default does not return while this window shows this model.
     fn clear_colour(&mut self) {
         if let Some(job) = &self.colour_job {
-            job.cancel.store(true, Ordering::Relaxed);
+            job.cancel.cancel();
         }
         self.colour_job = None;
         self.colour = None;
@@ -3866,15 +4013,15 @@ impl App {
         self.beam.reset();
         self.ghost_end = None;
         self.clear_ghost();
-        let cli = self.source.cli.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         self.job = Some(rx);
         self.tool_note = None;
-        let stats = Arc::clone(&self.stats);
         let spawned = std::thread::Builder::new()
             .name("beamcraft-command".into())
             .spawn(move || {
-                let _ = tx.send(command::commit(&cli, &prepared, &stats));
+                let result =
+                    command::model_worker().and_then(|worker| command::commit(&worker, prepared));
+                let _ = tx.send(result);
             });
         if spawned.is_err() {
             self.job = None;
@@ -3889,7 +4036,7 @@ impl App {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => Err(ToolError {
-                code: "CLI_FAILED".into(),
+                code: "OUTCOME_UNKNOWN".into(),
                 message: "the command thread ended without a result".into(),
             }),
         };
@@ -4002,6 +4149,7 @@ impl App {
             last_commit_ok: self.last_commit_ok,
             selects_finished: self.selects_finished,
             select_busy: self.select_job.is_some(),
+            active_select_reads: self.stats.select_reads.get(),
             target: self
                 .views
                 .active_pane()
@@ -4417,18 +4565,76 @@ impl App {
             self.distance_input.clear();
             self.distance_aim = None;
             self.tool_note = Some(Ok("Reference point cleared.".into()));
-        } else {
+        } else if !self.clear_point_selection() && !self.dismiss_contour_corner() {
             self.invalidate_select();
             self.editor.deselect();
             self.props.clear();
+            self.clear_multi_selection();
             self.set_bench(workbench::Bench::Select);
             self.drop_grid_edit();
+        }
+    }
+
+    fn browse(&mut self, ctx: &egui::Context, action: Browse) {
+        let (choice, title, start) = match action {
+            Browse::OpenIfc => (
+                FileChoice::File,
+                "Open an IFC file",
+                self.source
+                    .ifc_source
+                    .as_deref()
+                    .unwrap_or(&self.source.store)
+                    .parent(),
+            ),
+            Browse::Reference => (
+                FileChoice::File,
+                "Select a USD reference file",
+                self.source.store.parent(),
+            ),
+            Browse::ExportViewPresets => (FileChoice::Folder, "Export view presets to…", None),
+            Browse::ImportViewPresets => (FileChoice::File, "Import view presets", None),
+        };
+        if let Err(error) = self.picker.start(ctx, action, choice, title, start) {
+            self.browse_error(action, error);
+        }
+    }
+
+    fn browse_error(&mut self, action: Browse, error: crate::dialog::DialogError) {
+        match action {
+            Browse::OpenIfc => self.menu_note = Some(Err(error.to_string())),
+            Browse::Reference => self.reference.note = Some(Err(error.to_string())),
+            Browse::ExportViewPresets | Browse::ImportViewPresets => {
+                self.view_note(Err(error.to_string()))
+            }
+        }
+    }
+
+    fn poll_picker(&mut self) {
+        let Some((action, result)) = self.picker.poll() else {
+            return;
+        };
+        match result {
+            Ok(Some(path)) => match action {
+                Browse::OpenIfc => self.open_source_request = Some(path),
+                Browse::Reference => {
+                    self.reference.source_path = path.to_string_lossy().into_owned()
+                }
+                Browse::ExportViewPresets => self.export_user_presets_to(&path),
+                Browse::ImportViewPresets => self.import_user_presets_from(&path),
+            },
+            Ok(None) => {}
+            Err(error) => self.browse_error(action, error),
         }
     }
 }
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        self.poll_picker();
+        let picking = self.picker.pending();
+        if picking {
+            ui.disable();
+        }
         if let Some(appearance) = &mut self.appearance {
             appearance.poll(ui.ctx());
         }
@@ -4439,7 +4645,7 @@ impl eframe::App for App {
         if dt > 0.0 {
             self.fps = self.fps * 0.9 + 0.1 / dt;
         }
-        let wants_text = ui.ctx().egui_wants_keyboard_input();
+        let wants_text = picking || ui.ctx().egui_wants_keyboard_input();
         let (fit, reload, zoom_in, zoom_out) = ui.input(|i| {
             (
                 !wants_text && i.key_pressed(egui::Key::F),
@@ -4470,20 +4676,32 @@ impl eframe::App for App {
         self.poll_publish();
         self.poll_status();
         self.poll_select();
+        if self.select_job.is_none()
+            && !self.other_command_running()
+            && let Some(ray) = self.pending_selection_clicks.pop_front()
+        {
+            self.start_select_with_modifier(ray, true);
+        }
         self.poll_reload();
+        self.poll_part_properties();
         self.poll_colour();
-        self.selection_shortcuts(ui.ctx());
-        self.render_mode_shortcuts(ui.ctx());
-        self.view_shortcuts(ui.ctx());
+        if !picking {
+            self.selection_shortcuts(ui.ctx());
+            self.render_mode_shortcuts(ui.ctx());
+            self.view_shortcuts(ui.ctx());
+        }
         self.poll_view_job();
         self.poll_filter_overlays();
         self.perf_step(ui.ctx(), frame.info().cpu_usage);
-        self.construction_keyboard(ui.ctx());
+        if !picking {
+            self.construction_keyboard(ui.ctx());
+        }
         if self.menu_open {
             // The menu page handles Esc itself (`menu_back`), level by level.
-        } else if !wants_text
-            && !self.other_command_running()
-            && ui.input(|i| i.key_pressed(egui::Key::Escape))
+        } else if ui.input(|i| i.key_pressed(egui::Key::Escape))
+            && !(wants_text
+                || self.other_command_running()
+                || self.profile_catalog.open && ui.ctx().embed_viewports())
         {
             self.handle_escape();
         }
@@ -4512,6 +4730,9 @@ impl eframe::App for App {
             self.command_dialog(&ctx);
             if self.menu_open {
                 self.menu_page(ui);
+                if !ctx.embed_viewports() {
+                    self.show_profile_catalog(&ctx);
+                }
                 return;
             }
             self.ribbon(ui);
@@ -4526,18 +4747,11 @@ impl eframe::App for App {
             self.numbering_preview_window(&ctx);
             self.show_profile_catalog(&ctx);
             self.publish_dialog(&ctx);
-            self.sheet_editor.window(
-                &ctx,
-                &self.source.cli,
-                self.source.actor.as_deref(),
-                &self.stats,
-            );
+            self.sheet_editor.window(&ctx, self.source.actor.as_deref());
             self.drawing_manager.window(
                 &ctx,
-                &self.source.cli,
                 Some(self.source.store.as_path()),
                 self.source.actor.as_deref(),
-                &self.stats,
             );
         }
         egui::CentralPanel::default().show(ui, |ui| {
@@ -4654,7 +4868,6 @@ pub(crate) mod tests {
     use eframe::egui_wgpu;
     use std::path::Path;
     use std::sync::Arc;
-    use std::sync::atomic::Ordering;
 
     /// The workspace's `beamcraft` CLI binary, found beside the running test binary through
     /// any cargo build layout: cargo ≤1.99 hardlinks tests into `target/debug/deps`, so two
@@ -4712,7 +4925,6 @@ pub(crate) mod tests {
         let source = Source {
             store: missing.clone(),
             ifc_source: None,
-            cli: missing,
             workspace: None,
             published: None,
             samples: None,
@@ -4764,7 +4976,6 @@ pub(crate) mod tests {
         let source = Source {
             store: file.clone(),
             ifc_source: Some(file),
-            cli: scratch.join("no-cli"),
             workspace: None,
             published: None,
             samples: None,
@@ -4958,7 +5169,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&scratch).unwrap();
         let chosen = scratch.join("web-plates.ifc");
         std::fs::write(&chosen, chosen_bytes.as_bytes()).unwrap();
-        let Some(mut app) = headless_source_at(&fixture, &cli) else {
+        let Some(mut app) = headless_source_at(&fixture) else {
             let _ = std::fs::remove_dir_all(&scratch);
             return;
         };
@@ -4970,7 +5181,6 @@ pub(crate) mod tests {
         let state = app.render_state().clone();
         let mut shell = crate::shell::Shell::new(
             &eframe::CreationContext::_new_kittest(ctx.clone()),
-            cli.clone(),
             app.source.config_dir.clone(),
             None,
             Arc::new(crate::stats::Stats::default()),
@@ -5157,7 +5367,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn applying_a_set_without_a_cli_reports_and_colours_nothing() {
+    fn applying_a_set_to_an_unusable_store_reports_and_colours_nothing() {
         let Some(mut app) = headless() else { return };
         app.apply_colour(crate::colour_sets::CLASS_SET_NAME);
         assert!(app.colour_job.is_some());
@@ -5168,7 +5378,10 @@ pub(crate) mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        assert!(app.colour_job.is_none(), "the missing CLI answers quickly");
+        assert!(
+            app.colour_job.is_none(),
+            "the unusable store is reported promptly"
+        );
         assert!(app.colour.is_none());
         assert!(matches!(app.colour_note, Some(Err(_))));
     }
@@ -5214,7 +5427,7 @@ pub(crate) mod tests {
             super::ColourJob {
                 set: crate::colour_sets::CATALOGUE_SET_NAME.into(),
                 rx,
-                cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                cancel: beamcraft_host::control::Cancellation::default(),
                 auto,
             }
         };
@@ -5544,7 +5757,7 @@ pub(crate) mod tests {
                 assert!(labels.iter().any(|label| label == "Find a command"));
                 assert!(!labels.iter().any(|label| label.contains("Ctrl K")
                     || matches!(label.as_str(), "Theme" | "System" | "Light" | "Dark")));
-                assert_eq!(bounds.len(), 34, "20 entity + 14 snap switches: {bounds:?}");
+                assert_eq!(bounds.len(), 35, "20 entity + 15 snap switches: {bounds:?}");
                 assert!(
                     bounds.iter().all(|(rect, clip)| rect.left() >= 0.0
                         && rect.right() <= width
@@ -5970,6 +6183,269 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn profile_catalogue_can_close_while_a_profile_is_being_defined() {
+        use super::profile_catalog::ProfileTarget;
+        use super::workbench::Bench;
+
+        let Some(mut app) = headless() else { return };
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        app.text = true;
+        app.set_bench(Bench::Beam);
+        let (_reply, job) = std::sync::mpsc::channel();
+        app.profile_catalog.define_job = Some(job);
+
+        app.open_profile_catalog(ProfileTarget::MemberTool);
+        app_frame(&mut app, &ctx, vec![]);
+        let labels = app_frame(&mut app, &ctx, vec![]);
+        let (_, close) = labels.iter().find(|(label, _)| label == "Close").unwrap();
+        app_frame(&mut app, &ctx, click(*close));
+        assert!(!app.profile_catalog.open);
+        assert!(app.profile_catalog.running());
+
+        app.open_profile_catalog(ProfileTarget::MemberTool);
+        app_frame(&mut app, &ctx, vec![]);
+        app_frame(&mut app, &ctx, escape());
+        assert!(!app.profile_catalog.open);
+        assert!(app.bench == Bench::Beam);
+        assert!(app.profile_catalog.running());
+    }
+
+    #[test]
+    fn ctrl_click_and_apply_edits_common_beam_and_column_properties_in_one_undo_step() {
+        use crate::command::element_details;
+        use std::time::{Duration, Instant};
+
+        let mut app = headless().expect("a native adapter is required for modelling acceptance");
+        let cli = workspace_cli();
+        let store = app
+            .source
+            .config_dir
+            .as_ref()
+            .unwrap()
+            .join("multi-part-properties-test");
+        std::fs::create_dir_all(&store).unwrap();
+        app.source.store = store.clone();
+        app.text = true;
+        let run = |args: &[&str]| {
+            let output = std::process::Command::new(&cli)
+                .args(args)
+                .arg("--store")
+                .arg(&store)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            crate::tools::decode(&output.stdout).unwrap()
+        };
+        let profile = |width| {
+            let reply = run(&["define-profile", "--width", width, "--height", "200"]);
+            crate::tools::text(reply.get("definition").unwrap(), "digest").unwrap()
+        };
+        let from = profile("100");
+        let beam_profile = profile("150");
+        let to = profile("250");
+        let columns = [
+            ("019a7bf0-0000-7000-8000-0000000b0001", 0.0),
+            ("019a7bf0-0000-7000-8000-0000000b0002", 4000.0),
+            ("019a7bf0-0000-7000-8000-0000000b0003", 8000.0),
+        ];
+        for (index, (id, x)) in columns.into_iter().enumerate() {
+            let (kind, start, end, profile) = if index == 1 {
+                (
+                    "beam",
+                    format!("{x},-1000,1000"),
+                    format!("{x},1000,1000"),
+                    &beam_profile,
+                )
+            } else {
+                ("column", format!("{x},0,0"), format!("{x},0,3000"), &from)
+            };
+            run(&[
+                "create-member",
+                "--kind",
+                kind,
+                "--start",
+                &start,
+                "--end",
+                &end,
+                "--profile-digest",
+                profile,
+                "--class",
+                if index == 1 { "5" } else { "3" },
+                "--new-id",
+                id,
+            ]);
+        }
+        let details =
+            |id| element_details(&crate::command::model_worker().unwrap(), &store, id).unwrap();
+        let before = details(columns[0].0).revision;
+        app.reload();
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let wait = |app: &mut App, busy: fn(&App) -> bool| {
+            let until = Instant::now() + Duration::from_secs(20);
+            while busy(app) && Instant::now() < until {
+                app_frame(app, &ctx, vec![]);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(!busy(app), "the UI operation did not finish");
+        };
+        wait(&mut app, |app| {
+            app.loaded.is_none() || app.reload_job.is_some()
+        });
+        let pick_ctx = egui::Context::default();
+        let body = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 600.0));
+        let plane = beamcraft_engine::work_plane::WorkPlane::new(
+            [4000.0, 0.0, 3000.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+        )
+        .unwrap();
+        let origin = app.view_origin();
+        let view = crate::camera::Camera::aligned_to(plane, origin, 8000.0, 12000.0)
+            .unwrap()
+            .view(body.width() / body.height())
+            .unwrap();
+        let key = app.views.active_pane().unwrap().key;
+        let viewport_frame = |app: &mut App, events| {
+            pick_ctx
+                .run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(body),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let response = ui.interact(
+                            body,
+                            egui::Id::unique("column-selection-test"),
+                            super::viewport_sense(),
+                        );
+                        app.pane_input(
+                            ui,
+                            &super::work_area::PaneDraw {
+                                key,
+                                response,
+                                view,
+                            },
+                        );
+                    },
+                )
+                .drop_without_applying_deltas();
+        };
+        let pick = |app: &mut App, x, modifiers| {
+            let local = [
+                (x - origin[0]) as f32,
+                -origin[1] as f32,
+                (3000.0 - origin[2]) as f32,
+            ];
+            let [u, v, _] = view.project(local);
+            let pos = egui::pos2(
+                (1.0 + u) * body.width() / 2.0,
+                (1.0 - v) * body.height() / 2.0,
+            );
+            viewport_frame(
+                app,
+                vec![
+                    egui::Event::ModifiersChanged(modifiers),
+                    egui::Event::PointerMoved(pos),
+                ],
+            );
+            for pressed in [true, false] {
+                viewport_frame(
+                    app,
+                    vec![egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers,
+                    }],
+                );
+            }
+        };
+        pick(&mut app, columns[0].1, egui::Modifiers::NONE);
+        pick(&mut app, columns[1].1, egui::Modifiers::CTRL);
+        wait(&mut app, |app| {
+            app.select_job.is_some()
+                || !app.pending_selection_clicks.is_empty()
+                || app
+                    .part_properties
+                    .as_ref()
+                    .is_none_or(|read| read.loaded.is_none())
+        });
+        assert_eq!(app.selection_ids(), [columns[0].0, columns[1].0]);
+
+        let bulk = app
+            .part_properties
+            .as_mut()
+            .unwrap()
+            .loaded
+            .as_mut()
+            .unwrap()
+            .as_mut()
+            .unwrap();
+        assert_eq!(
+            bulk.form.profile.as_deref(),
+            Some(crate::props::MIXED_VALUE)
+        );
+        assert!(bulk.form.class.is_empty());
+        bulk.form.class = "7".into();
+        bulk.form.plane_offset = "25".into();
+        app.open_profile_catalog(super::profile_catalog::ProfileTarget::PartSelection);
+        app.apply_profile_selection(to.clone());
+        app.profile_catalog.open = false;
+        let labels = app_frame(&mut app, &ctx, vec![]);
+        assert!(labels.iter().any(|(label, _)| label == "2 parts selected"));
+        for field in [
+            "Name",
+            "Class",
+            "Material",
+            "Profile",
+            "Rotation, °",
+            "On plane offset, mm",
+            "Level",
+            "Z, mm",
+        ] {
+            assert!(
+                labels.iter().any(|(label, _)| label == field),
+                "missing {field}"
+            );
+        }
+        assert!(!labels.iter().any(|(label, _)| label == "Thickness, mm"));
+        let (_, apply) = labels.iter().find(|(label, _)| label == "Apply").unwrap();
+        app_frame(&mut app, &ctx, click(*apply));
+        wait(&mut app, |app| app.props_job.is_some());
+        assert_eq!(
+            app.props_note,
+            Some(Ok("Properties updated on 2 elements.".into()))
+        );
+        assert_eq!(details(columns[0].0).revision.sequence, before.sequence + 1);
+        for (id, _) in columns.iter().take(2) {
+            let changed = details(id);
+            assert_eq!(changed.profile.as_deref(), Some(to.as_str()));
+            assert_eq!(changed.class, 7);
+            assert_eq!(changed.section_placement.unwrap().plane_offset_mm, 25.0);
+        }
+        assert_eq!(
+            details(columns[2].0).profile.as_deref(),
+            Some(from.as_str())
+        );
+        run(&["undo-revision"]);
+        assert_eq!(
+            details(columns[0].0).profile.as_deref(),
+            Some(from.as_str())
+        );
+        assert_eq!(
+            details(columns[1].0).profile.as_deref(),
+            Some(beam_profile.as_str())
+        );
+    }
+
+    #[test]
     fn the_levels_list_closes_on_esc_and_on_a_picked_element() {
         use super::workbench::Bench;
         let Some(mut app) = headless() else { return };
@@ -5995,9 +6471,10 @@ pub(crate) mod tests {
             .unwrap()
             .1;
         app_frame(&mut app, &ctx, click(row));
-        assert_eq!(
-            app.level_panel.selected_id(),
-            Some("01990000-0000-7000-8000-000000000c02")
+        assert!(
+            app.level_panel
+                .selected_ids()
+                .contains("01990000-0000-7000-8000-000000000c02")
         );
         app_frame(&mut app, &ctx, escape());
         assert!(
@@ -6209,7 +6686,6 @@ pub(crate) mod tests {
         app.open_request = Some("/m/Model B".into());
         let source = app.take_open_request().unwrap();
         assert_eq!(source.store, std::path::PathBuf::from("/m/Model B"));
-        assert_eq!(source.cli, app.source.cli);
         assert_eq!(source.workspace, None);
         assert_eq!(source.published, None);
         assert_eq!(source.samples, Some(4));
@@ -6310,7 +6786,6 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&root).unwrap();
         app.source.store = root.join("model");
         std::fs::create_dir_all(&app.source.store).unwrap();
-        app.source.cli = cli.clone();
         app.loaded = None; // The first plate must work in an entirely empty model.
         let ray = |x, y| crate::edit::Ray {
             origin: [x, y, 5000.0],
@@ -6417,13 +6892,9 @@ pub(crate) mod tests {
             .unwrap()
             .string()
             .unwrap();
-        let mut details = crate::command::element_details(
-            &cli,
-            &app.source.store,
-            member_id,
-            &crate::stats::Stats::default(),
-        )
-        .unwrap();
+        let worker = super::command::model_worker().unwrap();
+        let mut details =
+            crate::command::element_details(&worker, &app.source.store, member_id).unwrap();
         details.quantities.stored_volume_freshness = Some("stale".into());
         let stamp = details.revision.clone();
         app.props.load(member_id, Ok(details));
@@ -6596,13 +7067,8 @@ pub(crate) mod tests {
             "019a0000-0000-7000-8000-000000005009",
         ]);
         app.source.store = workspace.clone();
-        app.source.cli = cli.clone();
         app.source.workspace = Some(workspace.clone());
-        let snapshot = Arc::new(
-            crate::source::load_with_grids(&cli, &workspace, &app.stats)
-                .unwrap()
-                .0,
-        );
+        let snapshot = Arc::new(crate::source::load_with_grids(&workspace).unwrap().0);
         let scene = Scene::from_snapshot(&snapshot, Representation::Full).unwrap();
         let uploaded =
             crate::render::Uploaded::new(&app.state.device, &app.state.queue, &scene, &app.stats)
@@ -6778,8 +7244,7 @@ pub(crate) mod tests {
             "20000,20000,0",
         ]);
         app.source.store = store.clone();
-        app.source.cli = cli.clone();
-        let snapshot = Arc::new(crate::source::load(&cli, &store, &app.stats).unwrap());
+        let snapshot = Arc::new(crate::source::load_store(&store).unwrap());
         let scene = Scene::from_snapshot(&snapshot, Representation::Full).unwrap();
         let uploaded =
             crate::render::Uploaded::new(&app.state.device, &app.state.queue, &scene, &app.stats)
@@ -6915,23 +7380,7 @@ pub(crate) mod tests {
             "--name",
             "model",
         ]);
-        let first = run(&[
-            "create-plate",
-            "--store",
-            store.to_str().unwrap(),
-            "--width",
-            "1200",
-            "--length",
-            "800",
-            "--thickness",
-            "12",
-            "--name",
-            "P1",
-            "--translation",
-            "1500,2000,0",
-        ]);
         app.source.store = store.clone();
-        app.source.cli = cli.clone();
         // A user colour-sets file of their own would suppress the automatic default by
         // design; the test's config directory is empty.
         let config = root.join("config");
@@ -6948,6 +7397,27 @@ pub(crate) mod tests {
             }
             assert!(app.reload_job.is_none(), "the refresh timed out");
         };
+        refresh(&mut app);
+        assert!(app.colour.is_none());
+        assert!(
+            !app.colour_touched,
+            "an empty model cannot consume the default colour choice"
+        );
+        let first = run(&[
+            "create-plate",
+            "--store",
+            store.to_str().unwrap(),
+            "--width",
+            "1200",
+            "--length",
+            "800",
+            "--thickness",
+            "12",
+            "--name",
+            "P1",
+            "--translation",
+            "1500,2000,0",
+        ]);
         refresh(&mut app);
         {
             let (name, overlay) = app.colour.as_ref().expect("the default rode the delivery");
@@ -7036,7 +7506,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_weld_ribbon_button_picks_two_parts_and_commits_the_cli_weld_command() {
+    fn the_weld_ribbon_button_picks_two_parts_and_commits_through_the_model_worker() {
         let mut app =
             headless().expect("a native/software adapter is required for modelling acceptance");
         let cli = workspace_cli();
@@ -7056,7 +7526,6 @@ pub(crate) mod tests {
             std::fs::create_dir_all(folder).unwrap();
         }
         app.source.store = store.clone();
-        app.source.cli = cli.clone();
         // The plates the weld connects, made by hand in both stores so the tool's result and
         // the CLI's must agree.
         let run = |store: &std::path::Path, args: &[&str]| {
@@ -7110,8 +7579,7 @@ pub(crate) mod tests {
             plate(&hand, "2000", "Plate B", "3000"),
         );
         // The window shows the accepted revision, as a reload delivers it.
-        let snapshot =
-            Arc::new(crate::source::load(&cli, &store, &crate::stats::Stats::default()).unwrap());
+        let snapshot = Arc::new(crate::source::load_store(&store).unwrap());
         let scene = Scene::from_snapshot(&snapshot, Representation::Full).unwrap();
         let uploaded =
             crate::render::Uploaded::new(&app.state.device, &app.state.queue, &scene, &app.stats)
@@ -7314,7 +7782,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_bolt_ribbon_button_picks_parts_and_points_and_commits_the_cli_bolt_command() {
+    fn the_bolt_ribbon_creates_and_previews_a_group_through_the_model_worker() {
         let mut app =
             headless().expect("a native/software adapter is required for modelling acceptance");
         let cli = workspace_cli();
@@ -7334,7 +7802,6 @@ pub(crate) mod tests {
             std::fs::create_dir_all(folder).unwrap();
         }
         app.source.store = store.clone();
-        app.source.cli = cli.clone();
         // The two stacked plates the group connects, made by hand in both stores so the tool's
         // result and the CLI's must agree.
         let run = |store: &std::path::Path, args: &[&str]| {
@@ -7392,8 +7859,7 @@ pub(crate) mod tests {
             plate(&hand, "019a7bf0-0000-7000-8000-00000071b102", "10"),
         );
         // The window shows the accepted revision, as a reload delivers it.
-        let snapshot =
-            Arc::new(crate::source::load(&cli, &store, &crate::stats::Stats::default()).unwrap());
+        let snapshot = Arc::new(crate::source::load_store(&store).unwrap());
         let scene = Scene::from_snapshot(&snapshot, Representation::Full).unwrap();
         let uploaded =
             crate::render::Uploaded::new(&app.state.device, &app.state.queue, &scene, &app.stats)
@@ -7752,7 +8218,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_bolt_bench_loads_a_placed_group_and_updates_it_through_the_cli() {
+    fn the_bolt_bench_loads_and_updates_a_group_through_the_model_worker() {
         let mut app =
             headless().expect("a native/software adapter is required for modelling acceptance");
         let cli = workspace_cli();
@@ -7773,7 +8239,6 @@ pub(crate) mod tests {
             std::fs::create_dir_all(folder).unwrap();
         }
         app.source.store = store.clone();
-        app.source.cli = cli.clone();
         let run = |store: &std::path::Path, args: &[&str]| {
             let output = std::process::Command::new(&cli)
                 .args(args)
@@ -7887,8 +8352,7 @@ pub(crate) mod tests {
                 .to_owned()
         };
         // The bench's opening listing carries the placed group, as a reload delivers the model.
-        let snapshot =
-            Arc::new(crate::source::load(&cli, &store, &crate::stats::Stats::default()).unwrap());
+        let snapshot = Arc::new(crate::source::load_store(&store).unwrap());
         let scene = Scene::from_snapshot(&snapshot, Representation::Full).unwrap();
         let uploaded =
             crate::render::Uploaded::new(&app.state.device, &app.state.queue, &scene, &app.stats)
@@ -8100,7 +8564,7 @@ pub(crate) mod tests {
         // The update cleared the picks; reload the group from the refreshed listing so the
         // form is complete again, then ask for a repin with no library named.
         let listed = app.bolt.groups.first().cloned().unwrap();
-        let target = listed.id.clone();
+        let target = listed.id.to_string();
         app.bolt.load_group(&listed);
         assert_eq!(app.bolt.edit_target.as_deref(), Some(target.as_str()));
         app.bolt.repin = true;
@@ -8154,7 +8618,6 @@ pub(crate) mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&root).unwrap();
-        app.source.cli = cli;
         app.source.store = root.clone();
         app.loaded = None;
         app.set_bench(super::workbench::Bench::Plate);
@@ -8269,7 +8732,7 @@ pub(crate) mod tests {
             app.tool_note
         );
         assert!(app.tools.plane.is_none());
-        let output = std::process::Command::new(&app.source.cli)
+        let output = std::process::Command::new(&cli)
             .args(["inspect-elements", "--store", root.to_str().unwrap()])
             .output()
             .unwrap();
@@ -8289,7 +8752,7 @@ pub(crate) mod tests {
                 .unwrap(),
             1_500_000.
         );
-        let profile = std::process::Command::new(&app.source.cli)
+        let profile = std::process::Command::new(&cli)
             .args([
                 "define-profile",
                 "--store",
@@ -8348,7 +8811,7 @@ pub(crate) mod tests {
             "{:?}",
             app.tool_note
         );
-        let output = std::process::Command::new(&app.source.cli)
+        let output = std::process::Command::new(&cli)
             .args(["inspect-elements", "--store", root.to_str().unwrap()])
             .output()
             .unwrap();
@@ -8440,15 +8903,8 @@ pub(crate) mod tests {
                 .unwrap(),
         )
         .unwrap();
-        app.source.cli = cli.clone();
         app.source.store = root.clone();
-        let reload = crate::source::reload(
-            &cli,
-            &root,
-            &crate::source::Known::default(),
-            None,
-            &app.stats,
-        );
+        let reload = crate::source::refresh_store(&root, &crate::source::Known::default(), None);
         deliver(&mut app, reload);
         app.set_bench(super::workbench::Bench::Plate);
         for kind in SnapKind::ALL {
@@ -8615,15 +9071,8 @@ pub(crate) mod tests {
                 "350",
             ],
         );
-        app.source.cli = cli.clone();
         app.source.store = root.clone();
-        let reload = crate::source::reload(
-            &cli,
-            &root,
-            &crate::source::Known::default(),
-            None,
-            &app.stats,
-        );
+        let reload = crate::source::refresh_store(&root, &crate::source::Known::default(), None);
         assert!(
             reload
                 .grids
@@ -8823,7 +9272,6 @@ pub(crate) mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&root).unwrap();
-        app.source.cli = cli.clone();
         app.source.store = root.clone();
         app.loaded = None;
         let ctx = egui::Context::default();
@@ -9075,6 +9523,104 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_move_destination_on_a_grid_line_does_not_open_grid_properties() {
+        let mut app = headless().expect("a graphics adapter is required");
+        deliver(&mut app, refreshed(1));
+        let centre = [1500.0, 2000.0, 0.0];
+        let origin = app.view_origin();
+        let camera = crate::camera::Camera::aligned_to(
+            beamcraft_engine::work_plane::WorkPlane::new(centre, [1., 0., 0.], [0., 1., 0.])
+                .unwrap(),
+            origin,
+            8000.0,
+            8000.0,
+        )
+        .unwrap();
+        app.views.active_pane_mut().unwrap().camera = camera;
+        let key = app.views.active_pane().unwrap().key;
+        let view = camera.view(1.0).unwrap();
+        app.set_grids_shown(true);
+        app.selection
+            .set(beamcraft_engine::query::pick::SelectionClass::Grids, true);
+        app.grid_scene.lines = vec![
+            crate::grid::GridLine {
+                label: "A".into(),
+                points: [[1500., 0., 0.], [1500., 4000., 0.]],
+            },
+            crate::grid::GridLine {
+                label: "1".into(),
+                points: [[0., 2000., 0.], [3000., 2000., 0.]],
+            },
+        ];
+        app.grid_scene.grids = vec![crate::grid::GridProperties {
+            id: "01990000-0000-7000-8000-000000001001".into(),
+            form: crate::grid::GridForm::default(),
+            editable: true,
+            lines: 0..2,
+        }];
+        let plate = crate::edit::PlateContour {
+            points: vec![[0., 0., 0.], [100., 0., 0.], [100., 100., 0.]],
+            corners: Vec::new(),
+            translation_mm: [0.; 3],
+            orientation_xyzw: [0., 0., 0., 1.],
+        };
+        select_plate_for_grip_test(&mut app, plate);
+        app.arm_two_point(crate::edit::EditKind::Move);
+        app.accept_two_point([0.0; 3]);
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::splat(720.0));
+        let click = crate::grid::project(centre, rect, &view, origin).unwrap();
+        assert!(
+            app.grid_scene
+                .hit_test(rect, &view, origin, click, None)
+                .is_some()
+        );
+        let ctx = egui::Context::default();
+        let frame = |app: &mut App, events| {
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+                    app.pane_input(
+                        ui,
+                        &super::work_area::PaneDraw {
+                            key,
+                            response,
+                            view,
+                        },
+                    );
+                },
+            )
+            .drop_without_applying_deltas();
+        };
+        let button = |pressed| egui::Event::PointerButton {
+            pos: click,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut app, Vec::new());
+        frame(
+            &mut app,
+            vec![egui::Event::PointerMoved(click), button(true)],
+        );
+        frame(&mut app, vec![button(false)]);
+        assert!(app.grid_edit.is_none());
+        assert!(
+            app.two_point.is_none(),
+            "the click was used as the destination"
+        );
+        assert!(
+            app.edit_job.is_some(),
+            "the part move was dispatched: {:?}",
+            app.edit_note
+        );
+    }
+
+    #[test]
     fn grid_tool_opens_its_form_and_cancel_keeps_the_snapshot() {
         let Some(mut app) = headless() else { return };
         app.ribbon_tab = super::workbench::RibbonTab::Manage;
@@ -9219,7 +9765,7 @@ pub(crate) mod tests {
             ]
         };
         let (rects, snap, scopes) = draw(&mut app, vec![]);
-        assert_eq!(rects.len(), 34);
+        assert_eq!(rects.len(), 35);
         assert_eq!(scopes.len(), 2);
         draw(&mut app, click(scopes[1]));
         assert!(app.selection.assembly_select_mode());
@@ -9237,25 +9783,28 @@ pub(crate) mod tests {
         assert!(!app.selection.snapping_enabled);
         draw(&mut app, click(rects[20].center()));
         assert!(!app.selection.snap_on(SnapKind::GridIntersection));
-        draw(&mut app, click(rects[21].center())); // one endpoint type, three source families
+        assert!(app.selection.snap_on(SnapKind::Intersection));
+        draw(&mut app, click(rects[21].center()));
+        assert!(!app.selection.snap_on(SnapKind::Intersection));
+        draw(&mut app, click(rects[22].center())); // one endpoint type, three source families
         for kind in [SnapKind::Vertex, SnapKind::AxisEnd, SnapKind::GridEnd] {
             assert!(!app.selection.snap_on(kind));
         }
-        draw(&mut app, click(rects[21].center()));
+        draw(&mut app, click(rects[22].center()));
         // Toolbar source gates and point kinds retain independent state.
-        draw(&mut app, click(rects[24].center())); // nearest/hourglass
+        draw(&mut app, click(rects[25].center())); // nearest/hourglass
         assert!(!app.selection.snap_nearest);
         assert!(app.selection.snap_grids);
         assert!(!app.selection.snap_kinds().contains(&SnapKind::GridLine));
-        draw(&mut app, click(rects[29].center())); // grid source
+        draw(&mut app, click(rects[30].center())); // grid source
         assert!(!app.selection.snap_grids);
         assert!(!app.selection.snap_nearest);
         // The construction source (T02) waits, disabled: the window does not show
         // construction objects yet, and only what is seen may be snapped to.
-        draw(&mut app, click(rects[30].center()));
+        draw(&mut app, click(rects[31].center()));
         assert!(app.selection.snap_construction);
-        draw(&mut app, click(rects[32].center())); // reference master
-        draw(&mut app, click(rects[33].center())); // physical master
+        draw(&mut app, click(rects[33].center())); // reference master
+        draw(&mut app, click(rects[34].center())); // physical master
         assert!(!app.selection.snap_reference && !app.selection.snap_geometry);
         draw(&mut app, click(snap.unwrap())); // global snap back on
         // Only the waiting construction kinds remain, and no construction object reaches the
@@ -9681,10 +10230,10 @@ pub(crate) mod tests {
         let Some(mut app) = headless() else { return };
         let (_tx, rx) = std::sync::mpsc::channel();
         let cancel = app.begin_select(rx);
-        assert!(!cancel.load(Ordering::Relaxed));
+        assert!(!cancel.is_cancelled());
         // What Esc, an accepted edit and a newer lookup do.
         app.invalidate_select();
-        assert!(cancel.load(Ordering::Relaxed), "its CLI process is stopped");
+        assert!(cancel.is_cancelled(), "its worker process is stopped");
         assert!(app.select_job.is_none());
     }
 
@@ -9944,21 +10493,12 @@ pub(crate) mod tests {
     fn a_source_window_run_on_a_real_file_picks_a_body_and_names_it_from_the_reader() {
         use std::path::Path;
         use std::time::{Duration, Instant};
-        // The full path a user's click takes, with the real file and the real CLI processes:
-        // the refresh exports the display bundle (`export-view --source`), reads the body
-        // facts (`ifc-shapes`), keys them by the display ids, the click picks through the
-        // bounds the snapshot carries, and the panel names the body from the file itself.
-        let cli = workspace_cli();
-        assert!(
-            cli.is_file(),
-            "build beamcraft-cli before native modelling tests"
-        );
+        // The window reads the display snapshot and body facts from the same IFC inspection.
         let fixture =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/ifc/plate-hole.ifc");
-        let Some(mut app) = headless_source_at(&fixture, &cli) else {
+        let Some(mut app) = headless_source_at(&fixture) else {
             return;
         };
-        // The refresh of a real file: both CLI processes, the pin check between them.
         let settled = {
             let deadline = Instant::now() + Duration::from_secs(30);
             loop {
@@ -10048,7 +10588,7 @@ pub(crate) mod tests {
     /// A window on the received IFC file `file`, refreshes driven by the real `cli`, on a
     /// scratch configuration. `None` on a machine without a usable GPU adapter, like
     /// [`headless`].
-    fn headless_source_at(file: &Path, cli: &Path) -> Option<App> {
+    fn headless_source_at(file: &Path) -> Option<App> {
         let gpu = match pollster::block_on(Gpu::headless()) {
             Ok(gpu) => gpu,
             Err(Error::NoAdapter) => {
@@ -10080,7 +10620,6 @@ pub(crate) mod tests {
         let source = Source {
             store: file.to_path_buf(),
             ifc_source: Some(file.to_path_buf()),
-            cli: cli.to_path_buf(),
             workspace: None,
             published: None,
             samples: None,
@@ -10488,18 +11027,63 @@ pub(crate) mod tests {
         ] {
             let mut view = ModelView::new(id(n), name, WorkPlane::default(), 5000.0);
             view.depth = Some([depth, depth]);
+            if n == 2 {
+                view.grids_visible = false;
+                view.hidden_kinds = view
+                    .hidden_kinds
+                    .hiding(beamcraft_engine::ElementKind::Beam);
+            }
             app.views.book.insert(view).unwrap();
         }
-        app.views.selected = [id(1), id(2)].into_iter().collect();
-        app.edit_view(id(1));
+        let order = vec![id(1), id(2), id(3)];
+        app.browser_action(super::view_panel::BrowserAction::Click(
+            id(1),
+            true,
+            false,
+            order.clone(),
+        ));
+        app.browser_action(super::view_panel::BrowserAction::Click(
+            id(2),
+            true,
+            false,
+            order,
+        ));
+        assert_eq!(app.views.form.id, Some(id(1)));
         app.views.form.folder = "Grids".into();
         app.views.form.depth[0] = "500".into();
+        app.views.form.representation = beamcraft_engine::Representation::Simplified;
+        app.views.form.hidden = app
+            .views
+            .form
+            .hidden
+            .hiding(beamcraft_engine::ElementKind::Plate);
+        app.views.use_shown.insert("Grid guides");
         app.submit_view();
         assert!(matches!(&app.views.note, Some(Ok(note)) if note.starts_with("2 views")));
         let view = |app: &App, n| app.views.book.get(&id(n)).unwrap().clone();
         for n in [1, 2] {
             assert_eq!(view(&app, n).folder, "Grids", "view {n}");
+            assert!(view(&app, n).grids_visible);
+            assert_eq!(
+                view(&app, n).representation,
+                beamcraft_engine::Representation::Simplified
+            );
+            assert!(
+                !view(&app, n)
+                    .hidden_kinds
+                    .is_visible(beamcraft_engine::ElementKind::Plate)
+            );
         }
+        assert!(
+            view(&app, 1)
+                .hidden_kinds
+                .is_visible(beamcraft_engine::ElementKind::Beam)
+        );
+        assert!(
+            !view(&app, 2)
+                .hidden_kinds
+                .is_visible(beamcraft_engine::ElementKind::Beam)
+        );
         // Only the changed value travels: each view keeps its own depth behind the plane and
         // its own name.
         assert_eq!(view(&app, 1).depth, Some([500.0, 1000.0]));
@@ -10588,20 +11172,13 @@ pub(crate) mod tests {
         assert!(matches!(app.status_note(), Some(Ok(message)) if message.contains("effective")));
     }
 
-    #[test]
-    fn the_contour_grips_stand_down_while_the_selection_reading_is_stale() {
-        let Some(mut app) = headless() else { return };
+    pub(super) fn select_plate_for_grip_test(app: &mut App, contour: crate::edit::PlateContour) {
         let plate = crate::edit::ElementInfo {
             id: "01990000-0000-7000-8000-000000000001".into(),
             kind: "plate".into(),
             name: "P".into(),
             translation_mm: [0.0; 3],
-            contour: Some(crate::edit::PlateContour {
-                points: vec![[0.0, 0.0, 0.0], [100.0, 0.0, 0.0], [100.0, 100.0, 0.0]],
-                corners: Vec::new(),
-                translation_mm: [0.0; 3],
-                orientation_xyzw: [0.0, 0.0, 0.0, 1.0],
-            }),
+            contour: Some(contour),
         };
         let details = crate::props::Details {
             id: plate.id.clone(),
@@ -10635,6 +11212,20 @@ pub(crate) mod tests {
         let id = plate.id.clone();
         app.editor.select(plate);
         app.props.load(&id, Ok(details));
+    }
+
+    #[test]
+    fn the_contour_grips_stand_down_while_the_selection_reading_is_stale() {
+        let Some(mut app) = headless() else { return };
+        select_plate_for_grip_test(
+            &mut app,
+            crate::edit::PlateContour {
+                points: vec![[0.0, 0.0, 0.0], [100.0, 0.0, 0.0], [100.0, 100.0, 0.0]],
+                corners: Vec::new(),
+                translation_mm: [0.0; 3],
+                orientation_xyzw: [0.0, 0.0, 0.0, 1.0],
+            },
+        );
         assert!(
             !app.contour_grips_dormant(),
             "a current reading lets the grips show"
@@ -11900,7 +12491,6 @@ pub(crate) mod tests {
             Source {
                 store: missing.clone(),
                 ifc_source: None,
-                cli: missing,
                 workspace: None,
                 published: None,
                 samples: None,
@@ -12578,7 +13168,7 @@ mod navigation_tests {
     /// The strips frame the way `workspace_has_dense_entity_and_snap_strips` drives them: the
     /// panels composed directly, since the headless window shows no model chrome of its own.
     /// Returns the square switch buttons the status strips drew, in paint order: the 20
-    /// entity filters first, then the 14 snap switches.
+    /// entity filters first, then the 15 snap switches.
     fn strip_buttons_at_size(
         app: &mut App,
         ctx: &egui::Context,
@@ -12976,15 +13566,8 @@ mod navigation_tests {
             "attach-to-assembly",
             &["--id", plate_id, "--assembly-id", assembly],
         );
-        app.source.cli = cli.clone();
         app.source.store = root.clone();
-        let reloaded = crate::source::reload(
-            &cli,
-            &root,
-            &crate::source::Known::default(),
-            None,
-            &app.stats,
-        );
+        let reloaded = crate::source::refresh_store(&root, &crate::source::Known::default(), None);
         deliver(&mut app, reloaded);
         let plate = {
             let loaded = app.loaded.as_ref().unwrap();
@@ -13147,15 +13730,8 @@ mod navigation_tests {
                 "true",
             ],
         );
-        app.source.cli = cli.clone();
         app.source.store = root.clone();
-        let reloaded = crate::source::reload(
-            &cli,
-            &root,
-            &crate::source::Known::default(),
-            None,
-            &app.stats,
-        );
+        let reloaded = crate::source::refresh_store(&root, &crate::source::Known::default(), None);
         deliver(&mut app, reloaded);
         let book = crate::views::load(&root).unwrap();
         app.views.baseline = book.clone();
@@ -13307,15 +13883,8 @@ mod navigation_tests {
             args.extend_from_slice(plane);
             run("save-view", &args);
         }
-        app.source.cli = cli.clone();
         app.source.store = root.clone();
-        let reloaded = crate::source::reload(
-            &cli,
-            &root,
-            &crate::source::Known::default(),
-            None,
-            &app.stats,
-        );
+        let reloaded = crate::source::refresh_store(&root, &crate::source::Known::default(), None);
         deliver(&mut app, reloaded);
         let book = crate::views::load(&root).unwrap();
         app.views.baseline = book.clone();
@@ -13539,60 +14108,6 @@ mod navigation_tests {
     }
 
     #[test]
-    fn deleting_assembly_parts_dissolves_two_part_or_reassigns_main_of_three_part() {
-        let Some(mut app) = headless() else { return };
-        let target = crate::edit::Target {
-            store: &app.source.store,
-            workspace: None,
-        };
-        app.assembly.list = vec![
-            super::assembly_panel::AssemblyRow {
-                id: "asm-2".into(),
-                name: "Two".into(),
-                parent: None,
-                main: Some("p1".into()),
-                parts: vec!["p1".into(), "p2".into()],
-            },
-            super::assembly_panel::AssemblyRow {
-                id: "asm-3".into(),
-                name: "Three".into(),
-                parent: None,
-                main: Some("q1".into()),
-                parts: vec!["q1".into(), "q2".into(), "q3".into()],
-            },
-        ];
-
-        // 2-part assembly: deleting either part dissolves the assembly first.
-        let cmds_two = app.build_delete_commands(&["p1".into()], target);
-        assert_eq!(cmds_two.len(), 2);
-        assert_eq!(cmds_two[0][0], "explode-assembly");
-        assert_eq!(cmds_two[0][4], "asm-2");
-        assert_eq!(cmds_two[1][0], "delete-element");
-        assert_eq!(cmds_two[1][4], "p1");
-
-        // 3-part assembly: deleting main part reassigns main part to q2, then deletes q1.
-        let cmds_three_main = app.build_delete_commands(&["q1".into()], target);
-        assert_eq!(cmds_three_main.len(), 2);
-        assert_eq!(cmds_three_main[0][0], "set-main-part");
-        assert!(cmds_three_main[0].contains(&"q2".to_owned()));
-        assert_eq!(cmds_three_main[1][0], "delete-element");
-        assert_eq!(cmds_three_main[1][4], "q1");
-
-        // 3-part assembly: deleting secondary part keeps the assembly and main part.
-        let cmds_three_sec = app.build_delete_commands(&["q3".into()], target);
-        assert_eq!(cmds_three_sec.len(), 1);
-        assert_eq!(cmds_three_sec[0][0], "delete-element");
-        assert_eq!(cmds_three_sec[0][4], "q3");
-
-        // Whole-assembly deletion (e.g. from Assemblies selection mode): explodes then deletes all.
-        let cmds_whole =
-            app.build_delete_commands(&["q1".into(), "q2".into(), "q3".into()], target);
-        assert_eq!(cmds_whole[0][0], "explode-assembly");
-        assert_eq!(cmds_whole[0][4], "asm-3");
-        assert_eq!(cmds_whole.len(), 4);
-    }
-
-    #[test]
     fn ctrl_reference_anchors_offset_creation_without_placing_first() {
         let Some(mut app) = headless() else { return };
         app.set_bench(super::workbench::Bench::Column);
@@ -13623,8 +14138,7 @@ mod navigation_tests {
         let store = app.source.config_dir.clone().unwrap().join("column-point");
         std::fs::create_dir(&store).unwrap();
         app.source.store = store.clone();
-        app.source.cli = crate::app::tests::workspace_cli();
-        let cli = app.source.cli.clone();
+        let cli = crate::app::tests::workspace_cli();
         let run = |args: &[&str]| {
             let out = std::process::Command::new(&cli)
                 .args(args)
@@ -13931,53 +14445,29 @@ mod navigation_tests {
 
     #[test]
     fn profile_catalogue_defines_reads_metadata_and_selects_profile() {
-        let Some(mut app) = headless() else { return };
-        let cli = super::tests::workspace_cli();
-        if !cli.is_file() {
-            return;
-        }
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!("bc-profcat-{}-{nanos}", std::process::id()));
-        std::fs::create_dir_all(&root).unwrap();
+        let mut app = headless().expect("a graphics adapter is required");
+        let root = app.source.config_dir.clone().unwrap();
         let store = root.join("model");
-        let run = |args: &[String]| {
-            let output = std::process::Command::new(&cli)
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stdout)
-            );
-            output.stdout
-        };
-        run(&[
-            "create-project".into(),
-            "--parent".into(),
-            root.to_str().unwrap().into(),
-            "--name".into(),
-            "model".into(),
-        ]);
-
-        let args = super::profile_catalog::build_define_profile_args(
-            &store,
-            super::profile_catalog::CreatorFamily::IShape,
-            &super::profile_catalog::CreatorFamily::IShape.defaults(),
-        )
-        .unwrap();
-        let defined_out = run(&args);
-        let digest = super::profile_catalog::parse_defined_digest(&defined_out).unwrap();
-
-        let defs_out = run(&[
-            "definitions".into(),
-            "--store".into(),
-            store.to_str().unwrap().into(),
-        ]);
-        let defs = crate::tools::parse_definitions(Some(0), &defs_out).unwrap();
+        std::fs::create_dir(&store).unwrap();
+        app.source.store = store;
+        app.reload_job = None;
+        app.start_define_profile();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while (app.profile_catalog.running() || app.reload_job.is_some())
+            && std::time::Instant::now() < deadline
+        {
+            app.poll_profile_catalog();
+            app.poll_reload();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!app.profile_catalog.running() && app.reload_job.is_none());
+        let digest = app
+            .tools
+            .member
+            .profile
+            .clone()
+            .expect("the profile should be selected");
+        let defs = &app.tools.definitions;
         let meta = defs
             .profile_meta
             .get(&digest)
@@ -13991,7 +14481,6 @@ mod navigation_tests {
                 .any(|(k, v)| k == "h" && (*v - 300.0).abs() < 1e-6)
         );
 
-        app.tools.apply_definitions(Ok(defs));
         app.open_profile_catalog(super::profile_catalog::ProfileTarget::MemberTool);
         assert!(app.profile_catalog.open);
         app.apply_profile_selection(digest.clone());

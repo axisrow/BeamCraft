@@ -496,6 +496,7 @@ fn run(args: &[OsString]) -> Run<Json> {
                     member_axes: &axes,
                     construction: &inspection.constructions,
                     plane: snap_plane,
+                    line_projection: None,
                     cursor: snap_cursor,
                     sources: snap_sources,
                     nearest,

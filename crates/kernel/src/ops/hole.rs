@@ -331,8 +331,8 @@ pub fn oblique_through_hole(body: &Body, cutter: &HoleCutter) -> Result<OpResult
 /// admission and certification, but the cutter sweeps along its own normalized axis. Both
 /// cap openings are the cavity translated by the sweep offset (`t = z/dz` at cap height
 /// `z`), the prism walls connect the two translated rings side for side, and the removed
-/// volume is the exact `area * thickness / dz` — a longer path through the slab for a
-/// tilted prism, enclosed outward.
+/// volume is the exact `area * thickness` — the translated cavity keeps the same
+/// cross-section at every height through the slab, so a longer sweep path adds nothing.
 pub fn oblique_through_hole_with(
     body: &Body,
     cutter: &HoleCutter,
@@ -596,7 +596,10 @@ pub fn cutter_field(mut error: OpFailure, existing_holes: usize) -> OpFailure {
 }
 
 /// Exact prism volume `|area| * (z1 - z0)` of the cavity, enclosed outward.
-fn prism_volume(cavity: &Cavity, z0: f64, z1: f64) -> Result<Enclosure, OpFailure> {
+///
+/// Shared with the steel crate: a hole through a flat strip of a folded plate is the same
+/// prism of the cavity over the strip's thickness.
+pub fn prism_volume(cavity: &Cavity, z0: f64, z1: f64) -> Result<Enclosure, OpFailure> {
     let range = || OpFailure::numeric(OpField::Volume, OpDefect::NumericRange, Stage::Quantities);
     let points = cavity.points();
     let e = min_exponent(points.iter().flat_map(|p| [p.x, p.y]).chain([z0, z1]));

@@ -674,10 +674,9 @@ revision, overall status and counts. Non-negotiables:
 - **Routes.** Ordinary CLI and session writes and the separate `batch-commit` route are all
   covered, with explicit handling of routes that return before `dispatch`; a wrapper around
   `dispatch` alone is insufficient.
-- **Window opt-out.** The window uses the CLI for modelling edits and needs no summaries until
-  it has a checks panel. The opt-out is the environment variable
-  `BEAMCRAFT_CHECKS_SUMMARY=off`: set to exactly `off`, write replies omit the `checks`
-  summary for that process; unset or any other value keeps summaries on.
+- **CLI opt-out.** `BEAMCRAFT_CHECKS_SUMMARY=off` omits the `checks` summary from CLI write
+  replies for that process. Unset or any other value keeps summaries on. The native window
+  receives typed model operation results through the model worker.
 - **Delivery note (slice 5).** The seam sits in the CLI dispatcher's tail, which both the
   one-shot process and every session command line answer through, plus an explicit attach in
   `batch-commit`. "Operating on a model store" is resolved to the registry routes whose write

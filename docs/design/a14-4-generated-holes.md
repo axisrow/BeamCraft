@@ -105,6 +105,13 @@ upgrades them); no new A05 group can be authored.
 - The records cut the connected plates' own bodies, and the placed prototypes (A14.2) are
   drawn by the view snapshot as one merged mesh per group (issue 512); the group itself still
   stores no derived mesh (U11).
+- A folded plate is not drilled (A10): `generate` refuses `UNSUPPORTED_GEOMETRY` (`hole_mode`)
+  for a group that lists one — on create, on edit and on every move of a connected part, also
+  when no fastener's axis crosses it — because the decision reads the plate's box in the flat,
+  which is not where the folded material lies. Its holes are authored on the developed blank by
+  `add-hole` or by the directional pass. The other way round, `bend-plate` refuses
+  `DEPENDENCY_CONFLICT` (`DV-REL-009`) while a group that generates holes lists the plate or an
+  instance of its definition, whether or not it owns a record on it.
 - One group is one straight row (O-B1); no environments (O-B2).
 
 ## Tests
@@ -133,4 +140,6 @@ decision cannot serve (a polybeam) refuses; the repin regenerates;
 hand-placed hole on the same plate works; turning `generate` off keeps exactly the manual
 holes; deleting the group removes its records from both plates in one revision. The A05
 end-to-end suite (`bolts.rs`) retired with the token; the listing and upgrade paths stay
-covered by `bolt_groups.rs`.
+covered by `bolt_groups.rs`. `apps/beamcraft-cli/tests/bent_plates.rs` (end to end): a fold
+refused while a generating group owns a plate's records, lists a plate without drilling it, or
+lists an instance of its definition, and served once the group gives its holes up.

@@ -34,5 +34,7 @@ pub(super) const HELP: &str = concat!(
     "script's own --store; --task-screenshot requires an approved task for the initialized ",
     "project before running any line, checks the whole committed result, and only writes ",
     "a PNG when the script succeeded, the task is green and the renderer loads the checked ",
-    "manifest; red, unknown and script refusals exit 2 without a final PNG)",
+    "manifest; red, unknown and script refusals exit 2 without a final PNG; with ",
+    "--atomic-base SHA256, the script must contain batchable commands. It checks the ",
+    "head digest, stops at the first refusal, and publishes all edits as one revision.)",
 );

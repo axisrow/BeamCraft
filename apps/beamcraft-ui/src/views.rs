@@ -750,6 +750,28 @@ fn number(text: &str, what: &str) -> Result<f64, String> {
         .ok_or_else(|| format!("{what} needs a number"))
 }
 
+macro_rules! shared_view_fields {
+    ($field:ident) => {
+        $field!(folder, "Folder");
+        $field!(favorite, "Favourite");
+        $field!(projection, "Projection");
+        $field!(span, "Visible height");
+        $field!(depth_on, "Depth limit");
+        $field!(beyond, "Beyond depth limit");
+        $field!(depth[0], "Depth towards viewer");
+        $field!(depth[1], "Depth behind plane");
+        $field!(rotation[0], "Heading");
+        $field!(rotation[1], "Tilt");
+        $field!(mode, "Render mode");
+        $field!(representation, "Representation");
+        $field!(grids, "Grid guides");
+        $field!(area, "Work area");
+        $field!(color_on, "Override colour");
+        $field!(color, "Colour");
+        $field!(opacity, "Opacity");
+    };
+}
+
 impl Form {
     /// The form of an existing view.
     pub fn from_view(view: &ModelView) -> Self {
@@ -888,52 +910,114 @@ impl Form {
         number(&self.offset, "the plane offset")
     }
 
-    /// Writes into `target` every display and browser property this form changed from
-    /// `baseline` (the form of the view as it was loaded), and nothing else: a multi-selection
-    /// edit changes on every selected view what the user changed on one. The name, the plane and
-    /// the default mark belong to one view and are never carried; each depth and rotation value
-    /// is carried on its own, so a changed depth towards the viewer keeps each view's own depth
-    /// behind its plane.
-    pub fn carry_changes(&self, baseline: &Self, target: &mut Self) {
-        fn carry<T: PartialEq + Clone>(edited: &T, baseline: &T, target: &mut T) {
-            if edited != baseline {
-                target.clone_from(edited);
+    /// Applies changed or explicitly selected properties to another selected view.
+    /// Unique properties such as the name and default-view flag belong to one view.
+    pub(crate) fn carry_changes(
+        &self,
+        baseline: &Self,
+        target: &mut Self,
+        use_shown: &BTreeSet<&'static str>,
+    ) {
+        macro_rules! carry {
+            ($field:ident $([$index:literal])?, $label:literal) => {
+                if self.$field$([$index])? != baseline.$field$([$index])? || use_shown.contains($label) {
+                    target.$field$([$index])?.clone_from(&self.$field$([$index])?);
+                }
+            };
+        }
+        shared_view_fields!(carry);
+        if use_shown.contains("Hidden kinds") {
+            target.hidden = self.hidden;
+        } else {
+            for kind in beamcraft_engine::ElementKind::ALL {
+                let visible = self.hidden.is_visible(kind);
+                if visible != baseline.hidden.is_visible(kind) {
+                    target.hidden = if visible {
+                        target.hidden.showing(kind)
+                    } else {
+                        target.hidden.hiding(kind)
+                    };
+                }
             }
         }
-        carry(&self.folder, &baseline.folder, &mut target.folder);
-        carry(&self.favorite, &baseline.favorite, &mut target.favorite);
-        carry(
-            &self.projection,
-            &baseline.projection,
-            &mut target.projection,
-        );
-        carry(&self.span, &baseline.span, &mut target.span);
-        carry(&self.depth_on, &baseline.depth_on, &mut target.depth_on);
-        carry(&self.beyond, &baseline.beyond, &mut target.beyond);
-        for ((edited, baseline), target) in self
-            .depth
-            .iter()
-            .zip(&baseline.depth)
-            .zip(&mut target.depth)
-        {
-            carry(edited, baseline, target);
+        if use_shown.contains("Filter overrides") {
+            target.overrides.clone_from(&self.overrides);
+        } else if self.overrides != baseline.overrides {
+            carry_override_changes(&self.overrides, &baseline.overrides, &mut target.overrides);
         }
-        for ((edited, baseline), target) in self
-            .rotation
-            .iter()
-            .zip(&baseline.rotation)
-            .zip(&mut target.rotation)
-        {
-            carry(edited, baseline, target);
+    }
+
+    /// Lists shared properties whose values differ from the view being edited.
+    pub(crate) fn mixed_with(&self, other: &Self, mixed: &mut BTreeSet<&'static str>) {
+        macro_rules! compare {
+            ($field:ident $([$index:literal])?, $label:literal) => {
+                if self.$field$([$index])? != other.$field$([$index])? {
+                    mixed.insert($label);
+                }
+            };
         }
-        carry(&self.mode, &baseline.mode, &mut target.mode);
-        carry(&self.grids, &baseline.grids, &mut target.grids);
-        carry(&self.hidden, &baseline.hidden, &mut target.hidden);
-        carry(&self.area, &baseline.area, &mut target.area);
-        carry(&self.color_on, &baseline.color_on, &mut target.color_on);
-        carry(&self.color, &baseline.color, &mut target.color);
-        carry(&self.opacity, &baseline.opacity, &mut target.opacity);
-        carry(&self.overrides, &baseline.overrides, &mut target.overrides);
+        shared_view_fields!(compare);
+        compare!(hidden, "Hidden kinds");
+        compare!(overrides, "Filter overrides");
+    }
+}
+
+fn carry_override_changes(
+    edited: &[beamcraft_engine::views::FilterOverride],
+    baseline: &[beamcraft_engine::views::FilterOverride],
+    target: &mut Vec<beamcraft_engine::views::FilterOverride>,
+) {
+    target.retain(|row| {
+        !baseline.iter().any(|old| old.filter == row.filter)
+            || edited.iter().any(|now| now.filter == row.filter)
+    });
+    for row in edited {
+        let before = baseline.iter().find(|old| old.filter == row.filter);
+        if before == Some(row) {
+            continue;
+        }
+        if let Some(existing) = target
+            .iter_mut()
+            .find(|existing| existing.filter == row.filter)
+        {
+            if before.is_none_or(|old| old.visible != row.visible) {
+                existing.visible = row.visible;
+            }
+            if before.is_none_or(|old| old.color != row.color) {
+                existing.color = row.color;
+            }
+            if before.is_none_or(|old| old.transparency != row.transparency) {
+                existing.transparency = row.transparency;
+            }
+        } else {
+            target.push(row.clone());
+        }
+    }
+    let old_order = baseline
+        .iter()
+        .map(|row| row.filter.as_str())
+        .filter(|name| edited.iter().any(|row| row.filter == *name));
+    let new_order = edited
+        .iter()
+        .map(|row| row.filter.as_str())
+        .filter(|name| baseline.iter().any(|row| row.filter == *name));
+    if old_order.ne(new_order) {
+        let rank = |row: &beamcraft_engine::views::FilterOverride| {
+            edited.iter().position(|edit| edit.filter == row.filter)
+        };
+        let mut ordered: Vec<_> = target
+            .iter()
+            .filter(|row| rank(row).is_some())
+            .cloned()
+            .collect();
+        ordered.sort_by_key(rank);
+        for (slot, row) in target
+            .iter_mut()
+            .filter(|row| rank(row).is_some())
+            .zip(ordered)
+        {
+            *slot = row;
+        }
     }
 }
 
@@ -1204,6 +1288,8 @@ pub struct Views {
     pub quick_access: bool,
     /// Selected views in the browser.
     pub selected: BTreeSet<Uuid7>,
+    /// Mixed fields to apply even when their value equals the one shown on the primary view.
+    pub(crate) use_shown: BTreeSet<&'static str>,
     /// The anchor of a Shift range.
     pub anchor: Option<Uuid7>,
     /// Destination of a paste or a new folder.

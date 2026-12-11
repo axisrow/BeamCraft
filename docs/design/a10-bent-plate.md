@@ -43,8 +43,9 @@ cut does. A committed record is re-admitted at every evaluation.
   complement of the largest gap about the apex — gives the true wrap angle
   `theta = theta_dev / sin(phi)`.
 
-Both forms refuse corner treatments, holes, cuts and a thickness side: the unfold is the
-mid-surface, so nothing of the flat-plate evaluation applies.
+Both forms refuse corner treatments, cuts and a thickness side: the unfold is the
+mid-surface, so nothing of the flat-plate evaluation applies. Holes are served on the flat
+runs of a fold (section 6).
 
 ## 3. The body
 
@@ -86,3 +87,135 @@ development alone (machine precision between them). The engine tests replay the 
 invariance through `evaluate_plate`, including the two-radii-one-volume check, and the
 documented refusals. The CLI end-to-end tests run `bend-plate` against the real binary:
 the recorded volume, the replay, the overlapping-fold refusal, the undo, and the copy.
+
+## 6. Holes of the developed blank (upstream #769, item 6a)
+
+A hole of a bent plate is a hole of the developed blank: cut the flat, then bend. The plate's
+ordinary A04 hole records (F04 section 4, amendment A-2) are authored on the blank in
+element-local `z = 0` and need no new attribute, so the schema descriptor is unchanged. The
+maintainer's direction of 2026-11-22 keeps the scope to a simple directional hole or cut; no
+boolean on the curved body, no B-Rep and no general solid modelling is involved.
+
+* **The cut is normal to the flat run.** A record must lie inside one flat run of the fold,
+  clear of the bend regions, the blank edges and the other holes; `evaluate_plate` maps it to
+  that run and cuts it through the run's two broad faces. A record outside every run, and any
+  record on a roll (which has no flat run), is `UNSUPPORTED_GEOMETRY`.
+* **The construction is a strip cut that the G09 seal certifies**
+  (`steel::kernel::strip_hole`). The folded body is the G13 loft of the cross-section along
+  the fold direction, so a flat run is a pair of broad wall faces (`ruled:w<i>`). Both are
+  re-triangulated with the hole rings as further holes through the kernel's cap triangulation
+  and its exact admission (the through hole of a plate keeps its caps the same way), the rings
+  are joined by the hole walls `cut:f.h<ordinal>.s<k>`, and the seal certifies the closed
+  shell against the analytic volume (the body minus each ring's exact prism,
+  `area x thickness`), its Euler characteristic (minus two per hole) and its genus (plus one
+  per hole). A ring is placed on each face by the affine map of that face's own corners, so
+  it lies on the face plane whatever the fold direction; the corners are told apart by their
+  place on the strip, not by exact ties of rounded projections (on a fold line that is not
+  axis-aligned two corners of a face share their `u` only in exact arithmetic), and the cut
+  refuses unless each face is the authored strip and every placed ring point projects back to
+  its authored place. The kernel's directed member cutter does not serve the folded body: its
+  bend facets always lie inside a perpendicular cutter's range, and it refuses the mix of flat
+  and faceted walls.
+* **Quantities.** The net volume is the certified mesh, the gross volume stays the thickness
+  times the developed area, and the removed volume is measured between the meshes, so a hole
+  removes exactly its prism whatever the faceting of the bends. A holed bent plate carries the
+  label `kernel-a10-bent-plate-hole-volume/1`; an unholed one keeps its label.
+* **What stays refused.** Plane cuts, polygon cuts, part cuts and corner treatments on a bent
+  plate, and the deprecated create-authored holes. A bolt group that generates holes does not
+  drill a folded plate: its decision reads the developed outline's box in the flat, which is
+  not where the folded material lies (`UNSUPPORTED_GEOMETRY`, field `hole_mode`). The other
+  way round, `bend-plate` refuses a plate while a bolt group that generates holes lists it or
+  an instance of its definition (`DEPENDENCY_CONFLICT`, `DV-REL-009`), whether or not the group
+  owns one of its hole records: the group regenerates its holes on the flat plates it listed
+  and could not serve a folded one, and a plate it listed without drilling is in that state
+  once folded. The engine refuses the owned records; the adapter reads the groups. A copied
+  part carries its records unowned, as before, and folds.
+* **Consequences.** `add-hole`, `update-hole` and `remove-hole` address a bent plate's records
+  in developed coordinates; `bend-plate` on a drilled plate serves the hand-placed holes that
+  fall in flat runs; `copy-element` carries the records with fresh identities, as for any
+  plate. One command stays one revision and one undo unit. The feature table is unchanged: a
+  ruled-loft body has none, so `list-feature` still answers `GEO_FEATURE_NOT_FOUND` for a bent
+  plate, holed or not.
+
+The engine tests (`crates/steel/src/engine/bend.rs`) compare the removed volume with the
+closed form of the regular polygon's area times the thickness, place the rims of a hole of the
+vertical leg on both of its faces, cut two records of one run together and pin every refusal;
+on a blank whose fold line is not axis-aligned every ring vertex of two holes is found at its
+authored place on the developed blank. The kernel tests (`strip_hole.rs`) run the cut on a flat
+strip directly: two holes in one seal, and a face that is not the authored strip refusing. The
+CLI end-to-end tests run `add-hole`, `remove-hole` and bolt groups against the real binary: a
+fold is refused while a generating group owns a plate's records, lists a plate without drilling
+it, or lists an instance of its definition, and is served once the group gives its holes up.
+The directional pass of section 7 selects its portions on this foundation; native UI invocation
+is a later slice. The bolt panel of the native UI leaves a folded plate undecided in its
+preview and still draws the generated holes of the other parts; the commit refuses. That
+belongs to the UI slice.
+
+## 7. The directional pass: `cut-by-pass` (upstream #769, item 6a)
+
+The maintainer's workflow (2026-11-22): a simple directional hole or cut that follows the bolt
+workflow — select the part, set a direction and a penetration depth, and cut the folded
+portions the pass actually intersects; a local pass may affect a single portion, a deeper pass
+may reach several.
+
+```text
+beamcraft cut-by-pass --store ROOT --id UUID --operation-id UUID --point X,Y,Z
+    --direction X,Y,Z --depth MM --diameter MM [--op-id UUID] [--revision-id UUID]
+    [--actor-id UUID] [--project-id UUID] [--workspace-id UUID]
+  model::CutByPass -> engine bend::cut_by_pass: the flat runs the pass cuts, one A04 hole
+    record per run on the developed blank -> one revision, one undo unit
+```
+
+* **Portion selection is a 3D question over the folded body.** A flat run is cut when the
+  pass axis crosses the run's mid-surface inside the run, reaches that crossing over
+  `[0, depth]`, and runs right through the thickness there: the pass must start at or before
+  the entry face (a point on the face is outside) and end at or after the exit face. The chord
+  the pass sweeps through the thickness is what meets the material, so its footprint on the
+  rectangle of the run decides both ways: the chord of a cut run must stay inside the run, so
+  the pass does not slip into a bend region on its way in or out or leave through an edge of
+  the blank; and a run whose mid-surface the axis crosses outside the run still refuses when
+  the part of that chord within the length of the pass lies partly inside it. A pass that meets
+  the material of a bend region anywhere over its length refuses; that test narrows the
+  parameter interval of the pass with each condition on the true arcs, for either way the fold
+  turns, and with its place along the fold direction; a pass along the fold direction from
+  inside the hollow of a bend meets nothing.
+* **The cut lands on the developed blank.** Each cut run takes one round hole centred where
+  the axis crosses its mid-surface and cut normal to the run by the strip cut of section 6 —
+  the bolt workflow's shape and its ceiling (A14.4): a pass more than 60 degrees off a run's
+  normal refuses rather than leave an oblique opening the A04 vocabulary cannot author. The
+  pass is decided on its axis and the chord through the thickness; the cylinder around it is
+  not tested against neighbouring portions. A local pass cuts one run, a deeper pass may reach
+  several.
+* **Records.** The holes are the ordinary A04 records of section 6, so `remove-hole`,
+  `update-hole`, copy, numbering and reports treat them like any hole. The record of the
+  first run keeps `operation_id`; each later one derives its identity from it and its index
+  in pass order (`derived_op_id`, the rule the bolt adapter used for its generated holes, moved
+  into the steel model with its values pinned), so a retry authors the same records. The
+  ordinals count on from the plate's persistent hole counter. The replay is the refusal gate:
+  a hole that does not fit inside its run refuses the whole pass.
+* **Refusals.** A non-positive depth or diameter: `INVALID_ARGUMENT`. A pass that meets no
+  portion: `INVALID_ARGUMENT` (the `GEO_OP_NO_EFFECT` mapping, as for a plane cut that
+  misses). `UNSUPPORTED_GEOMETRY`: a pass that starts or ends inside a portion, enters or
+  leaves one through an edge of the blank, crosses a bend region, runs along a portion, meets
+  one more than 60 degrees off its normal, a hole that does not fit, a flat or rolled target.
+  Record and ordinal caps: `LIMIT_EXCEEDED`.
+* **Not done.** Rectangular or oval passes; bolt groups drilling a folded plate through a
+  pass; oblique openings; native UI invocation (the engine API and the CLI are this slice).
+
+The model tests (`crates/steel/src/model/command.rs`) pin the `A10/CutByPass/v1` fingerprint,
+the argument rules and the identities `derived_op_id` derives. The engine tests
+(`crates/steel/src/engine/bend.rs`) pin a local pass (one record at the exact crossing, the
+polygon's prism removed), the deeper diagonal through a right-angle fold (both legs, closed-form
+centres, a derived record identity, two prisms) and every refusal with its code, field and
+message — among them the pass that cuts one leg and meets the second through its far edge. The
+same diagonal cuts both legs of a fold that turns the other way while a pass through that fold's
+bend region refuses, and a pass with a component along the fold direction is placed at its
+drifted crossing while the bend test reads where the pass is along the fold. A pass nearly
+parallel to a portion beyond its free edge that stops short of it, and a pass along the fold
+direction from inside the hollow of a bend, meet nothing and say so. Swapping the two
+sweep-sign conditions of the bend test, or dropping its narrowing along the fold direction,
+fails these tests. The CLI end-to-end tests run the command against the real binary: a local
+pass with its exact centre and prism volume and its replay; the deeper diagonal with its
+`portions`; the refusals, the far-edge pass among them, with the store unchanged; and the
+general cuts still refused. Undoing a pass is the ordinary rollback of a revision, as for
+`add-hole` and `bend-plate`; it is not re-tested for the pass.

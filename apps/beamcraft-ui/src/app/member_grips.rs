@@ -7,9 +7,11 @@
 //! the command a user types, so one gesture is one revision and one undo unit.
 
 use super::contour_grips::project;
+use super::creation_panel::{SnapGesture, paint_snap_marker};
 use super::{App, workbench};
 use crate::edit::{AxisEnd, MemberAxis, Ray, Target, ndc_of, ray_through};
 use crate::theme::{BRAND, BRAND_LIGHT};
+use beamcraft_engine::{ElementId, query::pick::SnapKind};
 use beamcraft_model::limits::COORDINATE_CAP_MM;
 use egui::{Pos2, Rect, Response, Stroke, Vec2};
 
@@ -19,11 +21,15 @@ const GRIP_RADIUS: f32 = 8.0;
 /// The shortest member a drag may leave, millimetres: a handle stops before it reaches the other.
 const MIN_LENGTH_MM: f64 = 1.0;
 
+/// Maximum numerical residual when checking that a snap lands on the constrained axis.
+const SNAP_AXIS_EPS_MM: f64 = 1e-5;
+
 /// A handle being dragged and the world point the release commits.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Drag {
     end: AxisEnd,
     to: [f64; 3],
+    snap: Option<SnapKind>,
 }
 
 /// The state of the member handles.
@@ -124,6 +130,72 @@ impl App {
             .flatten()
     }
 
+    fn member_drag_target(
+        &self,
+        axis: &MemberAxis,
+        end: AxisEnd,
+        view: &crate::camera::View,
+        rect: Rect,
+        origin: [f64; 3],
+        pointer: Pos2,
+    ) -> Option<Drag> {
+        let ray_at = |pos: Pos2| {
+            let ndc = ndc_of(
+                [pos.x, pos.y],
+                [rect.min.x, rect.min.y],
+                [rect.width(), rect.height()],
+            )?;
+            ray_through(view, ndc, origin)
+        };
+        let raw = along_axis(axis, end, &ray_at(pointer)?)?;
+        let snapped = (|| {
+            let exclude = ElementId::parse(&self.editor.selected()?.id).ok()?;
+            // The grip moves on the axis even if the mouse drifts sideways. Aim the snap
+            // aperture at that constrained point so a nearest-edge snap meets the axis.
+            let ray = ray_at(project(&raw, origin, view, rect)?)?;
+            let flat = self.flat_pick_plane();
+            let (hit, kind) = self
+                .snap_target(
+                    ray,
+                    raw,
+                    flat,
+                    view,
+                    rect.height(),
+                    SnapGesture::DragPoint {
+                        from: Some(axis.world(end)),
+                        exclude: Some(exclude),
+                    },
+                )
+                .ok()?;
+            let snap = kind?;
+            let direction = flat.map_or(ray.direction, |plane| plane.normal());
+            let to = along_axis(
+                axis,
+                end,
+                &Ray {
+                    origin: hit,
+                    direction,
+                },
+            )?;
+            let mut residual = minus(to, hit);
+            if flat.is_some() {
+                // A 2D snap may come from a plate edge at another depth in the same view.
+                let depth = dot(residual, direction);
+                residual = minus(residual, direction.map(|v| v * depth));
+            }
+            (dot(residual, residual) <= SNAP_AXIS_EPS_MM * SNAP_AXIS_EPS_MM).then_some(Drag {
+                end,
+                to,
+                snap: Some(snap),
+            })
+        })();
+        Some(snapped.unwrap_or(Drag {
+            end,
+            to: raw,
+            snap: None,
+        }))
+    }
+
     /// Draws the handles, the selected point and the member a live drag would leave.
     pub(crate) fn paint_member_grips(
         &self,
@@ -146,12 +218,16 @@ impl App {
         }
         let selected = self.editor.axis_point().map(|(_, end)| end);
         for (end, pos) in ends_screen(&axis, view, rect, origin) {
-            let pos = match drag {
-                Some(drag) if drag.end == end => {
-                    project(&drag.to, origin, view, rect).unwrap_or(pos)
+            let mut pos = pos;
+            if let Some(drag) = drag.filter(|drag| drag.end == end)
+                && let Some(target) = project(&drag.to, origin, view, rect)
+            {
+                if let Some(snap) = drag.snap {
+                    paint_snap_marker(painter, target, snap, BRAND_LIGHT);
+                    continue;
                 }
-                _ => pos,
-            };
+                pos = target;
+            }
             let active = selected == Some(end) || drag.is_some_and(|d| d.end == end);
             let size = Vec2::splat(if active { 12.0 } else { 8.0 });
             // White inside a dark outline: the handle must read against the teal selection.
@@ -196,24 +272,22 @@ impl App {
         if let Some(drag) = self.member_grips.drag {
             if esc {
                 self.member_grips.drag = None;
+                ui.ctx().request_repaint();
                 return true;
             }
+            let target = response
+                .interact_pointer_pos()
+                .and_then(|pos| self.member_drag_target(&axis, drag.end, view, rect, origin, pos))
+                .unwrap_or(drag);
             if response.drag_stopped_by(egui::PointerButton::Primary) {
                 self.member_grips.drag = None;
-                self.commit_axis_drag(&axis, drag);
+                self.commit_axis_drag(&axis, target);
+                ui.ctx().request_repaint();
                 return true;
             }
-            if let Some(pos) = response.interact_pointer_pos()
-                && let Some(ndc) = ndc_of(
-                    [pos.x, pos.y],
-                    [rect.min.x, rect.min.y],
-                    [rect.width(), rect.height()],
-                )
-                && let Some(ray) = ray_through(view, ndc, origin)
-                && let Some(to) = along_axis(&axis, drag.end, &ray)
-                && let Some(live) = self.member_grips.drag.as_mut()
-            {
-                live.to = to;
+            if drag != target {
+                self.member_grips.drag = Some(target);
+                ui.ctx().request_repaint();
             }
             return true;
         }
@@ -227,10 +301,17 @@ impl App {
             && let Some(press) = ui.input(|i| i.pointer.press_origin())
             && let Some(end) = grip_at(&ends, press)
         {
-            self.member_grips.drag = Some(Drag {
-                end,
-                to: axis.world(end),
-            });
+            self.member_grips.drag = Some(
+                response
+                    .interact_pointer_pos()
+                    .and_then(|pos| self.member_drag_target(&axis, end, view, rect, origin, pos))
+                    .unwrap_or(Drag {
+                        end,
+                        to: axis.world(end),
+                        snap: None,
+                    }),
+            );
+            ui.ctx().request_repaint();
             return true;
         }
         if response.clicked_by(egui::PointerButton::Primary)
@@ -328,5 +409,156 @@ mod tests {
         ];
         assert_eq!(grip_at(&ends, Pos2::new(18.0, 10.0)), Some(AxisEnd::End));
         assert_eq!(grip_at(&ends, Pos2::new(100.0, 10.0)), None);
+    }
+
+    #[test]
+    fn dragging_a_column_end_shows_the_perpendicular_marker_and_commits_its_target() {
+        check_member_grip_drag(
+            "column",
+            "37,20,75",
+            "37,20,500",
+            [42.0, 20.0, 11.5],
+            [37.0, 20.0, 10.0],
+        );
+    }
+
+    #[test]
+    fn dragging_a_beam_end_uses_the_same_perpendicular_snap() {
+        check_member_grip_drag(
+            "beam",
+            "175,20,6",
+            "600,20,6",
+            [102.0, 20.0, 8.0],
+            [100.0, 20.0, 6.0],
+        );
+    }
+
+    fn check_member_grip_drag(
+        kind: &str,
+        first: &str,
+        second: &str,
+        cursor: [f64; 3],
+        expected: [f64; 3],
+    ) {
+        let mut app = super::super::tests::headless().expect("a graphics adapter is required");
+        let store = app.source.config_dir.as_ref().unwrap().join("column-grip");
+        std::fs::create_dir(&store).unwrap();
+        let cli = super::super::tests::workspace_cli();
+        let run = |args: &[&str]| {
+            let output = std::process::Command::new(&cli)
+                .args(args)
+                .arg("--store")
+                .arg(&store)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            output.stdout
+        };
+        let id = "019a7bf0-0000-7000-8000-000000000123";
+        run(&[
+            "create-plate",
+            "--width",
+            "100",
+            "--length",
+            "100",
+            "--thickness",
+            "10",
+            "--translation",
+            "0,-50,0",
+        ]);
+        let profile = run(&["define-profile", "--width", "40", "--height", "40"]);
+        let profile = beamcraft_json::decode(&profile, &beamcraft_json::Limits::DEFAULT).unwrap();
+        let digest = profile
+            .get("definition")
+            .unwrap()
+            .get("digest")
+            .unwrap()
+            .string()
+            .unwrap();
+        run(&[
+            "create-member",
+            "--kind",
+            kind,
+            "--start",
+            first,
+            "--end",
+            second,
+            "--profile-digest",
+            digest,
+            "--new-id",
+            id,
+        ]);
+        app.source.store = store.clone();
+        let worker = crate::command::model_worker().unwrap();
+        let load = crate::source::refresh_store(&store, &crate::source::Known::default(), None);
+        super::super::tests::deliver(&mut app, load);
+        app.editor.select_id(id.into());
+        app.props
+            .load(id, crate::command::element_details(&worker, &store, id));
+        let before = app.grip_axis().unwrap();
+
+        let rect = Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::splat(600.0));
+        let origin = app.view_origin();
+        let plane = beamcraft_engine::work_plane::WorkPlane::parallel("xz", 0.0).unwrap();
+        let pane = app.views.active_pane_mut().unwrap();
+        pane.camera = crate::camera::Camera::aligned_to(plane, origin, 440.0, 900.0).unwrap();
+        pane.body = rect;
+        let view = pane.camera.view(1.0).unwrap();
+        let start = project(&before.world(AxisEnd::Start), origin, &view, rect).unwrap();
+        let destination = project(&cursor, origin, &view, rect).unwrap();
+        let ctx = egui::Context::default();
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let frame = |app: &mut App, events| {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+                    app.member_grip_input(ui, &response, &view);
+                    app.paint_member_grips(ui.painter(), rect, &view, origin);
+                },
+            );
+            let marker = output.shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == "Perpendicular")
+            });
+            output.drop_without_applying_deltas();
+            marker
+        };
+        frame(&mut app, vec![egui::Event::PointerMoved(start)]);
+        frame(&mut app, vec![button(start, true)]);
+        assert!(frame(
+            &mut app,
+            vec![egui::Event::PointerMoved(destination)]
+        ));
+        let drag = app.member_grips.drag.unwrap();
+        assert_eq!(drag.snap, Some(SnapKind::Perpendicular));
+        assert!(
+            dot(minus(drag.to, expected), minus(drag.to, expected)) < 1e-12,
+            "{drag:?}"
+        );
+        frame(&mut app, vec![button(destination, false)]);
+        assert!(app.edit_job.is_some());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while app.edit_job.is_some() && std::time::Instant::now() < deadline {
+            app.poll_edit();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let axis = crate::command::element_details(&worker, &store, id)
+            .unwrap()
+            .member_axis()
+            .unwrap();
+        assert_eq!(axis.world(AxisEnd::Start), expected);
+        assert_eq!(axis.world(AxisEnd::End), before.world(AxisEnd::End));
     }
 }

@@ -192,7 +192,7 @@ impl ChangeHook for SetCorners {
     }
 
     fn author(&self, cx: &mut ChangeAuthorCx<'_>) -> Result<(), Diagnostic> {
-        author_corners(cx.data, cx.path, &self.corners)
+        author_corners(cx.data, cx.path, &self.corners, true)
     }
 
     fn attributes(&self) -> Vec<(&'static str, &'static str)> {
@@ -202,6 +202,8 @@ impl ChangeHook for SetCorners {
             ("steel:plate:cornerD1Mm", "double[]"),
             ("steel:plate:cornerD2Mm", "double[]"),
             ("steel:plate:cornerRadiusMm", "double[]"),
+            ("steel:plate:cornerDz1Mm", "double[]"),
+            ("steel:plate:cornerDz2Mm", "double[]"),
         ]
     }
 }

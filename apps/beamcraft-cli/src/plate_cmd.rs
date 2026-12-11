@@ -6,27 +6,34 @@
 //! commands; exit 0 success, 2 rejection, 3 backend unavailable, 4 outcome unknown).
 
 use crate::report::report_with;
-use beamcraft_commands::array::{ArrayRequest, array_elements};
-use beamcraft_commands::bend::{BendRequest, bend_plate_record};
+use beamcraft_commands::array::{ArrayRequest, array_elements, array_ids};
+use beamcraft_commands::bend::{
+    BendRequest, CutByPassRequest, bend_plate_record, cut_by_pass_record,
+};
 use beamcraft_commands::copy::{CopyRequest, PartRecord, copy_element, copy_instance};
 use beamcraft_commands::cut::{
     A13Command, A13Request, CutElement, CutRequest, a13_record, cut_by_plane_record,
 };
 use beamcraft_commands::definition::{
-    DefineRequest, Defined, DefinitionRecord, define, definition_path, head_definitions,
+    DefineRequest, Defined, DefinitionRecord, ProfileGeometry, define, definition_path,
 };
 use beamcraft_commands::delete::{DeleteRequest, DeletedKind, delete_element};
-use beamcraft_commands::edit::{UpdateRequest, UpdatedPart, update_element};
+use beamcraft_commands::edit::{
+    ContourEdit, UpdateRequest, UpdatedPart, edit_contour, translation_between, update_element,
+};
 use beamcraft_commands::history::{Direction, Step, project_step, step, timeline};
 use beamcraft_commands::hole::{AddHoleRequest, add_hole_command};
 use beamcraft_commands::library::{
-    EnvironmentCopyLost, LAYER_LIBRARY, LAYER_MODEL, Lookup, Namespace, ProjectChain, Resolution,
-    Resolved, Shadowed, Source, load_fastener, open_lookup, project_library_chain, resolve,
+    CreationResolution, EnvironmentCopyLost, Lookup, Namespace, ProjectChain, Resolution, Resolved,
+    Shadowed, bind_for_creation, open_fastener_lookup, open_lookup, project_library_chain,
 };
 use beamcraft_commands::member::{
     CreateCurvedBeamRequest, CreateMemberRequest, CreatePolybeamRequest, create_curved_beam,
     create_member, create_polybeam,
 };
+pub(crate) use beamcraft_commands::part_creation::digest_option;
+use beamcraft_commands::part_creation::parse_contour as contour_points;
+use beamcraft_commands::part_view::{definition_name, display_kg, shared_definition};
 use beamcraft_commands::plate::{
     AcceptedBinding, CreateRequest, Created, Inspection, QuantityReport, accepted_binding, inspect,
 };
@@ -57,18 +64,18 @@ use steel::engine::committed::PlateRecord;
 use steel::engine::plate_draft::UnsupportedPlate;
 use steel::engine::quantity::{Freshness, is_superseded_algorithm};
 use steel::model::command::{
-    AddHole, BendPlate, BendRecord, BendSpec, ChamferPart, CombineParts, CornerTreatment,
-    CreateLoftedPlate, CreatePlate, CreatePolybeam, CreateStraightMember, CutByLine, CutByPart,
-    CutByPlane, CutByPolygon, CutRecord, FitEndToPart, HoleExtent, HoleSpec, KeepSide, MAX_HOLES,
-    MemberKind, PlateCorner, PlateSide, SectionDepthPosition, SectionPlacement,
-    SectionPlanePosition, SplitPart,
+    AddHole, BendPlate, BendRecord, BendSpec, ChamferPart, CombineParts, CornerStyle,
+    CornerTreatment, CreateLoftedPlate, CreatePlate, CreatePolybeam, CreateStraightMember,
+    CutByLine, CutByPart, CutByPass, CutByPlane, CutByPolygon, CutRecord, FitEndToPart, HoleExtent,
+    HoleSpec, KeepSide, MAX_HOLES, MemberKind, PlateCorner, PlateSide, SectionDepthPosition,
+    SectionPlacement, SectionPlanePosition, SplitPart,
 };
 use steel::model::command::{
     ArrayElements, ArrayStep, CopyElement, ElementMirror, ElementPatch, ElementRotate, MemberPatch,
     PlatePatch, UpdateElement,
 };
 use steel::model::definition::SectionProperties;
-use steel::model::section::{CustomSection, ParametricSection, SectionFamily, SectionShape};
+use steel::model::section::{SectionFamily, SectionShape};
 
 pub(crate) type Run<T> = Result<T, Refusal>;
 
@@ -366,6 +373,13 @@ a13_options!(
     "--angle-rad"
 );
 a13_options!(
+    CUT_BY_PASS_OPTIONS_ALL,
+    "--point",
+    "--direction",
+    "--depth",
+    "--diameter"
+);
+a13_options!(
     A13_CHAMFER_OPTIONS_ALL,
     "--vertex-index",
     "--first-distance",
@@ -556,6 +570,7 @@ fn run(args: &[OsString], candidates: &mut Vec<Json>) -> Run<Json> {
         "split-part" => A13_SPLIT_OPTIONS_ALL,
         "combine-parts" => A13_COMBINE_OPTIONS_ALL,
         "bend-plate" => BEND_OPTIONS_ALL,
+        "cut-by-pass" => CUT_BY_PASS_OPTIONS_ALL,
         "remove-cut" => REMOVE_CUT_OPTIONS,
         "create-workspace" => CREATE_WORKSPACE_OPTIONS,
         "inspect-workspace" | "publish-workspace" => WORKSPACE_OPTIONS,
@@ -638,6 +653,7 @@ fn run(args: &[OsString], candidates: &mut Vec<Json>) -> Run<Json> {
         "split-part" => a13_command(&store, "split-part", &options),
         "combine-parts" => a13_command(&store, "combine-parts", &options),
         "bend-plate" => bend_command(&store, &options),
+        "cut-by-pass" => cut_by_pass_command(&store, &options),
         "create-workspace" | "inspect-workspace" | "publish-workspace" => {
             workspace_command(&store, command, &options, candidates)
         }
@@ -717,11 +733,6 @@ pub(crate) fn check_project_option(
     }
 }
 
-pub(crate) fn digest_option(text: &str) -> Run<ContentDigest> {
-    text.parse::<ContentDigest>()
-        .map_err(|_| invalid("a digest is not 64 lower-case hexadecimal characters"))
-}
-
 /// Most candidates of an ambiguous name that an error response lists; the rest is counted and
 /// listed by `definitions --name NAME --offset N`. Sized so the response stays far inside the
 /// shared JSON encoder budgets whatever the number of definitions.
@@ -751,7 +762,7 @@ pub(crate) fn ambiguity_diagnostics(found: &[(ContentDigest, DefinitionRecord)])
 }
 
 /// A definition chosen by its full digest (`keys.0`) or by a readable name (`keys.1`), never
-/// both. A name is resolved by [`resolve`] in its `namespace`, the model first and then the
+/// both. A name is resolved by [`bind_for_creation`] in its `namespace`, the model first and then the
 /// project's chain; a definition a chain answers is defined in the model when it is first used.
 /// No match is `NOT_FOUND`, and a name the model matches to several definitions is
 /// `INVALID_ARGUMENT` with the first candidates in `candidates`, never a guess. Every name that
@@ -776,41 +787,35 @@ fn selected(
         (Some(text), None) => digest_option(text).map(Some),
         (None, None) => Ok(None),
         (None, Some(name)) => {
-            if let Some(binding) = replay {
-                let original = if profiles {
-                    binding.profile
-                } else {
-                    binding.material
-                };
-                if let Some(digest) = original
-                    && binding.definitions.get(&digest).is_some_and(|record| {
-                        record.namespace() == namespace && record.selectable_names().contains(name)
-                    })
-                {
-                    return Ok(Some(digest));
-                }
-            }
-            let definitions = head_definitions(store)?;
-            match resolve(
-                Some(&definitions),
-                || project_chain(options),
+            let bound = bind_for_creation(
+                store,
                 namespace,
                 name,
-            )? {
-                Resolution::Found(found) => {
+                replay,
+                || project_chain(options),
+                || {
+                    options
+                        .get("--actor-id")
+                        .map(|actor| Uuid7::parse(actor).map_err(Refusal::from))
+                        .transpose()
+                },
+            )?;
+            match bound {
+                CreationResolution::Accepted(digest) => Ok(Some(digest)),
+                CreationResolution::Lookup(Resolution::Found(found)) => {
                     lookups.note(name, &found);
-                    pin(store, options, &found).map(Some)
+                    Ok(Some(found.digest))
                 }
-                Resolution::NotFound => Err(Refusal {
+                CreationResolution::Lookup(Resolution::NotFound) => Err(Refusal {
                     rule_id: None,
                     code: ErrorCode::NotFound,
                     message: if profiles {
-                        "no profile definition in the head has this name"
+                        "no profile definition in the head or in any library of the lookup has this name"
                     } else {
-                        "no material definition in the head has this name"
+                        "no material definition in the head or in any library of the lookup has this name"
                     },
                 }),
-                Resolution::Ambiguous(found) => {
+                CreationResolution::Lookup(Resolution::Ambiguous(found)) => {
                     candidates.extend(ambiguity_diagnostics(&found));
                     Err(invalid(
                         "the name matches more than one definition; use a unique name or the digest",
@@ -847,7 +852,7 @@ fn candidate_json(digest: &ContentDigest, record: &DefinitionRecord) -> Json {
 /// family parameter (millimetres), or `custom` with `--outer "X,Y;X,Y;..."` (counter-clockwise)
 /// and optional `--cavity "X,Y;...|X,Y;..."` (each clockwise). The rectangle's `--width` and
 /// `--height` do not combine with a family, and no parameter of another family is accepted.
-fn section_shape(family: &str, options: &BTreeMap<&str, &str>) -> Run<SectionShape> {
+fn section_shape(family: &str, options: &BTreeMap<&str, &str>) -> Run<ProfileGeometry> {
     let parameters = [
         "--h", "--b", "--tw", "--tf", "--t", "--r", "--r1", "--c", "--d", "--s", "--k",
     ];
@@ -882,7 +887,7 @@ fn section_shape(family: &str, options: &BTreeMap<&str, &str>) -> Run<SectionSha
             Some(text) => text.split('|').map(polygon).collect::<Run<Vec<_>>>()?,
             None => Vec::new(),
         };
-        return Ok(SectionShape::Custom(CustomSection { outer, cavities }));
+        return Ok(ProfileGeometry::Custom { outer, cavities });
     }
     if options.contains_key("--outer") || options.contains_key("--cavity") {
         return Err(invalid("--outer and --cavity belong to a custom outline"));
@@ -898,7 +903,7 @@ fn section_shape(family: &str, options: &BTreeMap<&str, &str>) -> Run<SectionSha
             "a parameter does not belong to this section family",
         ));
     }
-    let values = names
+    let dimensions = names
         .iter()
         .map(|name| {
             options
@@ -908,34 +913,7 @@ fn section_shape(family: &str, options: &BTreeMap<&str, &str>) -> Run<SectionSha
                 .map_err(|_| invalid("a number is malformed"))
         })
         .collect::<Run<Vec<_>>>()?;
-    Ok(SectionShape::Parametric(ParametricSection::new(
-        family, values,
-    )?))
-}
-
-/// The plate contour of `--contour "X,Y[,Z];..."`: two or three components, in the order
-/// given. Winding, simplicity and the size floor are the kernel's to decide.
-fn contour_points(text: &str) -> Run<Vec<[f64; 3]>> {
-    if text.split(';').count() > 1024 {
-        return Err(Refusal {
-            rule_id: None,
-            code: ErrorCode::LimitExceeded,
-            message: "more than 1024 contour points",
-        });
-    }
-    text.split(';')
-        .map(|pair| {
-            let bad = || invalid("a contour point is not two or three numbers");
-            let mut parts = pair.split(',').map(|v| v.trim().parse::<f64>());
-            let mut next = || parts.next().transpose().map_err(|_| bad());
-            let (x, y, z) = (next()?, next()?, next()?);
-            match (x, y, z, next()?) {
-                (Some(x), Some(y), None, None) => Ok([x, y, 0.0]),
-                (Some(x), Some(y), Some(z), None) => Ok([x, y, z]),
-                _ => Err(bad()),
-            }
-        })
-        .collect()
+    Ok(ProfileGeometry::Parametric { family, dimensions })
 }
 
 /// The profile definition that explicit `define-profile`-style options describe: a rectangle from
@@ -963,23 +941,20 @@ pub(crate) fn profile_record(options: &BTreeMap<&str, &str>) -> Run<DefinitionRe
         // enters through a profile library that cites a standard publishing it.
         area_convention: Default::default(),
     };
-    Ok(match given("--family") {
+    let geometry = match given("--family") {
         None if SECTION_ONLY_OPTIONS
             .iter()
             .any(|option| options.contains_key(option)) =>
         {
             return Err(invalid("section parameters need --family"));
         }
-        None => DefinitionRecord::RectangleProfile {
+        None => ProfileGeometry::Rectangle {
             width_mm: float(options, "--width")?,
             height_mm: float(options, "--height")?,
-            section,
         },
-        Some(family) => DefinitionRecord::SectionProfile {
-            shape: section_shape(family, options)?,
-            section,
-        },
-    })
+        Some(family) => section_shape(family, options)?,
+    };
+    geometry.record(section)
 }
 
 fn define_command(
@@ -1113,14 +1088,16 @@ fn define_command(
     };
     let defined = define(
         store,
-        &DefineRequest {
-            revision_id,
-            op_id: OpId::from_uuid(fresh()?),
-            actor,
-            project,
-            workspace,
+        &DefineRequest::new(
+            beamcraft_commands::CommandContext {
+                revision_id,
+                op_id: OpId::from_uuid(fresh()?),
+                actor,
+                project,
+                workspace,
+            },
             definition,
-        },
+        ),
         &mut NoFault,
     )?;
     defined_json(&defined)
@@ -1414,32 +1391,37 @@ fn corner_treatments(options: &BTreeMap<&str, &str>) -> Run<Vec<PlateCorner>> {
 /// One corner treatment of the `--corners` grammar without its `vertex=` prefix, shared with
 /// the single treatment of `set-plate-corner --corner` (A12.3).
 fn corner_treatment(text: &str) -> Run<CornerTreatment> {
-    let bad = || invalid("a corner treatment is chamfer:D1[,D2] or round:R");
-    let (kind, params) = text.split_once(':').ok_or_else(bad)?;
-    let values: Vec<f64> = params
-        .split(',')
-        .take(3)
-        .map(|v| v.trim().parse::<f64>())
-        .collect::<Result<_, _>>()
-        .map_err(|_| bad())?;
-    match kind.trim() {
-        "chamfer" => match values.as_slice() {
-            [d1] => Ok(CornerTreatment::Chamfer {
-                d1_mm: *d1,
-                d2_mm: *d1,
-            }),
-            [d1, d2] => Ok(CornerTreatment::Chamfer {
-                d1_mm: *d1,
-                d2_mm: *d2,
-            }),
-            _ => Err(bad()),
+    let bad = || invalid("invalid corner shape, dimensions or @DZ1,DZ2 offsets");
+    let (shape, offsets) = text
+        .split_once('@')
+        .map_or((text, None), |(shape, offsets)| (shape, Some(offsets)));
+    let (kind, params) = shape
+        .split_once(':')
+        .map_or((shape, None), |(kind, params)| (kind, Some(params)));
+    let style = CornerStyle::parse(kind.trim()).ok_or_else(bad)?;
+    let numbers = |params: &str| -> Run<Vec<f64>> {
+        params
+            .split(',')
+            .take(3)
+            .map(|value| value.trim().parse().map_err(|_| bad()))
+            .collect()
+    };
+    let parameters = params.map(numbers).transpose()?.unwrap_or_default();
+    let dimensions = match (style.dimension_count(), parameters.as_slice()) {
+        (0, []) => [0.0; 2],
+        (1, [radius]) => [*radius, 0.0],
+        (2, [d1]) if style == CornerStyle::Chamfer => [*d1; 2],
+        (2, [d1, d2]) => [*d1, *d2],
+        _ => return Err(bad()),
+    };
+    let offsets = match offsets.map(numbers).transpose()? {
+        None => [0.0; 2],
+        Some(values) => match values.as_slice() {
+            [upper, lower] => [*upper, *lower],
+            _ => return Err(bad()),
         },
-        "round" => match values.as_slice() {
-            [radius] => Ok(CornerTreatment::Round { radius_mm: *radius }),
-            _ => Err(bad()),
-        },
-        _ => Err(bad()),
-    }
+    };
+    CornerTreatment::new(style, dimensions, offsets).ok_or_else(bad)
 }
 
 /// The cutting plane of `cut-by-plane`: `--point X,Y,Z --normal X,Y,Z --keep positive|negative`,
@@ -1503,7 +1485,7 @@ fn update_command(
     }
     let move_mm = move_from
         .zip(move_to)
-        .map(|(from, to)| [to[0] - from[0], to[1] - from[1], to[2] - from[2]]);
+        .map(|(from, to)| translation_between(from, to));
     let rotate = match (
         given("--rotate-about"),
         given("--rotate-axis"),
@@ -1714,119 +1696,50 @@ fn contour_edit_command(
         };
         Ok([x, y])
     };
-    let op_id = match given("--op-id") {
-        Some(text) => OpId::parse(text).map_err(crate::plate_cmd::context_id_error)?,
-        None => OpId::from_uuid(fresh()?),
-    };
-    let revision_id = match given("--revision-id") {
-        Some(text) => RevisionId::parse(text).map_err(crate::plate_cmd::context_id_error)?,
-        None => RevisionId::from_uuid(fresh()?),
-    };
-    let actor = match given("--actor-id") {
-        Some(text) => Uuid7::parse(text).map_err(Refusal::from)?,
-        None => Uuid7::parse(&fresh()?.to_string()).map_err(Refusal::from)?,
-    };
-    let project = match given("--project-id") {
-        Some(text) => ProjectId::parse(text).map_err(crate::plate_cmd::context_id_error)?,
-        None => ProjectId::from_uuid(fresh()?),
-    };
-    let workspace = match given("--workspace-id") {
-        Some(text) => WorkspaceId::parse(text).map_err(crate::plate_cmd::context_id_error)?,
-        None => WorkspaceId::from_uuid(fresh()?),
-    };
-    // The head plate as the caller saw it: the edit names vertices and edges of this contour by
-    // position, and a stale naming is refused by the commit's base-revision rule. A degenerate
-    // or unsupported plate is edited through the same authored inputs (P-Degenerate); the
-    // update reclassifies the result, so a vertex move can also repair the contour.
-    let inspection = inspect(store)?;
-    let authored = if let Some(record) = inspection
-        .plates
-        .iter()
-        .find(|p| p.authored.id == target_id)
-    {
-        &record.authored
-    } else if let Some(record) = inspection
-        .unsupported_plates
-        .iter()
-        .find(|p| p.authored.id == target_id)
-    {
-        &record.authored
-    } else if inspection
-        .members
-        .iter()
-        .any(|m| m.authored.id == target_id)
-    {
-        return Err(Refusal {
-            rule_id: None,
-            code: ErrorCode::UnsupportedProperty,
-            message: "only plates have a contour",
-        });
-    } else {
-        return Err(Refusal {
-            rule_id: None,
-            code: ErrorCode::NotFound,
-            message: "the element is not in the head revision",
-        });
-    };
-    let (points, corners) = match command {
-        "move-plate-vertex" => steel::engine::contour_edit::move_vertex(
-            &authored.contour_points_mm,
-            &authored.corners,
-            index("--vertex")?,
-            xy("--to")?,
-        )?,
-        "move-plate-edge" => steel::engine::contour_edit::move_edge(
-            &authored.contour_points_mm,
-            &authored.corners,
-            index("--edge")?,
-            xy("--delta")?,
-        )?,
-        "insert-plate-vertex" => steel::engine::contour_edit::insert_vertex(
-            &authored.contour_points_mm,
-            &authored.corners,
-            index("--edge")?,
-            xy("--point")?,
-        )?,
-        "delete-plate-vertex" => steel::engine::contour_edit::delete_vertex(
-            &authored.contour_points_mm,
-            &authored.corners,
-            index("--vertex")?,
-        )?,
-        _ => steel::engine::contour_edit::set_corner(
-            &authored.contour_points_mm,
-            &authored.corners,
-            index("--vertex")?,
-            match given("--corner")
-                .ok_or_else(|| invalid("--corner is required"))?
-                .trim()
-            {
-                "sharp" | "none" => None,
-                text => Some(corner_treatment(text)?),
+    let context = crate::command_context::parse(options, &mut fresh)?;
+    let (edit, done) = match command {
+        "move-plate-vertex" => (
+            ContourEdit::MoveVertex {
+                vertex: index("--vertex")?,
+                to: xy("--to")?,
             },
-        )?,
-    };
-    let updated = update_element(
-        store,
-        &UpdateRequest {
-            op_id,
-            revision_id,
-            actor,
-            project,
-            workspace,
-            command: UpdateElement {
-                target_id,
-                patch: ElementPatch {
-                    plate: PlatePatch {
-                        contour_points_mm: Some(points),
-                        corners: Some(corners),
-                        ..PlatePatch::default()
-                    },
-                    ..ElementPatch::default()
+            "plate_vertex_moved",
+        ),
+        "move-plate-edge" => (
+            ContourEdit::MoveEdge {
+                edge: index("--edge")?,
+                delta: xy("--delta")?,
+            },
+            "plate_edge_moved",
+        ),
+        "insert-plate-vertex" => (
+            ContourEdit::InsertVertex {
+                edge: index("--edge")?,
+                at: xy("--point")?,
+            },
+            "plate_vertex_inserted",
+        ),
+        "delete-plate-vertex" => (
+            ContourEdit::DeleteVertex {
+                vertex: index("--vertex")?,
+            },
+            "plate_vertex_deleted",
+        ),
+        _ => (
+            ContourEdit::SetCorner {
+                vertex: index("--vertex")?,
+                treatment: match given("--corner")
+                    .ok_or_else(|| invalid("--corner is required"))?
+                    .trim()
+                {
+                    "sharp" | "none" => None,
+                    text => Some(corner_treatment(text)?),
                 },
             },
-        },
-        &mut NoFault,
-    )?;
+            "plate_corner_set",
+        ),
+    };
+    let updated = edit_contour(store, &context, target_id, &edit, None, &mut NoFault)?;
     let element = match &updated.element {
         UpdatedPart::Evaluated(PartRecord::Plate(edited)) => plate_json(edited)?,
         // The edit left the plate authored-only; its inputs are the result.
@@ -1842,17 +1755,11 @@ fn contour_edit_command(
     let outcome = if updated.replayed {
         "contour_edit_replayed"
     } else {
-        match command {
-            "move-plate-vertex" => "plate_vertex_moved",
-            "move-plate-edge" => "plate_edge_moved",
-            "insert-plate-vertex" => "plate_vertex_inserted",
-            "delete-plate-vertex" => "plate_vertex_deleted",
-            _ => "plate_corner_set",
-        }
+        done
     };
     Ok(Json::object([
         ("outcome", Json::text(outcome)),
-        ("op_id", Json::text(op_id.to_string())),
+        ("op_id", Json::text(context.op_id.to_string())),
         (
             "effect",
             Json::object([
@@ -2365,6 +2272,130 @@ fn bend_command(store: &RevisionStore, options: &BTreeMap<&str, &str>) -> Run<Js
     ))
 }
 
+/// Runs `cut-by-pass` (A10, the directional pass): drills a bent plate with a round pass that
+/// starts at `--point`, runs along `--direction` (normalized) over `--depth`, and cuts every
+/// flat portion it runs right through, one hole each, authored on the developed blank. The
+/// reply lists the cut `portions` with their record identities and developed centres; a
+/// replay reports the plate of the accepted revision.
+fn cut_by_pass_command(store: &RevisionStore, options: &BTreeMap<&str, &str>) -> Run<Json> {
+    let mut source = IdSource::system();
+    let mut fresh = || {
+        source.next_id().map_err(|_| Refusal {
+            rule_id: None,
+            code: ErrorCode::BackendUnavailable,
+            message: "no identity could be generated",
+        })
+    };
+    let given = |key: &str| options.get(key).copied();
+    let operation_id =
+        OpId::parse(given("--operation-id").ok_or_else(|| invalid("--operation-id is required"))?)
+            .map_err(id_error)?;
+    let op_id = match given("--op-id") {
+        Some(text) => OpId::parse(text).map_err(id_error)?,
+        None => OpId::from_uuid(fresh()?),
+    };
+    let revision_id = match given("--revision-id") {
+        Some(text) => RevisionId::parse(text).map_err(id_error)?,
+        None => RevisionId::from_uuid(fresh()?),
+    };
+    let actor = match given("--actor-id") {
+        Some(text) => Uuid7::parse(text).map_err(Refusal::from)?,
+        None => Uuid7::parse(&fresh()?.to_string()).map_err(Refusal::from)?,
+    };
+    let project = match given("--project-id") {
+        Some(text) => ProjectId::parse(text).map_err(id_error)?,
+        None => ProjectId::from_uuid(fresh()?),
+    };
+    let workspace = match given("--workspace-id") {
+        Some(text) => WorkspaceId::parse(text).map_err(id_error)?,
+        None => WorkspaceId::from_uuid(fresh()?),
+    };
+    let direction =
+        translation(given("--direction").ok_or_else(|| invalid("--direction is required"))?)?;
+    let squared = direction.iter().map(|v| v * v).sum::<f64>();
+    if !squared.is_finite() || squared <= 0.0 {
+        return Err(invalid("--direction is a non-zero vector"));
+    }
+    let norm = squared.sqrt();
+    let size = |key: &'static str| -> Run<f64> {
+        given(key)
+            .ok_or_else(|| invalid("--depth and --diameter are required"))?
+            .parse::<f64>()
+            .map_err(|_| invalid("a number is malformed"))
+    };
+    let result = cut_by_pass_record(
+        store,
+        &CutByPassRequest {
+            op_id,
+            revision_id,
+            actor,
+            project,
+            workspace,
+            command: CutByPass {
+                target_id: ElementId::parse(
+                    given("--id").ok_or_else(|| invalid("--id is required"))?,
+                )
+                .map_err(id_error)?,
+                operation_id,
+                point_mm: translation(
+                    given("--point").ok_or_else(|| invalid("--point is required"))?,
+                )?,
+                direction: direction.map(|v| v / norm),
+                depth_mm: size("--depth")?,
+                diameter_mm: size("--diameter")?,
+            },
+        },
+        &mut NoFault,
+    )?;
+    let outcome = if result.replayed {
+        "cut_by_pass_replayed"
+    } else {
+        "cut_by_pass_applied"
+    };
+    let mut fields = vec![
+        ("outcome", Json::text(outcome)),
+        ("op_id", Json::text(op_id.to_string())),
+        ("element", plate_json(&result.plate)?),
+        ("revision", revision_json(&result.revision)),
+        ("footprint", footprint_json(result.footprint.as_ref())),
+    ];
+    if !result.holes.is_empty() {
+        let portions = result
+            .holes
+            .iter()
+            .map(|hole| {
+                Ok(Json::object([
+                    ("portion", Json::uint(hole.portion as u64)),
+                    ("operation_id", Json::text(hole.operation_id.to_string())),
+                    (
+                        "centre_mm",
+                        Json::Array(vec![num(hole.centre_mm[0])?, num(hole.centre_mm[1])?]),
+                    ),
+                ]))
+            })
+            .collect::<Run<Vec<_>>>()?;
+        fields.push(("portions", Json::Array(portions)));
+    }
+    if !result.changed_layers.is_empty() {
+        fields.push((
+            "changed_layers",
+            Json::Array(
+                result
+                    .changed_layers
+                    .iter()
+                    .map(|layer| Json::text(layer.clone()))
+                    .collect(),
+            ),
+        ));
+    }
+    Ok(Json::Object(
+        fields
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), value))
+            .collect(),
+    ))
+}
+
 /// Comma-separated numbers, exactly `count` of them (the shared shape of every hole option).
 fn numbers_list(text: &str, count: usize) -> Run<Vec<f64>> {
     let values: Vec<f64> = text
@@ -2769,7 +2800,7 @@ fn copy_command(
         return Err(invalid("--offset and --copy-from/--copy-to are exclusive"));
     }
     let offset_mm = if let Some((from, to)) = copy_from.zip(copy_to) {
-        [to[0] - from[0], to[1] - from[1], to[2] - from[2]]
+        translation_between(from, to)
     } else {
         given("--offset").map_or(Ok([0.0; 3]), translation)?
     };
@@ -3019,34 +3050,15 @@ fn array_command(store: &RevisionStore, options: &BTreeMap<&str, &str>, polar: b
     if count == 0 {
         return Err(invalid("count must be at least one"));
     }
-    let mut new_ids = Vec::new();
-    for index in 0..count {
-        new_ids.push(ElementId::from_uuid(crate::command_context::default_id(
+    let new_ids = array_ids(count, |index| {
+        crate::command_context::default_id(
             options.get("--op-id").copied(),
             &format!("new_id/{index}"),
             &mut fresh,
-        )?));
-    }
-    let op_id = match given("--op-id") {
-        Some(text) => OpId::parse(text).map_err(crate::plate_cmd::context_id_error)?,
-        None => OpId::from_uuid(fresh()?),
-    };
-    let revision_id = match given("--revision-id") {
-        Some(text) => RevisionId::parse(text).map_err(crate::plate_cmd::context_id_error)?,
-        None => RevisionId::from_uuid(fresh()?),
-    };
-    let actor = match given("--actor-id") {
-        Some(text) => Uuid7::parse(text).map_err(Refusal::from)?,
-        None => Uuid7::parse(&fresh()?.to_string()).map_err(Refusal::from)?,
-    };
-    let project = match given("--project-id") {
-        Some(text) => ProjectId::parse(text).map_err(crate::plate_cmd::context_id_error)?,
-        None => ProjectId::from_uuid(fresh()?),
-    };
-    let workspace = match given("--workspace-id") {
-        Some(text) => WorkspaceId::parse(text).map_err(crate::plate_cmd::context_id_error)?,
-        None => WorkspaceId::from_uuid(fresh()?),
-    };
+        )
+        .map(ElementId::from_uuid)
+    })?;
+    let context = crate::command_context::parse(options, &mut fresh)?;
     let step = if polar {
         ArrayStep::Polar {
             point_mm: translation(given("--point").ok_or_else(|| invalid("--point is required"))?)?,
@@ -3064,11 +3076,11 @@ fn array_command(store: &RevisionStore, options: &BTreeMap<&str, &str>, polar: b
     let arrayed = array_elements(
         store,
         &ArrayRequest {
-            op_id,
-            revision_id,
-            actor,
-            project,
-            workspace,
+            op_id: context.op_id,
+            revision_id: context.revision_id,
+            actor: context.actor,
+            project: context.project,
+            workspace: context.workspace,
             command: ArrayElements {
                 source_id,
                 name: given("--name").map(str::to_owned),
@@ -3095,7 +3107,7 @@ fn array_command(store: &RevisionStore, options: &BTreeMap<&str, &str>, polar: b
                 "element_arrayed"
             }),
         ),
-        ("op_id", Json::text(op_id.to_string())),
+        ("op_id", Json::text(context.op_id.to_string())),
         ("source_id", Json::text(source_id.to_string())),
         (
             "changed_layers",
@@ -3313,25 +3325,11 @@ fn workspace_command(
             "publish-workspace takes its revision id from the draft head",
         ));
     }
-    if command == "create-workspace" && !dir.exists() {
-        std::fs::create_dir(dir).map_err(|_| Refusal {
-            rule_id: None,
-            code: ErrorCode::BackendUnavailable,
-            message: "workspace directory could not be created",
-        })?;
-    }
-    // Compared after resolving aliases such as `PUBLISHED/.` or a link to the same directory.
-    let same_store = |a: &std::path::Path, b: &std::path::Path| matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b);
-    let published_root = options.get("--store").copied().unwrap_or_default();
-    if same_store(dir, std::path::Path::new(published_root)) {
-        return Err(invalid("the workspace directory is the published store"));
-    }
-    let blobs = BlobStore::new(dir).map_err(|e| Refusal {
-        rule_id: None,
-        code: e.code(),
-        message: "workspace directory is not usable",
-    })?;
-    let workspace = RevisionStore::new(blobs);
+    let workspace = if command == "create-workspace" {
+        beamcraft_commands::workspace::open_workspace_for_creation(store.blobs().root(), dir)?
+    } else {
+        beamcraft_commands::workspace::open_workspace(store.blobs().root(), dir)?
+    };
     let uuid = |key: &str, fresh: &mut dyn FnMut() -> Run<String>| -> Run<Uuid7> {
         match given(key) {
             Some(text) => Uuid7::parse(text).map_err(Refusal::from),
@@ -4031,18 +4029,33 @@ fn corners_json(corners: &[PlateCorner]) -> Run<Json> {
     let records = corners
         .iter()
         .map(|corner| {
-            let values = match corner.treatment {
-                CornerTreatment::Chamfer { d1_mm, d2_mm } => vec![d1_mm, d2_mm],
-                CornerTreatment::Round { radius_mm } => vec![radius_mm],
-            };
-            Ok(Json::object([
+            let (style, dimensions, offsets) = corner.treatment.components();
+            let mut record = vec![
                 ("vertex", Json::uint(corner.vertex as u64)),
-                ("corner", Json::text(corner.treatment.kind())),
+                ("corner", Json::text(style.token())),
                 (
                     "values_mm",
-                    Json::Array(values.into_iter().map(num).collect::<Run<Vec<_>>>()?),
+                    Json::Array(
+                        dimensions
+                            .into_iter()
+                            .take(style.dimension_count())
+                            .map(num)
+                            .collect::<Run<Vec<_>>>()?,
+                    ),
                 ),
-            ]))
+            ];
+            if offsets != [0.0; 2] {
+                record.push((
+                    "offsets_mm",
+                    Json::Array(offsets.into_iter().map(num).collect::<Run<Vec<_>>>()?),
+                ));
+            }
+            Ok(Json::Object(
+                record
+                    .into_iter()
+                    .map(|(key, value)| (key.to_owned(), value))
+                    .collect(),
+            ))
         })
         .collect::<Run<Vec<_>>>()?;
     Ok(Json::Array(records))
@@ -4100,19 +4113,6 @@ pub(crate) fn triple(values: [f64; 3]) -> Run<Json> {
     Ok(Json::Array(
         values.into_iter().map(num).collect::<Run<Vec<_>>>()?,
     ))
-}
-
-/// A mass rounded to the human reports' shared display precision — the BOM's two decimals
-/// (axisrow/BeamCraft#490 finding 3, visual audit axisrow/BeamCraft#562 item 40: `inspect` printed `22.5` where the BOM and
-/// the schedule printed `22.54`). A non-zero mass never displays as zero (visual audit
-/// axisrow/BeamCraft#562 item 39): the exact value keeps the cell instead. The stored and exact fields are
-/// never rounded.
-fn display_kg(kg: f64) -> f64 {
-    let rounded = (kg * 100.0).round() / 100.0;
-    if rounded == 0.0 && kg != 0.0 {
-        return kg;
-    }
-    rounded
 }
 
 /// The quantities of a plate or a member.
@@ -4340,7 +4340,7 @@ fn defined_json(defined: &Defined) -> Run<Json> {
 }
 
 /// Items per page of a listing when `--limit` is not given.
-pub(crate) const DEFAULT_PAGE: usize = 64;
+pub(crate) const DEFAULT_PAGE: usize = beamcraft_commands::catalog::DEFAULT_PAGE;
 /// Largest `--limit` of a listing.
 pub(crate) const MAX_PAGE: usize = 256;
 
@@ -4398,19 +4398,6 @@ pub(crate) fn whole_listing(reply: Json, message: &'static str) -> Run<Json> {
     Ok(reply)
 }
 
-/// The plates that pin each material, in the order of `plates` (element-id order): the
-/// `used_by` list of `definitions`, built once instead of scanning every plate for every listed
-/// definition. Members are not listed, as before.
-fn plate_users(plates: &[PlateRecord]) -> BTreeMap<ContentDigest, Vec<ElementId>> {
-    let mut users: BTreeMap<ContentDigest, Vec<ElementId>> = BTreeMap::new();
-    for plate in plates {
-        if let Some(material) = plate.authored.material {
-            users.entry(material).or_default().push(plate.authored.id);
-        }
-    }
-    users
-}
-
 /// The `definitions` reply for `inspection` (also framed by `export-view --with-definitions`).
 pub(crate) fn definitions_json(
     inspection: &Inspection,
@@ -4425,7 +4412,7 @@ pub(crate) fn definitions_json(
         .collect();
     let total = matching.len();
     let available = total.saturating_sub(offset);
-    let users = plate_users(&inspection.plates);
+    let users = beamcraft_commands::catalog::plate_material_users(inspection);
     let presets = environment_presets(options)?;
     fit_page(available, limit, |count| {
         let definitions = matching
@@ -4503,12 +4490,11 @@ pub(crate) fn definitions_json(
 
 /// The levels of the model as pickers need them: identity, name and elevation.
 fn level_choices_json(inspection: &Inspection) -> Run<Json> {
-    beamcraft_commands::level::views(&inspection.levels)
-        .iter()
+    beamcraft_commands::catalog::level_choices(inspection)
         .map(|level| {
             Ok(Json::object([
-                ("id", Json::text(level.id.to_string())),
-                ("name", Json::text(level.name.clone())),
+                ("id", Json::text(level.id)),
+                ("name", Json::text(level.name)),
                 ("elevation_mm", num(level.elevation_mm)?),
             ]))
         })
@@ -4942,24 +4928,15 @@ fn with_stored(element: Json, id: ElementId, inspection: &Inspection) -> Run<Jso
     let Json::Object(mut object) = element else {
         return Ok(element);
     };
-    let count = match inspection.instances.group_size(id) {
-        Ok(count) => count,
-        Err(error) if error.code == ErrorCode::NotFound => 1,
-        Err(error) => return Err(error.into()),
-    };
+    let shared = shared_definition(inspection, id)?;
     object.insert(
         "shared_definition".into(),
-        if count > 1 {
+        shared.map_or(Json::Null, |shared| {
             Json::object([
-                (
-                    "id",
-                    Json::text(inspection.instances.definition(id)?.to_string()),
-                ),
-                ("part_count", Json::uint(count as u64)),
+                ("id", Json::text(shared.owner.to_string())),
+                ("part_count", Json::uint(shared.part_count as u64)),
             ])
-        } else {
-            Json::Null
-        },
+        }),
     );
     if let Some(report) = inspection.quantities.get(&id) {
         object.insert("stored_quantities".into(), stored_json(report)?);
@@ -4987,8 +4964,7 @@ fn with_names(
     };
     let name = |digest: Option<ContentDigest>| {
         digest
-            .and_then(|d| inspection.definitions.get(&d))
-            .and_then(|record| record.display_name())
+            .and_then(|digest| definition_name(inspection, digest))
             .map_or(Json::Null, Json::text)
     };
     if profile.is_some() {
@@ -5313,55 +5289,12 @@ pub(crate) fn fastener_chain(options: &BTreeMap<&str, &str>) -> Run<ProjectChain
     };
     Ok(ProjectChain {
         lookup: Lookup::default(),
-        fastener_lookup: Some(Lookup::new(vec![Source {
-            path: (*path).to_owned(),
-            library: load_fastener(path)?,
-            layer: LAYER_LIBRARY,
-        }])),
+        fastener_lookup: Some(open_fastener_lookup(path)?),
         material_lookup: None,
         environment: None,
         environment_lost: None,
         firm_refused: Vec::new(),
     })
-}
-
-/// Pins the definition a chain answered into the model and answers its digest: a profile
-/// designation or a material grade is defined in the model when it is first used. Definitions
-/// are content-addressed, so one that is already there is not written again. The model layer is
-/// pinned already and answers by its digest, so nothing is written for it.
-fn pin(
-    store: &RevisionStore,
-    options: &BTreeMap<&str, &str>,
-    found: &Resolved,
-) -> Run<ContentDigest> {
-    if found.layer == LAYER_MODEL {
-        return Ok(found.digest);
-    }
-    let mut source = IdSource::system();
-    let mut fresh = || {
-        source.next_id().map_err(|_| Refusal {
-            rule_id: None,
-            code: ErrorCode::BackendUnavailable,
-            message: "no identity could be generated",
-        })
-    };
-    let actor = match options.get("--actor-id") {
-        Some(text) => Uuid7::parse(text).map_err(Refusal::from)?,
-        None => Uuid7::parse(&fresh()?.to_string()).map_err(Refusal::from)?,
-    };
-    Ok(define(
-        store,
-        &DefineRequest {
-            revision_id: RevisionId::from_uuid(fresh()?),
-            op_id: OpId::from_uuid(fresh()?),
-            actor,
-            project: ProjectId::from_uuid(fresh()?),
-            workspace: WorkspaceId::from_uuid(fresh()?),
-            definition: found.record.clone(),
-        },
-        &mut NoFault,
-    )?
-    .digest)
 }
 
 /// A shadow record of a reply: the name, the library and layer that answer it, and the weaker
@@ -5455,17 +5388,8 @@ fn environment_profiles_json(inspection: &Inspection, options: &BTreeMap<&str, &
     let Some(lookup) = project_lookup(options)? else {
         return Ok(Json::Array(Vec::new()));
     };
-    let defined: Vec<&str> = inspection
-        .definitions
-        .values()
-        .filter(|record| record.is_profile())
-        .filter_map(DefinitionRecord::display_name)
-        .collect();
     let mut listed = Vec::new();
-    for (_, entry) in lookup.effective() {
-        if defined.contains(&entry.designation.as_str()) {
-            continue;
-        }
+    for entry in beamcraft_commands::catalog::available_profiles(inspection, &lookup) {
         let mut object = BTreeMap::from([
             ("designation".into(), Json::text(entry.designation.clone())),
             ("kind".into(), Json::text(entry.record.kind())),

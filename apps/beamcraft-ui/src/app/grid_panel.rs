@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: MPL-2.0
 // SPDX-FileCopyrightText: 2026 Apibim
 
-//! The insertion form invokes `create-grid`; display endpoints arrive with the pinned snapshot.
+//! Grid placement and editing. Display endpoints arrive with the pinned snapshot.
 
 use super::{App, workbench::Bench};
-use crate::grid::{FamilyForm, GridScene};
+use crate::command;
+use crate::grid::{DrawAction, FamilyForm, GridForm, GridProperties, GridScene};
 use crate::theme::{self, Palette};
 use crate::tools::ToolError;
+use beamcraft_commands::worker::EditGrid;
+use beamcraft_model::grid_edit::GridFamilyId;
 use egui::Ui;
-use std::sync::Arc;
 use std::sync::mpsc::{self, TryRecvError};
 
 pub(super) struct GridEdit {
@@ -17,18 +19,97 @@ pub(super) struct GridEdit {
     editable: bool,
     stale: bool,
     source: Option<beamcraft_model::grid::Grid>,
+    pub(super) selected: Vec<String>,
+    multiple: Option<MultipleGrids>,
+}
+
+struct MultipleGrids {
+    base: crate::props::RevisionStamp,
+    original: Vec<GridProperties>,
+    fields: Vec<GridField>,
+}
+
+struct GridField {
+    label: &'static str,
+    value_of: fn(&mut GridForm) -> &mut String,
+    value: String,
+    mixed: bool,
+    edited: bool,
+}
+
+impl MultipleGrids {
+    fn new(base: crate::props::RevisionStamp, mut original: Vec<GridProperties>) -> Option<Self> {
+        type Field = (&'static str, fn(&mut GridForm) -> &mut String);
+        let frame: [Field; 4] = [
+            ("Name", |grid| &mut grid.name),
+            ("Origin X (mm)", |grid| {
+                let [x, _] = &mut grid.origin;
+                x
+            }),
+            ("Origin Y (mm)", |grid| {
+                let [_, y] = &mut grid.origin;
+                y
+            }),
+            ("Rotation (degrees)", |grid| &mut grid.rotation),
+        ];
+        let regular: [Field; 8] = [
+            ("U coordinates (mm)", |grid| &mut grid.u.expression),
+            ("U labels", |grid| &mut grid.u.labels),
+            ("U line start (mm)", |grid| {
+                let [start, _] = &mut grid.u.span;
+                start
+            }),
+            ("U line end (mm)", |grid| {
+                let [_, end] = &mut grid.u.span;
+                end
+            }),
+            ("V coordinates (mm)", |grid| &mut grid.v.expression),
+            ("V labels", |grid| &mut grid.v.labels),
+            ("V line start (mm)", |grid| {
+                let [start, _] = &mut grid.v.span;
+                start
+            }),
+            ("V line end (mm)", |grid| {
+                let [_, end] = &mut grid.v.span;
+                end
+            }),
+        ];
+        let all_regular = original.iter().all(|grid| grid.editable);
+        let (first, others) = original.split_first_mut()?;
+        let fields = frame
+            .into_iter()
+            .chain(regular.into_iter().filter(|_| all_regular))
+            .map(|(label, value_of)| {
+                let value = value_of(&mut first.form).clone();
+                let mixed = others
+                    .iter_mut()
+                    .any(|grid| *value_of(&mut grid.form) != value);
+                GridField {
+                    label,
+                    value_of,
+                    value: if mixed { String::new() } else { value },
+                    mixed,
+                    edited: false,
+                }
+            })
+            .collect();
+        Some(Self {
+            base,
+            original,
+            fields,
+        })
+    }
 }
 
 /// One text property of the grid form as a table row, with a muted hint while it is empty.
 fn field(ui: &mut Ui, label: &str, value: &mut String, hint: &str) {
-    crate::kit::prop_row(ui, label, |ui| {
-        ui.add(
-            egui::TextEdit::singleline(value)
-                .hint_text(hint)
-                .desired_width((ui.available_width() - crate::kit::SPACE_XS).max(30.0))
-                .char_limit(4096),
-        );
-    });
+    crate::kit::prop_text_edit(
+        ui,
+        label,
+        egui::TextEdit::singleline(value)
+            .hint_text(hint)
+            .char_limit(4096),
+    );
 }
 
 fn family(ui: &mut Ui, title: &str, form: &mut FamilyForm, hint: &str) {
@@ -77,6 +158,7 @@ impl App {
             return;
         };
         self.invalidate_select();
+        self.clear_multi_selection();
         self.editor.deselect();
         self.props.clear();
         self.set_bench(Bench::Select);
@@ -88,6 +170,8 @@ impl App {
         self.grid_line = crate::grid::DrawLineForm::default();
         self.grid_drawn = !grid.editable;
         self.grid_edit = Some(GridEdit {
+            selected: vec![grid.id.clone()],
+            multiple: None,
             id: grid.id,
             original: grid.form,
             editable: grid.editable,
@@ -100,6 +184,128 @@ impl App {
                 .cloned(),
         });
         self.grid_note = None;
+    }
+
+    pub(super) fn toggle_selected_grid(&mut self, id: &str) {
+        let Some(grid) = self.grid_edit.as_ref() else {
+            self.select_grid(id);
+            return;
+        };
+        let mut ids = grid.selected.clone();
+        if let Some(index) = ids.iter().position(|selected| selected == id) {
+            ids.remove(index);
+        } else {
+            ids.push(id.to_owned());
+        }
+        if let Some(primary) = ids.last() {
+            self.select_grid(primary);
+            if let Some(grid) = &mut self.grid_edit {
+                grid.selected = ids;
+            }
+        } else {
+            self.drop_grid_edit();
+        }
+    }
+
+    pub(super) fn finish_grid_bulk_edit(&mut self) {
+        if let Some(edit) = &mut self.grid_edit {
+            edit.multiple = None;
+        }
+    }
+
+    fn multiple_grid_properties(&mut self, ui: &mut Ui) {
+        let busy = self.other_command_running();
+        let Some(edit) = &mut self.grid_edit else {
+            return;
+        };
+        if edit.multiple.is_none()
+            && self.reload_job.is_none()
+            && let Some(base) = self.props.head_stamp().cloned()
+        {
+            let originals: Vec<_> = edit
+                .selected
+                .iter()
+                .filter_map(|id| self.grid_scene.get(id).cloned())
+                .collect();
+            if originals.len() == edit.selected.len() {
+                edit.multiple = MultipleGrids::new(base, originals);
+            }
+        }
+        let Some(multiple) = &mut edit.multiple else {
+            return;
+        };
+        let current = self.props.head_stamp() == Some(&multiple.base);
+        crate::kit::type_box(
+            ui,
+            theme::Icon::Grid,
+            &format!("{} grids selected", multiple.original.len()),
+        );
+        ui.add_enabled_ui(current && !busy, |ui| {
+            for field in &mut multiple.fields {
+                crate::kit::mark_next_changed(ui, field.edited);
+                field.edited |= crate::kit::prop_text_edit(
+                    ui,
+                    field.label,
+                    egui::TextEdit::singleline(&mut field.value)
+                        .hint_text(if field.mixed && !field.edited {
+                            "Mixed"
+                        } else {
+                            ""
+                        })
+                        .char_limit(4096),
+                )
+                .changed();
+            }
+        });
+        if !current && !busy && ui.button("Reload properties").clicked() {
+            edit.multiple = None;
+            self.reread();
+            return;
+        }
+        let done = crate::kit::actions(
+            ui,
+            "Apply",
+            current && multiple.fields.iter().any(|field| field.edited),
+            "Reset",
+            busy,
+        );
+        if done.cancel {
+            edit.multiple = None;
+            return;
+        }
+        if done.primary {
+            let mut commands = Vec::new();
+            for grid in &multiple.original {
+                let mut form = grid.form.clone();
+                for field in multiple.fields.iter().filter(|field| field.edited) {
+                    (field.value_of)(&mut form).clone_from(&field.value);
+                }
+                if form == grid.form {
+                    continue;
+                }
+                let actor = self.source.actor.as_deref();
+                let store = &self.source.store;
+                let prepared = if grid.editable {
+                    form.prepare_update(&grid.form, &grid.id, store, actor)
+                } else {
+                    form.prepare_properties(&grid.form, &grid.id, store, actor)
+                };
+                match prepared {
+                    Ok(edit) => {
+                        commands.push(beamcraft_commands::worker::PropertyChange::Grid(edit))
+                    }
+                    Err(error) => {
+                        self.props_note = Some(Err(error.to_string()));
+                        return;
+                    }
+                }
+            }
+            let base = multiple.base.manifest_digest.clone();
+            let store = self.source.store.clone();
+            self.spawn_property_job(move |worker| {
+                crate::command::commit_properties(worker, &store, base, commands)
+            });
+        }
     }
 
     pub(super) fn grid_line_start_point(&self) -> Option<[f64; 3]> {
@@ -202,27 +408,27 @@ impl App {
     fn drawn_line_fields(&mut self, ui: &mut Ui, editing: bool) {
         if editing {
             egui::ComboBox::from_id_salt("grid-line-action")
-                .selected_text(match self.grid_line.action.as_str() {
-                    "update-grid" => "Grid properties",
-                    "reshape-grid-line" => "Reshape line",
-                    "relabel-grid-line" => "Relabel line",
-                    "remove-grid-line" => "Remove line",
-                    _ => "Add line",
+                .selected_text(match self.grid_line.action {
+                    DrawAction::Properties => "Grid properties",
+                    DrawAction::Reshape => "Reshape line",
+                    DrawAction::Relabel => "Relabel line",
+                    DrawAction::Remove => "Remove line",
+                    DrawAction::Draw => "Add line",
                 })
                 .show_ui(ui, |ui| {
                     for (action, label) in [
-                        ("update-grid", "Grid properties"),
-                        ("draw-grid-line", "Add line"),
-                        ("reshape-grid-line", "Reshape line"),
-                        ("relabel-grid-line", "Relabel line"),
-                        ("remove-grid-line", "Remove line"),
+                        (DrawAction::Properties, "Grid properties"),
+                        (DrawAction::Draw, "Add line"),
+                        (DrawAction::Reshape, "Reshape line"),
+                        (DrawAction::Relabel, "Relabel line"),
+                        (DrawAction::Remove, "Remove line"),
                     ] {
-                        ui.selectable_value(&mut self.grid_line.action, action.into(), label);
+                        ui.selectable_value(&mut self.grid_line.action, action, label);
                     }
                 });
             if !matches!(
-                self.grid_line.action.as_str(),
-                "draw-grid-line" | "update-grid"
+                self.grid_line.action,
+                DrawAction::Draw | DrawAction::Properties
             ) {
                 let selected = self.grid_scene.query_grids.iter().find(|g| {
                     self.grid_edit
@@ -263,22 +469,22 @@ impl App {
                     });
             }
         }
-        if self.grid_line.action == "draw-grid-line" {
+        if self.grid_line.action == DrawAction::Draw {
             ui.horizontal(|ui| {
                 ui.label("Family");
-                ui.selectable_value(&mut self.grid_line.family, "u".into(), "U");
-                ui.selectable_value(&mut self.grid_line.family, "v".into(), "V");
+                ui.selectable_value(&mut self.grid_line.family, GridFamilyId::U, "U");
+                ui.selectable_value(&mut self.grid_line.family, GridFamilyId::V, "V");
             });
         }
         if matches!(
-            self.grid_line.action.as_str(),
-            "draw-grid-line" | "relabel-grid-line"
+            self.grid_line.action,
+            DrawAction::Draw | DrawAction::Relabel
         ) {
             field(ui, "Axis label", &mut self.grid_line.label, "D1");
         }
         if matches!(
-            self.grid_line.action.as_str(),
-            "draw-grid-line" | "reshape-grid-line"
+            self.grid_line.action,
+            DrawAction::Draw | DrawAction::Reshape
         ) {
             for (name, point) in ["Start", "End"].into_iter().zip(&mut self.grid_line.points) {
                 ui.label(format!("{name} · world XY (mm)"));
@@ -356,6 +562,14 @@ impl App {
     }
 
     pub(super) fn grid_panel(&mut self, ui: &mut Ui) {
+        if self
+            .grid_edit
+            .as_ref()
+            .is_some_and(|edit| edit.selected.len() > 1)
+        {
+            self.multiple_grid_properties(ui);
+            return;
+        }
         let busy = self.other_command_running();
         let editing = self.grid_edit.is_some();
         let editable = self
@@ -444,7 +658,7 @@ impl App {
                 }
                 ui.add_space(8.0);
                 ui.add_enabled_ui(!busy && (editable || drawn && line_editable), |ui| {
-                    if !drawn || !editing || self.grid_line.action == "update-grid" {
+                    if !drawn || !editing || self.grid_line.action == DrawAction::Properties {
                         field(ui, "Name", &mut self.grid_form.name, "Grid name");
                     }
                     if drawn {
@@ -453,7 +667,7 @@ impl App {
                         family(ui, "U family · X positions", &mut self.grid_form.u, "1 2 3");
                         family(ui, "V family · Y positions", &mut self.grid_form.v, "A B C");
                     }
-                    if !drawn || !editing || self.grid_line.action == "update-grid" {
+                    if !drawn || !editing || self.grid_line.action == DrawAction::Properties {
                         crate::kit::section(ui, "grid", "Position", false, |ui| {
                             field(ui, "Origin X (mm)", &mut self.grid_form.origin[0], "0");
                             field(ui, "Origin Y (mm)", &mut self.grid_form.origin[1], "0");
@@ -474,7 +688,7 @@ impl App {
             if self.grid_edit.as_ref().is_some_and(|e| e.stale) {
                 return;
             }
-            if self.grid_line.action == "update-grid"
+            if self.grid_line.action == DrawAction::Properties
                 && let Some(edit) = &self.grid_edit
             {
                 self.grid_form.prepare_properties(
@@ -505,8 +719,8 @@ impl App {
             self.grid_form
                 .prepare(&self.source.store, self.source.actor.as_deref())
         };
-        let args = match prepared {
-            Ok(args) => args,
+        let request = match prepared {
+            Ok(request) => request,
             Err(error) => {
                 self.grid_note = Some(Err(error.to_string()));
                 return;
@@ -521,18 +735,19 @@ impl App {
                     .iter()
                     .all(|element| element.kind == beamcraft_engine::ElementKind::Grid)
             });
-        self.spawn_grid_command(args);
+        self.spawn_grid_command(request);
     }
 
     /// Runs one grid command on a worker; [`App::poll_grid`] takes its outcome.
-    fn spawn_grid_command(&mut self, args: Vec<String>) {
-        let cli = self.source.cli.clone();
-        let stats = Arc::clone(&self.stats);
+    fn spawn_grid_command(&mut self, request: EditGrid) {
         let (tx, rx) = mpsc::channel();
         match std::thread::Builder::new()
             .name("beamcraft-create-grid".into())
             .spawn(move || {
-                let _ = tx.send(crate::grid::commit(&cli, &args, &stats));
+                let _ = tx.send(
+                    command::model_worker()
+                        .and_then(|worker| crate::grid::commit(&worker, request)),
+                );
             }) {
             Ok(_) => {
                 self.grid_job = Some(rx);
@@ -548,8 +763,8 @@ impl App {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => Err(ToolError::local(
-                "CLI_FAILED",
-                "The grid command ended without a result.",
+                "OUTCOME_UNKNOWN",
+                "The grid edit ended without a result.",
             )),
         };
         self.grid_job = None;

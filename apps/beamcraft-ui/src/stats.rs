@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Apibim
 
 //! Counters of the work a window does: frames, viewport draws, GPU uploads, pipeline and target
-//! builds, CLI processes. They are plain relaxed atomics, always on and too cheap to measure;
+//! builds. They are plain relaxed atomics, always on and too cheap to measure;
 //! only `--perf-run` reads them (see [`crate::perf`]). They count work, they never decide it.
 //! The window owns one [`Stats`] and shares it with its worker threads, so a test's window
 //! never counts into another test's counters.
@@ -46,6 +46,19 @@ impl Counter {
     pub fn get(&self) -> u64 {
         self.0.load(Ordering::Relaxed)
     }
+
+    pub(crate) fn track(&self) -> Active<'_> {
+        self.add(1);
+        Active(self)
+    }
+}
+
+pub(crate) struct Active<'a>(&'a Counter);
+
+impl Drop for Active<'_> {
+    fn drop(&mut self) {
+        self.0.decrement();
+    }
 }
 
 impl Default for Counter {
@@ -75,18 +88,12 @@ pub struct Stats {
     pub target_builds: Counter,
     /// UI-thread nanoseconds spent resizing the offscreen target.
     pub resize_ns: Counter,
-    /// CLI processes started.
-    pub cli_runs: Counter,
-    /// Wall-clock nanoseconds of those processes, start to exit.
-    pub cli_ns: Counter,
-    /// CLI processes killed because their result was no longer wanted.
-    pub cli_killed: Counter,
-    /// Gauge: CLI processes running now.
-    pub cli_active: Counter,
     /// Refresh results applied by the window.
     pub reloads_applied: Counter,
     /// Current selection answers with an error in the pick, the details or the properties.
     pub select_errors: Counter,
+    /// Gauge of active selection reads, including cancelled reads still being reaped.
+    pub(crate) select_reads: Counter,
     /// Gauge: CPU bytes of display buffers (expanded vertices, instances) the loaded scene keeps.
     pub retained_display_bytes: Counter,
     /// Gauge: mesh blob bytes of the loaded view snapshot.
@@ -114,14 +121,6 @@ pub struct Sample {
     pub target_builds: u64,
     /// See [`Stats::resize_ns`].
     pub resize_ns: u64,
-    /// See [`Stats::cli_runs`].
-    pub cli_runs: u64,
-    /// See [`Stats::cli_ns`].
-    pub cli_ns: u64,
-    /// See [`Stats::cli_killed`].
-    pub cli_killed: u64,
-    /// See [`Stats::cli_active`] (a gauge).
-    pub cli_active: u64,
     /// See [`Stats::reloads_applied`].
     pub reloads_applied: u64,
     /// See [`Stats::select_errors`].
@@ -145,10 +144,6 @@ impl Stats {
             pipeline_builds: self.pipeline_builds.get(),
             target_builds: self.target_builds.get(),
             resize_ns: self.resize_ns.get(),
-            cli_runs: self.cli_runs.get(),
-            cli_ns: self.cli_ns.get(),
-            cli_killed: self.cli_killed.get(),
-            cli_active: self.cli_active.get(),
             reloads_applied: self.reloads_applied.get(),
             select_errors: self.select_errors.get(),
             retained_display_bytes: self.retained_display_bytes.get(),
@@ -171,10 +166,6 @@ impl Sample {
             pipeline_builds: self.pipeline_builds.saturating_sub(earlier.pipeline_builds),
             target_builds: self.target_builds.saturating_sub(earlier.target_builds),
             resize_ns: self.resize_ns.saturating_sub(earlier.resize_ns),
-            cli_runs: self.cli_runs.saturating_sub(earlier.cli_runs),
-            cli_ns: self.cli_ns.saturating_sub(earlier.cli_ns),
-            cli_killed: self.cli_killed.saturating_sub(earlier.cli_killed),
-            cli_active: self.cli_active,
             reloads_applied: self.reloads_applied.saturating_sub(earlier.reloads_applied),
             select_errors: self.select_errors.saturating_sub(earlier.select_errors),
             retained_display_bytes: self.retained_display_bytes,
@@ -191,7 +182,7 @@ pub struct Process {
     pub utime: u64,
     /// System CPU time of this process, in clock ticks.
     pub stime: u64,
-    /// User CPU time of its waited-for children (the CLI processes), in clock ticks.
+    /// User CPU time of its waited-for child processes, in clock ticks.
     pub cutime: u64,
     /// System CPU time of its waited-for children, in clock ticks.
     pub cstime: u64,

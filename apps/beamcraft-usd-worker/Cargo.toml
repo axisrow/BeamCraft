@@ -1,0 +1,16 @@
+[package]
+name = "beamcraft-usd-worker"
+description = "Isolated BeamCraft model operation worker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+beamcraft-commands = { path = "../../crates/commands", version = "0.0.1" }
+
+[lints]
+workspace = true

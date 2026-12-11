@@ -67,13 +67,18 @@
 //! weaker libraries declare under it and the lost environment the chain reports, so a command
 //! reports and warns instead of silently substituting ([`Resolved`]).
 
-use crate::definition::{DefinitionRecord, field};
-use crate::plate::{decode_polygon, decode_polygons, number, text};
+use crate::definition::{DefineRequest, DefinitionRecord, define, field, head_definitions};
+use crate::plate::{AcceptedBinding, decode_polygon, decode_polygons, number, text};
 use crate::source_file::read_file;
+use beamcraft_host::{
+    ids::IdSource,
+    revision::{NoFault, RevisionStore, Uuid7},
+};
 use beamcraft_layer_engine::{Prim, Reader, Value};
 use beamcraft_model::command::{CommandError, label_is_valid};
 use beamcraft_model::digest::ContentDigest;
 use beamcraft_model::error::ErrorCode;
+use beamcraft_model::id::{OpId, ProjectId, RevisionId, WorkspaceId};
 use beamcraft_model::reference::check_source_path;
 use session::Refusal;
 use session::environment::{EnvironmentInfo, MAX_ENVIRONMENT_BYTES, parse_environment};
@@ -430,6 +435,15 @@ pub fn load_bytes(bytes: Vec<u8>) -> Result<Library, Refusal> {
 pub fn load_fastener(path: &str) -> Result<Library, Refusal> {
     check_source_path(path).map_err(command)?;
     load_fastener_bytes(read_file(path, MAX_LIBRARY_BYTES).map_err(io_error)?)
+}
+
+/// Uses one named fastener library as the entire lookup.
+pub fn open_fastener_lookup(path: &str) -> Result<Lookup, Refusal> {
+    Ok(Lookup::new(vec![Source {
+        path: path.to_owned(),
+        library: load_fastener(path)?,
+        layer: LAYER_LIBRARY,
+    }]))
 }
 
 /// [`load_bytes`] for the bytes of a fastener library.
@@ -1507,6 +1521,97 @@ pub enum Resolution {
     /// The model holds more than one definition of the name; none is chosen. Every candidate
     /// travels with the refusal, so a command can name the digests and its digest option.
     Ambiguous(Vec<(ContentDigest, DefinitionRecord)>),
+}
+
+/// The definition a named creation or edit will use.
+#[derive(Debug)]
+pub enum CreationResolution {
+    /// A matching binding of an already committed operation.
+    Accepted(ContentDigest),
+    /// The result of a fresh layered lookup.
+    Lookup(Resolution),
+}
+
+/// Resolves the creation name with the accepted binding taking precedence on a retry.
+/// A changed name is looked up normally, so the operation fingerprint can reject changed content.
+pub fn resolve_for_creation(
+    store: &RevisionStore,
+    namespace: Namespace,
+    name: &str,
+    replay: Option<&AcceptedBinding>,
+    chain: impl FnOnce() -> Result<ProjectChain, Refusal>,
+) -> Result<CreationResolution, Refusal> {
+    let accepted = replay.and_then(|binding| {
+        let digest = match namespace {
+            Namespace::Profile => binding.profile,
+            Namespace::Material => binding.material,
+            Namespace::Fastener => None,
+        }?;
+        binding.definitions.get(&digest).and_then(|record| {
+            (record.namespace() == namespace && record.selectable_names().contains(&name))
+                .then_some(digest)
+        })
+    });
+    if let Some(digest) = accepted {
+        return Ok(CreationResolution::Accepted(digest));
+    }
+    let definitions = head_definitions(store)?;
+    resolve(Some(&definitions), chain, namespace, name).map(CreationResolution::Lookup)
+}
+
+/// Selects and pins a named definition for a part creation or edit.
+pub fn bind_for_creation(
+    store: &RevisionStore,
+    namespace: Namespace,
+    name: &str,
+    replay: Option<&AcceptedBinding>,
+    chain: impl FnOnce() -> Result<ProjectChain, Refusal>,
+    actor: impl FnOnce() -> Result<Option<Uuid7>, Refusal>,
+) -> Result<CreationResolution, Refusal> {
+    let mut selection = resolve_for_creation(store, namespace, name, replay, chain)?;
+    if let CreationResolution::Lookup(Resolution::Found(found)) = &mut selection {
+        found.digest = pin_resolved_definition(store, found, actor)?;
+    }
+    Ok(selection)
+}
+
+/// Pins the definition a chain answered into the model and answers its digest: a profile
+/// designation or a material grade is defined in the model when it is first used. Definitions
+/// are content-addressed, so one that is already there is not written again. The model layer is
+/// pinned already and answers by its digest, so nothing is written for it.
+pub fn pin_resolved_definition(
+    store: &RevisionStore,
+    found: &Resolved,
+    actor: impl FnOnce() -> Result<Option<Uuid7>, Refusal>,
+) -> Result<ContentDigest, Refusal> {
+    if found.layer == LAYER_MODEL {
+        return Ok(found.digest);
+    }
+    let mut source = IdSource::system();
+    let mut fresh = || {
+        source.next_id().map_err(|_| Refusal {
+            rule_id: None,
+            code: ErrorCode::BackendUnavailable,
+            message: "no identity could be generated",
+        })
+    };
+    let actor = match actor()? {
+        Some(actor) => actor,
+        None => Uuid7::parse(&fresh()?.to_string()).map_err(Refusal::from)?,
+    };
+    Ok(define(
+        store,
+        &DefineRequest {
+            revision_id: RevisionId::from_uuid(fresh()?),
+            op_id: OpId::from_uuid(fresh()?),
+            actor,
+            project: ProjectId::from_uuid(fresh()?),
+            workspace: WorkspaceId::from_uuid(fresh()?),
+            definition: found.record.clone(),
+        },
+        &mut NoFault,
+    )?
+    .digest)
 }
 
 /// Resolves the name of a creation command in one `namespace`, strongest layer first (#628): the
@@ -4692,8 +4797,9 @@ mod tests {
             environment.info.material_libraries,
             ["materials-is-2062.usda"]
         );
-        // The profile and fastener namespaces are unchanged by the material listing.
-        assert_eq!(environment.sources.len(), 4);
+        // The profile and fastener namespaces are unchanged by the material listing: five
+        // profile libraries ride the environment (NPB, the two WPB bands, MPC, sloping flange).
+        assert_eq!(environment.sources.len(), 5);
         assert_eq!(environment.fastener_sources.len(), 1);
         assert_eq!(environment.material_sources.len(), 1);
         let materials = &environment.material_sources[0];
@@ -7619,18 +7725,18 @@ mod tests {
         );
         // No transcription slips: every entry is admitted and none warns.
         assert_eq!(library.rejected, []);
-        assert_eq!(library.entries.len(), 102);
+        assert_eq!(library.entries.len(), 119);
         // The slope column prints the angle the inner flange face makes with the flange plane
         // (parallel rows print 90 degrees); every row carries k = tan of the angle over 90
-        // degrees, as printed. The shipped rows split as: 8 degrees - MB, SC and the heavy
-        // WB200x52.09 row; 6 degrees - the other WB rows, the provisional LBP175/LBP200, MC,
-        // LC225 and deeper, and LCP125-LCP300; 4 degrees - HB; 1.5 degrees - JB, JC, the other
-        // LB rows (LB75-LB200 with LBP100) and the shallow plain LC rows (LC75-LC200). The deep
-        // LB rows that also print 8 degrees are the excluded toe-fit rows. The legacy
-        // IS 808:1989 edition prints the same column as "flange slope, max", a roll-pass
-        // maximum, so unlike the GB/T 706 tables there is no tighter-than-D3 bound: the
-        // declared areas reproduce at the printed slope within 0.8 percent (the worst rows
-        // MB500, JB175 and JC125 sit 0.54 to 0.76 percent above the closed form).
+        // degrees, as printed. The shipped rows split as: 8 degrees - MB, the SC column
+        // sections and the deep LB rows, plus the heavy WB200x52.09 row; 6 degrees - the other
+        // WB rows, the provisional LBP175/LBP200, MC, LC225 and deeper, and LCP125-LCP300;
+        // 4 degrees - HB; 1.5 degrees - JB, JC, the shallow LB rows (LB75-LB200 with LBP100)
+        // and the shallow plain LC rows (LC75-LC200). The legacy IS 808:1989 edition prints the
+        // same column as "flange slope, max", a roll-pass maximum, so unlike the GB/T 706
+        // tables there is no tighter-than-D3 bound: the declared areas reproduce at the printed
+        // slope within 0.8 percent (the worst rows MB500, JB175 and JC125 sit 0.54 to 0.76
+        // percent above the closed form).
         let k98 = 8.0_f64.to_radians().tan();
         let k96 = 6.0_f64.to_radians().tan();
         let k94 = 4.0_f64.to_radians().tan();
@@ -7700,7 +7806,7 @@ mod tests {
             }
             designations.push(entry.designation.clone());
         }
-        // Both families exactly as tables 1, 2, 5, 6 and 7 of IS 808:2021 publish them: 62
+        // Both families exactly as tables 1, 2, 5, 6 and 7 of IS 808:2021 publish them: 79
         // sloping flange beams, columns and heavy beams (tapered_i) and 40 sloping flange
         // channels (tapered_c). Where one depth carries several rows the heavier ones take the
         // depth-x-mass form the standard requires when ordering them (WB200x52.09), the star of
@@ -7739,10 +7845,22 @@ mod tests {
             "LB150",
             "LB175",
             "LB200",
+            "LB225",
+            "LB250",
+            "LB275",
+            "LB300",
+            "LB325",
+            "LB350",
+            "LB400",
+            "LB450",
+            "LB500",
+            "LB550",
+            "LB600",
             "LB75",
             "LBP100",
             "LBP175",
             "LBP200",
+            "LBP300",
             "LC100",
             "LC125",
             "LC150",
@@ -7798,11 +7916,16 @@ mod tests {
             "SC150",
             "SC160",
             "SC180",
+            "SC200",
+            "SC220",
+            "SC250",
             "WB150",
             "WB175",
             "WB200",
             "WB200x52.09",
             "WB225",
+            "WB250",
+            "WB300",
             "WB350",
             "WB400",
             "WB450",
@@ -7812,18 +7935,21 @@ mod tests {
             "WB600x145.06",
         ];
         assert_eq!(designations, expected);
-        // Seventeen printed rows are absent: their published toe radius R2 exceeds the toe
-        // thickness the standard's own annex A computes for the same row (T - ((B-t)/4) tan of
-        // the slope), so the exact tapered outline the kernel admits cannot express them
-        // (WB250, WB300, SC200, SC220, SC250, and the deep light beams LB225 to LB600 with
-        // LB(P)300). The depths no series publishes stay absent, as do the parallel flange
-        // channel (MCP/MPC, table 8) and bearing pile (PBP, table 13) series - different
-        // families than the tapered ones this library ships.
+        // The seventeen rows the first cut of this pack excluded ship since the kernel's
+        // spanning toe arc (WB250, WB300, SC200 to SC250, and the deep light beams LB225 to
+        // LB600 with LB(P)300): their published toe radius R2 exceeds the toe thickness the
+        // standard's own annex A computes for the same row (T - ((B-t)/4) tan of the slope),
+        // and the arc runs from the outer-face tip corner to its face tangent, every printed
+        // dimension exact. Three of them carry a corrected area where the 2021 area cell
+        // contradicts the same row's printed mass column and the 1989 edition (SC 250 ships
+        // 10900 against the printed 108, LB 550 ships 11000 against 109, LB 600 ships 12700
+        // against 126; the masses, the 1989 areas and the closed form agree). The depths no
+        // series publishes stay absent, as do the parallel flange channel (MCP/MPC, table 8)
+        // and bearing pile (PBP, table 13) series - different families than the tapered ones
+        // this library ships.
         for absent in [
-            "WB250", "WB300", "SC200", "SC220", "SC250", "LB225", "LB250", "LB275", "LB300",
-            "LBP300", "LB325", "LB350", "LB400", "LB450", "LB500", "LB550", "LB600", "MB275",
-            "MB325", "WB275", "SC190", "JB250", "HB175", "HB500", "JC75", "JC250", "LC450",
-            "MC450", "MPC200", "MCP300", "PBP300",
+            "MB275", "MB325", "WB275", "SC190", "JB250", "HB175", "HB500", "JC75", "JC250",
+            "LC450", "MC450", "MPC200", "MCP300", "PBP300",
         ] {
             assert_eq!(
                 library.entry(absent).unwrap_err().code,
@@ -7886,6 +8012,173 @@ mod tests {
             5820.0,
             45.8,
         );
+        // Toe-fit rows of each slope: the 6-degree WB pair and the deepest shipped light beam,
+        // the 8-degree column with the corrected 10900 area, and the row whose toe radius
+        // passes its annex-A toe thickness furthest (8 against 4.25 mm).
+        spot(
+            "WB250",
+            [250.0, 200.0, 6.7, 9.0, 10.0, 5.0, k96],
+            5200.0,
+            40.84,
+        );
+        spot(
+            "WB300",
+            [300.0, 200.0, 7.4, 10.0, 11.0, 5.5, k96],
+            6130.0,
+            48.12,
+        );
+        spot(
+            "LB600",
+            [600.0, 210.0, 10.5, 15.5, 20.0, 10.0, k98],
+            12700.0,
+            99.39,
+        );
+        spot(
+            "SC250",
+            [250.0, 250.0, 10.0, 17.0, 23.0, 11.5, k98],
+            10900.0,
+            85.54,
+        );
+        spot(
+            "LB325",
+            [325.0, 165.0, 7.0, 9.8, 16.0, 8.0, k98],
+            5480.0,
+            43.07,
+        );
+    }
+
+    #[test]
+    fn the_shipped_india_mpc_library_reads_with_every_entry_admitted() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../environments/india/profiles-is808-mpc.usda"
+        );
+        let library = load(path).unwrap();
+        assert_eq!(library.info.id, "india-is808-mpc-profiles");
+        assert_eq!(library.info.version.as_deref(), Some("1"));
+        assert!(
+            library
+                .info
+                .licence
+                .as_deref()
+                .is_some_and(|l| !l.is_empty()),
+            "the shipped library declares its licence"
+        );
+        assert!(
+            library
+                .info
+                .source
+                .as_deref()
+                .is_some_and(|s| !s.is_empty()),
+            "the shipped library declares its source"
+        );
+        // No transcription slips: every entry is admitted.
+        assert_eq!(library.rejected, []);
+        assert_eq!(library.entries.len(), 20);
+        let mut designations = Vec::new();
+        let mut warned = 0;
+        for entry in &library.entries {
+            let DefinitionRecord::SectionProfile {
+                shape: SectionShape::Parametric(parametric),
+                section,
+            } = &entry.record
+            else {
+                panic!("{} is not a parametric section", entry.designation);
+            };
+            assert_eq!(parametric.family(), SectionFamily::Channel);
+            assert_eq!(
+                section.standard.as_deref(),
+                Some("IS 808:2021"),
+                "{}",
+                entry.designation
+            );
+            // Every declared mass follows its declared area at 7850 kg/m3 within 1 percent.
+            let area = section.area_mm2.unwrap();
+            let mass = section.mass_per_meter_kg.unwrap();
+            let mass_from_area = area * 7850.0 / 1.0e6;
+            assert!(
+                (mass - mass_from_area).abs() / mass <= 0.01,
+                "{}: mass {mass} kg/m vs area-derived {mass_from_area}",
+                entry.designation
+            );
+            // The channel family keeps the root radius and draws the toe sharp, and the
+            // published areas include the toe rounding: eighteen rows stay within the D3
+            // 1 percent band (the worst, MPC75, sits 0.99 percent off), while MPC100
+            // and MPC125 sit just past it (1.5 and 1.2 percent). Owner decision of
+            // 2026-10-18: a warning, never a refusal; the quantities use the published area.
+            if let Some(warning) = entry.record.declared_area_warning() {
+                warned += 1;
+                assert_eq!(warning.declared_mm2, area, "{}", entry.designation);
+                assert!(
+                    warning.relative_difference < 0.02,
+                    "{}: declared area {area} mm2 is {} off the outline",
+                    entry.designation,
+                    warning.relative_difference
+                );
+                assert!(
+                    matches!(entry.designation.as_str(), "MPC100" | "MPC125"),
+                    "{} warns unexpectedly",
+                    entry.designation
+                );
+            }
+            designations.push(entry.designation.clone());
+        }
+        assert_eq!(warned, 2, "rows carrying the declared-area warning");
+        // The parallel flange channel series exactly as IS 808:2021 table 8 publishes it:
+        // twenty rows. Where one depth carries several rows the heavier ones - the print's
+        // starred rows, ordered by mentioning the mass - take the depth-x-mass designation
+        // form, and the print's star is a footnote marker and is dropped.
+        designations.sort();
+        let expected = [
+            "MPC100",
+            "MPC125",
+            "MPC125x13.7",
+            "MPC150",
+            "MPC150x17.7",
+            "MPC175",
+            "MPC175x21.7",
+            "MPC200",
+            "MPC200x24.3",
+            "MPC225",
+            "MPC225x30.7",
+            "MPC250",
+            "MPC250x34.2",
+            "MPC250x38.1",
+            "MPC300",
+            "MPC300x41.5",
+            "MPC300x46.2",
+            "MPC350",
+            "MPC400",
+            "MPC75",
+        ];
+        assert_eq!(designations, expected);
+        // The depths the series does not publish (no 275), a mass form of a row that ships
+        // only as the bare depth (MPC 400 carries no mass variants), and the queue's MCP
+        // spelling (the older industry shorthand; the standard prints MPC) stay absent.
+        for absent in ["MPC275", "MPC300x50.1", "MPC400x50.1", "MCP200", "MCP300"] {
+            assert_eq!(
+                library.entry(absent).unwrap_err().code,
+                ErrorCode::NotFound,
+                "{absent} is not in the shipped series"
+            );
+        }
+        // Spot rows against the print: dimensions, catalogue area and mass.
+        let spot = |designation: &str, values: [f64; 5], area: f64, mass: f64| {
+            let entry = library.entry(designation).unwrap();
+            let DefinitionRecord::SectionProfile {
+                shape: SectionShape::Parametric(p),
+                section,
+            } = &entry.record
+            else {
+                panic!("{designation} is not a parametric section");
+            };
+            assert_eq!(p.values(), values, "{designation}");
+            assert_eq!(section.area_mm2, Some(area), "{designation}");
+            assert_eq!(section.mass_per_meter_kg, Some(mass), "{designation}");
+        };
+        spot("MPC200", [200.0, 75.0, 6.2, 11.4, 11.0], 2840.0, 22.3);
+        spot("MPC125x13.7", [125.0, 66.0, 6.0, 8.1, 9.5], 1750.0, 13.7);
+        spot("MPC350", [350.0, 100.0, 8.3, 13.5, 14.0], 5430.0, 42.7);
     }
 
     #[test]

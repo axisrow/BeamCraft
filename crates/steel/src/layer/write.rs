@@ -243,6 +243,7 @@ pub(super) fn author_corners(
     data: &mut sdf::Data,
     p: &str,
     corners: &[PlateCorner],
+    replace: bool,
 ) -> Result<(), Diagnostic> {
     // The five parallel corner attributes (A12.2), always together; a value that
     // its treatment does not use is written as zero.
@@ -251,13 +252,15 @@ pub(super) fn author_corners(
     let mut d1s = Vec::with_capacity(corners.len());
     let mut d2s = Vec::with_capacity(corners.len());
     let mut radii = Vec::with_capacity(corners.len());
+    let mut upper = Vec::with_capacity(corners.len());
+    let mut lower = Vec::with_capacity(corners.len());
     for corner in corners {
         vertices.push(i32::try_from(corner.vertex).map_err(|_| limit())?);
         kinds.push(corner.treatment.kind());
-        let (d1, d2, radius) = match corner.treatment {
-            crate::model::command::CornerTreatment::Chamfer { d1_mm, d2_mm } => (d1_mm, d2_mm, 0.0),
-            crate::model::command::CornerTreatment::Round { radius_mm } => (0.0, 0.0, radius_mm),
-        };
+        let [d1, d2, radius] = corner.treatment.attribute_dimensions();
+        let (_, _, [dz1, dz2]) = corner.treatment.components();
+        upper.push(dz1);
+        lower.push(dz2);
         d1s.push(d1);
         d2s.push(d2);
         radii.push(radius);
@@ -297,6 +300,22 @@ pub(super) fn author_corners(
         "double[]",
         sdf::Value::DoubleVec(radii),
     )?;
+    if replace || upper.iter().chain(&lower).any(|offset| *offset != 0.0) {
+        attr(
+            data,
+            p,
+            "steel:plate:cornerDz1Mm",
+            "double[]",
+            sdf::Value::DoubleVec(upper),
+        )?;
+        attr(
+            data,
+            p,
+            "steel:plate:cornerDz2Mm",
+            "double[]",
+            sdf::Value::DoubleVec(lower),
+        )?;
+    }
 
     Ok(())
 }

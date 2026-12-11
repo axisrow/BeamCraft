@@ -14,6 +14,7 @@ pub mod member_hole;
 pub mod plate_contour;
 pub mod ruled;
 pub mod section;
+pub mod strip_hole;
 
 pub use member::{StraightMember, straight_member};
 pub mod sweep;

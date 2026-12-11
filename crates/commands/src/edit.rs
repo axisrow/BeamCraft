@@ -45,6 +45,23 @@ use steel::engine::update::{UpdateEffect, effect};
 use steel::layer as steel_layer;
 use steel::model::command::UpdateElement;
 
+mod contour;
+pub use contour::{ContourEdit, corner_with_saved_offsets, edit_contour};
+
+fn contour_base_changed() -> Refusal {
+    Refusal::new(
+        ErrorCode::BaseRevisionMismatch,
+        "the plate's model changed after its contour was read",
+    )
+}
+
+/// The world translation between two picked positions, in millimetres.
+pub fn translation_between(from: [f64; 3], to: [f64; 3]) -> [f64; 3] {
+    let [from_x, from_y, from_z] = from;
+    let [to_x, to_y, to_z] = to;
+    [to_x - from_x, to_y - from_y, to_z - from_z]
+}
+
 /// Inputs of one `update_element` call beyond the command itself.
 #[derive(Debug, Clone)]
 pub struct UpdateRequest {
@@ -122,10 +139,22 @@ pub fn update_element(
     request: &UpdateRequest,
     hook: &mut dyn CommitHook,
 ) -> Result<Updated, Refusal> {
+    update_element_pinned(store, request, None, hook)
+}
+
+fn update_element_pinned(
+    store: &RevisionStore,
+    request: &UpdateRequest,
+    expected_manifest: Option<ContentDigest>,
+    hook: &mut dyn CommitHook,
+) -> Result<Updated, Refusal> {
     let command = &request.command;
     command.validate_arguments()?;
     let control = control();
     let (head, base) = load_base(store, &request.project, &request.workspace)?;
+    if expected_manifest.is_some_and(|manifest| manifest != base.digest) {
+        return Err(contour_base_changed());
+    }
     if !has_head(&head) {
         return Err(not_found());
     }

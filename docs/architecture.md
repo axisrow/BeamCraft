@@ -39,7 +39,7 @@ may link a discipline.
 | 0 | `geom` | Points, vectors, planes, rigid transforms, tolerances, canonical f64 encoding |
 | 1 | `model` | Identities (UUIDv7, SHA-256), the commands every discipline shares and their validation, material definitions, error codes, limits, grids, levels, assemblies |
 | 2 | `kernel` | Geometry kernel: the box primitive, profile extrusion, plane cuts, meshes, exact volumes and measurements |
-| 2 | `json` | Bounded JSON of the CLI output, read back by the UI and the coordinator |
+| 2 | `json` | Bounded JSON for public CLI output, coordinator messages and application data files |
 | 2 | `ifc` | IFC4 STEP writer and GlobalId encoding; no file system |
 | 3 | `engine` | Queries and presentation: picking, snapping, the view snapshot, scenes, drawings, views, filters, schedules, grids, levels, assemblies |
 | 4 | `host` | Disk: content-addressed blobs, atomic revision commit, journal and recovery, workspaces' storage, coordinator, compaction |
@@ -48,7 +48,8 @@ may link a discipline.
 | 6 | `session` | Platform state that is not storage: settings, recent projects, project folders and environments (#763); later the command registry and a long-lived session over a verified revision. Discipline-agnostic, hence no `beamcraft-` prefix |
 | 7 | `beamcraft-commands` | The application layer: every modelling, project and publication command as a library (plates, members, bolts, welds, definitions, grids, assemblies, numbering, drawings, exports, workspaces, history, publication, rebase, coordinator). Kind `service`: only the apps depend on it (#208) |
 | 8 | `beamcraft-cli` (binary `beamcraft`) | Argument parsing, help and JSON rendering over `beamcraft-commands` |
-| 8 | `beamcraft-ui` (binary `beamcraft-ui`) | Native window: viewport, tools, properties panel |
+| 8 | `beamcraft-ui` (binary `beamcraft-ui`) | Native window, viewport, tools and properties panel |
+| 8 | `beamcraft-usd-worker` | Isolated process for verified model reads and writes, IFC sources and drawing exports |
 
 `geom`, `model` and `kernel` are pure: no file system, OS or runtime, and they build for WASM. The
 rest is desktop-native.
@@ -56,8 +57,11 @@ rest is desktop-native.
 ```mermaid
 flowchart TD
     user(["user, scripts, agents"]) --> cli
-    ui["beamcraft-ui<br/>window"] -. "runs as a process" .-> cli
+    ui["beamcraft-ui<br/>window"]
     cli["beamcraft-cli<br/>arguments and output"]
+    ui -. "typed model requests" .-> worker["beamcraft-usd-worker"]
+    cli -. "typed view requests" .-> worker
+    worker --> commands
 
     cli --> commands
     commands["beamcraft-commands<br/>every command"] --> session
@@ -224,33 +228,94 @@ an interrupted commit. Read commands (`inspect-elements`, `definitions`, `previe
 
 ## The window
 
-`beamcraft-ui` does not open USD. It starts `beamcraft export-view` as a separate process, receives
-a bundle (element-local meshes, placements, bounds, ids), re-validates it, and draws each distinct
-mesh once with one instance per element. Since the issue 26 follow-up one refresh is one process
-and one verified inspection: `--with-definitions true` frames the store's definitions of that
-inspection before the bundle, the window keeps the scene's summary instead of its expanded display
-buffers and reuses the meshes the device already holds, and a click runs the engine's pick in this
-process on the snapshot on screen, reading the element's details from one
-`inspect-elements --element ID` ([issue 26
-follow-up](design/issue-26-viewport-performance.md)). Create, move, copy, delete, property edits,
-undo and publish run the same CLI commands a user would type; the window shows the result or the
-engine's refusal as it is.
+Plain CLI view exports and native viewport reads call typed operations in
+`beamcraft-commands` through the sibling `beamcraft-usd-worker`. The host supervises
+the private bounded pipe and the UI deadline. An interactive refresh reads the snapshot,
+catalogue and guides from one verified inspection. A refused view leaves the catalogue
+available when its own read succeeded. The window reuses meshes already on the device
+and skips scene rebuilding when the snapshot token matches. The IFC snapshot and its
+body facts come from one bounded file read.
 
-The window's own state is not a CLI command. Settings, recent projects, project folders, the
-next free project name and the list of environments come from `session`, called in the window's
-process on a worker thread; the cursor aids (picking, snapping) call the engine on the snapshot on
-screen. The window therefore opens no project layers, but it reads the small environment layers
-through `session`, so it installs the steel discipline at start as the CLI does. It never depends
-on `beamcraft-cli`: an app does not depend on an app.
+The same worker reads workspace status and publishes the verified draft through the
+existing workspace operation. After an interrupted write, the UI reports an unknown
+outcome and re-reads workspace status. The CLI still renders the historical
+`export-view` frames for external consumers.
 
-The direction is one command layer under both apps, as in a headless-first design where every
-action is a registered command that the CLI, the window and agents all call. Its first step is
-done: the commands, the steel decoders and `registry.rs` live in `beamcraft-commands`
-(`crates/commands`, #208), below both apps, and the CLI binary is argument parsing, help and
-rendering over it. The CLI reaches the per-kind operations only through `PartRecord` ("Platform
-and disciplines"). Next, the window calls the same library where it now starts a process, and
-`session` gains a long-lived session over a verified revision (#766). Until then modelling
-commands and `export-view` stay processes.
+The model library creates and seeds projects through the same project operation as
+`create-project`. Project creation resolves the author and environment, reserves the folder
+and applies template grids, levels and material definitions in the model worker.
+
+The viewport picks on its displayed snapshot and reads the selected part through one
+cancellable worker request. The verified reading includes placement, dimensions, quantities,
+level choices and linked-part ownership. The CLI and worker share the rules that project
+definition names, level choices, linked-part ownership and the mass display value.
+
+Native plate, beam and column forms submit typed placement input. The worker resolves coordinate
+expressions, work planes and named profiles before calling the same creation operations as the
+CLI. The model verifier supplies the resulting revision and any refusal.
+
+Annotation placement and deletion use the same write operations as the CLI. Viewports and
+screenshots resolve the anchor positions and bound text from one verified revision. The native
+overlay accepts the reading for its matching snapshot token.
+
+The native IFC export form invokes the same IFC export and atomic file installation as the
+CLI. The worker returns the completed file's digest and report counts.
+
+The property panel submits only changed fields as a typed patch. Explicit clears of material
+and level assignments are checked and applied by the same update operation as the CLI.
+
+Colour sets, view overrides and styled screenshots evaluate their saved rules in the worker
+through the same query as `query-elements`. The displayed revision pins each evaluation.
+When a view changes revision or discards its filters, the host cancels the old read.
+
+The assembly bench reads and writes the verified hierarchy through the worker. Deleting a
+selection plans assembly adjustments from the current head before removing its elements.
+Each accepted adjustment or removal keeps its own revision for undo.
+
+Part moves, member endpoint moves and copies use typed edit requests. The same history
+operation implements undo and redo for both a personal workspace and a directly opened project.
+
+Contour grip and corner edits use the same authored contour operations as the CLI. The worker
+checks the displayed manifest before it resolves vertex positions and pins the shape update to
+that verified head.
+
+The levels bench submits typed creation, update and removal requests. The same level series
+builder and revision operations serve CLI commands, including moving the members that follow
+a changed elevation.
+
+Grid forms submit typed revision operations for regular grids and drawn axes. Both front ends
+share frame and default span calculations, axis identity allocation and the model rules that
+protect existing references.
+
+Linear and polar arrays use the same copy allocation and transformation operations in both
+front ends. The copy count is admitted before either adapter allocates identities.
+
+The Weld bench submits selected part identities and fillet properties to the same weld
+validation and publication used by the CLI.
+
+Fitting, cutting, splitting, combining and through-hole edits go through the same fabrication
+operations as the CLI. The worker submits typed part identities, millimetres and directions.
+
+Level and assembly views resolve their planes through the same verified model read used by
+the CLI. The native window saves the resulting display settings through its view book.
+
+Reference browsing, attachment, placement and unit correction run through the worker and
+share the pinned reference operations with the CLI.
+
+The Numbering bench previews a verified proposal and commits its reviewed digest. The profile
+catalogue and Bolt bench share the definition and bolt operations used by the CLI. The drawing
+and sheet windows edit verified document revisions and write the same SVG and PDF files as
+the headless commands. Historical exports reopen the selected version's archived source.
+
+A native installation places `beamcraft-usd-worker` beside `beamcraft-ui`. The UI consumes typed
+operation results, and the module boundary checker guards the UI against direct process launches
+outside its OS dialog module. The host limits worker requests and replies and cancels abandoned
+reads. A lost write acknowledgement prompts a read of the verified state.
+
+Window preferences, recent projects and the environment catalogue use `session`. These reads
+run on a background thread. Picking and snapping use the engine snapshot already on screen.
+The application operations live in `beamcraft-commands`, with the steel rules and geometry in
+`steel`.
 
 ## Geometry
 

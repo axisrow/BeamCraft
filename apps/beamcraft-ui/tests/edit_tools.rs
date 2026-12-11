@@ -2,13 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Apibim
 // Contributor-original synthetic plates, MPL-2.0.
 
-//! V05.2 end to end: selecting by a click, moving, copying, deleting, undo and redo, driven
-//! through the edit tools' mapping and reply parsing against the real `beamcraft` binary, give
-//! exactly what the CLI gives by hand (same placement, same mesh digest, same world bounds); a
-//! click finds the element under it in this process, without starting the CLI; a lookup that is no longer
-//! wanted stops its process; a cancelled preview publishes nothing; a refusal
-//! reaches the panel with the engine's code and message. The CLI binary must exist next to this
-//! package's binary; missing prerequisites fail acceptance.
+//! Native model edits and history steps through the model worker, compared with the CLI.
+//! Store and viewport checks cover placement, mesh, world bounds, selection and refusals.
 
 #![allow(
     clippy::unwrap_used,
@@ -19,15 +14,15 @@
 
 use beamcraft_engine::Representation;
 use beamcraft_engine::query::pick::SelectionFilter;
+use beamcraft_host::control::Cancellation;
 use beamcraft_json::{Json, Limits};
 use beamcraft_ui::camera::Camera;
+use beamcraft_ui::command;
 use beamcraft_ui::edit::{EditKind, Editor, Target, ndc_of, pick_in, pick_point_in, ray_through};
 use beamcraft_ui::scene::Scene;
-use beamcraft_ui::stats::Stats;
-use beamcraft_ui::{command, source};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -191,7 +186,7 @@ fn target(store: &Path) -> Target<'_> {
 
 /// Selects `id` the way the window does after a click: the details from the engine's inspection.
 fn select(cli: &Path, store: &Path, editor: &mut Editor, id: &str) {
-    editor.select(command::element_info(cli, store, id, &Stats::default()).unwrap());
+    editor.select(command::element_info(&support::worker_for(cli), store, id).unwrap());
 }
 
 /// Runs a staged edit exactly as the window's Commit does.
@@ -203,7 +198,7 @@ fn commit(
 ) -> Result<beamcraft_ui::edit::Edited, beamcraft_ui::tools::ToolError> {
     editor.preview(kind, target).unwrap();
     let edit = editor.begin_commit(target).unwrap();
-    let result = command::commit_edit(cli, &edit, &Stats::default());
+    let result = command::commit_edit(&support::worker_for(cli), edit);
     editor.finish();
     result
 }
@@ -215,7 +210,7 @@ fn an_orthographic_click_picks_and_snaps_like_the_perspective_one() {
     let Some(cli) = cli() else { return };
     let stores = Stores::new();
     two_plates(&cli, &stores.ui());
-    let snapshot = source::load(&cli, &stores.ui(), &Stats::default()).unwrap();
+    let snapshot = support::load_store(&stores.ui()).unwrap();
     let scene = Scene::from_snapshot(&snapshot, Representation::Full).unwrap();
     let (framing_target, extent) = scene.framing();
     let aspect = 1.6;
@@ -259,7 +254,7 @@ fn a_click_selects_what_the_engine_picks() {
     let Some(cli) = cli() else { return };
     let stores = Stores::new();
     two_plates(&cli, &stores.ui());
-    let snapshot = source::load(&cli, &stores.ui(), &Stats::default()).unwrap();
+    let snapshot = support::load_store(&stores.ui()).unwrap();
     let scene = Scene::from_snapshot(&snapshot, Representation::Full).unwrap();
     let (framing_target, extent) = scene.framing();
     let aspect = 1.6;
@@ -275,12 +270,11 @@ fn a_click_selects_what_the_engine_picks() {
         let ray = ray_through(&view, ndc, scene.origin_mm).unwrap();
         // The window picks in its own process on the snapshot it shows.
         let selected = command::select(
-            &cli,
+            &support::worker_for(&cli),
             &stores.ui(),
             &snapshot,
             &ray,
-            &AtomicBool::new(false),
-            &Stats::default(),
+            &Cancellation::default(),
             SelectionFilter::ALL,
             None,
             None,
@@ -310,12 +304,11 @@ fn a_click_selects_what_the_engine_picks() {
         None
     );
     let picked = command::select(
-        &cli,
+        &support::worker_for(&cli),
         &stores.ui(),
         &snapshot,
         &ray,
-        &AtomicBool::new(false),
-        &Stats::default(),
+        &Cancellation::default(),
         SelectionFilter::ALL,
         None,
         None,
@@ -401,7 +394,7 @@ fn a_click_selects_an_i_section_member_and_a_holed_plate() {
             HOLED,
         ],
     );
-    let snapshot = source::load(&cli, &stores.ui(), &Stats::default()).unwrap();
+    let snapshot = support::load_store(&stores.ui()).unwrap();
     let scene = Scene::from_snapshot(&snapshot, Representation::Full).unwrap();
     let (framing_target, extent) = scene.framing();
     let aspect = 1.6;
@@ -421,12 +414,11 @@ fn a_click_selects_an_i_section_member_and_a_holed_plate() {
         let ndc = ndc_of(pixel, [0.0, 0.0], size).unwrap();
         let ray = ray_through(&view, ndc, scene.origin_mm).unwrap();
         let selected = command::select(
-            &cli,
+            &support::worker_for(&cli),
             &stores.ui(),
             &snapshot,
             &ray,
-            &AtomicBool::new(false),
-            &Stats::default(),
+            &Cancellation::default(),
             SelectionFilter::ALL,
             None,
             None,
@@ -535,7 +527,7 @@ fn a_copy_and_a_delete_from_the_tool_equal_the_same_by_hand() {
     assert_eq!(state(&cli, &ui).len(), 2);
     // The deleted element is gone from the accepted revision.
     assert_eq!(
-        command::element_info(&cli, &ui, &copy_id, &Stats::default())
+        command::element_info(&support::worker_for(&cli), &ui, &copy_id)
             .unwrap_err()
             .code,
         "NOT_FOUND"
@@ -647,18 +639,18 @@ fn undo_and_redo_run_in_a_workspace_and_never_touch_the_published_store() {
     assert_ne!(moved, published_state);
     // Undo restores the earlier state, redo the edit again.
     let undo = editor.begin_direct(EditKind::Undo, work).unwrap().unwrap();
-    let undone = command::commit_edit(&cli, &undo, &Stats::default()).unwrap();
+    let undone = command::commit_edit(&support::worker_for(&cli), undo).unwrap();
     editor.finish();
     assert_eq!(undone.kind, EditKind::Undo);
     assert_eq!(state(&cli, &workspace), published_state);
     let redo = editor.begin_direct(EditKind::Redo, work).unwrap().unwrap();
-    command::commit_edit(&cli, &redo, &Stats::default()).unwrap();
+    command::commit_edit(&support::worker_for(&cli), redo).unwrap();
     editor.finish();
     assert_eq!(state(&cli, &workspace), moved);
     // Nothing to undo any more after undoing everything: the engine's refusal is shown.
     for _ in 0..3 {
         let undo = editor.begin_direct(EditKind::Undo, work).unwrap().unwrap();
-        let result = command::commit_edit(&cli, &undo, &Stats::default());
+        let result = command::commit_edit(&support::worker_for(&cli), undo);
         editor.finish();
         if let Err(e) = result {
             assert_eq!(e.code, "INVALID_ARGUMENT");
@@ -668,6 +660,328 @@ fn undo_and_redo_run_in_a_workspace_and_never_touch_the_published_store() {
     // The published store did not move.
     assert_eq!(head(&cli, &published), published_head);
     assert_eq!(state(&cli, &published), published_state);
+}
+
+#[test]
+fn arrays_match_the_cli_and_refuse_oversized_counts_with_only_the_worker_installed() {
+    use beamcraft_commands::worker::{ArrayParts, array_parts_at};
+    use beamcraft_host::control::Control;
+    use beamcraft_model::{ErrorCode, id::ElementId};
+    use steel::model::command::ArrayStep;
+
+    let Some(cli) = cli() else { return };
+    let stores = Stores::new();
+    let native = stores.ui();
+    let hand = stores.hand();
+    two_plates(&cli, &native);
+    two_plates(&cli, &hand);
+    let installed = support::worker_for(&cli);
+    let worker = stores.root.join(installed.file_name().unwrap());
+    std::fs::copy(installed, &worker).unwrap();
+    assert!(!stores.root.join(cli.file_name().unwrap()).exists());
+    let control = Control::new(None, Cancellation::default()).unwrap();
+    let source = ElementId::parse(B).unwrap();
+    let create = |step, count| ArrayParts {
+        store: native.clone(),
+        actor: None,
+        source,
+        name: None,
+        step,
+        count,
+        op: None,
+    };
+    let linear = ArrayStep::Linear {
+        direction: [0.0, 1.0, 0.0],
+        spacing_mm: 750.0,
+    };
+    assert_eq!(
+        array_parts_at(&worker, create(linear, 2), &control).unwrap(),
+        2
+    );
+    ok(
+        &cli,
+        &[
+            "array-linear",
+            "--store",
+            s(&hand),
+            "--id",
+            B,
+            "--count",
+            "2",
+            "--direction",
+            "0,1,0",
+            "--spacing",
+            "750",
+        ],
+    );
+    let polar = ArrayStep::Polar {
+        point_mm: [0.0; 3],
+        axis: [0.0, 0.0, 1.0],
+        angle_rad: 0.25,
+    };
+    assert_eq!(
+        array_parts_at(&worker, create(polar, 2), &control).unwrap(),
+        2
+    );
+    ok(
+        &cli,
+        &[
+            "array-polar",
+            "--store",
+            s(&hand),
+            "--id",
+            B,
+            "--count",
+            "2",
+            "--point",
+            "0,0,0",
+            "--axis",
+            "0,0,1",
+            "--angle",
+            "0.25",
+        ],
+    );
+    let placements = |store| {
+        let mut rows: Vec<_> = state(&cli, store)
+            .into_iter()
+            .map(|(_, translation, mesh, bounds)| (translation, mesh, bounds))
+            .collect();
+        rows.sort();
+        rows
+    };
+    assert_eq!(placements(&native), placements(&hand));
+
+    let revision = head(&cli, &native);
+    let large = usize::MAX.to_string();
+    let (exit, refused) = by_hand(
+        &cli,
+        &[
+            "array-linear",
+            "--store",
+            s(&native),
+            "--id",
+            B,
+            "--count",
+            &large,
+            "--direction",
+            "0,1,0",
+            "--spacing",
+            "750",
+        ],
+    );
+    let error = array_parts_at(&worker, create(linear, usize::MAX), &control).unwrap_err();
+    assert_eq!(exit, 2);
+    assert_eq!(error.code, ErrorCode::LimitExceeded);
+    assert_eq!(text(&refused, &["code"]), error.code.as_str());
+    assert_eq!(head(&cli, &native), revision);
+}
+
+/// A committed array whose reply the caller lost resolves by its operation identity instead of
+/// writing a second array. The double is a stand-in worker that forwards the piped request to
+/// the real worker, lets it commit and exit, and then drops the successful reply (the
+/// `cancel.rs` stand-in pattern; Unix-only like that test).
+#[cfg(unix)]
+#[test]
+fn a_lost_reply_after_a_committed_array_resolves_by_operation_identity() {
+    use beamcraft_commands::worker::{ArrayParts, array_parts_at};
+    use beamcraft_host::control::Control;
+    use beamcraft_model::{ErrorCode, id::ElementId};
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use steel::model::command::ArrayStep;
+
+    const FIRST_OP: &str = "019a7bf0-0000-7000-8000-00000000e001";
+    const SECOND_OP: &str = "019a7bf0-0000-7000-8000-00000000e002";
+
+    let Some(cli) = cli() else { return };
+    let stores = Stores::new();
+    let native = stores.ui();
+    ok(
+        &cli,
+        &[
+            "create-plate",
+            "--store",
+            s(&native),
+            "--width",
+            "1000",
+            "--length",
+            "500",
+            "--thickness",
+            "10",
+            "--name",
+            "B",
+            "--new-id",
+            B,
+        ],
+    );
+    let real = support::worker_for(&cli);
+    let worker = stores.root.join(real.file_name().unwrap());
+    std::fs::copy(&real, &worker).unwrap();
+    assert!(!stores.root.join(cli.file_name().unwrap()).exists());
+    // The stand-in double: forwards the piped request to the real worker (which commits and
+    // exits successfully), then answers the caller with nothing at all.
+    let piped = stores.root.join("lost-request");
+    let double = stores.root.join("lost-reply-worker");
+    fs::write(
+        &double,
+        format!(
+            "#!/bin/sh\ncat > '{}'\n'{}' < '{}' > /dev/null 2>&1\nrm -f '{}'\n",
+            piped.display(),
+            real.display(),
+            piped.display(),
+            piped.display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&double, fs::Permissions::from_mode(0o755)).unwrap();
+    let control = Control::new(None, Cancellation::default()).unwrap();
+    let source = ElementId::parse(B).unwrap();
+    let step = ArrayStep::Linear {
+        direction: [0.0, 1.0, 0.0],
+        spacing_mm: 750.0,
+    };
+    let request = |op: Option<&str>| ArrayParts {
+        store: native.clone(),
+        actor: None,
+        source,
+        name: None,
+        step,
+        count: 2,
+        op: op.map(str::to_owned),
+    };
+
+    // The first submit commits through the real worker, but its reply is dropped.
+    let first = array_parts_at(&double, request(Some(FIRST_OP)), &control).unwrap_err();
+    assert_eq!(first.code, ErrorCode::OutcomeUnknown);
+    assert_eq!(state(&cli, &native).len(), 3);
+    let committed = head(&cli, &native);
+
+    // Resubmitting the same logical operation resolves it without a second write.
+    assert_eq!(
+        array_parts_at(&worker, request(Some(FIRST_OP)), &control).unwrap(),
+        2
+    );
+    assert_eq!(state(&cli, &native).len(), 3);
+    assert_eq!(head(&cli, &native), committed);
+
+    // An intentionally new array with the same parameters still creates its copies.
+    assert_eq!(
+        array_parts_at(&worker, request(Some(SECOND_OP)), &control).unwrap(),
+        2
+    );
+    assert_eq!(state(&cli, &native).len(), 5);
+}
+
+#[test]
+fn fabrication_through_the_worker_matches_the_cli_and_keeps_refused_edits_atomic() {
+    use beamcraft_commands::worker::{
+        CuttingPlane, FabricatePart, FabricationEdit, HoleInput, fabricate_part_at,
+    };
+    use beamcraft_host::control::Control;
+    use beamcraft_model::id::{ElementId, OpId};
+    use steel::model::command::KeepSide;
+
+    let Some(cli) = cli() else { return };
+    let stores = Stores::new();
+    let (native, hand) = (stores.ui(), stores.hand());
+    for store in [&native, &hand] {
+        two_plates(&cli, store);
+    }
+    let binary = support::worker_for(&cli);
+    let worker = stores.root.join(binary.file_name().unwrap());
+    std::fs::copy(binary, &worker).unwrap();
+    assert!(!stores.root.join(cli.file_name().unwrap()).exists());
+    let control = Control::new(None, Cancellation::default()).unwrap();
+    let apply = |edit| {
+        fabricate_part_at(
+            &worker,
+            FabricatePart {
+                store: native.clone(),
+                actor: None,
+                target: ElementId::parse(A).unwrap(),
+                edit,
+            },
+            &control,
+        )
+    };
+    let authored = "019a7bf0-0000-7000-8000-00000000b001";
+    let original = state(&cli, &native);
+    let hole = HoleInput::PlateRectangle {
+        corner_mm: [100.0, 100.0],
+        dimensions_mm: [50.0, 30.0],
+    };
+    apply(FabricationEdit::AddHole(hole)).unwrap();
+    ok(
+        &cli,
+        &[
+            "add-hole",
+            "--store",
+            s(&hand),
+            "--id",
+            A,
+            "--operation-id",
+            authored,
+            "--hole-rect",
+            "100,100,50,30",
+        ],
+    );
+    assert_eq!(state(&cli, &native), state(&cli, &hand));
+    let parts = ok(&cli, &["inspect-elements", "--store", s(&native)]);
+    let plate = at(&parts, &["plates"])
+        .array()
+        .unwrap()
+        .iter()
+        .find(|part| text(part, &["element_id"]) == A)
+        .unwrap();
+    let record = at(plate, &["hole_records"])
+        .array()
+        .unwrap()
+        .first()
+        .unwrap();
+    let hole_id = OpId::parse(&text(record, &["operation_id"])).unwrap();
+    let before = head(&cli, &native);
+    assert!(apply(FabricationEdit::AddHole(hole)).is_err());
+    assert_eq!(head(&cli, &native), before);
+    apply(FabricationEdit::RemoveHole(hole_id)).unwrap();
+    ok(
+        &cli,
+        &[
+            "remove-hole",
+            "--store",
+            s(&hand),
+            "--id",
+            A,
+            "--operation-id",
+            authored,
+        ],
+    );
+    assert_eq!(state(&cli, &native), original);
+
+    let plane = CuttingPlane {
+        point_mm: [500.0, 0.0, 0.0],
+        normal: [1.0, 0.0, 0.0],
+        keep: KeepSide::Positive,
+    };
+    apply(FabricationEdit::CutPlane(plane)).unwrap();
+    ok(
+        &cli,
+        &[
+            "cut-by-plane",
+            "--store",
+            s(&hand),
+            "--id",
+            A,
+            "--operation-id",
+            "019a7bf0-0000-7000-8000-00000000b002",
+            "--point",
+            "500,0,0",
+            "--normal",
+            "1,0,0",
+            "--keep",
+            "positive",
+        ],
+    );
+    assert_eq!(state(&cli, &native), state(&cli, &hand));
 }
 
 #[test]
@@ -737,41 +1051,4 @@ fn the_window_binary_refuses_a_file_store_root_before_any_window() {
     // The `--source` exemption needs real IFC bytes, and the headless `--source --screenshot`
     // render is covered end to end by the screenshot suite; the gate itself is unit-tested.
     std::fs::remove_file(&file).unwrap();
-}
-
-/// The no-argument launch is what a double-clicked app bundle does: the default session
-/// bootstraps a published store, forks a per-user workspace, and a rerun changes nothing.
-#[test]
-fn a_launch_without_arguments_bootstraps_a_default_workspace_and_forks_it_once() {
-    let Some(cli) = cli() else {
-        return;
-    };
-    let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join("v05-2-tests")
-        .join(format!(
-            "default-{}-{}",
-            crate::support::boot_nonce(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-    let _ = std::fs::remove_dir_all(&root);
-
-    let (workspace, published) =
-        source::default_workspace_at(&root, &cli, &Stats::default()).unwrap();
-    assert!(workspace.is_dir());
-    assert!(published.is_dir());
-    let status = [
-        "inspect-workspace",
-        "--store",
-        s(&published),
-        "--workspace-dir",
-        s(&workspace),
-    ];
-    let before = format!("{:?}", ok(&cli, &status));
-
-    // A second launch reuses the session: same paths, no second fork, no new revision.
-    let again = source::default_workspace_at(&root, &cli, &Stats::default()).unwrap();
-    assert_eq!(again, (workspace.clone(), published.clone()));
-    assert_eq!(format!("{:?}", ok(&cli, &status)), before);
-
-    let _ = std::fs::remove_dir_all(&root);
 }

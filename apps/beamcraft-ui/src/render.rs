@@ -83,7 +83,9 @@ impl Gpu {
     }
 }
 /// Wait for a specific submission, with a finite device timeout.
-pub fn wait(device: &wgpu::Device, index: wgpu::SubmissionIndex) -> Result<(), Error> {
+pub fn wait(device: &wgpu::Device, index: Option<wgpu::SubmissionIndex>) -> Result<(), Error> {
+    let index = index
+        .ok_or_else(|| Error::Graphics("GPU submission did not return a waitable index".into()))?;
     device
         .poll(wgpu::PollType::Wait {
             submission_index: Some(index),
@@ -108,16 +110,18 @@ struct GpuMesh {
 /// outline do, while the facets of a tessellated cylinder (a bolt, a round hole's wall) and
 /// the diagonals that split a flat face do not, as a wireframe in Tekla shows a part.
 const FEATURE_ANGLE_COS: f32 = 0.906; // cos 25 degrees
+const FEATURE_VERTEX_BYTES: usize = 52;
 
 /// The feature edges of a non-indexed triangle list (`VERTEX_BYTES` per vertex: position, then
-/// normal, as `f32`s), as line-list vertex bytes in the same layout. An edge is drawn when one
+/// normal, as `f32`s), as line-list vertices with the wireframe normal, two incident face
+/// normals and a concavity flag. An edge is drawn when one
 /// triangle owns it (an open border), more than two share it, or its two triangles meet at
 /// more than the feature angle. Coincident corners are welded to a micrometre first, since the
 /// tessellation repeats a corner per triangle. Malformed input yields no edges.
 pub(crate) fn feature_edges(vertices: &[u8]) -> Vec<u8> {
     type Key = [i64; 3];
-    /// An edge's two ends as first met, and the normals of the triangles that share it.
-    type Sides = ([f32; 3], [f32; 3], Vec<[f32; 3]>);
+    /// An edge's ends and each incident triangle's normal and opposite vertex.
+    type Sides = ([f32; 3], [f32; 3], Vec<([f32; 3], [f32; 3])>);
     let float = |bytes: &[u8]| {
         <[u8; 4]>::try_from(bytes)
             .ok()
@@ -151,7 +155,7 @@ pub(crate) fn feature_edges(vertices: &[u8]) -> Vec<u8> {
             continue;
         }
         let n = n.map(|x| x / length);
-        for (p, q) in [(a, b), (b, c), (c, a)] {
+        for (p, q, opposite) in [(a, b, c), (b, c, a), (c, a, b)] {
             let (kp, kq) = (key(p), key(q));
             if kp == kq {
                 continue;
@@ -165,30 +169,48 @@ pub(crate) fn feature_edges(vertices: &[u8]) -> Vec<u8> {
                 .entry((lo, hi))
                 .or_insert_with(|| (from, to, Vec::new()))
                 .2
-                .push(n);
+                .push((n, opposite));
         }
     }
     let mut out = Vec::new();
-    for (from, to, normals) in edges.into_values() {
-        let feature = match normals.as_slice() {
-            [n, m] => n[0] * m[0] + n[1] * m[1] + n[2] * m[2] < FEATURE_ANGLE_COS,
+    for (from, to, faces) in edges.into_values() {
+        let feature = match faces.as_slice() {
+            [(n, _), (m, _)] => n[0] * m[0] + n[1] * m[1] + n[2] * m[2] < FEATURE_ANGLE_COS,
             _ => true,
         };
         if !feature {
             continue;
         }
         // The lines are lit like the faces they bound: the mean of their normals.
-        let sum = normals
-            .iter()
-            .fold([0.0f32; 3], |s, n| [s[0] + n[0], s[1] + n[1], s[2] + n[2]]);
+        let sum = faces.iter().fold([0.0f32; 3], |s, (n, _)| {
+            [s[0] + n[0], s[1] + n[1], s[2] + n[2]]
+        });
         let length = (sum[0] * sum[0] + sum[1] * sum[1] + sum[2] * sum[2]).sqrt();
         let normal = if length > 1e-6 {
             sum.map(|x| x / length)
         } else {
-            normals.first().copied().unwrap_or([0.0, 0.0, 1.0])
+            faces.first().map_or([0.0, 0.0, 1.0], |(n, _)| *n)
+        };
+        let (a, b, concave) = match faces.as_slice() {
+            [(a, _), (b, opposite)] => {
+                let side = a
+                    .iter()
+                    .zip(opposite.iter().zip(from))
+                    .map(|(n, (to, from))| n * (to - from))
+                    .sum::<f32>();
+                (*a, *b, f32::from(u8::from(side > 0.0)))
+            }
+            [(a, _)] => (*a, *a, 0.0),
+            _ => ([0.0; 3], [0.0; 3], 0.0),
         };
         for p in [from, to] {
-            for x in p.into_iter().chain(normal) {
+            for x in p
+                .into_iter()
+                .chain(normal)
+                .chain(a)
+                .chain(b)
+                .chain([concave])
+            {
                 out.extend_from_slice(&x.to_le_bytes());
             }
         }
@@ -199,6 +221,8 @@ pub(crate) fn feature_edges(vertices: &[u8]) -> Vec<u8> {
 /// The scene on the device: per distinct mesh one vertex buffer and one instance buffer.
 pub struct Uploaded {
     meshes: Vec<GpuMesh>,
+    intersections: Option<(wgpu::Buffer, u32)>,
+    pub(crate) joint_segments: Vec<beamcraft_engine::query::intersection::DisplaySegment>,
     /// Exact vertex and instance bytes this upload sent (excludes the fixed 112-byte camera
     /// uniform); vertex buffers reused from the previous scene are not sent again.
     pub bytes: u64,
@@ -300,7 +324,10 @@ impl Uploaded {
                 None => {
                     bytes = bytes.saturating_add(mesh.vertices.len() as u64);
                     let lines = feature_edges(&mesh.vertices);
-                    let count = u32::try_from(lines.len() / VERTEX_BYTES)
+                    if lines.len() as u64 > limit {
+                        return Err(Error::Input("feature edge buffer size"));
+                    }
+                    let count = u32::try_from(lines.len() / FEATURE_VERTEX_BYTES)
                         .map_err(|_| Error::Input("adapter buffer limit"))?;
                     let edges = (!lines.is_empty()).then(|| buffer(device, queue, &lines));
                     (buffer(device, queue, &mesh.vertices), edges, count)
@@ -317,8 +344,24 @@ impl Uploaded {
                 edge_count,
             });
         }
+        let lines: Vec<_> = scene
+            .intersections
+            .iter()
+            .flatten()
+            .flatten()
+            .flat_map(|coordinate| coordinate.to_le_bytes())
+            .collect();
+        let count = u32::try_from(scene.intersections.len())
+            .map_err(|_| Error::Input("adapter buffer limit"))?;
+        if lines.len() as u64 > limit {
+            return Err(Error::Input("intersection line buffer size"));
+        }
+        bytes = bytes.saturating_add(lines.len() as u64);
+        let intersections = (count > 0).then(|| (buffer(device, queue, &lines), count));
         Ok(Self {
             meshes,
+            intersections,
+            joint_segments: scene.joint_segments.clone(),
             bytes,
             upload_ms: 0.0,
         })
@@ -397,6 +440,7 @@ fn targets(
             format,
             usage,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         })
     };
     let texture = texture_fn(
@@ -438,6 +482,58 @@ struct Pipelines {
     ghost: wgpu::RenderPipeline,
     /// The faint pass beyond a view's depth slab: blended, depth-tested, no depth writes.
     beyond: wgpu::RenderPipeline,
+    /// Actual seams of intersecting model bodies, depth-tested against their faces.
+    intersections: wgpu::RenderPipeline,
+    body_edges: wgpu::RenderPipeline,
+    guides: wgpu::RenderPipeline,
+}
+
+fn depth_overlay_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    samples: u32,
+    (vertex, fragment, topology): (&str, &str, wgpu::PrimitiveTopology),
+    buffers: &[Option<wgpu::VertexBufferLayout<'_>>],
+    blend: Option<wgpu::BlendState>,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(vertex),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some(vertex),
+            compilation_options: Default::default(),
+            buffers,
+        },
+        primitive: wgpu::PrimitiveState {
+            topology,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: wgpu::MultisampleState {
+            count: samples,
+            ..Default::default()
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some(fragment),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: FORMAT,
+                blend,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
 }
 
 fn pipeline(
@@ -539,9 +635,9 @@ fn pipeline(
             shader_location: 6,
         },
     ];
-    let vertex_layout = || {
+    let vertex_layout = |stride| {
         Some(wgpu::VertexBufferLayout {
-            array_stride: 24,
+            array_stride: stride,
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &attributes,
         })
@@ -559,7 +655,14 @@ fn pipeline(
                 module: &shader,
                 entry_point: Some("instanced"),
                 compilation_options: Default::default(),
-                buffers: &[vertex_layout(), instance_layout.clone()],
+                buffers: &[
+                    vertex_layout(if topology == wgpu::PrimitiveTopology::LineList {
+                        FEATURE_VERTEX_BYTES as u64
+                    } else {
+                        VERTEX_BYTES as u64
+                    }),
+                    instance_layout.clone(),
+                ],
             },
             primitive: wgpu::PrimitiveState {
                 // The fill pipelines cull in the shader instead: with a cut applied the back
@@ -599,6 +702,60 @@ fn pipeline(
     let alpha = wgpu::BlendState::ALPHA_BLENDING;
     let no_cull: Option<wgpu::Face> = None;
     let pipelines = Pipelines {
+        intersections: depth_overlay_pipeline(
+            device,
+            &pipeline_layout,
+            &shader,
+            samples,
+            (
+                "intersection_vertex",
+                "intersection_colour",
+                wgpu::PrimitiveTopology::TriangleStrip,
+            ),
+            &[Some(wgpu::VertexBufferLayout {
+                array_stride: 48,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x3, 3 => Float32x3],
+            })],
+            None,
+        ),
+        body_edges: depth_overlay_pipeline(
+            device,
+            &pipeline_layout,
+            &shader,
+            samples,
+            (
+                "body_edge",
+                "body_edge_colour",
+                wgpu::PrimitiveTopology::LineList,
+            ),
+            &[
+                Some(wgpu::VertexBufferLayout {
+                    array_stride: FEATURE_VERTEX_BYTES as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 7 => Float32x3, 8 => Float32x3, 9 => Float32],
+                }),
+                instance_layout.clone(),
+            ],
+            None,
+        ),
+        guides: depth_overlay_pipeline(
+            device,
+            &pipeline_layout,
+            &shader,
+            samples,
+            (
+                "guide_vertex",
+                "guide_colour",
+                wgpu::PrimitiveTopology::LineList,
+            ),
+            &[Some(wgpu::VertexBufferLayout {
+                array_stride: 28,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4],
+            })],
+            Some(alpha),
+        ),
         shaded: pipeline(
             "BeamCraft shaded",
             "shade",
@@ -678,6 +835,8 @@ pub struct Renderer {
     bind: wgpu::BindGroup,
     /// The ghost preview's device buffers, when a placement is armed.
     ghost_buffers: Option<GhostDraw>,
+    /// Unselected grid guides in scene coordinates, reused while the view's guides are unchanged.
+    guides: Option<GuideDraw>,
     /// Actual sample count used.
     pub samples: u32,
     /// Offscreen width in pixels.
@@ -686,6 +845,12 @@ pub struct Renderer {
     pub height: u32,
     /// The colour behind the model; the window sets it from the theme.
     pub background: wgpu::Color,
+}
+
+struct GuideDraw {
+    bytes: Vec<u8>,
+    buffer: wgpu::Buffer,
+    count: u32,
 }
 
 /// The dark clear colour of the model viewport, in sRGB bytes `(23, 33, 43)`: one colour for
@@ -759,6 +924,7 @@ impl Renderer {
             clip,
             bind,
             ghost_buffers: None,
+            guides: None,
             samples,
             width,
             height,
@@ -808,6 +974,43 @@ impl Renderer {
         });
     }
 
+    /// Uploads grid guides for the opaque model pass, keeping their world depth and display colour.
+    pub fn set_guides(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        segments: impl IntoIterator<Item = [[f32; 3]; 2]>,
+        colour: [u8; 4],
+    ) {
+        // The grid model already bounds its guides. Defend the render API independently.
+        const MAX_GUIDE_VERTICES: usize = 262_144;
+        let colour = colour.map(|channel| f32::from(channel) / 255.0);
+        let bytes: Vec<_> = segments
+            .into_iter()
+            .take(MAX_GUIDE_VERTICES / 2)
+            .flatten()
+            .flat_map(|p| p.into_iter().chain(colour).flat_map(f32::to_le_bytes))
+            .collect();
+        if bytes.is_empty() || bytes.len() as u64 > device.limits().max_buffer_size {
+            self.guides = None;
+        } else if self
+            .guides
+            .as_ref()
+            .is_none_or(|guides| guides.bytes != bytes)
+        {
+            self.guides = Some(GuideDraw {
+                buffer: buffer(device, queue, &bytes),
+                count: (bytes.len() / 28) as u32,
+                bytes,
+            });
+        }
+    }
+
+    /// Drops the guides for a view that hides grids or draws them as an editing overlay.
+    pub fn clear_guides(&mut self) {
+        self.guides = None;
+    }
+
     /// The pipeline a whole-scene mode draws with; `None` for [`RenderMode::SelectedOnly`],
     /// which draws no whole scene (see [`Renderer::draw_one`]).
     fn pipeline_of(&self, mode: RenderMode) -> Option<&wgpu::RenderPipeline> {
@@ -831,6 +1034,19 @@ impl Renderer {
         }
     }
 
+    fn paint_body_edges(
+        pass: &mut wgpu::RenderPass<'_>,
+        mesh: &GpuMesh,
+        instances: &wgpu::Buffer,
+        instance_count: u32,
+    ) {
+        if let Some(edges) = &mesh.edges {
+            pass.set_vertex_buffer(0, edges.slice(..));
+            pass.set_vertex_buffer(1, instances.slice(..));
+            pass.draw(0..mesh.edge_count, 0..instance_count);
+        }
+    }
+
     /// Encodes one lit, depth-tested frame in `mode` and submits it; completion is a separate
     /// measurement. [`RenderMode::SelectedOnly`] draws only the background and the ghost here;
     /// the selected element goes through [`Renderer::draw_one`]. The `clip` uniform cuts the
@@ -841,13 +1057,16 @@ impl Renderer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         uploaded: &Uploaded,
-        camera: View,
+        mut camera: View,
         stats: &Stats,
         mode: RenderMode,
         clip: &crate::cut_plane::ClipGpu,
-    ) -> wgpu::SubmissionIndex {
+    ) -> Option<wgpu::SubmissionIndex> {
         stats.viewport_draws.add(1);
         stats.submits.add(1);
+        camera.mode[1] = 1.0 / self.height as f32;
+        camera.mode[3] = 1.0 / self.width as f32;
+        camera.mode[2] = f32::from(u8::from(mode == RenderMode::Transparent));
         queue.write_buffer(&self.camera, 0, &camera.bytes());
         queue.write_buffer(&self.clip, 0, &clip.bytes());
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -908,6 +1127,29 @@ impl Renderer {
                         pass.draw(0..mesh.vertex_count, 0..mesh.instance_count);
                     }
                 }
+                if matches!(mode, RenderMode::Shaded | RenderMode::Grey) {
+                    if let Some(guides) = &self.guides {
+                        pass.set_pipeline(&self.pipeline.guides);
+                        pass.set_vertex_buffer(0, guides.buffer.slice(..));
+                        pass.draw(0..guides.count, 0..1);
+                    }
+                    pass.set_pipeline(&self.pipeline.body_edges);
+                    for mesh in &uploaded.meshes {
+                        Self::paint_body_edges(
+                            &mut pass,
+                            mesh,
+                            &mesh.instances,
+                            mesh.instance_count,
+                        );
+                    }
+                }
+                if mode != RenderMode::Wireframe
+                    && let Some((vertices, count)) = &uploaded.intersections
+                {
+                    pass.set_pipeline(&self.pipeline.intersections);
+                    pass.set_vertex_buffer(0, vertices.slice(..));
+                    pass.draw(0..4, 0..*count);
+                }
             }
             self.paint_ghost(&mut pass);
         }
@@ -917,23 +1159,25 @@ impl Renderer {
     /// Encodes one frame in the selected-only mode: the one mesh `digest` with the single
     /// `instance` ([`INSTANCE_BYTES`] bytes, the element's placement), plus the ghost preview.
     /// The scene's instance buffers hold every element, so the selected element is drawn from
-    /// its mesh buffer alone. Returns `None`, and draws nothing, when that mesh is not on the
-    /// device.
+    /// its mesh buffer alone. Returns a submission index if the mesh was present and the queue
+    /// accepted the frame.
     #[allow(clippy::too_many_arguments)] // one draw of one element needs its scene, camera and instance
     pub fn draw_one(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         uploaded: &Uploaded,
-        camera: View,
+        mut camera: View,
         stats: &Stats,
         digest: &ContentDigest,
         instance: &[u8; INSTANCE_BYTES],
         clip: &crate::cut_plane::ClipGpu,
     ) -> Option<wgpu::SubmissionIndex> {
-        let (vertices, vertex_count) = uploaded.mesh_vertices(digest)?;
+        let mesh = uploaded.meshes.iter().find(|mesh| &mesh.digest == digest)?;
         stats.viewport_draws.add(1);
         stats.submits.add(1);
+        camera.mode[1] = 1.0 / self.height as f32;
+        camera.mode[3] = 1.0 / self.width as f32;
         queue.write_buffer(&self.camera, 0, &camera.bytes());
         queue.write_buffer(&self.clip, 0, &clip.bytes());
         let one = device.create_buffer(&wgpu::BufferDescriptor {
@@ -975,12 +1219,14 @@ impl Renderer {
             });
             pass.set_pipeline(&self.pipeline.shaded);
             pass.set_bind_group(0, &self.bind, &[]);
-            pass.set_vertex_buffer(0, vertices.slice(..));
+            pass.set_vertex_buffer(0, mesh.vertices.slice(..));
             pass.set_vertex_buffer(1, one.slice(..));
-            pass.draw(0..vertex_count, 0..1);
+            pass.draw(0..mesh.vertex_count, 0..1);
+            pass.set_pipeline(&self.pipeline.body_edges);
+            Self::paint_body_edges(&mut pass, mesh, &one, 1);
             self.paint_ghost(&mut pass);
         }
-        Some(queue.submit([encoder.finish()]))
+        queue.submit([encoder.finish()])
     }
     /// Reads RGBA pixels (row padding retained) for headless validation; never used per frame.
     pub fn readback(
@@ -1047,7 +1293,7 @@ mod tests {
     }
 
     fn edge_count(points: &[[f32; 3]]) -> usize {
-        super::feature_edges(&triangles(points)).len() / crate::scene::VERTEX_BYTES / 2
+        super::feature_edges(&triangles(points)).len() / super::FEATURE_VERTEX_BYTES / 2
     }
 
     #[test]
@@ -1135,6 +1381,165 @@ mod tests {
         let bytes = |c: wgpu::Color| [c.r, c.g, c.b].map(|v| (v * 255.0).round() as u8);
         assert_eq!(bytes(DARK_BACKGROUND), [23, 33, 43]);
         assert_eq!(bytes(LIGHT_BACKGROUND), [245, 246, 248]);
+    }
+
+    #[test]
+    fn an_opaque_plate_masks_the_grid_and_keeps_its_visible_edges() {
+        use beamcraft_engine::{Representation, ViewPin, ViewSnapshot};
+
+        let gpu = required_adapter(pollster::block_on(Gpu::headless()));
+        let stats = Stats::default();
+        let mut renderer =
+            Renderer::with_samples(&gpu.adapter, &gpu.device, 128, 128, Some(1), &stats).unwrap();
+        let pin = ViewPin::new(
+            beamcraft_model::digest::Sha256::digest(b"visible model lines").unwrap(),
+            1,
+        );
+        let snapshot = ViewSnapshot::build(
+            pin,
+            beamcraft_engine::synthetic::plate_scene(1, false).unwrap(),
+            &beamcraft_engine::Limits::default(),
+        )
+        .unwrap();
+        let scene = Scene::from_snapshot(&snapshot, Representation::Full).unwrap();
+        let gpu_scene = Uploaded::new(&gpu.device, &gpu.queue, &scene, &stats).unwrap();
+        let plane = beamcraft_engine::work_plane::WorkPlane::new(
+            scene.origin_mm,
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+        )
+        .unwrap();
+        let view = crate::camera::Camera::aligned_to(plane, scene.origin_mm, 180.0, 180.0)
+            .unwrap()
+            .view(1.0)
+            .unwrap();
+        let render = |renderer: &Renderer| {
+            let submission = renderer.draw(
+                &gpu.device,
+                &gpu.queue,
+                &gpu_scene,
+                view,
+                &stats,
+                RenderMode::Shaded,
+                &crate::cut_plane::ClipGpu::none(),
+            );
+            wait(&gpu.device, submission).unwrap();
+            let (pixels, _) = renderer.readback(&gpu.device, &gpu.queue).unwrap();
+            pixels
+        };
+        let guide = |z| [[[-100.0, 0.0, z], [100.0, 0.0, z]]];
+        let red_x = |pixels: &[u8]| {
+            pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &pixel)| (pixel == [255, 0, 0, 255]).then_some(i % 128))
+                .collect::<Vec<_>>()
+        };
+        renderer.set_guides(&gpu.device, &gpu.queue, guide(-50.0), [255, 0, 0, 255]);
+        let behind = render(&renderer);
+        let behind_x = red_x(&behind);
+        assert!(behind_x.iter().any(|&x| x < 25) && behind_x.iter().any(|&x| x > 103));
+        assert!(!behind_x.iter().any(|x| (45..84).contains(x)));
+        assert!(
+            behind
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|&&pixel| pixel == [34, 43, 50, 255])
+                .count()
+                > 50
+        );
+
+        renderer.set_guides(&gpu.device, &gpu.queue, guide(50.0), [255, 0, 0, 255]);
+        assert!(
+            red_x(&render(&renderer))
+                .iter()
+                .any(|x| (45..84).contains(x))
+        );
+    }
+
+    #[test]
+    fn an_opaque_plate_hides_a_seam_even_when_it_is_close_behind_the_surface() {
+        use beamcraft_engine::{Representation, ViewPin, ViewSnapshot};
+
+        let gpu = required_adapter(pollster::block_on(Gpu::headless()));
+        let stats = Stats::default();
+        let renderer =
+            Renderer::with_samples(&gpu.adapter, &gpu.device, 128, 128, Some(1), &stats).unwrap();
+        let pin = ViewPin::new(
+            beamcraft_model::digest::Sha256::digest(b"seam occlusion").unwrap(),
+            1,
+        );
+        let snapshot = ViewSnapshot::build(
+            pin,
+            beamcraft_engine::synthetic::plate_scene(1, false).unwrap(),
+            &beamcraft_engine::Limits::default(),
+        )
+        .unwrap();
+        let mut scene = Scene::from_snapshot(&snapshot, Representation::Full).unwrap();
+        // Reuse the synthetic plate as a smaller body just under the large plate's surface.
+        // Its upper rim faces the eye, but lies 1 mm behind the large plate. A fixed one-pixel
+        // pull toward the eye would expose it at this zoom (one pixel is about 1.4 mm).
+        let mut buried = scene.meshes.first().unwrap().clone();
+        buried.digest = beamcraft_model::digest::Sha256::digest(b"buried rim").unwrap();
+        for vertex in buried.vertices.as_chunks_mut::<VERTEX_BYTES>().0 {
+            for (coordinate, (scale, offset)) in
+                vertex
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip([(0.5, 0.0), (0.5, 0.0), (1.0, -1.0)])
+            {
+                *coordinate = (f32::from_le_bytes(*coordinate) * scale + offset).to_le_bytes();
+            }
+        }
+        scene.meshes.push(buried);
+        let plane = beamcraft_engine::work_plane::WorkPlane::new(
+            scene.origin_mm,
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+        )
+        .unwrap();
+        let camera = crate::camera::Camera::aligned_to(plane, scene.origin_mm, 180.0, 180.0)
+            .unwrap()
+            .view(1.0)
+            .unwrap();
+        // The 6 mm plate masks the lower seam. Its face must still show a seam at the top.
+        // The two normals face the eye, so only the depth test can hide the lower seam.
+        for (z, visible) in [(-3.0, false), (3.0, true)] {
+            scene.intersections = vec![[
+                [-20.0, 0.0, z],
+                [20.0, 0.0, z],
+                [0.0, 0.0, 1.0],
+                [0.0, 0.6, 0.8],
+            ]];
+            let uploaded = Uploaded::new(&gpu.device, &gpu.queue, &scene, &stats).unwrap();
+            let submission = renderer.draw(
+                &gpu.device,
+                &gpu.queue,
+                &uploaded,
+                camera,
+                &stats,
+                RenderMode::Shaded,
+                &crate::cut_plane::ClipGpu::none(),
+            );
+            wait(&gpu.device, submission).unwrap();
+            let (pixels, _) = renderer.readback(&gpu.device, &gpu.queue).unwrap();
+            assert!(
+                pixels.as_chunks::<{ 128 * 4 }>().0[46..82]
+                    .iter()
+                    .all(|row| {
+                        row.as_chunks::<4>().0[46..82]
+                            .iter()
+                            .all(|&pixel| pixel != [34, 43, 50, 255])
+                    }),
+                "a buried body edge showed through the plate"
+            );
+            let seam = pixels.as_chunks::<4>().0.contains(&[20, 31, 38, 255]);
+            assert_eq!(seam, visible, "seam at scene height {z} mm");
+        }
     }
 
     #[test]

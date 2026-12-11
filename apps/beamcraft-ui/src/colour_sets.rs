@@ -4,9 +4,7 @@
 //! V17 colour sets: saved representation sets and the temporary colouring overlay.
 //!
 //! A representation set is an ordered list of filter rules with a colour and a transparency
-//! each. The rules are the V14 rule JSON, evaluated by the same `query-elements` command the
-//! CLI answers with, so a coloured element is exactly an element the engine's own evaluator
-//! matches. Sets live in `colour-sets.json` in the per-user configuration directory — the
+//! each. The V14 rules are evaluated by the shared model query used by `query-elements`. Sets live in `colour-sets.json` in the per-user configuration directory — the
 //! personal display state of the user, next to the shortcuts — and never in the model store;
 //! migrating them into the V12 view book's per-store sidecar is a later slice. The overlay is
 //! the result of evaluating one set against the store head: a display-side map from element
@@ -14,12 +12,13 @@
 //! any revision.
 
 use crate::command;
-use crate::stats::Stats;
+use crate::tools::ToolError;
 use beamcraft_engine::ElementId;
+use beamcraft_host::control::Cancellation;
 use beamcraft_json::{Json, Limits};
+use beamcraft_model::digest::ContentDigest;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
 
 /// File name of the saved sets in the configuration directory.
 pub const FILE_NAME: &str = "colour-sets.json";
@@ -31,8 +30,6 @@ pub const MAX_BYTES: usize = 65_536;
 pub const MAX_SETS: usize = 16;
 /// Most rules in one set.
 pub const MAX_RULES: usize = 32;
-/// Most matching elements collected per rule: the engine's own element cap, paged.
-pub const MAX_ELEMENTS: usize = 65_536;
 /// Name of the built-in class set, reserved so set names stay unique.
 pub const CLASS_SET_NAME: &str = "Part classes";
 /// Name of the built-in catalogue set (issue 526), reserved so set names stay unique.
@@ -42,7 +39,7 @@ pub const CATALOGUE_SET_NAME: &str = "Catalogue";
 /// everything it matches.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RuleAppearance {
-    /// The V14 rule, evaluated by `query-elements` on the store head.
+    /// The persisted V14 rule evaluated against the verified store head.
     pub rule: Json,
     /// Display RGB bytes (the P15 palette is one source; any RGB is allowed).
     pub colour: [u8; 3],
@@ -484,170 +481,51 @@ impl Overlay {
     }
 }
 
-/// Evaluates one set against the store head: one paged `query-elements` per rule, each rule
-/// JSON handed to the CLI inside a temporary directory of its own evaluation, removed again
-/// afterwards — a cancelled run and a new one started in the same process never share a rule
-/// file. Bounded by [`MAX_RULES`] rules and [`MAX_ELEMENTS`] ids per rule; a refused rule or
-/// a cancellation fails the whole set.
+/// Evaluates a set using the same verified head for every rule when a manifest is supplied.
 pub fn evaluate(
-    cli: &Path,
+    worker: &Path,
     store: &Path,
     set: &Set,
-    cancel: &AtomicBool,
-    stats: &Stats,
-) -> Result<Overlay, String> {
-    let evaluation = EVALUATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir =
-        std::env::temp_dir().join(format!("beamcraft-v17-{}-{evaluation}", std::process::id()));
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| format!("the rule directory could not be created ({e})"))?;
+    manifest: Option<ContentDigest>,
+    cancel: &Cancellation,
+) -> Result<Overlay, ToolError> {
     let mut matches = Vec::new();
-    for (index, rule) in set.rules.iter().enumerate() {
-        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-            let _ = std::fs::remove_dir_all(&dir);
-            return Err("the evaluation was cancelled".into());
-        }
-        let path = dir.join(format!("rule-{index}.json"));
-        let written = std::fs::write(
-            &path,
-            rule.rule
-                .encode(&limits())
-                .map_err(|e| format!("the rule of `{}` does not encode ({e:?})", set.name))?,
-        );
-        if let Err(e) = written {
-            let _ = std::fs::remove_dir_all(&dir);
-            return Err(format!("the rule file could not be written ({e})"));
-        }
-        let ids = match query_all(cli, store, &path, cancel, stats) {
-            Ok(ids) => ids,
-            Err(message) => {
-                let _ = std::fs::remove_dir_all(&dir);
-                return Err(message);
-            }
-        };
+    for rule in &set.rules {
+        let ids = matching_ids(worker, store, &rule.rule, manifest, cancel)?;
         matches.push((ids.into_iter().collect(), Set::tint(rule)));
     }
-    let _ = std::fs::remove_dir_all(&dir);
     Ok(Overlay::from_rules(matches))
 }
 
-/// Every element one V14 rule matches on the store head: the same paged `query-elements` a
-/// set's rule runs, its rule file in a directory of its own that is removed again.
-pub fn matching_ids(
-    cli: &Path,
+/// Reads all element identities that match one persisted V14 rule.
+pub(crate) fn matching_ids(
+    worker: &Path,
     store: &Path,
     rule: &Json,
-    cancel: &AtomicBool,
-    stats: &Stats,
-) -> Result<Vec<ElementId>, String> {
-    let evaluation = EVALUATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir =
-        std::env::temp_dir().join(format!("beamcraft-vf-{}-{evaluation}", std::process::id()));
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| format!("the rule directory could not be created ({e})"))?;
-    let path = dir.join("rule.json");
-    let result = rule
-        .encode(&limits())
-        .map_err(|e| format!("the filter rule does not encode ({e:?})"))
-        .and_then(|bytes| {
-            std::fs::write(&path, bytes)
-                .map_err(|e| format!("the rule file could not be written ({e})"))
-        })
-        .and_then(|()| query_all(cli, store, &path, cancel, stats));
-    let _ = std::fs::remove_dir_all(&dir);
-    result
-}
-
-/// Counting the evaluations of this process, so two jobs never share one rule directory.
-static EVALUATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Every matching id of one rule, paged at the CLI's page cap.
-fn query_all(
-    cli: &Path,
-    store: &Path,
-    rule: &Path,
-    cancel: &AtomicBool,
-    stats: &Stats,
-) -> Result<Vec<ElementId>, String> {
-    let mut ids = Vec::new();
-    let mut after: Option<String> = None;
-    let pages = MAX_ELEMENTS / 1024;
-    for _ in 0..pages {
-        let mut args = vec![
-            "query-elements".into(),
-            "--store".into(),
-            store.to_string_lossy().into_owned(),
-            "--rule".into(),
-            rule.to_string_lossy().into_owned(),
-            "--limit".into(),
-            "1024".into(),
-        ];
-        if let Some(cursor) = &after {
-            args.extend(["--after".into(), cursor.clone()]);
-        }
-        let output = command::run_cancellable(
-            cli,
-            &args,
-            command::DEADLINE,
-            command::MAX_OUTPUT,
-            cancel,
-            stats,
+    manifest: Option<ContentDigest>,
+    cancel: &Cancellation,
+) -> Result<Vec<ElementId>, ToolError> {
+    if cancel.is_cancelled() {
+        return Err(ToolError::local(
+            "CANCELLED",
+            "the evaluation was cancelled",
+        ));
+    }
+    let store = store.to_str().ok_or_else(|| {
+        ToolError::local("INVALID_ARGUMENT", "the filter store path is not UTF-8")
+    })?;
+    let bytes = rule.encode(&limits()).map_err(|error| {
+        ToolError::local(
+            "INVALID_ARGUMENT",
+            format!("the filter rule does not encode ({error:?})"),
         )
-        .map_err(|e| format!("query-elements failed: {}", e.message))?;
-        let (page, next) = parse_reply(output.code, &output.stdout)?;
-        ids.extend(page);
-        match next {
-            Some(cursor) => after = Some(cursor),
-            None => return Ok(ids),
-        }
-    }
-    Err("more than 65 536 elements match one rule; the set is not applied".into())
-}
-
-/// One `element_query` reply: its page of ids and the `next` cursor, if more follow.
-fn parse_reply(
-    code: Option<i32>,
-    stdout: &[u8],
-) -> Result<(Vec<ElementId>, Option<String>), String> {
-    if code != Some(0) {
-        // A rejection is one JSON object with a stable code; show it, the rule is the cause.
-        let reason = beamcraft_json::decode(stdout, &Limits::DEFAULT)
-            .ok()
-            .and_then(|j| {
-                j.get("code")
-                    .ok()
-                    .and_then(|c| c.string().ok().map(str::to_owned))
-            })
-            .unwrap_or_else(|| "unusable reply".into());
-        return Err(format!("query-elements refused the rule: {reason}"));
-    }
-    let json = beamcraft_json::decode(stdout, &Limits::DEFAULT)
-        .map_err(|_| "query-elements returned an unreadable reply".to_string())?;
-    if json.get("outcome").and_then(Json::string) != Ok("element_query") {
-        return Err("query-elements returned another outcome".into());
-    }
-    let page = json
-        .get("elements")
-        .and_then(Json::array)
-        .map_err(|_| "query-elements returned no element page".to_string())?
-        .iter()
-        .map(|id| {
-            id.string()
-                .ok()
-                .and_then(|s| ElementId::parse(s).ok())
-                .ok_or_else(|| "query-elements returned an unreadable id".to_string())
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let next = match json.get("next") {
-        Ok(Json::Null) | Err(_) => None,
-        Ok(cursor) => Some(
-            cursor
-                .string()
-                .map_err(|_| "query-elements returned an unreadable cursor".to_string())?
-                .to_owned(),
-        ),
-    };
-    Ok((page, next))
+    })?;
+    let rule = String::from_utf8(bytes)
+        .map_err(|_| ToolError::local("INVALID_ARGUMENT", "the filter rule is not UTF-8"))?;
+    let control = command::control_for(cancel.clone())?;
+    Ok(beamcraft_commands::worker::matching_elements_at(
+        worker, store, rule, manifest, &control,
+    )?)
 }
 
 #[cfg(test)]
@@ -901,41 +779,6 @@ mod tests {
     }
 
     #[test]
-    fn replies_parse_pages_and_rejections_carry_the_code() {
-        let reply = Json::object([
-            ("outcome", Json::text("element_query")),
-            (
-                "elements",
-                Json::Array(vec![
-                    Json::text(id(7).to_string()),
-                    Json::text(id(9).to_string()),
-                ]),
-            ),
-            ("next", Json::text(id(9).to_string())),
-            ("model_manifest", Json::Null),
-        ])
-        .encode(&Limits::DEFAULT)
-        .unwrap();
-        let (page, next) = parse_reply(Some(0), &reply).unwrap();
-        assert_eq!(page, vec![id(7), id(9)]);
-        assert_eq!(next, Some(id(9).to_string()));
-        let end = Json::object([
-            ("outcome", Json::text("element_query")),
-            ("elements", Json::Array(Vec::new())),
-            ("next", Json::Null),
-            ("model_manifest", Json::Null),
-        ])
-        .encode(&Limits::DEFAULT)
-        .unwrap();
-        let (page, next) = parse_reply(Some(0), &end).unwrap();
-        assert!(page.is_empty() && next.is_none());
-        let refused = br#"{"outcome":"rejected","code":"NOT_FOUND","message":"no revision"}"#;
-        let error = parse_reply(Some(3), refused).unwrap_err();
-        assert!(error.contains("NOT_FOUND"), "{error}");
-        assert!(parse_reply(Some(0), b"not json").is_err());
-    }
-
-    #[test]
     fn rules_describe_their_field_operator_and_value() {
         assert_eq!(Set::describe(&rule_json("class", 3)), "class eq 3");
         assert_eq!(
@@ -950,33 +793,11 @@ mod tests {
     }
 
     #[test]
-    fn evaluations_use_their_own_rule_directories_and_leave_nothing_behind() {
-        // Without a CLI every rule fails, which is exactly the cancelled-or-refused path: the
-        // directory of each evaluation is removed again, and a second evaluation collides with
-        // nothing because its directory is counted per evaluation.
-        let missing = std::env::temp_dir().join("beamcraft-v17-no-cli");
-        let stats = crate::stats::Stats::default();
-        let never = std::sync::atomic::AtomicBool::new(false);
-        let stop = std::sync::atomic::AtomicBool::new(true);
-        for cancel in [&never, &never, &stop] {
-            assert!(evaluate(&missing, &missing, &class_set(), cancel, &stats).is_err());
-        }
-        let prefix = format!("beamcraft-v17-{}-", std::process::id());
-        // Sibling tests of this process start their own evaluations — among them the window's
-        // automatic default (issue 526). Their directories vanish within milliseconds of the
-        // failed spawn, so wait briefly before holding the nothing-left-behind invariant.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let leftovers = loop {
-            let found: Vec<_> = std::fs::read_dir(std::env::temp_dir())
-                .unwrap()
-                .filter_map(|entry| entry.ok())
-                .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
-                .collect();
-            if found.is_empty() || std::time::Instant::now() > deadline {
-                break found;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        };
-        assert!(leftovers.is_empty(), "{leftovers:?}");
+    fn a_cancelled_evaluation_reports_cancellation_before_spawning() {
+        let missing = Path::new("beamcraft-missing-worker");
+        let cancel = Cancellation::default();
+        cancel.cancel();
+        let error = evaluate(missing, missing, &class_set(), None, &cancel).unwrap_err();
+        assert_eq!(error.code, "CANCELLED");
     }
 }

@@ -10,6 +10,8 @@ use crate::error::ErrorCode;
 
 /// Smallest frame inset in millimetres; the frame must stay a visible rectangle.
 pub const MIN_FRAME_INSET_MM: f64 = 1.0;
+/// Default distance from the paper edge to the drawing frame.
+pub const DEFAULT_FRAME_INSET_MM: f64 = 10.0;
 
 /// Fixed international sheet sizes in portrait orientation, in increasing area.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

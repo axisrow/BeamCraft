@@ -24,6 +24,11 @@ use std::collections::BTreeMap;
 use steel::engine::committed::PlateRecord;
 use steel::model::command::MemberKind;
 
+/// Groups in the default preview page.
+pub const DEFAULT_PAGE_SIZE: usize = 64;
+/// Member identities in each displayed preview group.
+pub const DISPLAYED_MEMBERS: usize = 32;
+
 /// A preview and what it was made from.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NumberingView {

@@ -1,0 +1,300 @@
+#usda 1.0
+(
+    doc = "BeamCraft India environment: the medium weight parallel flange channel (MPC) series of IS 808:2021 (table 8), the parallel-flange channel assortment new to the 2021 edition. The nominal dimensions, areas and masses are the published values of the public standard, re-entered by hand as our own data; no text or table is copied. The series is parallel flange (the printed slope column is 90 degrees on every row); the admitted channel family keeps the root radius R1 and draws the toe sharp, so the printed toe radius R2 is not carried, and two rows whose published area sits more than one percent from the admitted geometry's closed form carry the expected D3 declared-area warning (MPC100, MPC125; the quantities use the published area). Heavier rows of a shared depth - the print's starred rows, ordered by mentioning the mass - take the depth-x-mass designation form. Reference data for modelling; it is not a substitute for the standard itself. Provenance: ATTRIBUTION.md."
+    metersPerUnit = 0.001
+    upAxis = "Z"
+    customLayerData = {
+        string "bim:library:id" = "india-is808-mpc-profiles"
+        string "bim:library:title" = "India hot-rolled sections (IS 808:2021: parallel flange channels)"
+        string "bim:library:version" = "1"
+        string "bim:library:source" = "IS 808:2021 table 8, re-entered by hand as our own data; text layer checked against the table pages' images (archive.org gov.in.is.808.2021) and cross-checked row for row against civilsutras.com; no table copied; retrieved 2026-12-09"
+        string "bim:library:licence" = "MPL-2.0"
+    }
+)
+
+def Scope "Library"
+{
+    def Scope "Profiles"
+    {
+        def Scope "MPC75"
+        {
+            string steel:profile:designation = "MPC75"
+            token steel:profile:family = "channel"
+            double steel:profile:hMm = 75
+            double steel:profile:bMm = 40
+            double steel:profile:twMm = 4.8
+            double steel:profile:tfMm = 7.5
+            double steel:profile:rMm = 8.5
+            double steel:profile:areaMm2 = 910
+            double steel:profile:massPerMeterKg = 7.14
+            string steel:profile:standard = "IS 808:2021"
+        }
+
+        def Scope "MPC100"
+        {
+            string steel:profile:designation = "MPC100"
+            token steel:profile:family = "channel"
+            double steel:profile:hMm = 100
+            double steel:profile:bMm = 50
+            double steel:profile:twMm = 5
+            double steel:profile:tfMm = 7.7
+            double steel:profile:rMm = 9
+            double steel:profile:areaMm2 = 1210
+            double steel:profile:massPerMeterKg = 9.56
+            string steel:profile:standard = "IS 808:2021"
+        }
+
+        def Scope "MPC125"
+        {
+            string steel:profile:designation = "MPC125"
+            token steel:profile:family = "channel"
+            double steel:profile:hMm = 125
+            double steel:profile:bMm = 65
+            double steel:profile:twMm = 5.5
+            double steel:profile:tfMm = 8.1
+            double steel:profile:rMm = 9.5
+            double steel:profile:areaMm2 = 1670
+            double steel:profile:massPerMeterKg = 13.1
+            string steel:profile:standard = "IS 808:2021"
+        }
+
+        def Scope "MPC125x13_7"
+        {
+            string steel:profile:designation = "MPC125x13.7"
+            token steel:profile:family = "channel"
+            double steel:profile:hMm = 125
+            double steel:profile:bMm = 66
+            double steel:profile:twMm = 6
+            double steel:profile:tfMm = 8.1
+            double steel:profile:rMm = 9.5
+            double steel:profile:areaMm2 = 1750
+            double steel:profile:massPerMeterKg = 13.7
+            string steel:profile:standard = "IS 808:2021"
+        }
+
+        def Scope "MPC150"
+        {
+            string steel:profile:designation = "MPC150"
+            token steel:profile:family = "channel"
+            double steel:profile:hMm = 150
+            double steel:profile:bMm = 75
+            double steel:profile:twMm = 5.7
+            double steel:profile:tfMm = 9
+            double steel:profile:rMm = 10
+            double steel:profile:areaMm2 = 2130
+            double steel:profile:massPerMeterKg = 16.8
+            string steel:profile:standard = "IS 808:2021"
+        }
+
+        def Scope "MPC150x17_7"
+        {
+            string steel:profile:designation = "MPC150x17.7"
+            token steel:profile:family = "channel"
+            double steel:profile:hMm = 150
+            double steel:profile:bMm = 76
+            double steel:profile:twMm = 6.5
+            double steel:profile:tfMm = 9
+            double steel:profile:rMm = 10
+            double steel:profile:areaMm2 = 2250
+            double steel:profile:massPerMeterKg = 17.7
+            string steel:profile:standard = "IS 808:2021"
+        }
+
+        def Scope "MPC175"
+        {
+            string steel:profile:designation = "MPC175"
+            token steel:profile:family = "channel"
+            double steel:profile:hMm = 175
+            double steel:profile:bMm = 75
+            double steel:profile:twMm = 6
+            double steel:profile:tfMm = 10.2
+            double steel:profile:rMm = 10.5
+            double steel:profile:areaMm2 = 2490
+            double steel:profile:massPerMeterKg = 19.6
+            string steel:profile:standard = "IS 808:2021"
+        }
+
+        def Scope "MPC175x21_7"
+        {
+            string steel:profile:designation = "MPC175x21.7"
+            token steel:profile:family = "channel"
+            double steel:profile:hMm = 175
+            double steel:profile:bMm = 77
+            double steel:profile:twMm = 7.5
+            double steel:profile:tfMm = 10.2
+            double steel:profile:rMm = 10.5
+            double steel:profile:areaMm2 = 2760
+            double steel:profile:massPerMeterKg = 21.7
+            string steel:profile:standard = "IS 808:2021"
+        }
+
+        def Scope "MPC200"
+        {
+            string steel:profile:designation = "MPC200"
+            token steel:profile:family = "channel"
+            double steel:profile:hMm = 200
+            double steel:profile:bMm = 75
+            double steel:profile:twMm = 6.2
+            double steel:profile:tfMm = 11.4
+            double steel:profile:rMm = 11
+            double steel:profile:areaMm2 = 2840
+            double steel:profile:massPerMeterKg = 22.3
+            string steel:profile:standard = "IS 808:2021"
+        }
+
+        def Scope "MPC200x24_3"
+        {
+            string steel:profile:designation = "MPC200x24.3"
+            token steel:profile:family = "channel"
+            double steel:profile:hMm = 200
+            double steel:profile:bMm = 76
+            double steel:profile:twMm = 7.5
+            double steel:profile:tfMm = 11.4
+            double steel:profile:rMm = 11
+            double steel:profile:areaMm2 = 3090
+            double steel:profile:massPerMeterKg = 24.3
+            string steel:profile:standard = "IS 808:2021"
+        }
+
+        def Scope "MPC225"
+        {
+            string steel:profile:designation = "MPC225"
+            token steel:profile:family = "channel"
+            double steel:profile:hMm = 225
+            double steel:profile:bMm = 80
+            double steel:profile:twMm = 6.5
+            double steel:profile:tfMm = 12.4
+            double steel:profile:rMm = 12
+            double steel:profile:areaMm2 = 3320
+            double steel:profile:massPerMeterKg = 26.1
+            string steel:profile:standard = "IS 808:2021"
+        }
+
+        def Scope "MPC225x30_7"
+        {
+            string steel:profile:designation = "MPC225x30.7"
+            token steel:profile:family = "channel"
+            double steel:profile:hMm = 225
+            double steel:profile:bMm = 83
+            double steel:profile:twMm = 9
+            double steel:profile:tfMm = 12.4
+            double steel:profile:rMm = 12
+            double steel:profile:areaMm2 = 3900
+            double steel:profile:massPerMeterKg = 30.7
+            string steel:profile:standard = "IS 808:2021"
+        }
+
+        def Scope "MPC250"
+        {
+            string steel:profile:designation = "MPC250"
+            token steel:profile:family = "channel"
+            double steel:profile:hMm = 250
+            double steel:profile:bMm = 80
+            double steel:profile:twMm = 7.2
+            double steel:profile:tfMm = 14.1
+            double steel:profile:rMm = 12
+            double steel:profile:areaMm2 = 3890
+            double steel:profile:massPerMeterKg = 30.6
+            string steel:profile:standard = "IS 808:2021"
+        }
+
+        def Scope "MPC250x34_2"
+        {
+            string steel:profile:designation = "MPC250x34.2"
+            token steel:profile:family = "channel"
+            double steel:profile:hMm = 250
+            double steel:profile:bMm = 82
+            double steel:profile:twMm = 9
+            double steel:profile:tfMm = 14.1
+            double steel:profile:rMm = 12
+            double steel:profile:areaMm2 = 4340
+            double steel:profile:massPerMeterKg = 34.2
+            string steel:profile:standard = "IS 808:2021"
+        }
+
+        def Scope "MPC250x38_1"
+        {
+            string steel:profile:designation = "MPC250x38.1"
+            token steel:profile:family = "channel"
+            double steel:profile:hMm = 250
+            double steel:profile:bMm = 84
+            double steel:profile:twMm = 11
+            double steel:profile:tfMm = 14.1
+            double steel:profile:rMm = 12
+            double steel:profile:areaMm2 = 4860
+            double steel:profile:massPerMeterKg = 38.1
+            string steel:profile:standard = "IS 808:2021"
+        }
+
+        def Scope "MPC300"
+        {
+            string steel:profile:designation = "MPC300"
+            token steel:profile:family = "channel"
+            double steel:profile:hMm = 300
+            double steel:profile:bMm = 90
+            double steel:profile:twMm = 7.8
+            double steel:profile:tfMm = 13.6
+            double steel:profile:rMm = 13
+            double steel:profile:areaMm2 = 4620
+            double steel:profile:massPerMeterKg = 36.3
+            string steel:profile:standard = "IS 808:2021"
+        }
+
+        def Scope "MPC300x41_5"
+        {
+            string steel:profile:designation = "MPC300x41.5"
+            token steel:profile:family = "channel"
+            double steel:profile:hMm = 300
+            double steel:profile:bMm = 92
+            double steel:profile:twMm = 10
+            double steel:profile:tfMm = 13.6
+            double steel:profile:rMm = 13
+            double steel:profile:areaMm2 = 5280
+            double steel:profile:massPerMeterKg = 41.5
+            string steel:profile:standard = "IS 808:2021"
+        }
+
+        def Scope "MPC300x46_2"
+        {
+            string steel:profile:designation = "MPC300x46.2"
+            token steel:profile:family = "channel"
+            double steel:profile:hMm = 300
+            double steel:profile:bMm = 94
+            double steel:profile:twMm = 12
+            double steel:profile:tfMm = 13.6
+            double steel:profile:rMm = 13
+            double steel:profile:areaMm2 = 5880
+            double steel:profile:massPerMeterKg = 46.2
+            string steel:profile:standard = "IS 808:2021"
+        }
+
+        def Scope "MPC350"
+        {
+            string steel:profile:designation = "MPC350"
+            token steel:profile:family = "channel"
+            double steel:profile:hMm = 350
+            double steel:profile:bMm = 100
+            double steel:profile:twMm = 8.3
+            double steel:profile:tfMm = 13.5
+            double steel:profile:rMm = 14
+            double steel:profile:areaMm2 = 5430
+            double steel:profile:massPerMeterKg = 42.7
+            string steel:profile:standard = "IS 808:2021"
+        }
+
+        def Scope "MPC400"
+        {
+            string steel:profile:designation = "MPC400"
+            token steel:profile:family = "channel"
+            double steel:profile:hMm = 400
+            double steel:profile:bMm = 100
+            double steel:profile:twMm = 8.8
+            double steel:profile:tfMm = 15.3
+            double steel:profile:rMm = 15
+            double steel:profile:areaMm2 = 6380
+            double steel:profile:massPerMeterKg = 50.1
+            string steel:profile:standard = "IS 808:2021"
+        }
+
+    }
+}

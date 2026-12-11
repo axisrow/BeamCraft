@@ -68,7 +68,7 @@ impl Os {
 pub enum Scope {
     /// Every workspace test and its documentation.
     Full,
-    /// All targets of the CLI package, without building UI.
+    /// All targets of the CLI and its model worker, without building UI.
     Cli,
 }
 impl Scope {
@@ -76,7 +76,7 @@ impl Scope {
     pub const fn cargo_args(self) -> &'static [&'static str] {
         match self {
             Self::Full => &["--workspace"],
-            Self::Cli => &["-p", "beamcraft-cli"],
+            Self::Cli => &["-p", "beamcraft-cli", "-p", "beamcraft-usd-worker"],
         }
     }
     /// The mandatory unfiltered local profile.

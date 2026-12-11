@@ -20,6 +20,7 @@ mod member;
 mod plate;
 mod plate_change;
 mod read;
+pub use read::decode_plate_corners;
 mod write;
 
 pub use connection::*;

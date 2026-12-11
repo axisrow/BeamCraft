@@ -93,6 +93,7 @@ fn plan(repo: &Repo, event: &str, payload: serde_json::Value) -> (Stage, String,
         .arg("ci-plan")
         .env("GITHUB_EVENT_NAME", event)
         .env("GITHUB_EVENT_PATH", path)
+        .env("GITHUB_RUN_ATTEMPT", "1")
         .env("GITHUB_SHA", repo.git(&["rev-parse", "HEAD"]))
         .env("GITHUB_REPOSITORY", "test/repo")
         .env_remove("GITHUB_OUTPUT");

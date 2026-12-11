@@ -7,7 +7,9 @@
 //! says whether the model still matches it).
 
 use crate::command_context::{self, CONTEXT_OPTIONS};
-use beamcraft_commands::numbering::{NumberingView, numbering_preview};
+use beamcraft_commands::numbering::{
+    DEFAULT_PAGE_SIZE, DISPLAYED_MEMBERS, NumberingView, numbering_preview,
+};
 use beamcraft_commands::numbering_approval::{
     ApprovalContext, Approved, StatusView, approve_numbering, numbering_status,
 };
@@ -27,11 +29,7 @@ use std::ffi::OsString;
 
 type Run<T> = Result<T, Refusal>;
 
-/// Groups listed per page.
-const DEFAULT_LIMIT: usize = 64;
 const MAX_LIMIT: usize = 256;
-/// Members listed per group.
-const MAX_MEMBERS: usize = 32;
 
 fn invalid(message: &'static str) -> Refusal {
     Refusal {
@@ -127,7 +125,7 @@ fn paging(options: &BTreeMap<&str, &str>) -> Run<(usize, usize)> {
                 .map_err(|_| invalid("--limit is a number"))
         })
         .transpose()?
-        .unwrap_or(DEFAULT_LIMIT);
+        .unwrap_or(DEFAULT_PAGE_SIZE);
     if limit == 0 || limit > MAX_LIMIT {
         return Err(invalid("--limit is 1 to 256"));
     }
@@ -229,14 +227,7 @@ fn context_of(options: &BTreeMap<&str, &str>) -> Run<ApprovalContext> {
             message: "no identity could be generated",
         })
     };
-    let common = command_context::parse(options, &mut fresh)?;
-    Ok(ApprovalContext {
-        op_id: common.op_id,
-        revision_id: common.revision_id,
-        actor: common.actor,
-        project: common.project,
-        workspace: common.workspace,
-    })
+    command_context::parse(options, &mut fresh)
 }
 
 fn approve(
@@ -345,7 +336,7 @@ fn status_json(status: &StatusView, offset: usize, limit: usize) -> Json {
                 ("id", Json::text(m.id.to_string())),
                 (
                     "kind",
-                    m.kind.map_or(Json::Null, |k| Json::text(kind_token(k))),
+                    m.kind.map_or(Json::Null, |k| Json::text(k.as_str())),
                 ),
                 ("series", Json::text(m.mark.series.clone())),
                 ("number", Json::uint(m.mark.number)),
@@ -375,13 +366,6 @@ fn status_json(status: &StatusView, offset: usize, limit: usize) -> Json {
     ])
 }
 
-fn kind_token(kind: GroupKind) -> &'static str {
-    match kind {
-        GroupKind::Part(k) => k.as_str(),
-        GroupKind::Assembly => "assembly",
-    }
-}
-
 fn view_json(view: &NumberingView, offset: usize, limit: usize) -> Json {
     let groups = &view.preview.groups;
     let page: Vec<Json> = groups
@@ -390,7 +374,7 @@ fn view_json(view: &NumberingView, offset: usize, limit: usize) -> Json {
         .take(limit)
         .map(|g| {
             Json::object([
-                ("kind", Json::text(kind_token(g.kind))),
+                ("kind", Json::text(g.kind.as_str())),
                 ("position", Json::text(g.position.clone())),
                 ("number", Json::uint(g.number)),
                 ("status", Json::text(g.status.as_str())),
@@ -405,14 +389,14 @@ fn view_json(view: &NumberingView, offset: usize, limit: usize) -> Json {
                     Json::Array(
                         g.members
                             .iter()
-                            .take(MAX_MEMBERS)
+                            .take(DISPLAYED_MEMBERS)
                             .map(|m| Json::text(m.to_string()))
                             .collect(),
                     ),
                 ),
                 (
                     "members_truncated",
-                    Json::Bool(g.members.len() > MAX_MEMBERS),
+                    Json::Bool(g.members.len() > DISPLAYED_MEMBERS),
                 ),
                 ("description", Json::text(g.description.clone())),
                 (

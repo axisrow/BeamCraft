@@ -9,8 +9,7 @@
 //! exactly what a store snapshot would. Nothing is written to any store, and no body
 //! becomes a BeamCraft element: the display is read-only, like the reference view it rides.
 
-use crate::plate_cmd::invalid;
-use beamcraft_commands::source_file::read_file;
+use crate::source_file::read_file;
 use beamcraft_engine::scene::{foreign_display_element, foreign_display_id};
 use beamcraft_engine::{ElementId, Limits, ViewPin, ViewSnapshot};
 use beamcraft_ifc::read::{self, MAX_INPUT_BYTES};
@@ -20,7 +19,7 @@ use beamcraft_model::reference::check_source_path;
 use session::Refusal;
 
 /// What one bundle was built from, for the command summary.
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct Facts {
     /// SHA-256 of the source bytes.
     pub digest: String,
@@ -40,11 +39,25 @@ pub struct Facts {
     pub product_count: u64,
 }
 
-/// Builds the view bundle of one received IFC file.
-pub fn bundle(source: &str) -> Result<(Vec<u8>, Facts), Refusal> {
+/// Display facts for one selectable body from the same IFC read as the snapshot.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ForeignBody {
+    /// IFC product entity.
+    pub entity: String,
+    /// Product GlobalId, if present.
+    pub global_id: Option<String>,
+    /// Product name, if present.
+    pub name: Option<String>,
+    /// Minimum and maximum bounds in millimetres.
+    pub bounds: [[f64; 3]; 2],
+}
+
+type BuiltView = (Vec<u8>, Facts, Vec<(usize, ForeignBody)>);
+
+pub(crate) fn bundle(source: &str) -> Result<BuiltView, Refusal> {
     // Before the file system is touched: a URL or a network path is refused on its text alone.
     check_source_path(source).map_err(Refusal::from)?;
-    let cap = usize::try_from(MAX_INPUT_BYTES).map_err(|_| invalid("input cap"))?;
+    let cap = usize::try_from(MAX_INPUT_BYTES).map_err(|_| Refusal::invalid("input cap"))?;
     let bytes = read_file(source, cap).map_err(|code| Refusal {
         rule_id: None,
         code,
@@ -59,7 +72,7 @@ pub fn bundle(source: &str) -> Result<(Vec<u8>, Facts), Refusal> {
 
 /// The bundle of IFC bytes that are already read; separate so tests can pass synthetic
 /// bytes. The string is a static reason the build was refused.
-pub fn build(bytes: &[u8]) -> Result<(Vec<u8>, Facts), &'static str> {
+fn build(bytes: &[u8]) -> Result<BuiltView, &'static str> {
     let shapes = match shapes::read(bytes) {
         Ok(shapes) => shapes,
         Err(read::ReadError::NotAStepFile(_)) => {
@@ -81,6 +94,7 @@ pub fn build(bytes: &[u8]) -> Result<(Vec<u8>, Facts), &'static str> {
     }
     let digest_bytes = shapes.digest.as_bytes();
     let mut elements = Vec::with_capacity(shapes.shapes.len());
+    let mut bodies = Vec::with_capacity(shapes.shapes.len());
     for (ordinal, shape) in shapes.shapes.iter().enumerate() {
         let id = element_id(digest_bytes, ordinal)?;
         let points: Vec<[f64; 3]> = shape
@@ -92,6 +106,18 @@ pub fn build(bytes: &[u8]) -> Result<(Vec<u8>, Facts), &'static str> {
             .map_err(|_| "a body is outside the display bounds")?;
         if let Some(element) = element {
             elements.push(element);
+            bodies.push((
+                ordinal,
+                ForeignBody {
+                    entity: shape.entity.clone(),
+                    global_id: shape.global_id.clone(),
+                    name: shape.name.clone(),
+                    bounds: [
+                        shape.bounds_mm.min.map(f64::from),
+                        shape.bounds_mm.max.map(f64::from),
+                    ],
+                },
+            ));
         }
     }
     let pin = ViewPin::new(shapes.digest, 1);
@@ -112,7 +138,7 @@ pub fn build(bytes: &[u8]) -> Result<(Vec<u8>, Facts), &'static str> {
         shape_count: shapes.shape_count,
         product_count: shapes.product_count,
     };
-    Ok((bundle, facts))
+    Ok((bundle, facts, bodies))
 }
 
 /// A deterministic display identity of one body: the file digest mixed with the ordinal, in
@@ -157,12 +183,13 @@ mod tests {
     #[test]
     fn a_file_builds_a_deterministic_reopenable_bundle() {
         let bytes = shapes_file();
-        let (bundle, facts) = build(&bytes).unwrap();
+        let (bundle, facts, bodies) = build(&bytes).unwrap();
         assert_eq!(facts.elements, 1);
+        assert_eq!(bodies[0].1.name.as_deref(), Some("PL-A"));
         assert_eq!(facts.product_count, 1);
         assert!(bundle.starts_with(b"BCVIEW03"));
         // The same bytes give the same bundle, and the engine reopens it as a snapshot.
-        let (again, same_facts) = build(&bytes).unwrap();
+        let (again, same_facts, _) = build(&bytes).unwrap();
         assert_eq!(bundle, again);
         assert_eq!(facts.token, same_facts.token);
         let reopened = ViewSnapshot::from_bundle(&bundle, &Limits::MAXIMA).unwrap();

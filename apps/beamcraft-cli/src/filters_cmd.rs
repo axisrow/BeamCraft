@@ -30,12 +30,13 @@ pub fn execute(args: &[OsString]) -> (Json, u8) {
 }
 
 fn read_rule(path: &str) -> Run<Json> {
-    let bytes =
-        beamcraft_commands::source_file::read_file(path, 65536).map_err(|code| Refusal {
+    let bytes = beamcraft_commands::source_file::read_file(path, filters::MAX_RULE_BYTES).map_err(
+        |code| Refusal {
             rule_id: None,
             code,
             message: "filter rule file is not usable",
-        })?;
+        },
+    )?;
     beamcraft_json::decode(&bytes, &Limits::DEFAULT)
         .map_err(|_| invalid("filter rule file is invalid JSON"))
 }

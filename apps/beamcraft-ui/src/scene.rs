@@ -219,6 +219,10 @@ pub struct Scene {
     pub max: [f32; 3],
     /// Distinct meshes in digest order.
     pub meshes: Vec<DrawMesh>,
+    /// Each intersection's two scene-relative endpoints followed by its two unit normals.
+    pub intersections: Vec<[[f32; 3]; 4]>,
+    /// World-space joints for snapping, with the current view's visibility and representation.
+    pub(crate) joint_segments: Vec<beamcraft_engine::query::intersection::DisplaySegment>,
     /// Elements drawn.
     pub elements: usize,
     /// Triangles drawn per frame over all instances.
@@ -445,9 +449,12 @@ impl Scene {
         let mut slots: Vec<Option<usize>> = vec![None; snapshot.meshes().len()];
         let mut total = 0usize;
         let mut triangles = 0u64;
+        let visible = |element: &beamcraft_engine::ElementEntry| {
+            shown.is_visible(element.kind) && !overlay.is_some_and(|o| o.hides(element.id))
+        };
         for element in snapshot.elements() {
             // A view's filter overrides may hide an element; it is left out like a hidden kind.
-            if !shown.is_visible(element.kind) || overlay.is_some_and(|o| o.hides(element.id)) {
+            if !visible(element) {
                 continue;
             }
             let reference = element.representation(representation);
@@ -513,11 +520,28 @@ impl Scene {
             }
         }
         meshes.sort_by_key(|m| m.digest);
+        let joint_segments = beamcraft_engine::query::intersection::view_intersection_edges(
+            snapshot,
+            representation,
+            visible,
+        );
+        let intersections = joint_segments
+            .iter()
+            .map(|segment| {
+                let [a, b] = segment
+                    .points
+                    .map(|point| sub(point, origin_mm).map(|x| x as f32));
+                let [na, nb] = segment.normals.map(|normal| normal.map(|x| x as f32));
+                [a, b, na, nb]
+            })
+            .collect();
         Ok(Self {
             origin_mm,
             min,
             max,
             meshes,
+            intersections,
+            joint_segments,
             elements: snapshot.len(),
             triangles,
         })
@@ -547,7 +571,10 @@ impl Scene {
         self.meshes
             .iter()
             .map(|m| (m.vertices.capacity() as u64).saturating_add(m.instances.capacity() as u64))
-            .fold(0, u64::saturating_add)
+            .fold(
+                (self.intersections.capacity() * size_of::<[[f32; 3]; 4]>()) as u64,
+                u64::saturating_add,
+            )
     }
 
     /// Distinct meshes and instances in total.
