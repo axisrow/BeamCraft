@@ -1,0 +1,690 @@
+#usda 1.0
+(
+    doc = "BeamCraft South Africa environment: the universal beam (UB) and universal column (UC) series of hot-rolled parallel-flange I sections, the designations the South African stockists list as stocked. The nominal dimensions, areas and masses are the published values of the public standard EN 10365:2017 (tables 7 and 8), re-entered by hand as our own data; no text or table is copied. The standard specifies no root radii (they vary with individual manufacturers), so every row carries the radius reproducing its published area, the convention the `europe` pack's HL rows already use; the solved values sit between the British Steel and ArcelorMittal producer prints. The rows are the stocked subset only: a series designation no South African stockist lists is not in this library and resolves as NOT_FOUND. The UBP bearing-pile, PFC channel and IPEAA sections are not in this library. Reference data for modelling; it is not a substitute for the standard itself."
+    metersPerUnit = 0.001
+    upAxis = "Z"
+    customLayerData = {
+        string "bim:library:id" = "south-africa-en-10365-ub-uc-profiles"
+        string "bim:library:title" = "South Africa hot-rolled sections (EN 10365: UB, UC)"
+        string "bim:library:version" = "1"
+        string "bim:library:source" = "EN 10365:2017 nominal facts (stocked UB and UC rows) re-entered by hand; dimensions, areas and masses cross-checked against the ArcelorMittal Orange Book, the British Steel UB datasheet and the South African stockist tables; no table copied"
+        string "bim:library:licence" = "MPL-2.0"
+    }
+)
+
+def Scope "Library"
+{
+    def Scope "Profiles"
+    {
+        def Scope "UB203_133_25"
+        {
+            string steel:profile:designation = "UB203x133x25"
+            token steel:profile:family = "i_shape"
+            double steel:profile:hMm = 203.2
+            double steel:profile:bMm = 133.2
+            double steel:profile:twMm = 5.7
+            double steel:profile:tfMm = 7.8
+            double steel:profile:rMm = 7.8
+            double steel:profile:areaMm2 = 3200
+            double steel:profile:massPerMeterKg = 25.1
+            string steel:profile:standard = "EN 10365:2017"
+        }
+
+        def Scope "UB203_133_30"
+        {
+            string steel:profile:designation = "UB203x133x30"
+            token steel:profile:family = "i_shape"
+            double steel:profile:hMm = 206.8
+            double steel:profile:bMm = 133.9
+            double steel:profile:twMm = 6.4
+            double steel:profile:tfMm = 9.6
+            double steel:profile:rMm = 7.5
+            double steel:profile:areaMm2 = 3820
+            double steel:profile:massPerMeterKg = 30
+            string steel:profile:standard = "EN 10365:2017"
+        }
+
+        def Scope "UB254_146_31"
+        {
+            string steel:profile:designation = "UB254x146x31"
+            token steel:profile:family = "i_shape"
+            double steel:profile:hMm = 251.4
+            double steel:profile:bMm = 146.1
+            double steel:profile:twMm = 6
+            double steel:profile:tfMm = 8.6
+            double steel:profile:rMm = 7.8
+            double steel:profile:areaMm2 = 3970
+            double steel:profile:massPerMeterKg = 31.1
+            string steel:profile:standard = "EN 10365:2017"
+        }
+
+        def Scope "UB254_146_37"
+        {
+            string steel:profile:designation = "UB254x146x37"
+            token steel:profile:family = "i_shape"
+            double steel:profile:hMm = 256
+            double steel:profile:bMm = 146.4
+            double steel:profile:twMm = 6.3
+            double steel:profile:tfMm = 10.9
+            double steel:profile:rMm = 7.9
+            double steel:profile:areaMm2 = 4720
+            double steel:profile:massPerMeterKg = 37
+            string steel:profile:standard = "EN 10365:2017"
+        }
+
+        def Scope "UB254_146_43"
+        {
+            string steel:profile:designation = "UB254x146x43"
+            token steel:profile:family = "i_shape"
+            double steel:profile:hMm = 259.6
+            double steel:profile:bMm = 147.3
+            double steel:profile:twMm = 7.2
+            double steel:profile:tfMm = 12.7
+            double steel:profile:rMm = 7.8
+            double steel:profile:areaMm2 = 5480
+            double steel:profile:massPerMeterKg = 43
+            string steel:profile:standard = "EN 10365:2017"
+        }
+
+        def Scope "UB305_102_25"
+        {
+            string steel:profile:designation = "UB305x102x25"
+            token steel:profile:family = "i_shape"
+            double steel:profile:hMm = 305.1
+            double steel:profile:bMm = 101.6
+            double steel:profile:twMm = 5.8
+            double steel:profile:tfMm = 7
+            double steel:profile:rMm = 7.6
+            double steel:profile:areaMm2 = 3160
+            double steel:profile:massPerMeterKg = 24.8
+            string steel:profile:standard = "EN 10365:2017"
+        }
+
+        def Scope "UB305_102_28"
+        {
+            string steel:profile:designation = "UB305x102x28"
+            token steel:profile:family = "i_shape"
+            double steel:profile:hMm = 308.7
+            double steel:profile:bMm = 101.8
+            double steel:profile:twMm = 6
+            double steel:profile:tfMm = 8.8
+            double steel:profile:rMm = 7.8
+            double steel:profile:areaMm2 = 3590
+            double steel:profile:massPerMeterKg = 28.2
+            string steel:profile:standard = "EN 10365:2017"
+        }
+
+        def Scope "UB305_102_33"
+        {
+            string steel:profile:designation = "UB305x102x33"
+            token steel:profile:family = "i_shape"
+            double steel:profile:hMm = 312.7
+            double steel:profile:bMm = 102.4
+            double steel:profile:twMm = 6.6
+            double steel:profile:tfMm = 10.8
+            double steel:profile:rMm = 7.4
+            double steel:profile:areaMm2 = 4180
+            double steel:profile:massPerMeterKg = 32.8
+            string steel:profile:standard = "EN 10365:2017"
+        }
+
+        def Scope "UB305_165_40"
+        {
+            string steel:profile:designation = "UB305x165x40"
+            token steel:profile:family = "i_shape"
+            double steel:profile:hMm = 303.4
+            double steel:profile:bMm = 165
+            double steel:profile:twMm = 6
+            double steel:profile:tfMm = 10.2
+            double steel:profile:rMm = 8.8
+            double steel:profile:areaMm2 = 5130
+            double steel:profile:massPerMeterKg = 40.3
+            string steel:profile:standard = "EN 10365:2017"
+        }
+
+        def Scope "UB305_165_46"
+        {
+            string steel:profile:designation = "UB305x165x46"
+            token steel:profile:family = "i_shape"
+            double steel:profile:hMm = 306.6
+            double steel:profile:bMm = 165.7
+            double steel:profile:twMm = 6.7
+            double steel:profile:tfMm = 11.8
+            double steel:profile:rMm = 8.6
+            double steel:profile:areaMm2 = 5870
+            double steel:profile:massPerMeterKg = 46.1
+            string steel:profile:standard = "EN 10365:2017"
+        }
+
+        def Scope "UB305_165_54"
+        {
+            string steel:profile:designation = "UB305x165x54"
+            token steel:profile:family = "i_shape"
+            double steel:profile:hMm = 310.4
+            double steel:profile:bMm = 166.9
+            double steel:profile:twMm = 7.9
+            double steel:profile:tfMm = 13.7
+            double steel:profile:rMm = 9.1
+            double steel:profile:areaMm2 = 6880
+            double steel:profile:massPerMeterKg = 54
+            string steel:profile:standard = "EN 10365:2017"
+        }
+
+        def Scope "UB356_171_45"
+        {
+            string steel:profile:designation = "UB356x171x45"
+            token steel:profile:family = "i_shape"
+            double steel:profile:hMm = 351.4
+            double steel:profile:bMm = 171.1
+            double steel:profile:twMm = 7
+            double steel:profile:tfMm = 9.7
+            double steel:profile:rMm = 10
+            double steel:profile:areaMm2 = 5730
+            double steel:profile:massPerMeterKg = 45
+            string steel:profile:standard = "EN 10365:2017"
+        }
+
+        def Scope "UB356_171_51"
+        {
+            string steel:profile:designation = "UB356x171x51"
+            token steel:profile:family = "i_shape"
+            double steel:profile:hMm = 355
+            double steel:profile:bMm = 171.5
+            double steel:profile:twMm = 7.4
+            double steel:profile:tfMm = 11.5
+            double steel:profile:rMm = 10.2
+            double steel:profile:areaMm2 = 6490
+            double steel:profile:massPerMeterKg = 51
+            string steel:profile:standard = "EN 10365:2017"
+        }
+
+        def Scope "UB356_171_57"
+        {
+            string steel:profile:designation = "UB356x171x57"
+            token steel:profile:family = "i_shape"
+            double steel:profile:hMm = 358
+            double steel:profile:bMm = 172.2
+            double steel:profile:twMm = 8.1
+            double steel:profile:tfMm = 13
+            double steel:profile:rMm = 10.4
+            double steel:profile:areaMm2 = 7260
+            double steel:profile:massPerMeterKg = 57
+            string steel:profile:standard = "EN 10365:2017"
+        }
+
+        def Scope "UB356_171_67"
+        {
+            string steel:profile:designation = "UB356x171x67"
+            token steel:profile:family = "i_shape"
+            double steel:profile:hMm = 363.4
+            double steel:profile:bMm = 173.2
+            double steel:profile:twMm = 9.1
+            double steel:profile:tfMm = 15.7
+            double steel:profile:rMm = 10.3
+            double steel:profile:areaMm2 = 8550
+            double steel:profile:massPerMeterKg = 67.1
+            string steel:profile:standard = "EN 10365:2017"
+        }
+
+        def Scope "UB406_140_39"
+        {
+            string steel:profile:designation = "UB406x140x39"
+            token steel:profile:family = "i_shape"
+            double steel:profile:hMm = 398
+            double steel:profile:bMm = 141.8
+            double steel:profile:twMm = 6.4
+            double steel:profile:tfMm = 8.6
+            double steel:profile:rMm = 10.5
+            double steel:profile:areaMm2 = 4970
+            double steel:profile:massPerMeterKg = 39
+            string steel:profile:standard = "EN 10365:2017"
+        }
+
+        def Scope "UB406_140_46"
+        {
+            string steel:profile:designation = "UB406x140x46"
+            token steel:profile:family = "i_shape"
+            double steel:profile:hMm = 403.2
+            double steel:profile:bMm = 142.2
+            double steel:profile:twMm = 6.8
+            double steel:profile:tfMm = 11.2
+            double steel:profile:rMm = 10
+            double steel:profile:areaMm2 = 5860
+            double steel:profile:massPerMeterKg = 46
+            string steel:profile:standard = "EN 10365:2017"
+        }
+
+        def Scope "UB406_178_54"
+        {
+            string steel:profile:designation = "UB406x178x54"
+            token steel:profile:family = "i_shape"
+            double steel:profile:hMm = 402.6
+            double steel:profile:bMm = 177.7
+            double steel:profile:twMm = 7.7
+            double steel:profile:tfMm = 10.9
+            double steel:profile:rMm = 10.5
+            double steel:profile:areaMm2 = 6900
+            double steel:profile:massPerMeterKg = 54.1
+            string steel:profile:standard = "EN 10365:2017"
+        }
+
+        def Scope "UB406_178_60"
+        {
+            string steel:profile:designation = "UB406x178x60"
+            token steel:profile:family = "i_shape"
+            double steel:profile:hMm = 406.4
+            double steel:profile:bMm = 177.9
+            double steel:profile:twMm = 7.9
+            double steel:profile:tfMm = 12.8
+            double steel:profile:rMm = 10.1
+            double steel:profile:areaMm2 = 7650
+            double steel:profile:massPerMeterKg = 60.1
+            string steel:profile:standard = "EN 10365:2017"
+        }
+
+        def Scope "UB406_178_67"
+        {
+            string steel:profile:designation = "UB406x178x67"
+            token steel:profile:family = "i_shape"
+            double steel:profile:hMm = 409.4
+            double steel:profile:bMm = 178.8
+            double steel:profile:twMm = 8.8
+            double steel:profile:tfMm = 14.3
+            double steel:profile:rMm = 10
+            double steel:profile:areaMm2 = 8550
+            double steel:profile:massPerMeterKg = 67.1
+            string steel:profile:standard = "EN 10365:2017"
+        }
+
+        def Scope "UB406_178_74"
+        {
+            string steel:profile:designation = "UB406x178x74"
+            token steel:profile:family = "i_shape"
+            double steel:profile:hMm = 412.8
+            double steel:profile:bMm = 179.5
+            double steel:profile:twMm = 9.5
+            double steel:profile:tfMm = 16
+            double steel:profile:rMm = 10.1
+            double steel:profile:areaMm2 = 9450
+            double steel:profile:massPerMeterKg = 74.2
+            string steel:profile:standard = "EN 10365:2017"
+        }
+
+        def Scope "UB457_191_67"
+        {
+            string steel:profile:designation = "UB457x191x67"
+            token steel:profile:family = "i_shape"
+            double steel:profile:hMm = 453.4
+            double steel:profile:bMm = 189.9
+            double steel:profile:twMm = 8.5
+            double steel:profile:tfMm = 12.7
+            double steel:profile:rMm = 10.2
+            double steel:profile:areaMm2 = 8550
+            double steel:profile:massPerMeterKg = 67.1
+            string steel:profile:standard = "EN 10365:2017"
+        }
+
+        def Scope "UB457_191_74"
+        {
+            string steel:profile:designation = "UB457x191x74"
+            token steel:profile:family = "i_shape"
+            double steel:profile:hMm = 457
+            double steel:profile:bMm = 190.4
+            double steel:profile:twMm = 9
+            double steel:profile:tfMm = 14.5
+            double steel:profile:rMm = 10
+            double steel:profile:areaMm2 = 9460
+            double steel:profile:massPerMeterKg = 74.3
+            string steel:profile:standard = "EN 10365:2017"
+        }
+
+        def Scope "UB457_191_82"
+        {
+            string steel:profile:designation = "UB457x191x82"
+            token steel:profile:family = "i_shape"
+            double steel:profile:hMm = 460
+            double steel:profile:bMm = 191.3
+            double steel:profile:twMm = 9.9
+            double steel:profile:tfMm = 16
+            double steel:profile:rMm = 10.3
+            double steel:profile:areaMm2 = 10450
+            double steel:profile:massPerMeterKg = 82
+            string steel:profile:standard = "EN 10365:2017"
+        }
+
+        def Scope "UB457_191_89"
+        {
+            string steel:profile:designation = "UB457x191x89"
+            token steel:profile:family = "i_shape"
+            double steel:profile:hMm = 463.4
+            double steel:profile:bMm = 191.9
+            double steel:profile:twMm = 10.5
+            double steel:profile:tfMm = 17.7
+            double steel:profile:rMm = 10.4
+            double steel:profile:areaMm2 = 11380
+            double steel:profile:massPerMeterKg = 89.3
+            string steel:profile:standard = "EN 10365:2017"
+        }
+
+        def Scope "UB457_191_98"
+        {
+            string steel:profile:designation = "UB457x191x98"
+            token steel:profile:family = "i_shape"
+            double steel:profile:hMm = 467.2
+            double steel:profile:bMm = 192.8
+            double steel:profile:twMm = 11.4
+            double steel:profile:tfMm = 19.6
+            double steel:profile:rMm = 10.4
+            double steel:profile:areaMm2 = 12530
+            double steel:profile:massPerMeterKg = 98.3
+            string steel:profile:standard = "EN 10365:2017"
+        }
+
+        def Scope "UB533_210_82"
+        {
+            string steel:profile:designation = "UB533x210x82"
+            token steel:profile:family = "i_shape"
+            double steel:profile:hMm = 528.3
+            double steel:profile:bMm = 208.8
+            double steel:profile:twMm = 9.6
+            double steel:profile:tfMm = 13.2
+            double steel:profile:rMm = 12.7
+            double steel:profile:areaMm2 = 10470
+            double steel:profile:massPerMeterKg = 82.2
+            string steel:profile:standard = "EN 10365:2017"
+        }
+
+        def Scope "UB533_210_92"
+        {
+            string steel:profile:designation = "UB533x210x92"
+            token steel:profile:family = "i_shape"
+            double steel:profile:hMm = 533.1
+            double steel:profile:bMm = 209.3
+            double steel:profile:twMm = 10.1
+            double steel:profile:tfMm = 15.6
+            double steel:profile:rMm = 12.8
+            double steel:profile:areaMm2 = 11740
+            double steel:profile:massPerMeterKg = 92.1
+            string steel:profile:standard = "EN 10365:2017"
+        }
+
+        def Scope "UB533_210_101"
+        {
+            string steel:profile:designation = "UB533x210x101"
+            token steel:profile:family = "i_shape"
+            double steel:profile:hMm = 536.7
+            double steel:profile:bMm = 210
+            double steel:profile:twMm = 10.8
+            double steel:profile:tfMm = 17.4
+            double steel:profile:rMm = 12.8
+            double steel:profile:areaMm2 = 12870
+            double steel:profile:massPerMeterKg = 101
+            string steel:profile:standard = "EN 10365:2017"
+        }
+
+        def Scope "UB533_210_109"
+        {
+            string steel:profile:designation = "UB533x210x109"
+            token steel:profile:family = "i_shape"
+            double steel:profile:hMm = 539.5
+            double steel:profile:bMm = 210.8
+            double steel:profile:twMm = 11.6
+            double steel:profile:tfMm = 18.8
+            double steel:profile:rMm = 12.9
+            double steel:profile:areaMm2 = 13890
+            double steel:profile:massPerMeterKg = 109
+            string steel:profile:standard = "EN 10365:2017"
+        }
+
+        def Scope "UB533_210_122"
+        {
+            string steel:profile:designation = "UB533x210x122"
+            token steel:profile:family = "i_shape"
+            double steel:profile:hMm = 544.5
+            double steel:profile:bMm = 211.9
+            double steel:profile:twMm = 12.7
+            double steel:profile:tfMm = 21.3
+            double steel:profile:rMm = 12.7
+            double steel:profile:areaMm2 = 15540
+            double steel:profile:massPerMeterKg = 122
+            string steel:profile:standard = "EN 10365:2017"
+        }
+        def Scope "UC152_152_23"
+        {
+            string steel:profile:designation = "UC152x152x23"
+            token steel:profile:family = "i_shape"
+            double steel:profile:hMm = 152.4
+            double steel:profile:bMm = 152.2
+            double steel:profile:twMm = 5.8
+            double steel:profile:tfMm = 6.8
+            double steel:profile:rMm = 7.2
+            double steel:profile:areaMm2 = 2920
+            double steel:profile:massPerMeterKg = 23
+            string steel:profile:standard = "EN 10365:2017"
+        }
+
+        def Scope "UC152_152_30"
+        {
+            string steel:profile:designation = "UC152x152x30"
+            token steel:profile:family = "i_shape"
+            double steel:profile:hMm = 157.6
+            double steel:profile:bMm = 152.9
+            double steel:profile:twMm = 6.5
+            double steel:profile:tfMm = 9.4
+            double steel:profile:rMm = 7.9
+            double steel:profile:areaMm2 = 3830
+            double steel:profile:massPerMeterKg = 30
+            string steel:profile:standard = "EN 10365:2017"
+        }
+
+        def Scope "UC152_152_37"
+        {
+            string steel:profile:designation = "UC152x152x37"
+            token steel:profile:family = "i_shape"
+            double steel:profile:hMm = 161.8
+            double steel:profile:bMm = 154.4
+            double steel:profile:twMm = 8
+            double steel:profile:tfMm = 11.5
+            double steel:profile:rMm = 7.5
+            double steel:profile:areaMm2 = 4710
+            double steel:profile:massPerMeterKg = 37
+            string steel:profile:standard = "EN 10365:2017"
+        }
+
+        def Scope "UC203_203_46"
+        {
+            string steel:profile:designation = "UC203x203x46"
+            token steel:profile:family = "i_shape"
+            double steel:profile:hMm = 203.2
+            double steel:profile:bMm = 203.6
+            double steel:profile:twMm = 7.2
+            double steel:profile:tfMm = 11
+            double steel:profile:rMm = 10
+            double steel:profile:areaMm2 = 5870
+            double steel:profile:massPerMeterKg = 46.1
+            string steel:profile:standard = "EN 10365:2017"
+        }
+
+        def Scope "UC203_203_52"
+        {
+            string steel:profile:designation = "UC203x203x52"
+            token steel:profile:family = "i_shape"
+            double steel:profile:hMm = 206.2
+            double steel:profile:bMm = 204.3
+            double steel:profile:twMm = 7.9
+            double steel:profile:tfMm = 12.5
+            double steel:profile:rMm = 10.3
+            double steel:profile:areaMm2 = 6630
+            double steel:profile:massPerMeterKg = 52
+            string steel:profile:standard = "EN 10365:2017"
+        }
+
+        def Scope "UC203_203_60"
+        {
+            string steel:profile:designation = "UC203x203x60"
+            token steel:profile:family = "i_shape"
+            double steel:profile:hMm = 209.6
+            double steel:profile:bMm = 205.8
+            double steel:profile:twMm = 9.4
+            double steel:profile:tfMm = 14.2
+            double steel:profile:rMm = 10.4
+            double steel:profile:areaMm2 = 7640
+            double steel:profile:massPerMeterKg = 60
+            string steel:profile:standard = "EN 10365:2017"
+        }
+
+        def Scope "UC203_203_71"
+        {
+            string steel:profile:designation = "UC203x203x71"
+            token steel:profile:family = "i_shape"
+            double steel:profile:hMm = 215.8
+            double steel:profile:bMm = 206.4
+            double steel:profile:twMm = 10
+            double steel:profile:tfMm = 17.3
+            double steel:profile:rMm = 10
+            double steel:profile:areaMm2 = 9040
+            double steel:profile:massPerMeterKg = 71
+            string steel:profile:standard = "EN 10365:2017"
+        }
+
+        def Scope "UC203_203_86"
+        {
+            string steel:profile:designation = "UC203x203x86"
+            token steel:profile:family = "i_shape"
+            double steel:profile:hMm = 222.2
+            double steel:profile:bMm = 209.1
+            double steel:profile:twMm = 12.7
+            double steel:profile:tfMm = 20.5
+            double steel:profile:rMm = 10
+            double steel:profile:areaMm2 = 10960
+            double steel:profile:massPerMeterKg = 86.1
+            string steel:profile:standard = "EN 10365:2017"
+        }
+
+        def Scope "UC254_254_73"
+        {
+            string steel:profile:designation = "UC254x254x73"
+            token steel:profile:family = "i_shape"
+            double steel:profile:hMm = 254.1
+            double steel:profile:bMm = 254.6
+            double steel:profile:twMm = 8.6
+            double steel:profile:tfMm = 14.2
+            double steel:profile:rMm = 12.7
+            double steel:profile:areaMm2 = 9310
+            double steel:profile:massPerMeterKg = 73.1
+            string steel:profile:standard = "EN 10365:2017"
+        }
+
+        def Scope "UC254_254_89"
+        {
+            string steel:profile:designation = "UC254x254x89"
+            token steel:profile:family = "i_shape"
+            double steel:profile:hMm = 260.3
+            double steel:profile:bMm = 256.3
+            double steel:profile:twMm = 10.3
+            double steel:profile:tfMm = 17.3
+            double steel:profile:rMm = 12.6
+            double steel:profile:areaMm2 = 11330
+            double steel:profile:massPerMeterKg = 88.9
+            string steel:profile:standard = "EN 10365:2017"
+        }
+
+        def Scope "UC254_254_107"
+        {
+            string steel:profile:designation = "UC254x254x107"
+            token steel:profile:family = "i_shape"
+            double steel:profile:hMm = 266.7
+            double steel:profile:bMm = 258.8
+            double steel:profile:twMm = 12.8
+            double steel:profile:tfMm = 20.5
+            double steel:profile:rMm = 12.8
+            double steel:profile:areaMm2 = 13640
+            double steel:profile:massPerMeterKg = 107
+            string steel:profile:standard = "EN 10365:2017"
+        }
+
+        def Scope "UC254_254_132"
+        {
+            string steel:profile:designation = "UC254x254x132"
+            token steel:profile:family = "i_shape"
+            double steel:profile:hMm = 276.3
+            double steel:profile:bMm = 261.3
+            double steel:profile:twMm = 15.3
+            double steel:profile:tfMm = 25.3
+            double steel:profile:rMm = 12.5
+            double steel:profile:areaMm2 = 16810
+            double steel:profile:massPerMeterKg = 132
+            string steel:profile:standard = "EN 10365:2017"
+        }
+
+        def Scope "UC254_254_167"
+        {
+            string steel:profile:designation = "UC254x254x167"
+            token steel:profile:family = "i_shape"
+            double steel:profile:hMm = 289.1
+            double steel:profile:bMm = 265.2
+            double steel:profile:twMm = 19.2
+            double steel:profile:tfMm = 31.7
+            double steel:profile:rMm = 12.9
+            double steel:profile:areaMm2 = 21290
+            double steel:profile:massPerMeterKg = 167
+            string steel:profile:standard = "EN 10365:2017"
+        }
+
+        def Scope "UC305_305_97"
+        {
+            string steel:profile:designation = "UC305x305x97"
+            token steel:profile:family = "i_shape"
+            double steel:profile:hMm = 307.9
+            double steel:profile:bMm = 305.3
+            double steel:profile:twMm = 9.9
+            double steel:profile:tfMm = 15.4
+            double steel:profile:rMm = 15
+            double steel:profile:areaMm2 = 12340
+            double steel:profile:massPerMeterKg = 96.9
+            string steel:profile:standard = "EN 10365:2017"
+        }
+
+        def Scope "UC305_305_118"
+        {
+            string steel:profile:designation = "UC305x305x118"
+            token steel:profile:family = "i_shape"
+            double steel:profile:hMm = 314.5
+            double steel:profile:bMm = 307.4
+            double steel:profile:twMm = 12
+            double steel:profile:tfMm = 18.7
+            double steel:profile:rMm = 15.2
+            double steel:profile:areaMm2 = 15020
+            double steel:profile:massPerMeterKg = 118
+            string steel:profile:standard = "EN 10365:2017"
+        }
+
+        def Scope "UC305_305_137"
+        {
+            string steel:profile:designation = "UC305x305x137"
+            token steel:profile:family = "i_shape"
+            double steel:profile:hMm = 320.5
+            double steel:profile:bMm = 309.2
+            double steel:profile:twMm = 13.8
+            double steel:profile:tfMm = 21.7
+            double steel:profile:rMm = 15.1
+            double steel:profile:areaMm2 = 17440
+            double steel:profile:massPerMeterKg = 137
+            string steel:profile:standard = "EN 10365:2017"
+        }
+
+        def Scope "UC305_305_158"
+        {
+            string steel:profile:designation = "UC305x305x158"
+            token steel:profile:family = "i_shape"
+            double steel:profile:hMm = 327.1
+            double steel:profile:bMm = 311.2
+            double steel:profile:twMm = 15.8
+            double steel:profile:tfMm = 25
+            double steel:profile:rMm = 15.3
+            double steel:profile:areaMm2 = 20140
+            double steel:profile:massPerMeterKg = 158
+            string steel:profile:standard = "EN 10365:2017"
+        }
+    }
+}

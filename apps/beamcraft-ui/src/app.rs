@@ -8626,7 +8626,7 @@ pub(crate) mod tests {
         let store = root.join("model");
         let hand = root.join("hand");
         for folder in [&store, &hand] {
-            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::create_dir_all(folder).unwrap();
         }
         // The two stores carry the same blank and the same fold: the bench's result and the
         // CLI's own `cut-by-pass` must agree, as the bolt bench's does with its hand store.
