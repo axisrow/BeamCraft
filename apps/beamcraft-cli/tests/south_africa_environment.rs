@@ -1,17 +1,20 @@
 // SPDX-License-Identifier: MPL-2.0
 // SPDX-FileCopyrightText: 2026 Apibim
 // The shipped South Africa environment holds the EN 10365:2017 IPE sections
-// (`profiles-en-10365-ipe.usda`, the IPE rows of the `europe` pack) and the SANS 50025:2009
-// structural steel grades (`materials-sans-50025.usda`), re-entered by hand as our own data.
+// (`profiles-en-10365-ipe.usda`, the IPE rows of the `europe` pack), the EN 10365:2017 UB and
+// UC rows the South African stockists list as stocked (`profiles-en-10365-ub-uc.usda`, the
+// 2026-12-11 series decision) and the SANS 50025:2009 structural steel grades
+// (`materials-sans-50025.usda`), re-entered by hand as our own data.
 // Provenance and licence are in `ATTRIBUTION.md` and in each library's own metadata. The
 // expected areas, masses and densities in this file are the standards' published values.
 
 //! The regional `south-africa` environment end to end through the real `beamcraft` binary
-//! (#714): it is listed with its identity and provenance, a project created with it carries both
-//! libraries in its own copy, an IPE designation and a SANS grade resolve through that copy with
-//! no option naming a file, the declared catalogue area and density drive the quantities, and
-//! what the pack does not publish — the BS UB/UC series, the other EN 10365 series, the grades
-//! of the 2019 EN revision — is refused instead of silently substituted.
+//! (#714): it is listed with its identity and provenance, a project created with it carries its
+//! libraries in its own copy, an IPE, a stocked UB and a stocked UC designation and a SANS
+//! grade resolve through that copy with no option naming a file, the declared catalogue area
+//! and density drive the quantities, and what the pack does not publish — the other EN 10365
+//! series, the UB/UC rows no South African stockist lists, the UBP and PFC series, the excluded
+//! IPEAA, the grades of the 2019 EN revision — is refused instead of silently substituted.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
@@ -74,19 +77,28 @@ fn num(json: &Json, path: &[&str]) -> f64 {
 #[test]
 fn the_shipped_south_africa_environment_lists_its_sections_and_provenance() {
     let f = Fixture::new();
-    // Seventeen entries fit one page of the listing.
-    let listed = f.ok(&["list-library", "--environment", ENVIRONMENT]);
+    // Sixty-five entries fit one page at the raised limit.
+    let listed = f.ok(&[
+        "list-library",
+        "--environment",
+        ENVIRONMENT,
+        "--limit",
+        "256",
+    ]);
     assert_eq!(text(&listed, "outcome"), "library");
     let environment = at(&listed, &["environment"]);
     assert_eq!(text(environment, "id"), "south-africa");
     assert_eq!(text(environment, "version"), "1");
     assert_eq!(
         text(environment, "title"),
-        "South Africa (EN 10365 IPE sections, SANS 50025 grades)"
+        "South Africa (EN 10365 IPE, UB, UC sections, SANS 50025 grades)"
     );
     assert_eq!(
         at(environment, &["libraries"]).array().unwrap(),
-        [Json::text("profiles-en-10365-ipe.usda")]
+        [
+            Json::text("profiles-en-10365-ipe.usda"),
+            Json::text("profiles-en-10365-ub-uc.usda")
+        ]
     );
     assert_eq!(
         at(environment, &["material_libraries"]).array().unwrap(),
@@ -100,10 +112,10 @@ fn the_shipped_south_africa_environment_lists_its_sections_and_provenance() {
             .len(),
         0
     );
-    assert_eq!(num(&listed, &["entry_count"]), 17.0);
+    assert_eq!(num(&listed, &["entry_count"]), 65.0);
     assert_eq!(at(&listed, &["shadowed"]).array().unwrap().len(), 0);
-    let library = &at(&listed, &["libraries"]).array().unwrap()[0];
-    let info = at(library, &["library"]);
+    let libraries = at(&listed, &["libraries"]).array().unwrap();
+    let info = at(&libraries[0], &["library"]);
     assert_eq!(text(info, "id"), "south-africa-en-10365-ipe-profiles");
     assert_eq!(
         text(info, "title"),
@@ -112,8 +124,17 @@ fn the_shipped_south_africa_environment_lists_its_sections_and_provenance() {
     assert_eq!(text(info, "version"), "1");
     assert_eq!(text(info, "licence"), "MPL-2.0");
     assert!(!text(info, "source").is_empty(), "the source is declared");
+    let info = at(&libraries[1], &["library"]);
+    assert_eq!(text(info, "id"), "south-africa-en-10365-ub-uc-profiles");
+    assert_eq!(
+        text(info, "title"),
+        "South Africa hot-rolled sections (EN 10365: UB, UC)"
+    );
+    assert_eq!(text(info, "version"), "1");
+    assert_eq!(text(info, "licence"), "MPL-2.0");
+    assert!(!text(info, "source").is_empty(), "the source is declared");
     let entries = at(&listed, &["entries"]).array().unwrap();
-    assert_eq!(entries.len(), 17);
+    assert_eq!(entries.len(), 65);
     let ipe300 = entries
         .iter()
         .find(|e| text(e, "designation") == "IPE300")
@@ -124,6 +145,18 @@ fn the_shipped_south_africa_environment_lists_its_sections_and_provenance() {
     );
     assert_eq!(num(ipe300, &["parameters_mm", "h"]), 300.0);
     assert_eq!(num(ipe300, &["parameters_mm", "tw"]), 7.1);
+    let ub305 = entries
+        .iter()
+        .find(|e| text(e, "designation") == "UB305x165x40")
+        .unwrap();
+    assert_eq!(
+        text(ub305, "library_id"),
+        "south-africa-en-10365-ub-uc-profiles"
+    );
+    assert_eq!(num(ub305, &["parameters_mm", "h"]), 303.4);
+    assert_eq!(num(ub305, &["parameters_mm", "tw"]), 6.0);
+    assert_eq!(num(ub305, &["area_mm2"]), 5130.0);
+    assert_eq!(num(ub305, &["mass_per_meter_kg"]), 40.3);
 }
 
 #[test]
@@ -147,6 +180,10 @@ fn a_project_created_with_the_south_africa_environment_resolves_designations_and
     assert!(
         copy.join("profiles-en-10365-ipe.usda").is_file(),
         "the project copy holds the IPE library"
+    );
+    assert!(
+        copy.join("profiles-en-10365-ub-uc.usda").is_file(),
+        "the project copy holds the UB and UC library"
     );
     assert!(
         copy.join("materials-sans-50025.usda").is_file(),
@@ -192,10 +229,29 @@ fn a_project_created_with_the_south_africa_environment_resolves_designations_and
     };
     // profile, start, end, kind, material, catalogue area mm2, mass kg (area x length x 7850
     // kg/m3): the S355JR of everyday practice, the S450J0 the 2004 edition the SANS part adopts
-    // still publishes, and the neutral seeded Steel beside them.
-    let cases: [(&str, &str, &str, &str, &str, f64, f64); 3] = [
+    // still publishes, and the neutral seeded Steel beside them; an IPE, a stocked UB and a
+    // stocked UC through the same resolution path.
+    let cases: [(&str, &str, &str, &str, &str, f64, f64); 5] = [
         (
             "IPE300", "0,0,0", "6000,0,0", "beam", "S355JR", 5381.0, 253.4451,
+        ),
+        (
+            "UB254x146x31",
+            "4000,0,0",
+            "10000,0,0",
+            "beam",
+            "S355JR",
+            3970.0,
+            186.987,
+        ),
+        (
+            "UC254x254x73",
+            "4000,0,0",
+            "4000,0,5000",
+            "column",
+            "S450J0",
+            9310.0,
+            365.4175,
         ),
         (
             "IPE200",
@@ -217,9 +273,20 @@ fn a_project_created_with_the_south_africa_environment_resolves_designations_and
         ),
     ];
     // A designation the pack does not publish is refused, not silently substituted: no IPE 250
-    // (the series steps 240 to 270), none of the other EN 10365 series, and none of the BS UB/UC
-    // series of South African practice, which is an open owner question.
-    let absent_profiles = ["IPE250", "HEA200", "UB203x133x25", "UC203x203x46"];
+    // (the series steps 240 to 270), none of the other EN 10365 series, an EN UB/UC row no
+    // South African stockist lists as stocked, the deferred UBP and PFC series, and the IPEAA
+    // section whose mass would betray it. The series question itself is decided (2026-12-11 in
+    // docs/plan/decisions.md): the pack carries the stocked UB and UC subset beside the IPE
+    // rows, and the 2019 EN 10025 edition question stays open.
+    let absent_profiles = [
+        "IPE250",
+        "HEA200",
+        "UB203x102x23",
+        "UC356x368x129",
+        "UBP254x254x85",
+        "PFC200x75x23",
+        "IPEAA200",
+    ];
     // A grade the set does not publish stays NOT_FOUND, never a near match: the grades the 2019
     // EN revision added, the S185 and E295 grades without a specified chemical composition, no
     // bare strength class, no lowercase and no delivery-condition suffix.
@@ -261,7 +328,7 @@ fn a_project_created_with_the_south_africa_environment_resolves_designations_and
         .iter()
         .map(|p| text(p, "designation"))
         .collect();
-    assert_eq!(offered_profiles.len(), 36, "{offered_profiles:?}");
+    assert_eq!(offered_profiles.len(), 84, "{offered_profiles:?}");
     for designation in [
         "IPE100", "IPE120", "IPE140", "IPE160", "IPE180", "IPE200", "IPE220", "IPE240", "IPE270",
         "IPE300", "IPE330", "IPE360", "IPE400", "IPE450", "IPE500", "IPE550", "IPE600",
@@ -272,7 +339,7 @@ fn a_project_created_with_the_south_africa_environment_resolves_designations_and
         );
     }
 
-    // Replies 1..4 carry the members.
+    // Replies 1..6 carry the members.
     for (index, (profile, _, _, _, _, area, mass)) in cases.iter().enumerate() {
         let made = &replies[1 + index];
         assert_eq!(text(made, "outcome"), "member_created", "{profile}");
@@ -282,17 +349,17 @@ fn a_project_created_with_the_south_africa_environment_resolves_designations_and
         close(num(&q, &["mass", "kg"]), *mass, 1e-9);
     }
 
-    // Reply 4: the spent grade is pinned as the catalogue entry itself: the declared grade,
+    // Reply 6: the spent grade is pinned as the catalogue entry itself: the declared grade,
     // standard and density ride into the model, which never needs the library file again.
-    let pinned = list(&replies[4], "definitions");
+    let pinned = list(&replies[6], "definitions");
     assert_eq!(pinned.len(), 1);
     assert_eq!(text(&pinned[0], "kind"), "material");
     assert_eq!(text(&pinned[0], "grade"), "S355JR");
     assert_eq!(text(&pinned[0], "standard"), "SANS 50025-2:2009");
     assert_eq!(at(&pinned[0], &["density_kg_m3"]).float().unwrap(), 7850.0);
 
-    // Reply 5: the two spent grades are no longer offered; the other 25 still are.
-    let remaining = list(&replies[5], "environment_materials");
+    // Reply 7: the two spent grades are no longer offered; the other 25 still are.
+    let remaining = list(&replies[7], "environment_materials");
     assert_eq!(remaining.len(), 25);
     assert!(
         remaining
@@ -301,14 +368,14 @@ fn a_project_created_with_the_south_africa_environment_resolves_designations_and
         "S355JR and S450J0 are spent"
     );
 
-    // Replies 6..16 carry the refusals in the authored order.
+    // Replies 8..14 carry the refusals in the authored order.
     for (index, designation) in absent_profiles
         .iter()
         .chain(absent_grades.iter())
         .enumerate()
     {
         assert_eq!(
-            text(&replies[6 + index], "code"),
+            text(&replies[8 + index], "code"),
             "NOT_FOUND",
             "{designation}"
         );
@@ -318,7 +385,7 @@ fn a_project_created_with_the_south_africa_environment_resolves_designations_and
     // catalogue figures without the environment being named.
     let inspected = f.ok(&["inspect-elements", "--store", &store]);
     let members = at(&inspected, &["members"]).array().unwrap();
-    assert_eq!(members.len(), 3);
+    assert_eq!(members.len(), 5);
     for member in members {
         let stored = at(member, &["stored_quantities"]);
         assert_eq!(text(at(stored, &["volume"]), "freshness"), "current");
