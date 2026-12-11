@@ -47,6 +47,35 @@ impl TaskFixture {
         self.shared.root.join("store")
     }
 
+    fn screenshot_script(&self, lines: &[&[&str]]) -> Command {
+        let script = self.shared.root.join("screenshot-script.json");
+        let json = Json::Array(
+            lines
+                .iter()
+                .map(|line| Json::Array(line.iter().map(|token| Json::text(*token)).collect()))
+                .collect(),
+        );
+        std::fs::write(&script, json.encode(&Limits::DEFAULT).unwrap()).unwrap();
+        let mut command = self.cli();
+        command
+            .arg("run-script")
+            .arg("--store")
+            .arg(self.store())
+            .arg("--file")
+            .arg(script)
+            .arg("--task-screenshot")
+            .arg(self.shared.root.join("final.png"));
+        command
+    }
+
+    fn blocked_screenshot(&self, mut command: Command) -> Json {
+        let output = command.output().unwrap();
+        let reply = beamcraft_json::decode(&output.stdout, &Limits::DEFAULT).unwrap();
+        assert_eq!(output.status.code(), Some(2), "{reply:?}");
+        assert!(!self.shared.root.join("final.png").exists());
+        reply
+    }
+
     fn run(&self, word: &str, arguments: &[&str]) -> (i32, Json) {
         self.run_in(&self.store(), word, arguments)
     }
@@ -342,6 +371,28 @@ fn an_approved_task_reports_omissions_and_keeps_writes_and_exports_available() {
     assert_eq!(text(at(&missing, &["task"]), "sha256"), fixture.digest);
     let bad_revision = text(&missing, "revision_id");
 
+    let store = fixture.store();
+    let store = store.to_str().unwrap();
+    let blocked = fixture.blocked_screenshot(fixture.screenshot_script(&[&[
+        "update-element",
+        "--store",
+        store,
+        "--id",
+        RIB_A,
+        "--name",
+        "Rib A",
+    ]]));
+    let checks = at(&blocked, &["checks"]);
+    assert_eq!(text(checks, "status"), "red");
+    assert_eq!(text(at(checks, &["task"]), "sha256"), fixture.digest);
+    assert_eq!(missing_records(checks), 2);
+    assert_eq!(count(checks, "CORNER_NOT_CUT", "fail"), 2);
+    assert_eq!(
+        text(checks, "revision_id"),
+        text(&fixture.check().1, "revision_id")
+    );
+    assert_ne!(text(checks, "revision_id"), bad_revision);
+
     let remove = fixture.ok("delete-element", &["--id", RIB_B]);
     let checks = at(&remove, &["checks"]);
     assert_eq!(text(checks, "status"), "red");
@@ -350,6 +401,8 @@ fn an_approved_task_reports_omissions_and_keeps_writes_and_exports_available() {
             .iter()
             .any(|row| text(row, "code") == "TASK_MODEL_MISMATCH" && text(row, "target") == RIB_B)
     );
+    let blocked = fixture.blocked_screenshot(fixture.screenshot_script(&[]));
+    assert_eq!(at(&blocked, &["checks"]), checks);
     fixture.ok("undo-revision", &[]);
 
     let destination = fixture.shared.root.join("unchecked.ifc");
@@ -422,6 +475,8 @@ fn an_approved_task_reports_omissions_and_keeps_writes_and_exports_available() {
             .any(|row| text(row, "rule") == "CORNER_OVERCUT"
                 && at(row, &["required_mm"]).float() == Ok(10.0))
     );
+    let blocked = fixture.blocked_screenshot(fixture.screenshot_script(&[]));
+    assert_eq!(at(&blocked, &["checks"]), checks);
 
     fixture.ok("undo-revision", &[]);
     record(&fixture, RECORD_A, RIB_A, "10");
@@ -454,6 +509,14 @@ fn an_approved_task_reports_omissions_and_keeps_writes_and_exports_available() {
     let checks = at(replies.last().unwrap(), &["checks"]);
     assert_eq!(text(checks, "status"), "green", "{checks:?}");
     assert_eq!(fixture.check().0, 0);
+    for word in ["bad-command", "batch-open"] {
+        let blocked = fixture.blocked_screenshot(fixture.screenshot_script(&[&[word]]));
+        assert_eq!(text(at(&blocked, &["checks"]), "status"), "green");
+        assert_eq!(
+            text(at(&blocked, &["task_screenshot"]), "outcome"),
+            "rejected"
+        );
+    }
     let (_, partial) = fixture.run("check-model", &["--element", RIB_A]);
     assert_eq!(text(&partial, "status"), "unknown");
     assert_eq!(
@@ -473,6 +536,8 @@ fn an_approved_task_reports_omissions_and_keeps_writes_and_exports_available() {
     let checks = at(&ambiguous, &["checks"]);
     assert_eq!(text(checks, "status"), "unknown", "{checks:?}");
     assert_eq!(count(checks, "CORNER_NOT_CUT", "unknown"), 1);
+    let blocked = fixture.blocked_screenshot(fixture.screenshot_script(&[]));
+    assert_eq!(at(&blocked, &["checks"]), checks);
 
     let workspace = fixture.shared.root.join("draft");
     let created = fixture.ok(
@@ -503,7 +568,58 @@ fn an_approved_task_reports_omissions_and_keeps_writes_and_exports_available() {
 #[test]
 fn an_unreadable_or_changed_approved_specification_cannot_pass() {
     let fixture = prepare();
+    let store = fixture.store();
+    let store = store.to_str().unwrap();
+    let line = [
+        "update-element",
+        "--store",
+        store,
+        "--id",
+        RIB_A,
+        "--name",
+        "Changed",
+    ];
+    let mut command = fixture.screenshot_script(&[&line]);
+    command
+        .env_remove("BEAMCRAFT_TASK_SPEC")
+        .env_remove("BEAMCRAFT_TASK_SPEC_SHA256");
+    let head = text(&fixture.check().1, "revision_id");
+    let reply = fixture.blocked_screenshot(command);
+    assert_eq!(text(at(&reply, &["checks"]), "status"), "unknown");
+    assert_eq!(
+        text(at(&reply, &["checks", "task"]), "reason"),
+        "TASK_APPROVAL_MISSING"
+    );
+
+    let approved = std::fs::read(&fixture.specification).unwrap();
+    let mut other_project = beamcraft_json::decode(&approved, &Limits::DEFAULT).unwrap();
+    if let Json::Object(fields) = &mut other_project {
+        fields.insert("project_id".to_owned(), Json::text(RIB_A));
+    }
+    let other_project = other_project.encode(&Limits::DEFAULT).unwrap();
+    std::fs::write(&fixture.specification, &other_project).unwrap();
+    let mut command = fixture.screenshot_script(&[&line]);
+    command.env(
+        "BEAMCRAFT_TASK_SPEC_SHA256",
+        Sha256::digest(&other_project).unwrap().to_string(),
+    );
+    let reply = fixture.blocked_screenshot(command);
+    assert_eq!(text(at(&reply, &["checks"]), "status"), "red");
+    let findings = list(at(&reply, &["checks", "task"]), "findings");
+    assert_eq!(
+        text(findings.first().unwrap(), "code"),
+        "TASK_PROJECT_MISMATCH"
+    );
+
     std::fs::write(&fixture.specification, b"{}").unwrap();
+    let reply = fixture.blocked_screenshot(fixture.screenshot_script(&[&line]));
+    assert_eq!(text(at(&reply, &["checks"]), "status"), "unknown");
+    assert_eq!(
+        text(at(&reply, &["checks", "task"]), "code"),
+        "INTEGRITY_ERROR"
+    );
+    assert_eq!(text(&fixture.check().1, "revision_id"), head);
+
     let (code, report) = fixture.check();
     assert_eq!(code, 0);
     assert_eq!(text(&report, "status"), "unknown");
