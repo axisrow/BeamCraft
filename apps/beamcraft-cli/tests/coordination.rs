@@ -13,12 +13,14 @@
 //! `DEPENDENCY_CONFLICT`, an unknown alignment is `DEPENDENCY_UNAVAILABLE`, a non-rigid
 //! placement is `UNSUPPORTED_GEOMETRY`, tampered pinned bytes are `INTEGRITY_ERROR`, and a
 //! coordination revision keeps resolving after the source store disappears and a compaction.
+//! The checkout of a revision — the workspace fork — keeps the layout's rule-named layer
+//! names, and a classic checkout gains no section layer from a name (U20 naming rule).
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use crate::support::{StoreFixture, at, list, text};
 
-use beamcraft_json::Json;
+use beamcraft_json::{Json, Limits};
 use std::fs;
 
 /// The boolean value at `key`, failing the test when absent or not a boolean.
@@ -38,6 +40,10 @@ const ZONE_K1: &str = "019a7bf0-0000-7000-8000-00000000d301";
 const CONNECTION_KM: &str = "019a7bf0-0000-7000-8000-00000000d401";
 const CONNECTION_KMD: &str = "019a7bf0-0000-7000-8000-00000000d402";
 const CONNECTION_NO_FRAME: &str = "019a7bf0-0000-7000-8000-00000000d403";
+const CLASSIC_PROJECT: &str = "019a7bf0-0000-7000-8000-00000000d004";
+const CLASSIC_WORKSPACE: &str = "019a7bf0-0000-7000-8000-00000000d104";
+/// The actor of every `create-project` of this suite.
+const ACTOR: &str = "019a7bf0-0000-7000-8000-00000000a001";
 
 struct Fixture {
     shared: StoreFixture,
@@ -149,6 +155,42 @@ impl Fixture {
             ),
         );
         self.head(store)
+    }
+
+    /// Creates one sectioned synthetic project with `create-project` (a start command without
+    /// the implicit `--store`) and returns its store path.
+    fn sectioned_project(&self, name: &str, code: &str, sections: &str) -> String {
+        let parent = self.shared.root.join("models");
+        fs::create_dir_all(&parent).unwrap();
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_beamcraft"))
+            .args([
+                "create-project",
+                "--parent",
+                parent.to_str().unwrap(),
+                "--name",
+                name,
+                "--code",
+                code,
+                "--sections",
+                sections,
+                "--actor-id",
+                ACTOR,
+                "--config-dir",
+                self.shared.root.join("config").to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        let body = beamcraft_json::decode(&output.stdout, &Limits::DEFAULT).unwrap();
+        assert_eq!(output.status.code(), Some(0), "{body:?}");
+        text(at(&body, &["project"]), "path")
+    }
+
+    /// The layer names of one `open-revision` reply.
+    fn layer_names(opened: &Json) -> Vec<String> {
+        list(opened, "layers")
+            .iter()
+            .map(|l| text(l, "name"))
+            .collect()
     }
 }
 
@@ -756,4 +798,75 @@ fn sections_edit_their_own_stores_only() {
     assert_eq!(f.head("km"), km_revision);
     let shown = f.ok("km", "show-project", &["--project-id", KM_PROJECT]);
     assert_eq!(text(at(&shown, &["descriptor"]), "code"), "2401-DEMO");
+}
+
+#[test]
+fn a_checkout_keeps_the_layout_names_and_a_name_grants_no_authority() {
+    let f = Fixture::new();
+
+    // Positive (U20: checkout follows the naming rule). A sectioned project checked out —
+    // forked as an engineer's workspace — carries the layout's rule-named layers
+    // `<code>[_<zone>]_<section>.usda` and `<code>[_<zone>]_Grids.usda`; the checkout never
+    // renames or collapses them, and no classic `authored.usda` appears.
+    let store = f.sectioned_project("Checkout", "2403-DEMO", "KM,K1:KMD");
+    f.ok(
+        &store,
+        "create-workspace",
+        &[
+            "--workspace-dir",
+            f.shared.root.join("checkout-fork").to_str().unwrap(),
+        ],
+    );
+    let opened = f.ok("checkout-fork", "open-revision", &[]);
+    let layers = Fixture::layer_names(&opened);
+    for expected in [
+        "2403-DEMO_KM.usda",
+        "2403-DEMO_K1_KMD.usda",
+        "2403-DEMO_Grids.usda",
+        "2403-DEMO_K1_Grids.usda",
+    ] {
+        assert!(layers.contains(&expected.to_owned()), "{layers:?}");
+    }
+    assert!(!layers.contains(&"authored.usda".to_owned()), "{layers:?}");
+
+    // Negative: a classic store checked out the same way keeps its classic layers and grows
+    // no rule-named section or grids layer — the name a store would have under the rule
+    // grants no authority. Nothing infers sections from a checkout either: a scoped
+    // workspace forked from the classic checkout is refused.
+    fs::create_dir(f.shared.root.join("classic")).unwrap();
+    f.plate("classic", CLASSIC_PROJECT, CLASSIC_WORKSPACE);
+    f.ok(
+        "classic",
+        "create-workspace",
+        &[
+            "--workspace-dir",
+            f.shared.root.join("classic-fork").to_str().unwrap(),
+        ],
+    );
+    let opened = f.ok("classic-fork", "open-revision", &[]);
+    let layers = Fixture::layer_names(&opened);
+    for kept in ["root.usda", "authored.usda", "derived.usda"] {
+        assert!(layers.contains(&kept.to_owned()), "{layers:?}");
+    }
+    assert!(
+        !layers.iter().any(|l| l.ends_with("_KM.usda")
+            || l.ends_with("_KMD.usda")
+            || l.ends_with("_Grids.usda")),
+        "{layers:?}"
+    );
+    assert_eq!(
+        f.rejected(
+            "classic-fork",
+            "create-workspace",
+            &[
+                "--workspace-dir",
+                f.shared.root.join("w-classic-fork").to_str().unwrap(),
+                "--scope-code",
+                "2403-DEMO",
+                "--scope-section",
+                "KM",
+            ],
+        ),
+        "INVALID_ARGUMENT"
+    );
 }
