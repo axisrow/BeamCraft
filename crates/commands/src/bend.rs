@@ -138,6 +138,24 @@ pub fn bend_plate_record(
     let Some(record) = plates.iter().find(|r| r.authored.id == command.target_id) else {
         return Err(not_found());
     };
+    // A group that generates holes does not serve a folded plate (A10), whether or not it owns
+    // a record on it: the plate folds once no such group lists it or an instance of its
+    // definition, which the fold takes along. The engine refuses it while a group owns one of
+    // its records, with the same rule.
+    let bent_together = instances.group(command.target_id)?;
+    if crate::bolt::bolt_groups(store)?.iter().any(|group| {
+        group.spec.hole_mode == "generate"
+            && group.parts.iter().any(|part| bent_together.contains(part))
+    }) {
+        return Err(beamcraft_model::command::CommandError::new(
+            ErrorCode::DependencyConflict,
+            "target_id",
+            "a bolt group that generates holes lists the plate; set its hole mode to none \
+             before folding the plate",
+        )
+        .with_rule("DV-REL-009")
+        .into());
+    }
     // Every operation id of the project, from all record vocabularies and their retirement
     // histories: a retired identity is never reusable, as in `apply_cut`.
     let used: Vec<OpId> = plates

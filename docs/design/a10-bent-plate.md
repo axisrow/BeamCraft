@@ -124,10 +124,12 @@ boolean on the curved body, no B-Rep and no general solid modelling is involved.
   plate, and the deprecated create-authored holes. A bolt group that generates holes does not
   drill a folded plate: its decision reads the developed outline's box in the flat, which is
   not where the folded material lies (`UNSUPPORTED_GEOMETRY`, field `hole_mode`). The other
-  way round, `bend-plate` refuses a plate while a bolt group owns one of its hole records
-  (`DEPENDENCY_CONFLICT`, `DV-REL-009`): the group regenerates its holes on the flat plate it
-  listed and could not serve the folded one. A copied part carries its records unowned, as
-  before, and folds.
+  way round, `bend-plate` refuses a plate while a bolt group that generates holes lists it or
+  an instance of its definition (`DEPENDENCY_CONFLICT`, `DV-REL-009`), whether or not the group
+  owns one of its hole records: the group regenerates its holes on the flat plates it listed
+  and could not serve a folded one, and a plate it listed without drilling is in that state
+  once folded. The engine refuses the owned records; the adapter reads the groups. A copied
+  part carries its records unowned, as before, and folds.
 * **Consequences.** `add-hole`, `update-hole` and `remove-hole` address a bent plate's records
   in developed coordinates; `bend-plate` on a drilled plate serves the hand-placed holes that
   fall in flat runs; `copy-element` carries the records with fresh identities, as for any
@@ -141,9 +143,13 @@ vertical leg on both of its faces, cut two records of one run together and pin e
 on a blank whose fold line is not axis-aligned every ring vertex of two holes is found at its
 authored place on the developed blank. The kernel tests (`strip_hole.rs`) run the cut on a flat
 strip directly: two holes in one seal, and a face that is not the authored strip refusing. The
-CLI end-to-end tests run `add-hole`, `remove-hole` and bolt groups against the real binary. The
-directional pass of section 7 selects its portions on this foundation; native UI invocation is
-a later slice.
+CLI end-to-end tests run `add-hole`, `remove-hole` and bolt groups against the real binary: a
+fold is refused while a generating group owns a plate's records, lists a plate without drilling
+it, or lists an instance of its definition, and is served once the group gives its holes up.
+The directional pass of section 7 selects its portions on this foundation; native UI invocation
+is a later slice. The bolt panel of the native UI leaves a folded plate undecided in its
+preview and still draws the generated holes of the other parts; the commit refuses. That
+belongs to the UI slice.
 
 ## 7. The directional pass: `cut-by-pass` (upstream #769, item 6a)
 

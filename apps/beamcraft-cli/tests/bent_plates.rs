@@ -30,6 +30,8 @@ const HOLE_OP: &str = "019a7bf0-0000-7000-8000-0000000000a5";
 const HOLE_OP_2: &str = "019a7bf0-0000-7000-8000-0000000000a6";
 const HOLE_OP_3: &str = "019a7bf0-0000-7000-8000-0000000000a7";
 const HOLE_OP_4: &str = "019a7bf0-0000-7000-8000-0000000000a8";
+/// The fold of the turned plate a bolt group lists without drilling it.
+const FOLD_OP_2: &str = "019a7bf0-0000-7000-8000-0000000000a9";
 const GROUP: &str = "019a7bf0-0000-7000-8000-0000000000e1";
 const SYNTHETIC: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -577,12 +579,14 @@ fn a_hole_record_of_a_bent_plate_is_a_hole_of_the_developed_blank() {
 }
 
 /// A bolt group's generated holes stay with the group (A14.4): it regenerates them on the
-/// flat plate it listed and cannot serve a folded one. A fold of a drilled part refuses with
-/// the store unchanged until the group gives its holes up.
+/// flat plates it listed and cannot serve a folded one. A fold of a listed plate refuses with
+/// the store unchanged until the group gives its holes up — also for a plate the group listed
+/// without drilling it, whose edge a bearing ring finds while the axes miss its sheet, and for
+/// an instance of that plate.
 #[test]
 fn a_fold_refuses_a_plate_whose_holes_a_bolt_group_owns() {
     let f = support::StoreFixture::new("a10-owned-holes");
-    let part = |name: &str, z: &str| {
+    let part = |name: &str, origin: &str| {
         let created = ok(
             &f,
             "create-plate",
@@ -594,16 +598,42 @@ fn a_fold_refuses_a_plate_whose_holes_a_bolt_group_owns() {
                 "--thickness",
                 "10",
                 "--translation",
-                &format!("0,0,{z}"),
+                origin,
                 "--name",
                 name,
             ],
         );
         text(at(&created, &["plate"]), "element_id")
     };
-    let low = part("Low", "0");
-    let high = part("High", "10");
-    let parts = format!("{low},{high}");
+    let low = part("Low", "0,-100,0");
+    // Turned 45 degrees about its z axis, lying on the low plate. The row runs 2 mm beside its
+    // edge: the axes cross its box and the first fastener's bearing ring finds the edge, but
+    // the axes pass the sheet by, so the group lists it without drilling it.
+    let turned = text(
+        at(
+            &ok(
+                &f,
+                "create-plate",
+                &[
+                    "--width",
+                    "1000",
+                    "--length",
+                    "1000",
+                    "--thickness",
+                    "10",
+                    "--translation",
+                    "0,0,10",
+                    "--orientation-xyzw",
+                    "0,0,0.3826834323650898,0.9238795325112867",
+                    "--name",
+                    "Turned",
+                ],
+            ),
+            &["plate"],
+        ),
+        "element_id",
+    );
+    let parts = format!("{low},{turned}");
     ok(
         &f,
         "create-bolt-group",
@@ -619,9 +649,9 @@ fn a_fold_refuses_a_plate_whose_holes_a_bolt_group_owns() {
             "--designation",
             "SYN-BOLT-12x50",
             "--point1",
-            "0,250,0",
+            "0,98,0",
             "--point2",
-            "600,250,0",
+            "600,98,0",
             "--plane-normal",
             "0,0,1",
             "--offset-start",
@@ -631,28 +661,55 @@ fn a_fold_refuses_a_plate_whose_holes_a_bolt_group_owns() {
         ],
     );
     assert_eq!(hole_count(&plate_of(&f, &low)), 2);
-    let fold = [
-        "--id",
-        low.as_str(),
-        "--operation-id",
-        FOLD_OP,
-        "--kind",
-        "fold",
-        "--point-a",
-        "0,250,0",
-        "--point-b",
-        "1000,250,0",
-        "--radius",
-        "8",
-        "--angle-rad",
-        "1.5707963267948966",
-    ];
+    assert_eq!(hole_count(&plate_of(&f, &turned)), 0);
+    // The right-angle fold of this test, for `plate` under `operation`.
+    fn fold_of<'a>(plate: &'a str, operation: &'a str) -> Vec<&'a str> {
+        vec![
+            "--id",
+            plate,
+            "--operation-id",
+            operation,
+            "--kind",
+            "fold",
+            "--point-a",
+            "0,250,0",
+            "--point-b",
+            "1000,250,0",
+            "--radius",
+            "8",
+            "--angle-rad",
+            "1.5707963267948966",
+        ]
+    }
+    let fold = fold_of(&low, FOLD_OP);
+    let fold_turned = fold_of(&turned, FOLD_OP_2);
     let before = ok(&f, "open-revision", &[]);
-    let (code, body) = f.run("bend-plate", &fold);
+    for command in [&fold, &fold_turned] {
+        let (code, body) = f.run("bend-plate", command);
+        assert_eq!(code, 2, "{command:?}");
+        assert_eq!(text(&body, "code"), "DEPENDENCY_CONFLICT", "{command:?}");
+    }
+    assert_eq!(ok(&f, "open-revision", &[]), before);
+    // The group may list an instance of the plate instead of the plate itself: bending the
+    // plate folds the instance with it, so the fold waits for the group either way.
+    let twin = text(
+        at(
+            &ok(&f, "copy-instance", &["--id", turned.as_str()]),
+            &["element"],
+        ),
+        "element_id",
+    );
+    let relisted = format!("{low},{twin}");
+    ok(
+        &f,
+        "update-bolt-group",
+        &["--target", GROUP, "--parts", &relisted],
+    );
+    assert_eq!(hole_count(&plate_of(&f, &twin)), 0);
+    let (code, body) = f.run("bend-plate", &fold_turned);
     assert_eq!(code, 2, "{body:?}");
     assert_eq!(text(&body, "code"), "DEPENDENCY_CONFLICT", "{body:?}");
-    assert_eq!(ok(&f, "open-revision", &[]), before);
-    // The group gives its holes up; the plate then folds, without them.
+    // The group gives its holes up; the plates then fold, without them.
     ok(
         &f,
         "update-bolt-group",
@@ -660,9 +717,12 @@ fn a_fold_refuses_a_plate_whose_holes_a_bolt_group_owns() {
     );
     assert_eq!(hole_count(&plate_of(&f, &low)), 0);
     ok(&f, "bend-plate", &fold);
+    ok(&f, "bend-plate", &fold_turned);
     let folded = &plate_of(&f, &low);
     assert_eq!(hole_count(folded), 0);
     assert_eq!(list(folded, "bends").len(), 1);
+    // The listed plate folds with its instance.
+    assert_eq!(list(&plate_of(&f, &twin), "bends").len(), 1);
 }
 
 const PASS_OP: &str = "019a7bf0-0000-7000-8000-0000000000c1";
