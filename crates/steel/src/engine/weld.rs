@@ -4,27 +4,37 @@
 //! A06 welds: the engine's decision on `CreateWeld` (domain vocabulary sections 2.3 and 5.1).
 //!
 //! A weld is a `connection` element whose one `connects` record names exactly two distinct parts,
-//! the main part first. The engine never touches USD: the adapter reads the kinds of the model's
-//! elements into a [`Parts`] value, and the decision here is pure, bounded and deterministic. The
-//! layer engine re-checks the same rules on the authored candidate, so a defect in either place
-//! fails closed.
+//! the main part first. The engine never touches USD: the adapter reads the kinds, membership and
+//! labels of the model's elements into a [`Parts`] value, and the decision here is pure, bounded
+//! and deterministic. The layer engine re-checks the same rules on the authored candidate, so a
+//! defect in either place fails closed.
 //!
 //! Rules: the identity is free (`DUPLICATE_ID`); both parts exist (`NOT_FOUND`) and are plates,
 //! beams or columns (`DV-REL-003`, `INVALID_ARGUMENT`); they are distinct and not the weld itself
 //! (`DV-REL-006`, `DV-REL-007`, admitted by the command). The vocabulary also allows an assembly
 //! as a `connects` target; a weld joins parts, so this slice refuses it as an unsupported target.
+//!
+//! The F04 weld assembly amendment: a workshop weld under `assemble = auto` (the default) also
+//! joins its parts into one assembly in the same command — a new assembly named after the main
+//! part when neither part belongs to one, otherwise the secondary part attaches to the main
+//! part's assembly. Parts already in one assembly change nothing beyond the weld; a part in
+//! another assembly is a `DEPENDENCY_CONFLICT` that refuses the whole command (`DV-REL-004`, a
+//! part belongs to one assembly and is never moved silently). A site weld or `off` never touches
+//! assemblies.
 
-use crate::model::command::{CreateWeld, WeldGeometry};
+use beamcraft_engine::assembly::{Membership, PartKind as MemberKind};
 use beamcraft_engine::footprint::Footprint;
 use beamcraft_engine::solid::SolidMesh;
 use beamcraft_geom::{Frame3, Point3, RigidTransform, Vec3};
 use beamcraft_kernel::profile::{Point2, extrude};
 use beamcraft_kernel::trimesh::TriMesh;
-use beamcraft_model::command::CommandError;
+use beamcraft_model::command::{AttachToAssembly, CommandError};
 use beamcraft_model::digest::{ContentDigest, Sha256};
 use beamcraft_model::error::ErrorCode;
 use beamcraft_model::id::ElementId;
 use std::collections::BTreeMap;
+
+use crate::model::command::{CreateWeld, WeldAssemble, WeldGeometry, WeldLocation};
 
 /// The kind of an element as far as a weld is concerned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,10 +47,42 @@ pub enum PartKind {
     Other,
 }
 
-/// The elements of a model and their kinds.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// The elements of a model and their kinds, membership and labels — the facts the weld decision
+/// and the assembly amendment read.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Parts {
     pub(crate) kinds: BTreeMap<ElementId, PartKind>,
+    pub(crate) membership: Membership,
+    pub(crate) names: BTreeMap<ElementId, String>,
+}
+
+/// The assembly work the weld assembly amendment adds to one workshop weld.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AssemblyWork {
+    /// A new assembly with this identity and this name (the main part's label): both parts
+    /// attach to it and the first part is named as its main part.
+    Create {
+        /// The new assembly's identity, derived per operation.
+        assembly_id: ElementId,
+        /// The label of the main part.
+        name: String,
+    },
+    /// The secondary part attaches to the assembly the main part already belongs to; the main
+    /// part of that assembly does not change.
+    Join {
+        /// The assembly the main part belongs to.
+        assembly_id: ElementId,
+    },
+}
+
+/// The decision on one `CreateWeld`: the footprint of the whole command (the weld and, for a
+/// workshop weld under the amendment, the assembly step) and the assembly work to author.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WeldPlan {
+    /// The declared footprint of the whole command.
+    pub footprint: Footprint,
+    /// The assembly work; `None` for a site weld, `off`, or parts already in one assembly.
+    pub assembly: Option<AssemblyWork>,
 }
 
 fn error(code: ErrorCode, field: &'static str, message: &'static str) -> CommandError {
@@ -53,13 +95,39 @@ impl Parts {
         self.kinds.insert(id, kind);
     }
 
+    /// Records a supported element in the membership index the amendment reads.
+    pub fn insert_member(&mut self, id: ElementId, kind: MemberKind) {
+        self.membership.insert(id, kind);
+    }
+
+    /// Records the `part-of` target of a part.
+    pub fn set_parent(&mut self, part: ElementId, assembly: ElementId) {
+        self.membership.set_parent(part, assembly);
+    }
+
+    /// Records the main part of an assembly (A16.1).
+    pub fn set_main_part(&mut self, assembly: ElementId, part: ElementId) {
+        self.membership.set_main_part(assembly, part);
+    }
+
+    /// Records an element's label.
+    pub fn set_name(&mut self, id: ElementId, name: String) {
+        self.names.insert(id, name);
+    }
+
     /// The kind of an element, if it is in the model.
     pub fn kind(&self, id: &ElementId) -> Option<PartKind> {
         self.kinds.get(id).copied()
     }
 
-    /// Decides a weld creation and returns its footprint. Errors leave nothing applied.
-    pub fn create(&self, command: &CreateWeld) -> Result<Footprint, CommandError> {
+    /// Decides a weld creation under the weld assembly amendment and returns the whole command's
+    /// plan. `assembly_id` names the assembly a workshop weld would create; it must be free and
+    /// distinct from the weld. Errors leave nothing applied.
+    pub fn plan(
+        &self,
+        command: &CreateWeld,
+        assembly_id: ElementId,
+    ) -> Result<WeldPlan, CommandError> {
         command.validate_arguments()?;
         if self.kinds.contains_key(&command.new_id) {
             return Err(error(
@@ -97,7 +165,98 @@ impl Parts {
                 }
             }
         }
-        Footprint::for_weld(command.new_id, [command.main_id, command.secondary_id])
+        let assembly = self.assembly_work(command, assembly_id)?;
+        let mut footprint =
+            Footprint::for_weld(command.new_id, [command.main_id, command.secondary_id])?;
+        match &assembly {
+            None => {}
+            Some(AssemblyWork::Create { assembly_id, .. }) => {
+                // One new assembly element; both parts attach to it with their `part-of`
+                // records, and the first part is named as its main part. The reads of the new
+                // assembly's lifecycle and relationships are satisfied by this same
+                // transaction's writes, and a concurrent create of the same identity conflicts.
+                footprint = footprint.union(Footprint::for_create(*assembly_id, None)?)?;
+                footprint =
+                    footprint.union(Footprint::for_part_of(command.main_id, &[*assembly_id])?)?;
+                footprint = footprint.union(Footprint::for_part_of(
+                    command.secondary_id,
+                    &[*assembly_id],
+                )?)?;
+                footprint =
+                    footprint.union(Footprint::for_main_part(*assembly_id, command.main_id)?)?;
+            }
+            Some(AssemblyWork::Join { assembly_id }) => {
+                // The secondary part attaches to the main part's assembly: the attach engine
+                // decides and declares the reads of the chain above the assembly, so a
+                // concurrent membership change anywhere on it conflicts.
+                let attach = self.membership.attach(&AttachToAssembly {
+                    part_id: command.secondary_id,
+                    assembly_id: *assembly_id,
+                })?;
+                footprint = footprint.union(attach.footprint)?;
+            }
+        }
+        Ok(WeldPlan {
+            footprint,
+            assembly,
+        })
+    }
+
+    /// The amendment table: what assembly work a workshop weld performs, if any. A refused step
+    /// refuses the whole command (`DEPENDENCY_CONFLICT`); nothing is created and no part moves.
+    fn assembly_work(
+        &self,
+        command: &CreateWeld,
+        assembly_id: ElementId,
+    ) -> Result<Option<AssemblyWork>, CommandError> {
+        if command.assemble == WeldAssemble::Off || command.weld.location != WeldLocation::Workshop
+        {
+            return Ok(None);
+        }
+        let main_parent = self.membership.parent(&command.main_id);
+        let secondary_parent = self.membership.parent(&command.secondary_id);
+        match (main_parent, secondary_parent) {
+            // Both parts already in one assembly: only the weld is created.
+            (Some(a), Some(b)) if a == b => Ok(None),
+            // The main part is in an assembly: the secondary part joins it, the main part of
+            // that assembly does not change.
+            (Some(assembly), None) => Ok(Some(AssemblyWork::Join {
+                assembly_id: assembly,
+            })),
+            // The secondary part is in an assembly and the main part is not: the user detaches
+            // first; a part is never moved silently.
+            (None, Some(_)) => Err(error(
+                ErrorCode::DependencyConflict,
+                "secondary_id",
+                "the part welded to the main part is a member of an assembly; detach it first",
+            )
+            .with_rule("DV-REL-004")),
+            // Two different assemblies: the same refusal.
+            (Some(_), Some(_)) => Err(error(
+                ErrorCode::DependencyConflict,
+                "secondary_id",
+                "the two parts are members of different assemblies; detach them first",
+            )
+            .with_rule("DV-REL-004")),
+            // Neither part is in an assembly: a new assembly named after the main part.
+            (None, None) => {
+                if assembly_id == command.new_id || self.kinds.contains_key(&assembly_id) {
+                    return Err(error(
+                        ErrorCode::DuplicateId,
+                        "assembly_id",
+                        "the assembly identity is not free",
+                    ));
+                }
+                let name = self.names.get(&command.main_id).cloned().ok_or_else(|| {
+                    error(
+                        ErrorCode::IntegrityError,
+                        "main_id",
+                        "the main part has no readable label",
+                    )
+                })?;
+                Ok(Some(AssemblyWork::Create { assembly_id, name }))
+            }
+        }
     }
 }
 
@@ -286,6 +445,17 @@ mod tests {
                 side: WeldSide::Other,
             },
             geometry: None,
+            assemble: WeldAssemble::Auto,
+        }
+    }
+
+    fn workshop(main: u32, secondary: u32) -> CreateWeld {
+        CreateWeld {
+            weld: WeldSpec {
+                location: WeldLocation::Workshop,
+                ..command(main, secondary).weld
+            },
+            ..command(main, secondary)
         }
     }
 
@@ -298,14 +468,42 @@ mod tests {
         parts
     }
 
+    /// A model of the amendment cases: plates `1`, `2` and `6`, the assembly `3` whose main
+    /// part is plate `1` and that also holds plate `2`, and one unrelated assembly `7`.
+    fn assembled_parts() -> Parts {
+        let mut parts = parts();
+        parts.insert(id(6), PartKind::Part);
+        parts.insert(id(7), PartKind::Assembly);
+        parts.set_name(id(1), "P1".into());
+        parts.set_name(id(2), "P2".into());
+        parts.set_name(id(6), "P6".into());
+        for part in [id(1), id(2), id(6)] {
+            parts.insert_member(part, MemberKind::Plate);
+        }
+        parts.insert_member(id(3), MemberKind::Assembly);
+        parts.insert_member(id(7), MemberKind::Assembly);
+        parts.set_parent(id(1), id(3));
+        parts.set_parent(id(2), id(3));
+        parts.set_main_part(id(3), id(1));
+        parts.set_name(id(3), "Frame".into());
+        parts.set_name(id(7), "Other".into());
+        parts
+    }
+
+    fn entry(target: ElementId, group: Group) -> Entry {
+        Entry {
+            target: Target::Element(target),
+            group,
+        }
+    }
+
     #[test]
-    fn a_weld_reads_both_parts_and_writes_only_itself() {
-        let footprint = parts().create(&command(1, 2)).unwrap();
+    fn a_site_weld_reads_both_parts_and_writes_only_itself() {
+        let plan = parts().plan(&command(1, 2), id(8)).unwrap();
+        assert_eq!(plan.assembly, None);
+        let footprint = &plan.footprint;
         for part in [id(1), id(2)] {
-            let lifecycle = Entry {
-                target: Target::Element(part),
-                group: Group::Lifecycle,
-            };
+            let lifecycle = entry(part, Group::Lifecycle);
             assert!(footprint.reads().contains(&lifecycle));
             assert!(
                 !footprint
@@ -326,7 +524,7 @@ mod tests {
     #[test]
     fn missing_wrong_kind_and_taken_identities_are_refused() {
         let parts = parts();
-        let code = |c: CreateWeld| parts.create(&c).unwrap_err().code;
+        let code = |c: CreateWeld| parts.plan(&c, id(8)).unwrap_err().code;
         assert_eq!(code(command(1, 7)), ErrorCode::NotFound);
         assert_eq!(code(command(3, 1)), ErrorCode::UnsupportedGeometry);
         assert_eq!(code(command(1, 4)), ErrorCode::InvalidArgument);
@@ -336,6 +534,158 @@ mod tests {
             ..command(1, 2)
         };
         assert_eq!(code(taken), ErrorCode::DuplicateId);
+    }
+
+    #[test]
+    fn a_workshop_weld_of_two_free_parts_creates_one_named_assembly() {
+        let mut parts = parts();
+        parts.set_name(id(1), "P1".into());
+        parts.set_name(id(2), "P2".into());
+        for part in [id(1), id(2)] {
+            parts.insert_member(part, MemberKind::Plate);
+        }
+        let plan = parts.plan(&workshop(1, 2), id(8)).unwrap();
+        assert_eq!(
+            plan.assembly,
+            Some(AssemblyWork::Create {
+                assembly_id: id(8),
+                name: "P1".into(),
+            })
+        );
+        // The weld's seven groups, the assembly's seven, and one relationship write per part.
+        assert_eq!(plan.footprint.writes().len(), 16);
+        for (target, group) in [
+            (id(8), Group::Lifecycle),
+            (id(8), Group::Label),
+            (id(1), Group::Relationship),
+            (id(2), Group::Relationship),
+        ] {
+            assert!(plan.footprint.writes().contains(&entry(target, group)));
+        }
+        // A concurrent change of either part's membership conflicts: their relationships are read.
+        for part in [id(1), id(2)] {
+            assert!(
+                plan.footprint
+                    .reads()
+                    .contains(&entry(part, Group::Relationship))
+            );
+        }
+    }
+
+    #[test]
+    fn a_workshop_weld_of_a_second_part_attaches_it_to_the_main_parts_assembly() {
+        let plan = assembled_parts().plan(&workshop(1, 6), id(8)).unwrap();
+        assert_eq!(
+            plan.assembly,
+            Some(AssemblyWork::Join { assembly_id: id(3) })
+        );
+        // The weld's own groups and the third part's relationship; the assembly and its main
+        // part are not written.
+        assert_eq!(plan.footprint.writes().len(), 8);
+        assert!(
+            plan.footprint
+                .writes()
+                .contains(&entry(id(6), Group::Relationship))
+        );
+        assert!(
+            !plan
+                .footprint
+                .writes()
+                .contains(&entry(id(3), Group::Relationship))
+        );
+        // A concurrent membership change of the third part or of the assembly conflicts.
+        for target in [id(6), id(3)] {
+            assert!(
+                plan.footprint
+                    .reads()
+                    .contains(&entry(target, Group::Relationship))
+            );
+        }
+    }
+
+    #[test]
+    fn a_weld_of_two_parts_already_in_one_assembly_creates_only_the_weld() {
+        let parts = assembled_parts();
+        let plan = parts.plan(&workshop(1, 2), id(8)).unwrap();
+        assert_eq!(plan.assembly, None);
+        assert_eq!(
+            plan.footprint,
+            Footprint::for_weld(id(9), [id(1), id(2)]).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_site_weld_and_off_never_touch_assemblies() {
+        let parts = assembled_parts();
+        // Site: even two free parts build nothing.
+        let site = parts.plan(&command(1, 6), id(8)).unwrap();
+        assert_eq!(site.assembly, None);
+        assert_eq!(
+            site.footprint,
+            Footprint::for_weld(id(9), [id(1), id(6)]).unwrap()
+        );
+        // Off: a workshop weld of two free parts builds nothing either.
+        let off = CreateWeld {
+            assemble: WeldAssemble::Off,
+            ..workshop(1, 6)
+        };
+        let plan = parts.plan(&off, id(8)).unwrap();
+        assert_eq!(plan.assembly, None);
+        assert_eq!(
+            plan.footprint,
+            Footprint::for_weld(id(9), [id(1), id(6)]).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_conflicting_membership_refuses_the_whole_command() {
+        // The secondary part is in an assembly and the main part is not.
+        let mut joined = parts();
+        for part in [id(1), id(2)] {
+            joined.insert_member(part, MemberKind::Plate);
+            joined.set_name(part, "P".into());
+        }
+        joined.insert_member(id(3), MemberKind::Assembly);
+        joined.set_parent(id(2), id(3));
+        assert_eq!(
+            joined.plan(&workshop(1, 2), id(8)).unwrap_err().code,
+            ErrorCode::DependencyConflict
+        );
+        // The parts are in two different assemblies.
+        let mut split = parts();
+        for part in [id(1), id(2)] {
+            split.insert_member(part, MemberKind::Plate);
+            split.set_name(part, "P".into());
+        }
+        for assembly in [id(3), id(7)] {
+            split.insert_member(assembly, MemberKind::Assembly);
+        }
+        split.set_parent(id(1), id(3));
+        split.set_parent(id(2), id(7));
+        assert_eq!(
+            split.plan(&workshop(1, 2), id(8)).unwrap_err().code,
+            ErrorCode::DependencyConflict
+        );
+    }
+
+    #[test]
+    fn the_assembly_identity_must_be_free_and_distinct_from_the_weld() {
+        let mut parts = parts();
+        for part in [id(1), id(2)] {
+            parts.insert_member(part, MemberKind::Plate);
+            parts.set_name(part, "P".into());
+        }
+        let weld_is_assembly = parts.plan(&workshop(1, 2), id(9)).unwrap_err().code;
+        assert_eq!(weld_is_assembly, ErrorCode::DuplicateId);
+        let taken = CreateWeld {
+            new_id: id(9),
+            ..workshop(1, 2)
+        };
+        parts.insert(id(8), PartKind::Part);
+        assert_eq!(
+            parts.plan(&taken, id(8)).unwrap_err().code,
+            ErrorCode::DuplicateId
+        );
     }
 
     fn geometry(path: &[[f64; 3]]) -> WeldGeometry {

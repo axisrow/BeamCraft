@@ -672,6 +672,10 @@ fn reported_kinds_cover_lifecycle_and_read_write_dependencies() {
         "workshop",
         "--side",
         "arrow",
+        // The subject is the plain weld's read dependency on its part; the assembly
+        // amendment would add its own conflicts to the report.
+        "--assemble",
+        "off",
     ]);
     f.ok(&["delete-element", "--store", f.s("a"), "--id", &id(11)]);
     f.publish("a");

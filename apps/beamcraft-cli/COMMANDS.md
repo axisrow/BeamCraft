@@ -738,9 +738,10 @@ write.
 
 ```text
 create-weld --store ROOT --name TEXT --main UUID --secondary UUID --size MM
-    --location workshop|site --side arrow|other|both [--type fillet] [--path X,Y,Z;X,Y,Z;...]
-    [--all-around true|false] [--contour none|flush|concave|convex] [--new-id UUID] [--op-id UUID]
-    [--revision-id UUID] [--actor-id UUID] [--project-id UUID] [--workspace-id UUID]
+    --location workshop|site --side arrow|other|both [--assemble auto|off] [--type fillet]
+    [--path X,Y,Z;X,Y,Z;...] [--all-around true|false] [--contour none|flush|concave|convex]
+    [--new-id UUID] [--op-id UUID] [--revision-id UUID] [--actor-id UUID] [--project-id UUID]
+    [--workspace-id UUID]
 ```
 
 ### welds

@@ -7,10 +7,14 @@
 //! A weld is an element of kind `connection` with its own UUIDv7, label and identity placement,
 //! explicitly authored weld properties (type, size, workshop or site, side) and one
 //! `bim:connects` record naming the main part, then the part welded to it. It has no material and
-//! no derived body: no solid weld geometry is promised. The record lives with the weld, so the
-//! parts are only read. The engine ([`steel::engine::weld`]) decides the identity and the
-//! parts' kinds from the head model; the layer engine re-checks the same rules on the candidate
-//! and the strict verifier on the committed bytes.
+//! no derived body: no solid weld geometry is promised. The record lives with the weld; the
+//! engine ([`steel::engine::weld`]) decides the identity, the parts' kinds and the assembly step
+//! of the weld assembly amendment from the head model; the layer engine re-checks the same rules
+//! on the candidate and the strict verifier on the committed bytes.
+//!
+//! Under the amendment a workshop weld (`assemble = auto`, the default) also joins its two parts
+//! into one assembly in the same revision: one transaction and one undo unit for the weld and
+//! the assembly work. Deleting the weld later keeps the assembly.
 //!
 //! Replay of an `op_id` is decided from the revision the host ledger recorded for it: the
 //! operation is a replay only when that revision created exactly this weld (present there, absent
@@ -24,10 +28,11 @@ use crate::plate::{
     text,
 };
 use crate::publication::{PublishRequest, changed_layers, publish_revision};
+use beamcraft_engine::assembly::PartKind as MemberKind;
 use beamcraft_engine::footprint::Footprint;
 use beamcraft_host::revision::{CommitHook, CommitOutcome, RevisionError, RevisionStore};
 use beamcraft_layer_engine::authored::{
-    Change, Element, Placement as LayerPlacement, Prepare, schema_identity, validate_layers,
+    Change, Element, Placement as LayerPlacement, Prepare, Shape, schema_identity, validate_layers,
 };
 use beamcraft_layer_engine::{Control, OpenRequest, Prim, Reader, Value};
 use beamcraft_model::command::CommandError;
@@ -36,13 +41,13 @@ use beamcraft_model::error::ErrorCode;
 use beamcraft_model::id::ElementId;
 use session::Refusal;
 use session::pipeline::{
-    RevisionSummary, base_of, control, digest_of, host_uuid, integrity, load_base, open_base,
-    summarize,
+    RevisionSummary, base_of, control, default_command_id, digest_of, host_uuid, integrity,
+    load_base, open_base, summarize,
 };
 use std::collections::BTreeMap;
 use steel::engine::quantity::QuantityRecord;
 use steel::engine::transaction::PriorOp;
-use steel::engine::weld::{PartKind, Parts};
+use steel::engine::weld::{AssemblyWork, PartKind, Parts, WeldPlan};
 use steel::layer as steel_layer;
 use steel::layer::{Weld, WeldPath};
 use steel::model::command::{
@@ -92,6 +97,9 @@ pub struct WeldChange {
     pub footprint: Option<Footprint>,
     /// Names of the layers whose bytes changed (empty for a replay).
     pub changed_layers: Vec<String>,
+    /// The assembly work the amendment performed; `None` for a replay, a site weld, `off`, or
+    /// parts already in one assembly.
+    pub assembly: Option<AssemblyWork>,
     /// The welds of the resulting head.
     pub welds: Vec<WeldView>,
 }
@@ -208,10 +216,10 @@ fn model_of(request: &OpenRequest, control: &Control) -> Result<Model, Refusal> 
             && prim.sources.iter().all(|s| s.owned)
             && property(prim, "bim:schemaVersion").and_then(text) == Some("0.1.0")
             && property(prim, "bim:geometryMode").and_then(text) == Some("parametric");
-        let kind = match property(prim, "bim:elementKind")
+        let element_kind = property(prim, "bim:elementKind")
             .and_then(text)
-            .filter(|_| supported)
-        {
+            .filter(|_| supported);
+        let kind = match element_kind {
             Some("plate" | "beam" | "column") => PartKind::Part,
             Some("assembly") => PartKind::Assembly,
             Some("connection")
@@ -226,6 +234,49 @@ fn model_of(request: &OpenRequest, control: &Control) -> Result<Model, Refusal> 
             _ => PartKind::Other,
         };
         model.parts.insert(id, kind);
+        // The amendment reads the membership facts of the supported elements: the kind, the
+        // label, the `part-of` target and, for an assembly, the main part. The structural
+        // validator has verified the records, so an unreadable one is a damaged store.
+        let member = element_kind.and_then(|kind| match kind {
+            "plate" => Some(MemberKind::Plate),
+            "beam" => Some(MemberKind::Beam),
+            "column" => Some(MemberKind::Column),
+            "assembly" => Some(MemberKind::Assembly),
+            _ => None,
+        });
+        if let Some(member) = member {
+            model.parts.insert_member(id, member);
+            let name = property(prim, "bim:name")
+                .and_then(text)
+                .ok_or_else(|| integrity("a supported element has no label"))?;
+            model.parts.set_name(id, name.to_owned());
+            if let Some(r) = prim.relationships.iter().find(|r| r.name == "bim:partOf") {
+                match r.targets.as_slice() {
+                    [] => {}
+                    [target] => {
+                        let parent = by_path
+                            .get(target.as_str())
+                            .copied()
+                            .ok_or_else(|| integrity("part-of target is not an element"))?;
+                        model.parts.set_parent(id, parent);
+                    }
+                    _ => return Err(integrity("element has more than one part-of target")),
+                }
+            }
+            if let Some(r) = prim.relationships.iter().find(|r| r.name == "bim:mainPart") {
+                match r.targets.as_slice() {
+                    [] => {}
+                    [target] => {
+                        let part = by_path
+                            .get(target.as_str())
+                            .copied()
+                            .ok_or_else(|| integrity("main-part target is not an element"))?;
+                        model.parts.set_main_part(id, part);
+                    }
+                    _ => return Err(integrity("assembly has more than one main part")),
+                }
+            }
+        }
     }
     model.welds.sort_by_key(|w| w.id);
     Ok(model)
@@ -365,6 +416,7 @@ pub fn create_weld(
                 revision: replay_summary(&head, recorded)?,
                 footprint: None,
                 changed_layers: Vec::new(),
+                assembly: None,
                 welds: model.welds,
             });
         }
@@ -378,7 +430,25 @@ pub fn create_weld(
         }
         PriorOp::Unseen => {}
     }
-    let footprint = model.parts.create(command)?;
+    // The identity of the assembly a workshop weld would create is derived from the operation
+    // id, so a verbatim retry names the same assembly; the engine decides whether it is created.
+    // The derivation from a present op id never asks the source, so the refusal is unreachable.
+    let mut no_fresh = || -> Result<beamcraft_model::id::Uuid7, Refusal> {
+        Err(Refusal {
+            rule_id: None,
+            code: ErrorCode::BackendUnavailable,
+            message: "no identity could be generated",
+        })
+    };
+    let assembly_id = ElementId::from_uuid(default_command_id(
+        Some(context.op_id),
+        "assembly_id/0",
+        &mut no_fresh,
+    )?);
+    let WeldPlan {
+        footprint,
+        assembly,
+    } = model.parts.plan(command, assembly_id)?;
     // The optional A15 solid: built by the engine from the same authored inputs, so a segment
     // the kernel refuses refuses the command before anything is written.
     let solid = match &command.geometry {
@@ -419,6 +489,40 @@ pub fn create_weld(
             &weld_record(solid)?,
         )?);
     }
+    // The assembly step of the amendment, in the same revision as the weld: one transaction,
+    // one undo unit. Deleting the weld later keeps the assembly; only an explicit detach or
+    // explode removes it.
+    match &assembly {
+        Some(AssemblyWork::Create { assembly_id, name }) => {
+            changes.push(Change::Create(Element {
+                id: assembly_id.to_string(),
+                name: name.clone(),
+                shape: Shape::Assembly,
+                placement: LayerPlacement {
+                    translation_mm: [0.0; 3],
+                    orientation_xyzw: [0.0, 0.0, 0.0, 1.0],
+                },
+                material: None,
+            }));
+            for part in [command.main_id, command.secondary_id] {
+                changes.push(Change::PartOf {
+                    id: part.to_string(),
+                    assembly: Some(assembly_id.to_string()),
+                });
+            }
+            changes.push(Change::MainPart {
+                id: assembly_id.to_string(),
+                part: command.main_id.to_string(),
+            });
+        }
+        Some(AssemblyWork::Join { assembly_id }) => {
+            changes.push(Change::PartOf {
+                id: command.secondary_id.to_string(),
+                assembly: Some(assembly_id.to_string()),
+            });
+        }
+        None => {}
+    }
     let prepared = author.prepare(
         Prepare {
             context: opened.context.clone(),
@@ -456,6 +560,7 @@ pub fn create_weld(
         revision: summarize(&committed.info),
         footprint: Some(footprint),
         changed_layers,
+        assembly,
         welds: welds(store)?,
     })
 }

@@ -1329,11 +1329,12 @@ pub(super) fn changes(
                 );
             }
             Change::Create(_) | Change::AttachReference(_) => (),
-            // A mesh or part-of record of an element created in the same batch; the candidate
-            // snapshot re-validates it as a whole.
+            // A mesh, part-of or main-part record of an element created in the same batch; the
+            // candidate snapshot re-validates it as a whole.
             Change::Mesh(_)
             | Change::PartClass { .. }
             | Change::PartOf { .. }
+            | Change::MainPart { .. }
             | Change::Level { .. }
                 if existing.is_none()
                     && input
