@@ -460,7 +460,11 @@ fn layout(
             strokes: title,
         });
     }
-    for (section, members) in drawing.sections().iter().zip(section_resolved.iter().copied()) {
+    for (section, members) in drawing
+        .sections()
+        .iter()
+        .zip(section_resolved.iter().copied())
+    {
         let mut strokes: Vec<[[f64; 2]; 2]> = Vec::new();
         for member in members {
             strokes.extend(member.edges.iter().map(|edge| edge.paper_mm));
@@ -496,7 +500,11 @@ fn layout(
             strokes: title,
         });
     }
-    for (detail, geometry) in drawing.details().iter().zip(detail_resolved.iter().copied()) {
+    for (detail, geometry) in drawing
+        .details()
+        .iter()
+        .zip(detail_resolved.iter().copied())
+    {
         // The detail draws its region's circular boundary: the ring is part of the view's
         // picture, so the annotation clears it too (visual audit finding 8).
         let mut strokes: Vec<[[f64; 2]; 2]> = geometry
@@ -573,7 +581,11 @@ fn layout(
             layers.push(layer);
         }
     }
-    for (section, members) in drawing.sections().iter().zip(section_resolved.iter().copied()) {
+    for (section, members) in drawing
+        .sections()
+        .iter()
+        .zip(section_resolved.iter().copied())
+    {
         let layer = member_mark_layer(
             &section.id,
             members
@@ -588,7 +600,11 @@ fn layout(
             layers.push(layer);
         }
     }
-    for (detail, geometry) in drawing.details().iter().zip(detail_resolved.iter().copied()) {
+    for (detail, geometry) in drawing
+        .details()
+        .iter()
+        .zip(detail_resolved.iter().copied())
+    {
         let layer = member_mark_layer(
             &detail.id,
             geometry
@@ -1963,7 +1979,9 @@ mod tests {
         .unwrap();
         let text = String::from_utf8(bytes).unwrap();
         let mark = text
-            .split(&format!("<path class=\"membermark\" data-view=\"{B}\" d=\""))
+            .split(&format!(
+                "<path class=\"membermark\" data-view=\"{B}\" d=\""
+            ))
             .nth(1)
             .unwrap_or_default();
         let mark = mark.split("\"/>").next().unwrap_or_default();

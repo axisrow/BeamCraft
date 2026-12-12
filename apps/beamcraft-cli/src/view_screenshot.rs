@@ -7,6 +7,7 @@
 //! the public reply. The renderer reads the pinned model through the typed worker API.
 
 use beamcraft_json::{Json, Limits};
+use beamcraft_model::digest::ContentDigest;
 use beamcraft_model::error::ErrorCode;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -63,9 +64,9 @@ fn bounded(map: &BTreeMap<&str, &str>, key: &str) -> Result<Option<u32>, Fail> {
     }
 }
 
-/// Runs `screenshot-view`: drives `beamcraft-ui --screenshot` and relays its reply.
-pub fn execute(args: &[OsString]) -> (Json, u8) {
-    match run(args) {
+/// Drives `beamcraft-ui --screenshot` and relays its reply. Task delivery pins the model view.
+pub fn execute(args: &[OsString], expected_manifest: Option<ContentDigest>) -> (Json, u8) {
+    match run(args, expected_manifest) {
         Ok((json, exit)) => (json, exit),
         Err(e) => (
             Json::object([
@@ -83,7 +84,7 @@ pub fn execute(args: &[OsString]) -> (Json, u8) {
     }
 }
 
-fn run(args: &[OsString]) -> Result<(Json, u8), Fail> {
+fn run(args: &[OsString], expected_manifest: Option<ContentDigest>) -> Result<(Json, u8), Fail> {
     let args: Vec<&str> = args
         .iter()
         .skip(1)
@@ -162,6 +163,11 @@ fn run(args: &[OsString]) -> Result<(Json, u8), Fail> {
         .arg(if source { "--source" } else { "--store" })
         .arg(store);
     spawn.arg("--screenshot").arg(out);
+    if let Some(expected) = expected_manifest {
+        spawn
+            .arg("--expected-manifest-digest")
+            .arg(expected.to_string());
+    }
     if let Some(width) = width {
         spawn.arg("--width").arg(width.to_string());
     }

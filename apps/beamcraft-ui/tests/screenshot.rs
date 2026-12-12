@@ -330,6 +330,129 @@ fn screenshot_view_renders_a_received_ifc_with_a_see_through_hole() {
 }
 
 #[test]
+fn task_screenshot_saves_the_checked_snapshot_and_refuses_a_moved_head() {
+    use beamcraft_json::{Json, Limits, decode};
+    use beamcraft_model::digest::Sha256;
+
+    let ui = Path::new(env!("CARGO_BIN_EXE_beamcraft-ui"));
+    let cli = support::cli(ui).expect("the beamcraft CLI is required next to the UI binary");
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("screenshot-tests")
+        .join(format!("task-{}", support::boot_nonce()));
+    let store = root.join("store");
+    std::fs::create_dir_all(&store).unwrap();
+    let store = store.to_str().unwrap();
+    let run = |args: &[&str]| decode(&run_expect_success(&cli, args), &Limits::DEFAULT).unwrap();
+    let material = run(&["define-material", "--store", store, "--density", "7850"]);
+    let material = material
+        .get("definition")
+        .unwrap()
+        .get("digest")
+        .unwrap()
+        .string()
+        .unwrap();
+    let revision = || run(&["open-revision", "--store", store]);
+    let project = revision();
+    let project_id = project.get("project_id").unwrap().string().unwrap();
+    let plate = "019a7bf0-0000-7000-8000-00000000a001";
+    let specification = Json::object([
+        ("version", Json::uint(1)),
+        ("project_id", Json::text(project_id)),
+        (
+            "requirements",
+            Json::Array(vec![Json::object([
+                ("type", Json::text("element")),
+                ("id", Json::text(plate)),
+                ("kind", Json::text("plate")),
+            ])]),
+        ),
+    ])
+    .encode(&Limits::DEFAULT)
+    .unwrap();
+    let approved = root.join("approved-task.json");
+    std::fs::write(&approved, &specification).unwrap();
+    let digest = Sha256::digest(&specification).unwrap().to_string();
+    let script = root.join("script.json");
+    let line = [
+        "create-plate",
+        "--store",
+        store,
+        "--new-id",
+        plate,
+        "--width",
+        "120",
+        "--length",
+        "80",
+        "--thickness",
+        "10",
+        "--material-digest",
+        material,
+    ];
+    let commands = Json::Array(vec![Json::Array(
+        line.into_iter().map(Json::text).collect(),
+    )]);
+    std::fs::write(&script, commands.encode(&Limits::DEFAULT).unwrap()).unwrap();
+
+    let image = root.join("final.png");
+    let result = Command::new(&cli)
+        .args(["run-script", "--store", store, "--file"])
+        .arg(script)
+        .arg("--task-screenshot")
+        .arg(&image)
+        .env("BEAMCRAFT_TASK_SPEC", approved)
+        .env("BEAMCRAFT_TASK_SPEC_SHA256", &digest)
+        .output()
+        .unwrap();
+    let reply = decode(&result.stdout, &Limits::DEFAULT).unwrap();
+    assert!(result.status.success(), "{reply:?}");
+    let checks = reply.get("checks").unwrap();
+    let task = checks.get("task").unwrap();
+    assert_eq!(task.get("status").unwrap().string(), Ok("green"));
+    assert_eq!(task.get("sha256").unwrap().string(), Ok(digest.as_str()));
+    let head = revision();
+    assert_eq!(checks.get("revision_id"), head.get("revision_id"));
+    assert_eq!(checks.get("manifest_digest"), head.get("manifest_digest"));
+    let shot = reply.get("task_screenshot").unwrap();
+    assert_eq!(
+        shot.get("outcome").unwrap().string(),
+        Ok("screenshot_saved")
+    );
+    assert!(shot.get("lit_pixels").unwrap().unsigned().unwrap() > 200);
+    let bytes = std::fs::read(image).unwrap();
+    assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert_eq!(
+        image::load_from_memory(&bytes).unwrap().dimensions(),
+        (1280, 800)
+    );
+
+    run(&[
+        "update-element",
+        "--store",
+        store,
+        "--id",
+        plate,
+        "--name",
+        "Later revision",
+    ]);
+    let stale = root.join("stale.png");
+    let checked_manifest = checks.get("manifest_digest").unwrap().string().unwrap();
+    run_expect_rejection(
+        ui,
+        &[
+            "--store",
+            store,
+            "--screenshot",
+            stale.to_str().unwrap(),
+            "--expected-manifest-digest",
+            checked_manifest,
+        ],
+        "BASE_REVISION_MISMATCH",
+    );
+    assert!(!stale.exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn screenshot_view_renders_the_head_through_the_ui_binary() {
     let Some(cli) = support::cli(Path::new(env!("CARGO_BIN_EXE_beamcraft-ui"))) else {
         panic!("the beamcraft CLI is required next to the beamcraft-ui binary");
