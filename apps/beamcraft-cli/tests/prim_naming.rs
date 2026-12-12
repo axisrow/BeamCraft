@@ -223,6 +223,10 @@ fn all_categories_reopen_at_rule_paths_and_keep_identity_through_edits_and_view_
             "both",
             "--new-id",
             WELD,
+            // The subject is prim naming; the amendment would attach the beam to the plate's
+            // assembly and change the deletion order this test exercises.
+            "--assemble",
+            "off",
         ],
     );
     f.run(
