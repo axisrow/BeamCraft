@@ -33,7 +33,7 @@ pub const INTENT_LAYER: &str = "drawing.usda";
 /// page-maximal document instead of refusing admitted state at encode time.
 pub const MAX_INTENT_BYTES: usize = 131_072;
 /// Closed descriptor whose SHA-256 is the drawing schema identity.
-pub const SCHEMA_DESCRIPTOR: &str = "beamcraft-drawing-usd/4;intent-bytes=131072;number-text-bytes=24;root=/Drawing;view=/Drawing/View;view-title=drawing:title;views=/Drawing/Views;views-cap=16;sections=/Drawing/Sections;sections-cap=16;details=/Drawing/Details;details-cap=16;page-items=64;dimension=/Drawing/Dimension;sheet=/Drawing/Sheet;sheet-sizes=a4,a3,a2,a1,a0;drafting=/Drawing/Drafting;drafting-entities=line,polyline,arc,circle,rectangle,text,hatch,symbol,free_dimension;drafting-cap=60;drafting-attrs=layer,linetype;linetypes=continuous,dashed,dotted,dashdot;layers=/Drawing/Layers;layers-cap=16;intent=beamcraft-drawing/1;source=project,revision,manifest,schema,generation;anchors=qualified-member-vertices;units=mm;projection=front,top,right;canonical-usda";
+pub const SCHEMA_DESCRIPTOR: &str = "beamcraft-drawing-usd/4;intent-bytes=131072;number-text-bytes=24;root=/Drawing;view=/Drawing/View;view-title=drawing:title;views=/Drawing/Views;views-cap=16;sections=/Drawing/Sections;sections-cap=16;details=/Drawing/Details;details-cap=16;page-items=64;dimension=/Drawing/Dimension;sheet=/Drawing/Sheet;sheet-sizes=a4,a3,a2,a1,a0;drafting=/Drawing/Drafting;drafting-entities=line,polyline,arc,circle,rectangle,text,hatch,symbol,free_dimension;drafting-cap=60;drafting-attrs=layer,linetype;linetypes=continuous,dashed,dotted,dashdot;layers=/Drawing/Layers;layers-cap=16;subjects=drawing:subjects;subjects-cap=16;intent=beamcraft-drawing/1;source=project,revision,manifest,schema,generation;anchors=qualified-member-vertices;units=mm;projection=front,top,right;canonical-usda";
 
 /// Independent drawing schema digest; never interchangeable with the engineering-model schema.
 pub fn schema_identity() -> Result<ContentDigest, Refusal> {
@@ -95,6 +95,19 @@ pub fn encode(drawing: &Drawing) -> Result<Asset, Refusal> {
         text.push_str(&format!(
             "    custom string drawing:{name} = {}\n",
             quote(&value)
+        ));
+    }
+    // The assembly subject draws beside the primary member in every view; an empty subject
+    // authors no attribute, so a single-member document keeps its exact canonical bytes.
+    if !s.subjects.is_empty() {
+        let subjects = s
+            .subjects
+            .iter()
+            .map(|id| quote(&id.to_string()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        text.push_str(&format!(
+            "    custom string[] drawing:subjects = [{subjects}]\n"
         ));
     }
     text.push_str(&format!("    custom uint64 drawing:sourceGeneration = {}\n    def Scope \"View\"\n    {{\n        custom string drawing:id = {}\n        custom token drawing:plane = {}\n        custom double drawing:scale = {}\n        custom double[] drawing:origin = [{x}, {y}]\n{}    }}\n", source.generation, quote(&s.view.id.to_string()), quote(s.view.plane.as_str()), s.view.scale_denominator, title_line(&s.view.title, "        ")));
@@ -222,6 +235,27 @@ fn optional_text(prim: &Prim, name: &str) -> Result<Option<String>, Refusal> {
     }
     match &property.value {
         Some(Value::Text(text)) => Ok(Some(text.clone())),
+        _ => Err(integrity("drawing attribute has no value")),
+    }
+}
+
+/// Reads the root's optional assembly subject list. An absent attribute is the empty
+/// single-member subject; any present-but-malformed one refuses.
+fn optional_text_list(prim: &Prim, name: &str) -> Result<Vec<String>, Refusal> {
+    let Some(property) = prim.properties.iter().find(|p| p.name == name) else {
+        return Ok(Vec::new());
+    };
+    if property.type_name != "string[]" {
+        return Err(integrity("drawing attribute is not a string list"));
+    }
+    match &property.value {
+        Some(Value::Array(values)) => values
+            .iter()
+            .map(|value| match value {
+                Value::Text(text) => Ok(text.clone()),
+                _ => Err(integrity("drawing subject is not text")),
+            })
+            .collect(),
         _ => Err(integrity("drawing attribute has no value")),
     }
 }
@@ -570,11 +604,16 @@ pub fn decode(asset: Asset, identity: Identity, control: &Control) -> Result<Dra
     // and retroactively blocking every document command on them would leave no migration
     // path. The structural rules stay; a drawn export of such a revision refuses through
     // `Drawing::ensure_drawable_text` until it is retitled.
+    let subjects = optional_text_list(root, "drawing:subjects")?
+        .into_iter()
+        .map(|subject| ElementId::parse(&subject).map_err(bad_id))
+        .collect::<Result<Vec<_>, _>>()?;
     let drawing = Drawing::admit_stored(DrawingSpec {
         id,
         name: text(root, "drawing:name", "string")?.to_owned(),
         source,
         member: ElementId::parse(text(root, "drawing:member", "string")?).map_err(bad_id)?,
+        subjects,
         view: ViewSpec {
             id: DrawingViewId::parse(text(view, "drawing:id", "string")?).map_err(bad_id)?,
             plane: Plane::parse(text(view, "drawing:plane", "token")?)

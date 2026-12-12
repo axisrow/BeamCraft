@@ -21,6 +21,7 @@ fn intent(pin: SourceModelPin) -> Drawing {
         name: "Original drawing".into(),
         source: pin,
         member: ElementId::parse(MEMBER).unwrap(),
+        subjects: Vec::new(),
         view: ViewSpec {
             id: DrawingViewId::parse(COPY).unwrap(),
             plane: Plane::Front,

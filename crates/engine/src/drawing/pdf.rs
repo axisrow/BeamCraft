@@ -254,6 +254,7 @@ mod tests {
                 generation: 42,
             },
             member: ElementId::parse(MEMBER).unwrap(),
+            subjects: Vec::new(),
             view: ViewSpec {
                 id: DrawingViewId::parse(B).unwrap(),
                 plane: Plane::Front,
