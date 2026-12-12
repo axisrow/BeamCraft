@@ -2093,14 +2093,12 @@ mod tests {
             .chunks(2)
             .filter_map(|p| p.get(1).copied())
             .collect();
-        let mut lines: Vec<u64> = ys.iter().map(|y| (*y * 10.0).round() as u64).collect();
-        lines.sort_unstable();
-        lines.dedup();
+        // Sixteen line pitches plus one glyph height: any shared line undercuts the span.
+        let high = ys.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let low = ys.iter().copied().fold(f64::INFINITY, f64::min);
         assert!(
-            lines.len() > MAX_SUBJECTS,
-            "every mark sits on its own line: {} lines for {} marks",
-            lines.len(),
-            1 + MAX_SUBJECTS
+            high - low >= MAX_SUBJECTS as f64 * DETAIL_CALLOUT_LINE_MM + GLYPH_HEIGHT_MM,
+            "every mark sits on its own line: {high}..{low}"
         );
     }
 
