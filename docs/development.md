@@ -29,9 +29,12 @@ build settings and shared contracts require `full`; uncertain changes use `full`
 
 The source must be committed and unchanged throughout verification. One native file lock
 serializes heavy local gates across worktrees; do not launch other manual heavy builds beside
-a gate. Logs and the versioned report are retained under ignored build output, with original
-exit statuses and fresh inventory/JUnit evidence. Ordinary-test failures do not suppress
-doctests when preparation succeeded. A later success never erases an earlier failure.
+a gate. On a machine that several sessions share, `check --wait` takes a place in the runner's
+gate queue, which answers with the place and an estimate and waits for the turn; see "Gate
+queue" in the runner guide. Logs and the versioned report are retained under ignored build
+output, with original exit statuses and fresh inventory/JUnit evidence. Ordinary-test failures
+do not suppress doctests when preparation succeeded. A later success never erases an earlier
+failure.
 
 Execution budgets are 120 s per test, 180 s per CI partition, 300 s per local CLI run, 600 s per
 local workspace run and 120 s for the doctest command. The one exception is versioned in

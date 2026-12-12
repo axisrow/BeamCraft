@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Command-line entry point for local checks, publication and CI execution.
 
-use beamcraft_test_gate::{Result, fail, git, github, local, process, read, report::Scope};
+use beamcraft_test_gate::{Result, fail, git, github, local, process, queue, read, report::Scope};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
 fn usage() {
     eprintln!(
-        "beamcraft-test-gate check [--scope full|cli] [--base REF] [--ui-independent-reason TEXT] [--report PATH]\n\
+        "beamcraft-test-gate check [--scope full|cli] [--base REF] [--ui-independent-reason TEXT] [--report PATH] [--wait] [--no-quiet-window]\n\
+beamcraft-test-gate queue [--wait|--list|--release]\n\
 beamcraft-test-gate publish --report PATH --pr NUMBER [--repo OWNER/NAME]\n\
 beamcraft-test-gate ci-plan\n\
 beamcraft-test-gate ci-archive --output DIR\n\
@@ -44,6 +45,10 @@ fn run() -> Result<()> {
     let mut archive = None;
     let mut partition = None;
     let mut staged_merge = false;
+    let mut wait = false;
+    let mut quiet_window = true;
+    let mut list = false;
+    let mut release = false;
     let mut seen = std::collections::BTreeSet::new();
     while let Some(key) = args.next() {
         if !seen.insert(key.clone()) {
@@ -51,6 +56,22 @@ fn run() -> Result<()> {
         }
         if key == "--staged-merge" && action == "check" {
             staged_merge = true;
+            continue;
+        }
+        if key == "--wait" && matches!(action.as_str(), "check" | "queue") {
+            wait = true;
+            continue;
+        }
+        if key == "--no-quiet-window" && action == "check" {
+            quiet_window = false;
+            continue;
+        }
+        if key == "--list" && action == "queue" {
+            list = true;
+            continue;
+        }
+        if key == "--release" && action == "queue" {
+            release = true;
             continue;
         }
         let value = args.next().ok_or("option requires a value")?;
@@ -89,9 +110,32 @@ fn run() -> Result<()> {
                     reason,
                     report,
                     staged_merge,
+                    wait,
+                    quiet_window,
                 },
             )?;
             println!("{}", path.display());
+        }
+        "queue" => {
+            let dir = queue::directory()?;
+            let stale =
+                queue::stale_after(std::env::var_os("BEAMCRAFT_GATE_QUEUE_STALE_SECS").as_deref())?;
+            let name = root.to_string_lossy().into_owned();
+            if release {
+                queue::release(&dir, &name, stale)?;
+                println!("gate queue: left the queue");
+            } else {
+                if wait {
+                    queue::join(&dir, &root, stale)?;
+                    queue::wait(&dir, &name, stale)?;
+                } else if !list {
+                    queue::join(&dir, &root, stale)?;
+                }
+                println!(
+                    "{}",
+                    queue::listing(&dir, (!list).then_some(name.as_str()), stale)?
+                );
+            }
         }
         "publish" => {
             let repo = match repo {

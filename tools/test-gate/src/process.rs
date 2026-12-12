@@ -3,7 +3,7 @@
 
 use crate::{Result, fail, report::Stage};
 use std::fs::{File, OpenOptions};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -11,13 +11,19 @@ use std::time::{Duration, Instant};
 /// Set by the executable's interrupt handler; never installs per-test global handlers.
 pub static CANCELLED: AtomicBool = AtomicBool::new(false);
 
-/// Acquires a per-user lock shared by repositories and worktrees; process exit releases it.
-pub fn lock() -> Result<File> {
+/// The per-user directory, shared by repositories and worktrees, that holds the gate lock and
+/// the gate queue.
+pub fn home() -> Result<PathBuf> {
     let home = std::env::var_os("XDG_CACHE_HOME")
         .or_else(|| std::env::var_os("LOCALAPPDATA"))
         .or_else(|| std::env::var_os("HOME"))
         .ok_or("no per-user lock directory")?;
-    let path = std::path::PathBuf::from(home).join(".beamcraft-test-gate");
+    Ok(PathBuf::from(home).join(".beamcraft-test-gate"))
+}
+
+/// Acquires a per-user lock shared by repositories and worktrees; process exit releases it.
+pub fn lock() -> Result<File> {
+    let path = home()?;
     std::fs::create_dir_all(&path)?;
     let file = OpenOptions::new()
         .create(true)
@@ -48,14 +54,52 @@ pub fn lock() -> Result<File> {
 
 /// Terminates a supervised tree, not merely its Cargo parent.
 pub fn kill_tree(child: &mut Child) {
-    #[cfg(windows)]
-    let pid = child.id().to_string();
+    terminate(child.id());
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// The executable name of a running process, or `None` once it has exited or become a zombie.
+#[cfg(unix)]
+pub fn image(pid: u32) -> Option<String> {
+    // `stat` has no spaces; `comm` is the executable's path on macOS and its name on Linux.
+    let listing =
+        crate::capture(Command::new("ps").args(["-p", &pid.to_string(), "-o", "stat=,comm="]))
+            .ok()?;
+    let (state, name) = listing.trim().split_once(char::is_whitespace)?;
+    if state.starts_with('Z') {
+        return None;
+    }
+    let name = Path::new(name.trim()).file_name()?;
+    Some(name.to_string_lossy().into_owned())
+}
+
+/// The executable name of a running process, or `None` once it has exited.
+#[cfg(windows)]
+pub fn image(pid: u32) -> Option<String> {
+    let listing = crate::capture(Command::new("tasklist").args([
+        "/FI",
+        &format!("PID eq {pid}"),
+        "/FO",
+        "CSV",
+        "/NH",
+    ]))
+    .ok()?;
+    if !listing.contains(&format!("\",{pid},\"")) {
+        return None;
+    }
+    let name = listing.lines().next()?.split(',').next()?;
+    Some(name.trim_matches('"').to_owned())
+}
+
+/// Terminates a process and every descendant it has, not merely its Cargo parent.
+pub fn terminate(pid: u32) {
     #[cfg(unix)]
     {
         // Nextest puts individual cases in their own groups. Enumerate descendants before
         // killing the parent so cancellation also reaches those separate groups.
         let listing = crate::capture(Command::new("ps").args(["-A", "-o", "pid=,ppid="]));
-        let mut descendants = vec![child.id()];
+        let mut descendants = vec![pid];
         if let Ok(listing) = listing {
             let rows: Vec<(u32, u32)> = listing
                 .lines()
@@ -90,12 +134,10 @@ pub fn kill_tree(child: &mut Child) {
     }
     #[cfg(windows)]
     let _ = Command::new("taskkill")
-        .args(["/F", "/T", "/PID", &pid])
+        .args(["/F", "/T", "/PID", &pid.to_string()])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
 /// Runs a command with file-backed stdout/stderr; timeout and cancellation retain diagnostics.
