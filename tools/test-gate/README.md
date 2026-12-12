@@ -168,3 +168,59 @@ BEAMCRAFT_GATE_MAX_JOBS=6 cargo run --locked -p beamcraft-test-gate -- check --s
 These settings cover the runner's children. `cargo run` builds the runner first, a short build
 outside them; to lower that build as well, start the runner under the same policy, for example
 `taskpolicy -c utility cargo run --locked -p beamcraft-test-gate -- check --scope full`.
+
+## Gate queue
+
+On a machine that several agent sessions share, the quiet window alone is not enough: nobody
+schedules, every session probes the load and each monitor runs for hours. The gate queue is the
+schedule. One heavy gate runs at a time, in the order worktrees asked for it.
+
+```sh
+# One background command: join the queue, wait for the turn, wait for the quiet window, run.
+cargo run --locked -p beamcraft-test-gate -- check --wait --scope full
+# Instant answer instead: "slot is yours" or "position 2, eta ~24m (12m per gate)".
+cargo run --locked -p beamcraft-test-gate -- queue
+# Keep the place until it is yours; look without joining; give the place up.
+cargo run --locked -p beamcraft-test-gate -- queue --wait
+cargo run --locked -p beamcraft-test-gate -- queue --list
+cargo run --locked -p beamcraft-test-gate -- queue --release
+```
+
+`check --wait` is the monitor a worker starts and then leaves alone: the log names its place and
+the estimate whenever they change, and the command ends with the gate. To bring a branch up to
+date in its own turn, run `queue --wait` instead, synchronize once it returns, then run `check`.
+A gate never starts out of turn: `check` without the slot refuses with the position.
+
+Nothing changes where the queue is not used. Without a live request the gate is exactly what it
+was, for one contributor on one machine: no files, no waiting, no extra output. The owner's
+no-PR sync (`--staged-merge`) never looks at the queue. The queue engages once a worktree has
+asked for the slot: that worktree runs while it holds the slot, and any other `check` waits. A
+worktree that cannot pass the gate's own checks is refused before it joins, so only a worktree
+that can run ever waits for a turn.
+
+- **Where it lives.** `<cache home>/.beamcraft-test-gate/queue/`, beside the `heavy.lock` it
+  orders and through the same `XDG_CACHE_HOME`, `LocalAppData` or home lookup. The lock is per
+  user, so the queue covers exactly the gates that lock excludes; a `/tmp` directory would mix
+  users the lock never serializes, means nothing on Windows and is cleaned by the system.
+- **A request.** One file per worktree. Requests run oldest first; the estimate is the number
+  of requests ahead times the median of the last five successful full gates, 12 minutes until
+  there is a history.
+- **Liveness.** The file's modification time is the request's heartbeat. A running gate touches
+  it every five seconds, while it waits for a quiet machine or for the lock included, and every
+  `queue` command that asks for a place touches its worktree's request. Once nobody has touched
+  a request for `BEAMCRAFT_GATE_QUEUE_STALE_SECS` (600 by default; empty keeps the default, any
+  other value must be at least 60), or the operating system reports that its gate process has
+  exited, whoever reads the queue next releases the slot: the request is removed and, once the
+  recorded executable name confirms the pid and no live request names it, the abandoned gate's
+  process tree is terminated. A lookup that cannot tell whether that process runs leaves the
+  request to the heartbeat alone. A wedged runner or a dead session never needs a person to free
+  the machine. Keep the ceiling the same in every worktree; each reader applies its own.
+- **The quiet window.** Holding the slot, a gate on Linux or macOS waits for three load probes
+  30 seconds apart with a one-minute average below 4 and a five-minute average below 5, then
+  takes the lock and starts. Windows reports no load average and starts at once. Waiting workers
+  never probe: they read the queue. `--no-quiet-window` skips the wait, for a direct order of
+  the owner.
+- **The run log.** Each gate through the queue adds one JSON line to `runs.log` in the queue
+  directory: branch, scope, outcome, how long the slot was held, the summed stage durations and
+  the slow tests. A gate names the tests that ran longer than 60 seconds, half their budget, and
+  warns when it took more than one and a half times the recent norm.

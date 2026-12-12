@@ -3,7 +3,7 @@
 
 use crate::{Result, fail, report::Stage};
 use std::fs::{File, OpenOptions};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -11,13 +11,19 @@ use std::time::{Duration, Instant};
 /// Set by the executable's interrupt handler; never installs per-test global handlers.
 pub static CANCELLED: AtomicBool = AtomicBool::new(false);
 
-/// Acquires a per-user lock shared by repositories and worktrees; process exit releases it.
-pub fn lock() -> Result<File> {
+/// The per-user directory, shared by repositories and worktrees, that holds the gate lock and
+/// the gate queue.
+pub fn home() -> Result<PathBuf> {
     let home = std::env::var_os("XDG_CACHE_HOME")
         .or_else(|| std::env::var_os("LOCALAPPDATA"))
         .or_else(|| std::env::var_os("HOME"))
         .ok_or("no per-user lock directory")?;
-    let path = std::path::PathBuf::from(home).join(".beamcraft-test-gate");
+    Ok(PathBuf::from(home).join(".beamcraft-test-gate"))
+}
+
+/// Acquires a per-user lock shared by repositories and worktrees; process exit releases it.
+pub fn lock() -> Result<File> {
+    let path = home()?;
     std::fs::create_dir_all(&path)?;
     let file = OpenOptions::new()
         .create(true)
@@ -48,14 +54,119 @@ pub fn lock() -> Result<File> {
 
 /// Terminates a supervised tree, not merely its Cargo parent.
 pub fn kill_tree(child: &mut Child) {
-    #[cfg(windows)]
-    let pid = child.id().to_string();
+    terminate(child.id());
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// What the operating system reports about a process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Presence {
+    /// It runs, under this executable name.
+    Running(String),
+    /// It does not exist any more, or is a zombie waiting to be reaped.
+    Gone,
+    /// The lookup itself failed, so nothing is known about it.
+    Unknown,
+}
+
+/// Asks `ps` about a process. Only a well-formed answer that names no process counts as
+/// [`Presence::Gone`]; a `ps` that cannot be started or that reports an error leaves the process
+/// [`Presence::Unknown`].
+#[cfg(unix)]
+pub fn lookup(pid: u32) -> Presence {
+    use std::io::Read;
+    // `stat` has no spaces; `comm` is the executable's path on macOS and its name on Linux.
+    let Ok(mut child) = Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "stat=,comm="])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    else {
+        return Presence::Unknown;
+    };
+    let mut text = String::new();
+    let mut complaint = String::new();
+    let answered = child
+        .stdout
+        .take()
+        .map(|out| out.take(crate::MAX_BYTES + 1).read_to_string(&mut text));
+    let complained = child.stderr.take().map(|err| {
+        err.take(crate::MAX_BYTES + 1)
+            .read_to_string(&mut complaint)
+    });
+    let Ok(status) = child.wait() else {
+        return Presence::Unknown;
+    };
+    if [answered, complained]
+        .into_iter()
+        .flatten()
+        .any(|read| read.is_err())
+    {
+        return Presence::Unknown;
+    }
+    let line = text.trim();
+    // `ps` answers an unknown pid with an empty listing, a non-zero status and no message.
+    if !status.success() {
+        return if line.is_empty() && complaint.trim().is_empty() {
+            Presence::Gone
+        } else {
+            Presence::Unknown
+        };
+    }
+    let Some((state, name)) = line.split_once(char::is_whitespace) else {
+        return if line.is_empty() {
+            Presence::Gone
+        } else {
+            Presence::Unknown
+        };
+    };
+    if state.starts_with('Z') {
+        return Presence::Gone;
+    }
+    Path::new(name.trim())
+        .file_name()
+        .map(|name| Presence::Running(name.to_string_lossy().into_owned()))
+        .unwrap_or(Presence::Unknown)
+}
+
+/// Asks `tasklist` about a process; a `tasklist` that cannot be run or that fails leaves the
+/// process [`Presence::Unknown`].
+#[cfg(windows)]
+pub fn lookup(pid: u32) -> Presence {
+    let Ok(output) = Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return Presence::Unknown;
+    };
+    let Ok(text) = String::from_utf8(output.stdout) else {
+        return Presence::Unknown;
+    };
+    if !output.status.success() {
+        return Presence::Unknown;
+    }
+    if !text.contains(&format!("\",{pid},\"")) {
+        return Presence::Gone;
+    }
+    text.lines()
+        .next()
+        .and_then(|row| row.split(',').next())
+        .map(|name| Presence::Running(name.trim_matches('"').to_owned()))
+        .unwrap_or(Presence::Unknown)
+}
+
+/// Terminates a process and every descendant it has, not merely its Cargo parent.
+pub fn terminate(pid: u32) {
     #[cfg(unix)]
     {
         // Nextest puts individual cases in their own groups. Enumerate descendants before
         // killing the parent so cancellation also reaches those separate groups.
         let listing = crate::capture(Command::new("ps").args(["-A", "-o", "pid=,ppid="]));
-        let mut descendants = vec![child.id()];
+        let mut descendants = vec![pid];
         if let Ok(listing) = listing {
             let rows: Vec<(u32, u32)> = listing
                 .lines()
@@ -90,12 +201,10 @@ pub fn kill_tree(child: &mut Child) {
     }
     #[cfg(windows)]
     let _ = Command::new("taskkill")
-        .args(["/F", "/T", "/PID", &pid])
+        .args(["/F", "/T", "/PID", &pid.to_string()])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
 /// Runs a command with file-backed stdout/stderr; timeout and cancellation retain diagnostics.

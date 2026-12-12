@@ -4,6 +4,7 @@
 pub mod github;
 pub mod local;
 pub mod process;
+pub mod queue;
 pub mod report;
 
 use std::io::Read;
