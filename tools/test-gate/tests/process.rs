@@ -84,7 +84,7 @@ fn process_fixture() {
 }
 
 fn running(pid: u32) -> bool {
-    process::image(pid).is_some()
+    matches!(process::lookup(pid), process::Presence::Running(_))
 }
 
 fn assert_descendant_stopped(path: &Path) {

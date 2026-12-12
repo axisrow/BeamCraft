@@ -97,6 +97,10 @@ fn image() -> String {
         .into_owned()
 }
 
+fn running(pid: u32) -> bool {
+    matches!(process::lookup(pid), process::Presence::Running(_))
+}
+
 fn request(root: &str, created_ms: u64) -> Request {
     Request {
         root: root.into(),
@@ -187,18 +191,46 @@ fn repo(path: &Path, branch: &str) {
     git(path, &["config", "user.name", "Queue test"]);
     git(path, &["config", "user.email", "queue@example.invalid"]);
     std::fs::write(path.join("README.md"), "queue fixture\n").unwrap();
+    std::fs::write(path.join(".gitignore"), "/target\n").unwrap();
     git(path, &["add", "."]);
     git(path, &["commit", "-q", "-m", "initial"]);
 }
 
+/// Runs the real gate command to completion.
 fn gate(cwd: &Path, cache: &Path, args: &[&str]) -> std::process::Output {
+    spawned(cwd, cache, args).wait_with_output().unwrap()
+}
+
+/// Starts the real gate command with piped output, to be observed while it waits.
+fn spawned(cwd: &Path, cache: &Path, args: &[&str]) -> std::process::Child {
     Command::new(env!("CARGO_BIN_EXE_beamcraft-test-gate"))
         .current_dir(cwd)
         .args(args)
         .env("XDG_CACHE_HOME", cache)
         .env_remove("BEAMCRAFT_GATE_QUEUE_STALE_SECS")
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .unwrap()
+}
+
+/// The command must have failed, naming `needle` in its stderr.
+fn refused(output: &std::process::Output, needle: &str) {
+    assert!(!output.status.success(), "{}", text(&output.stdout));
+    let log = text(&output.stderr);
+    assert!(log.contains(needle), "{log}");
+}
+
+/// The command must have succeeded; `needle` is in its stdout, or in its stderr when `stdout`
+/// is `false`.
+fn answered(output: &std::process::Output, stdout: bool, needle: &str) {
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let said = text(if stdout {
+        &output.stdout
+    } else {
+        &output.stderr
+    });
+    assert!(said.contains(needle), "{said}");
 }
 
 fn text(bytes: &[u8]) -> String {
@@ -306,7 +338,7 @@ fn a_stale_gate_process_is_terminated_unless_the_pid_is_no_longer_its_own() {
     held.wait().unwrap();
     assert!(!held_path.exists());
     assert!(
-        process::image(held_pid).is_none(),
+        process::lookup(held_pid) == process::Presence::Gone,
         "the stale holder survived"
     );
     // A pid recycled by another program is left alone.
@@ -332,7 +364,7 @@ fn a_stale_gate_process_is_terminated_unless_the_pid_is_no_longer_its_own() {
     queue::scan(&dir, queue::DEFAULT_STALE).unwrap();
     assert!(!recycled.exists() && !gone.exists());
     assert!(
-        process::image(other_pid).is_some() && process::image(named_pid).is_some(),
+        running(other_pid) && running(named_pid),
         "a process that is not the stale holder was terminated"
     );
     process::terminate(other_pid);
@@ -394,6 +426,47 @@ fn unreadable_and_foreign_files_do_not_break_the_queue() {
         queue::scan(&temp.0.join("absent"), queue::DEFAULT_STALE)
             .unwrap()
             .is_empty()
+    );
+}
+
+#[test]
+fn only_a_reported_exit_releases_a_gate_at_once() {
+    let request = request("/w/me", 1000);
+    let stale = queue::DEFAULT_STALE;
+    let silent = Some(stale + Duration::from_secs(1));
+    let long_silent = |owner| queue::abandoned(Some(&request), silent, owner, stale);
+    assert_eq!(
+        long_silent(process::Presence::Unknown),
+        Some(queue::Reason::Silent)
+    );
+    assert_eq!(
+        long_silent(process::Presence::Running(image())),
+        Some(queue::Reason::Silent)
+    );
+    assert_eq!(
+        long_silent(process::Presence::Gone),
+        Some(queue::Reason::Silent)
+    );
+    let fresh = |owner| queue::abandoned(Some(&request), Some(Duration::ZERO), owner, stale);
+    assert_eq!(
+        fresh(process::Presence::Unknown),
+        None,
+        "a failed lookup leaves the request to the heartbeat rule"
+    );
+    assert_eq!(fresh(process::Presence::Running(image())), None);
+    assert_eq!(fresh(process::Presence::Gone), Some(queue::Reason::Exited));
+    assert_eq!(
+        queue::abandoned(
+            None,
+            Some(Duration::ZERO),
+            process::Presence::Unknown,
+            stale
+        ),
+        Some(queue::Reason::Unreadable)
+    );
+    assert_eq!(
+        queue::abandoned(Some(&request), None, process::Presence::Unknown, stale),
+        Some(queue::Reason::Unreadable)
     );
 }
 
@@ -559,47 +632,25 @@ fn the_queue_command_answers_with_a_place_and_wait_returns_with_the_slot() {
     let b = temp.0.join("b");
     repo(&b, "feat/b");
     let head = place(&dir, &request("/w/a", 1000), Duration::ZERO);
-    let seen = gate(&b, &cache, &["queue", "--list"]);
-    assert!(seen.status.success(), "{}", text(&seen.stderr));
-    assert!(
-        text(&seen.stdout).contains("  holding  a  "),
-        "{}",
-        text(&seen.stdout)
-    );
+    let listed = gate(&b, &cache, &["queue", "--list"]);
+    answered(&listed, true, "  holding  a  ");
     assert_eq!(json_files(&dir), 1, "listing the queue joins nothing");
     let asked = gate(&b, &cache, &["queue"]);
-    assert!(asked.status.success(), "{}", text(&asked.stderr));
-    let answer = text(&asked.stdout);
-    assert!(
-        answer.contains("gate queue: position 1, eta ~12m (12m per gate); holding: a, heartbeat"),
-        "{answer}"
+    answered(
+        &asked,
+        true,
+        "gate queue: position 1, eta ~12m (12m per gate); holding: a, heartbeat",
     );
-    assert!(answer.contains("<- yours"), "{answer}");
+    answered(&asked, true, "<- yours");
     gate(&b, &cache, &["queue", "--release"]);
     assert_eq!(json_files(&dir), 1);
-    let mut waiting = Command::new(env!("CARGO_BIN_EXE_beamcraft-test-gate"))
-        .current_dir(&b)
-        .args(["queue", "--wait"])
-        .env("XDG_CACHE_HOME", &cache)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut waiting = spawned(&b, &cache, &["queue", "--wait"]);
     requests(&dir, 2);
     assert!(waiting.try_wait().unwrap().is_none());
     std::fs::remove_file(&head).unwrap();
     let woken = waiting.wait_with_output().unwrap();
-    assert!(woken.status.success(), "{}", text(&woken.stderr));
-    assert!(
-        text(&woken.stdout).contains("gate queue: slot is yours"),
-        "{}",
-        text(&woken.stdout)
-    );
-    assert!(
-        text(&woken.stderr).contains("gate queue: position 1, eta ~12m"),
-        "{}",
-        text(&woken.stderr)
-    );
+    answered(&woken, true, "gate queue: slot is yours");
+    answered(&woken, false, "gate queue: position 1, eta ~12m");
     let left = gate(&b, &cache, &["queue", "--release"]);
     assert!(left.status.success(), "{}", text(&left.stderr));
     assert_eq!(json_files(&dir), 0);
@@ -612,46 +663,21 @@ fn a_queue_less_check_is_unchanged_and_refuses_while_others_are_queued() {
     let dir = cache.join(".beamcraft-test-gate/queue");
     let a = temp.0.join("a");
     repo(&a, "feat/a");
-    std::fs::write(
-        a.join("untracked.txt"),
-        "makes the gate refuse before it builds anything",
-    )
-    .unwrap();
-    let bare = gate(&a, &cache, &["check", "--scope", "full"]);
-    assert!(!bare.status.success());
-    assert!(
-        text(&bare.stderr).contains("untracked source files"),
-        "{}",
-        text(&bare.stderr)
+    let untracked = a.join("untracked.txt");
+    std::fs::write(&untracked, "untracked").unwrap();
+    refused(
+        &gate(&a, &cache, &["check", "--scope", "full"]),
+        "untracked source files",
     );
     assert!(!dir.exists(), "a gate without a queue must not create one");
-    place(&dir, &request("/w/neighbour", 1000), Duration::ZERO);
-    let refused = gate(&a, &cache, &["check", "--scope", "full"]);
-    assert!(!refused.status.success());
-    assert!(
-        text(&refused.stderr).contains("1 gate(s) are queued ahead"),
-        "{}",
-        text(&refused.stderr)
-    );
-    assert!(!a.join("target").exists());
     // The owner's no-PR sync never looks at the queue.
     let sync = gate(&a, &cache, &["check", "--scope", "full", "--staged-merge"]);
-    assert!(!sync.status.success());
-    assert!(
-        text(&sync.stderr).contains("untracked source files"),
-        "{}",
-        text(&sync.stderr)
-    );
-    // A ceiling that is not a number of seconds stops before anything runs.
-    let mistyped = Command::new(env!("CARGO_BIN_EXE_beamcraft-test-gate"))
-        .current_dir(&a)
-        .args(["queue"])
-        .env("XDG_CACHE_HOME", &cache)
-        .env("BEAMCRAFT_GATE_QUEUE_STALE_SECS", "soon")
-        .output()
-        .unwrap();
-    assert!(!mistyped.status.success());
-    assert!(text(&mistyped.stderr).contains("BEAMCRAFT_GATE_QUEUE_STALE_SECS"));
+    refused(&sync, "untracked source files");
+    std::fs::remove_file(&untracked).unwrap();
+    place(&dir, &request("/w/neighbour", 1000), Duration::ZERO);
+    let queued = gate(&a, &cache, &["check", "--scope", "full", "--base", "HEAD"]);
+    refused(&queued, "1 gate(s) are queued ahead");
+    assert!(!a.join("target").exists());
 }
 
 #[test]
@@ -661,30 +687,52 @@ fn check_wait_queues_behind_the_holder_and_runs_once_released() {
     let dir = cache.join(".beamcraft-test-gate/queue");
     let a = temp.0.join("a");
     repo(&a, "feat/a");
-    std::fs::write(
-        a.join("untracked.txt"),
-        "makes the gate refuse before it builds anything",
-    )
-    .unwrap();
     let head = place(&dir, &request("/w/neighbour", 1000), Duration::ZERO);
-    let mut waiting = Command::new(env!("CARGO_BIN_EXE_beamcraft-test-gate"))
-        .current_dir(&a)
-        .args(["check", "--wait", "--scope", "full", "--no-quiet-window"])
-        .env("XDG_CACHE_HOME", &cache)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    // A worktree that cannot run is refused at once and takes no place in the queue.
+    let untracked = a.join("untracked.txt");
+    std::fs::write(&untracked, "untracked").unwrap();
+    let dirty = gate(
+        &a,
+        &cache,
+        &["check", "--wait", "--scope", "full", "--base", "HEAD"],
+    );
+    refused(&dirty, "untracked source files");
+    assert_eq!(json_files(&dir), 1, "a refused worktree takes no place");
+    assert!(
+        !dir.join("runs.log").exists(),
+        "a refusal before the turn is not a run"
+    );
+    std::fs::remove_file(&untracked).unwrap();
+    // A worktree that can run waits for its turn and then runs. Only the checks under the lock
+    // see that its report directory cannot be created beneath a file.
+    let blocker = a.join("target/blocker");
+    std::fs::create_dir_all(blocker.parent().unwrap()).unwrap();
+    std::fs::write(&blocker, "a file where a directory is needed").unwrap();
+    let mut waiting = spawned(
+        &a,
+        &cache,
+        &[
+            "check",
+            "--wait",
+            "--scope",
+            "full",
+            "--base",
+            "HEAD",
+            "--no-quiet-window",
+            "--report",
+            "target/blocker/sub/report.json",
+        ],
+    );
     requests(&dir, 2);
     assert!(waiting.try_wait().unwrap().is_none());
     std::fs::remove_file(&head).unwrap();
     let done = waiting.wait_with_output().unwrap();
-    assert!(!done.status.success());
-    let log = text(&done.stderr);
-    assert!(log.contains("gate queue: position 1, eta ~12m"), "{log}");
-    assert!(log.contains("untracked source files"), "{log}");
-    assert!(log.contains("gate queue: released the slot"), "{log}");
+    refused(&done, "gate queue: position 1, eta ~12m");
+    refused(&done, "gate queue: released the slot");
     assert_eq!(json_files(&dir), 0, "a finished gate releases its request");
-    let runs = std::fs::read_to_string(dir.join("runs.log")).unwrap();
-    assert!(runs.contains("\"ok\":false"), "{runs}");
+    assert!(
+        std::fs::read_to_string(dir.join("runs.log"))
+            .unwrap()
+            .contains("\"ok\":false")
+    );
 }

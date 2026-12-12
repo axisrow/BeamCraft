@@ -416,6 +416,9 @@ fn finish_tests(step: &mut Stage, output: &Path, expected: u64, budget_ms: u64) 
 /// a queue, and for the owner's no-PR sync, the gate is exactly what it always was.
 pub fn check(root: &Path, options: Options) -> Result<PathBuf> {
     let jobs = max_jobs(std::env::var_os("BEAMCRAFT_GATE_MAX_JOBS").as_deref())?;
+    // A worktree that cannot run is refused before it takes a queue turn or waits for a quiet
+    // machine; the same checks run again under the lock.
+    preflight(root, &options, jobs)?;
     let mut slot = if options.staged_merge {
         None
     } else {
@@ -438,9 +441,16 @@ pub fn check(root: &Path, options: Options) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// Runs the stages of a committed-source check and writes its report, valid or not.
-fn stages(root: &Path, options: Options, jobs: Option<u32>) -> Result<PathBuf> {
-    let _lock = process::lock()?;
+/// Everything a gate needs before its first stage, asked without taking the lock.
+fn preflight(root: &Path, options: &Options, jobs: Option<u32>) -> Result<()> {
+    source(root, options)?;
+    report_file(root, options)?;
+    tool_versions(root, jobs)?;
+    Ok(())
+}
+
+/// The clean source and its integration base, or the reason this worktree cannot run a gate.
+fn source(root: &Path, options: &Options) -> Result<(Snapshot, String)> {
     if options.scope == Scope::Full && std::env::var_os("BEAMCRAFT_THEME").is_some() {
         return fail("unset BEAMCRAFT_THEME for a full gate: it suppresses theme acceptance tests");
     }
@@ -486,8 +496,13 @@ fn stages(root: &Path, options: Options, jobs: Option<u32>) -> Result<PathBuf> {
             );
         }
     }
+    Ok((before, base))
+}
+
+/// The fresh report file of this gate; an existing report directory is refused.
+fn report_file(root: &Path, options: &Options) -> Result<PathBuf> {
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
-    let report_path = options.report.unwrap_or_else(|| {
+    let report_path = options.report.clone().unwrap_or_else(|| {
         root.join(format!(
             "target/test-gate/{stamp}-{}/report.json",
             std::process::id()
@@ -504,13 +519,31 @@ fn stages(root: &Path, options: Options, jobs: Option<u32>) -> Result<PathBuf> {
     if output.exists() {
         return fail("report directory already exists; each gate needs fresh evidence");
     }
-    std::fs::create_dir_all(output)?;
+    Ok(report_path)
+}
+
+/// The tool versions a report records; the nextest release is pinned.
+fn tool_versions(root: &Path, jobs: Option<u32>) -> Result<(String, String, String)> {
     let rustc = capture(Command::new("rustc").arg("--version"))?;
     let cargo_version = capture(cargo(root, jobs).arg("--version"))?;
     let nextest_version = capture(cargo(root, jobs).args(["nextest", "--version"]))?;
     if nextest_version.split_whitespace().nth(1) != Some(NEXTEST_VERSION) {
         return fail("install cargo-nextest 0.9.149 before running the gate");
     }
+    Ok((rustc, cargo_version, nextest_version))
+}
+
+/// Runs the stages of a committed-source check and writes its report, valid or not. The checks
+/// of `preflight` run again here, under the lock.
+fn stages(root: &Path, options: Options, jobs: Option<u32>) -> Result<PathBuf> {
+    let _lock = process::lock()?;
+    let (before, base) = source(root, &options)?;
+    let report_path = report_file(root, &options)?;
+    let output = report_path
+        .parent()
+        .ok_or("report needs a parent directory")?;
+    std::fs::create_dir_all(output)?;
+    let (rustc, cargo_version, nextest_version) = tool_versions(root, jobs)?;
     let cfg = config(root, output)?;
     let selection = options.scope.cargo_args();
     let mut stages = vec![stage(

@@ -2,7 +2,7 @@
 //! The file-based order for the one heavy-gate slot — position, ETA and holder liveness — the
 //! quiet window a slot holder waits for, and the log of finished gates.
 
-use crate::{Result, fail, process, read, report::Scope};
+use crate::{Result, fail, process, process::Presence, read, report::Scope};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
 use std::fs::File;
@@ -171,26 +171,48 @@ fn same_image(live: &str, recorded: &str) -> bool {
     live == recorded || (live.len() == 15 && recorded.starts_with(live))
 }
 
-/// The gate process that owns a request, when it is another live process than this one.
+/// The gate process that owns a request, when it is another live process than this one. A
+/// lookup that could not tell leaves the request unowned here: nothing is refused on a guess.
 fn other_owner(request: &Request) -> Option<u32> {
     let pid = request.pid?;
-    (pid != std::process::id()).then_some(pid).filter(|pid| {
-        request
+    if pid == std::process::id() {
+        return None;
+    }
+    match process::lookup(pid) {
+        Presence::Running(live) => request
             .image
             .as_deref()
-            .zip(process::image(*pid))
-            .is_some_and(|(recorded, live)| same_image(&live, recorded))
-    })
+            .filter(|recorded| same_image(&live, recorded))
+            .map(|_| pid),
+        _ => None,
+    }
 }
 
-/// A request is abandoned when its heartbeat is older than `stale`, or when the process it
-/// recorded has exited.
-fn abandoned(request: Option<&Request>, heartbeat: Option<Duration>, stale: Duration) -> bool {
+/// Why a request no longer holds its place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reason {
+    /// Nobody touched it for longer than the stale ceiling.
+    Silent,
+    /// The operating system reports that the gate process it recorded has exited.
+    Exited,
+    /// The file is not a readable request.
+    Unreadable,
+}
+
+/// Whether a request is abandoned, and why. A gate process the operating system cannot be asked
+/// about keeps its request: only its reported exit releases at once, and silence alone is left
+/// to the heartbeat rule.
+pub fn abandoned(
+    request: Option<&Request>,
+    heartbeat: Option<Duration>,
+    owner: Presence,
+    stale: Duration,
+) -> Option<Reason> {
     match (request, heartbeat) {
-        (Some(request), Some(age)) => {
-            age > stale || request.pid.is_some_and(|pid| process::image(pid).is_none())
-        }
-        _ => true,
+        (Some(_), Some(age)) if age > stale => Some(Reason::Silent),
+        (Some(_), Some(_)) if owner == Presence::Gone => Some(Reason::Exited),
+        (Some(_), Some(_)) => None,
+        _ => Some(Reason::Unreadable),
     }
 }
 
@@ -200,26 +222,31 @@ fn reap(
     path: &Path,
     request: Option<&Request>,
     heartbeat: Option<Duration>,
+    owner: &Presence,
     owners: &[u32],
+    reason: Reason,
 ) -> Result<()> {
-    let mut note = "an unreadable request".to_owned();
-    if let Some(request) = request {
-        note = format!(
+    let mut note = match (reason, request) {
+        (Reason::Silent, Some(request)) => format!(
             "{}: no heartbeat for {}",
             request.label,
             heartbeat.map(ago).unwrap_or_default()
-        );
-        if let Some(pid) = request.pid.filter(|pid| !owners.contains(pid)) {
-            let confirmed = request
-                .image
-                .as_deref()
-                .zip(process::image(pid))
-                .is_some_and(|(recorded, live)| same_image(&live, recorded));
-            if confirmed {
-                process::terminate(pid);
-                note.push_str(&format!(" (pid {pid} terminated)"));
-            }
+        ),
+        (Reason::Exited, Some(request)) => {
+            format!("{}: its gate process has exited", request.label)
         }
+        _ => "an unreadable request".to_owned(),
+    };
+    let image = request.and_then(|request| request.image.as_deref());
+    if let Some(pid) = request
+        .filter(|_| reason != Reason::Unreadable)
+        .and_then(|request| request.pid)
+        .filter(|pid| !owners.contains(pid))
+        && let Presence::Running(live) = owner
+        && image.is_some_and(|recorded| same_image(live, recorded))
+    {
+        process::terminate(pid);
+        note.push_str(&format!(" (pid {pid} terminated)"));
     }
     match std::fs::remove_file(path) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
@@ -254,20 +281,27 @@ pub fn scan(dir: &Path, stale: Duration) -> Result<Vec<Entry>> {
     let mut live = Vec::new();
     let mut dead = Vec::new();
     for (path, request, heartbeat) in found {
-        match (&request, heartbeat) {
-            (Some(request), Some(age)) if !abandoned(Some(request), Some(age), stale) => {
-                live.push(Entry {
-                    path,
-                    request: request.clone(),
-                    age,
-                })
-            }
-            _ => dead.push((path, request, heartbeat)),
+        // Nothing is asked about a request that records no process.
+        let owner = request
+            .as_ref()
+            .and_then(|request| request.pid)
+            .map(process::lookup)
+            .unwrap_or(Presence::Unknown);
+        let reason = abandoned(request.as_ref(), heartbeat, owner.clone(), stale);
+        match (reason, &request, heartbeat) {
+            (None, Some(request), Some(age)) => live.push(Entry {
+                path,
+                request: request.clone(),
+                age,
+            }),
+            (Some(reason), ..) => dead.push((path, request, heartbeat, owner, reason)),
+            // A request without content or heartbeat is always abandoned.
+            (None, ..) => {}
         }
     }
     let owners: Vec<u32> = live.iter().filter_map(|entry| entry.request.pid).collect();
-    for (path, request, heartbeat) in dead {
-        reap(&path, request.as_ref(), heartbeat, &owners)?;
+    for (path, request, heartbeat, owner, reason) in dead {
+        reap(&path, request.as_ref(), heartbeat, &owner, &owners, reason)?;
     }
     live.sort_by(|a, b| {
         a.request

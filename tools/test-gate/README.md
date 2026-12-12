@@ -194,7 +194,9 @@ A gate never starts out of turn: `check` without the slot refuses with the posit
 Nothing changes where the queue is not used. Without a live request the gate is exactly what it
 was, for one contributor on one machine: no files, no waiting, no extra output. The owner's
 no-PR sync (`--staged-merge`) never looks at the queue. The queue engages once a worktree has
-asked for the slot: that worktree runs while it holds the slot, and any other `check` waits.
+asked for the slot: that worktree runs while it holds the slot, and any other `check` waits. A
+worktree that cannot pass the gate's own checks is refused before it joins, so only a worktree
+that can run ever waits for a turn.
 
 - **Where it lives.** `<cache home>/.beamcraft-test-gate/queue/`, beside the `heavy.lock` it
   orders and through the same `XDG_CACHE_HOME`, `LocalAppData` or home lookup. The lock is per
@@ -207,11 +209,12 @@ asked for the slot: that worktree runs while it holds the slot, and any other `c
   it every five seconds, while it waits for a quiet machine or for the lock included, and every
   `queue` command that asks for a place touches its worktree's request. Once nobody has touched
   a request for `BEAMCRAFT_GATE_QUEUE_STALE_SECS` (600 by default; empty keeps the default, any
-  other value must be at least 60), or its gate process is gone, whoever reads the queue next
-  releases the slot: the request is removed and, once the recorded executable name confirms the
-  pid and no live request names it, the abandoned gate's process tree is terminated. A wedged
-  runner or a dead session never needs a person to free the machine. Keep the ceiling the same
-  in every worktree; each reader applies its own.
+  other value must be at least 60), or the operating system reports that its gate process has
+  exited, whoever reads the queue next releases the slot: the request is removed and, once the
+  recorded executable name confirms the pid and no live request names it, the abandoned gate's
+  process tree is terminated. A lookup that cannot tell whether that process runs leaves the
+  request to the heartbeat alone. A wedged runner or a dead session never needs a person to free
+  the machine. Keep the ceiling the same in every worktree; each reader applies its own.
 - **The quiet window.** Holding the slot, a gate on Linux or macOS waits for three load probes
   30 seconds apart with a one-minute average below 4 and a five-minute average below 5, then
   takes the lock and starts. Windows reports no load average and starts at once. Waiting workers
