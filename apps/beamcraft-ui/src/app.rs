@@ -21,6 +21,7 @@ mod level_panel;
 mod member_grips;
 mod numbering_panel;
 mod part_properties;
+mod pass_panel;
 mod point_selection;
 mod profile_catalog;
 mod reference_panel;
@@ -274,6 +275,8 @@ pub struct App {
     weld: weld_panel::Panel,
     /// The Fit end, Cut and Hole benches: picked parts/points and running commit job.
     fit: fit_panel::Panel,
+    /// The A10 directional pass bench: the picked bent plate, the form and its commit job.
+    pass: pass_panel::Panel,
     /// The V19 Bolt bench: the picked parts and points, the form and its jobs.
     bolt: bolt_panel::Panel,
     /// The Assemblies bench (#844).
@@ -1296,6 +1299,7 @@ impl App {
             annotation: annotation_panel::Panel::empty(),
             weld: weld_panel::Panel::empty(),
             fit: fit_panel::Panel::empty(),
+            pass: pass_panel::Panel::empty(),
             bolt: bolt_panel::Panel::empty(),
             assembly: assembly_panel::Panel::empty(),
             numbering: numbering_panel::Panel::empty(),
@@ -2654,6 +2658,7 @@ impl App {
             || self.annotation.commit_job.is_some()
             || self.weld.commit_job.is_some()
             || self.fit.commit_job.is_some()
+            || self.pass.commit_job.is_some()
             || self.bolt.commit_job.is_some()
             || self.bolt.entries_job.is_some()
             || self.bolt.groups_job.is_some()
@@ -3782,6 +3787,7 @@ impl App {
             || self.annotation.commit_job.is_some()
             || self.weld.commit_job.is_some()
             || self.fit.commit_job.is_some()
+            || self.pass.commit_job.is_some()
             || self.bolt.commit_job.is_some()
             || self.assembly.commit_job.is_some()
             || self.numbering.approve_job.is_some()
@@ -4664,6 +4670,7 @@ impl eframe::App for App {
         self.poll_annotations();
         self.poll_weld();
         self.poll_fit();
+        self.poll_pass();
         self.poll_bolt();
         self.poll_assembly();
         self.poll_numbering();
@@ -8599,6 +8606,341 @@ pub(crate) mod tests {
             Some(1),
             "the update remained one atomic edit"
         );
+        drop(app);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_pass_bench_cuts_a_bent_plate_through_the_model_worker() {
+        let Some(mut app) = headless() else {
+            return;
+        };
+        let cli = workspace_cli();
+        assert!(
+            cli.is_file(),
+            "build beamcraft-cli before native modelling tests"
+        );
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("bc-pass-{}-{nanos}", std::process::id()));
+        let store = root.join("model");
+        let hand = root.join("hand");
+        for folder in [&store, &hand] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        // The two stores carry the same blank and the same fold: the bench's result and the
+        // CLI's own `cut-by-pass` must agree, as the bolt bench's does with its hand store.
+        let run = |store: &Path, args: &[&str]| {
+            let output = std::process::Command::new(&cli)
+                .args(args)
+                .args(["--store", store.to_str().unwrap()])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            beamcraft_json::decode(&output.stdout, &beamcraft_json::Limits::DEFAULT).unwrap()
+        };
+        let plate_in = |store: &Path, new_id: &str, fold_op: &str, fold_host: &str| {
+            let created = run(
+                store,
+                &[
+                    "create-plate",
+                    "--width",
+                    "400",
+                    "--length",
+                    "200",
+                    "--thickness",
+                    "10",
+                    "--new-id",
+                    new_id,
+                    "--translation",
+                    "100,200,30.24",
+                ],
+            );
+            let id = created
+                .get("plate")
+                .and_then(|p| p.get("element_id"))
+                .and_then(|j| j.string())
+                .unwrap()
+                .to_owned();
+            run(
+                store,
+                &[
+                    "bend-plate",
+                    "--id",
+                    &id,
+                    "--operation-id",
+                    fold_op,
+                    "--op-id",
+                    fold_host,
+                    "--kind",
+                    "fold",
+                    "--point-a",
+                    "200,0,0",
+                    "--point-b",
+                    "200,200,0",
+                    "--radius",
+                    "8",
+                    "--angle-rad",
+                    "1.5707963267948966",
+                ],
+            );
+            id
+        };
+        let id = plate_in(
+            &store,
+            "019a7bf0-0000-7000-8000-00000071c001",
+            "019a7bf0-0000-7000-8000-0000000000b1",
+            "019a7bf0-0000-7000-8000-0000000000b2",
+        );
+        let hand_id = plate_in(
+            &hand,
+            "019a7bf0-0000-7000-8000-00000071c101",
+            "019a7bf0-0000-7000-8000-0000000000b3",
+            "019a7bf0-0000-7000-8000-0000000000b4",
+        );
+        fn volume_of(reply: &beamcraft_json::Json, id: &str) -> f64 {
+            reply
+                .get("plates")
+                .and_then(|j| j.array())
+                .unwrap()
+                .iter()
+                .find(|p| p.get("element_id").ok().and_then(|j| j.string().ok()) == Some(id))
+                .and_then(|p| p.get("quantities").ok())
+                .and_then(|q| q.get("volume").ok())
+                .and_then(|v| v.get("mm3").ok())
+                .and_then(|v| v.float().ok())
+                .unwrap_or_else(|| panic!("plate {id} has no volume"))
+        }
+        // The window shows the accepted revision, as a reload delivers it.
+        let snapshot = Arc::new(crate::source::load_store(&store).unwrap());
+        let scene = Scene::from_snapshot(&snapshot, Representation::Full).unwrap();
+        let uploaded =
+            crate::render::Uploaded::new(&app.state.device, &app.state.queue, &scene, &app.stats)
+                .unwrap();
+        app.loaded = Some(super::Loaded {
+            snapshot: Arc::clone(&snapshot),
+            summary: scene.summary(),
+            full: scene.summary(),
+            uploaded,
+        });
+        app.source.store = store.clone();
+        let ctx = egui::Context::default();
+        super::inter(&ctx);
+        crate::theme::install(&ctx);
+        let frame = |app: &mut App, events| {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1400.0, 900.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    app.header(ui);
+                    app.ribbon(ui);
+                    app.status_bar(ui);
+                    app.inspector(ui);
+                    app.project_browser(ui);
+                    egui::CentralPanel::default().show(ui, |_| {});
+                },
+            );
+            let labels: Vec<(String, egui::Pos2)> = output
+                .shapes
+                .iter()
+                .filter_map(|shape| {
+                    if let egui::Shape::Text(text) = &shape.shape {
+                        Some((
+                            text.galley.text().to_owned(),
+                            text.pos + text.galley.size() / 2.0,
+                        ))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            output.drop_without_applying_deltas();
+            labels
+        };
+        let click = |pos| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        // The ribbon's Pass button opens the bench, as a user's click does.
+        let pass_button = frame(&mut app, vec![])
+            .iter()
+            .find(|(text, _)| text == "Pass")
+            .map(|(_, pos)| *pos)
+            .expect("the ribbon shows the Pass button");
+        frame(&mut app, click(pass_button));
+        assert_eq!(app.bench, super::workbench::Bench::Pass);
+        // The first click picks the bent plate through its first leg and fills the pass's
+        // start with the hit point, in the world coordinates the panel reads.
+        let ray = |x, y| crate::edit::Ray {
+            origin: [x, y, 500.0],
+            direction: [0.0, 0.0, -1.0],
+        };
+        app.pass_click(ray(400.0, 300.0));
+        assert_eq!(
+            app.pass.part.as_deref(),
+            Some(id.as_str()),
+            "the pick missed: {:?}",
+            app.pass.note
+        );
+        // The fold lifts the first leg; its flat run lies on the far side (world x 400), and
+        // the down-ray hits its top face at the placement's z + 5.
+        let hit = |axis: usize| {
+            app.pass.point[axis]
+                .trim()
+                .parse::<f64>()
+                .expect("the pick filled the point field")
+        };
+        assert!((hit(0) - 400.0).abs() <= 1.0, "world x, got {}", hit(0));
+        assert!((hit(1) - 300.0).abs() <= 1.0, "world y, got {}", hit(1));
+        // The top face sits at z = 35.24, which one-decimal formatting would move 0.04 mm
+        // into the material (35.2) and the engine would refuse the bench's own point as
+        // blind: the field keeps the hit's full precision.
+        assert!(
+            (hit(2) - 35.24).abs() <= 1e-9,
+            "full-precision z, got {}",
+            hit(2)
+        );
+        // The start stays where the click hit (on the entry face): the command takes the
+        // part's local line and the engine admits a start on the face within its own
+        // tolerance, so the click-filled flow commits unedited.
+        app.pass.depth = "40".into();
+        app.pass.diameter = "12".into();
+        let cut = frame(&mut app, vec![])
+            .iter()
+            .find(|(text, _)| text == "Cut pass")
+            .map(|(_, pos)| *pos)
+            .expect("the Pass bench shows Cut pass");
+        frame(&mut app, click(cut));
+        assert!(app.pass.commit_job.is_some(), "the click starts the commit");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while app.pass.commit_job.is_some() && std::time::Instant::now() < deadline {
+            app.poll_pass();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.pass.commit_job.is_none(), "the pass commit timed out");
+        assert!(
+            matches!(&app.pass.note, Some(Ok(note)) if note.contains("1 portion")),
+            "{:?}",
+            app.pass.note
+        );
+        let made = app
+            .pass
+            .result
+            .as_ref()
+            .expect("the pass reported its result");
+        assert!(!made.replayed);
+        assert_eq!(made.portions.len(), 1);
+        let portion = &made.portions[0];
+        assert_eq!(portion.portion, 0);
+        assert!(
+            beamcraft_model::id::OpId::parse(&portion.operation_id).is_ok(),
+            "{}",
+            portion.operation_id
+        );
+        assert!((portion.centre_mm[0] - 300.0).abs() <= 1e-6, "{portion:?}");
+        assert!((portion.centre_mm[1] - 100.0).abs() <= 1e-6, "{portion:?}");
+        let centre = format!(
+            "{}, {}",
+            crate::edit::coordinate_text(portion.centre_mm[0]),
+            crate::edit::coordinate_text(portion.centre_mm[1])
+        );
+        // The result section paints the portion row with its record identity and its
+        // developed centre on their own rows.
+        let labels = frame(&mut app, vec![]);
+        assert!(
+            labels.iter().any(|(text, _)| text == "Portion 0"),
+            "missing the portion row in {:?}",
+            labels.iter().map(|(text, _)| text).collect::<Vec<_>>()
+        );
+        assert!(
+            labels.iter().any(|(text, _)| text == &centre),
+            "missing the centre row {centre} in {:?}",
+            labels.iter().map(|(text, _)| text).collect::<Vec<_>>()
+        );
+        // The store holds exactly what the CLI's own cut-by-pass writes for the same pass,
+        // in the hand store the bench never touched.
+        run(
+            &hand,
+            &[
+                "cut-by-pass",
+                "--id",
+                &hand_id,
+                "--operation-id",
+                "019a7bf0-0000-7000-8000-0000000000b5",
+                "--point",
+                "300,100,5",
+                "--direction",
+                "0,0,-1",
+                "--depth",
+                "40",
+                "--diameter",
+                "12",
+            ],
+        );
+        let listed = run(&store, &["inspect-elements"]);
+        let hand_listed = run(&hand, &["inspect-elements"]);
+        let volume = volume_of(&listed, &id);
+        let hand_volume = volume_of(&hand_listed, &hand_id);
+        assert!(
+            (volume - hand_volume).abs() <= 1e-6 * hand_volume,
+            "store {volume} vs hand {hand_volume}"
+        );
+        assert!(
+            volume < 10.0 * 400.0 * 200.0 - 1000.0,
+            "the pass removed its prism from {volume}"
+        );
+        // A pass through the bend region refuses with its code and leaves the store alone;
+        // the Cut pass click itself retires the first pass's result rows.
+        let before = run(&store, &["open-revision"]);
+        app.pass.part = Some(id.clone());
+        app.pass.point = ["300".into(), "300".into(), "50".into()];
+        let cut = frame(&mut app, vec![])
+            .iter()
+            .find(|(text, _)| text == "Cut pass")
+            .map(|(_, pos)| *pos)
+            .expect("the Pass bench still shows Cut pass");
+        frame(&mut app, click(cut));
+        assert!(
+            app.pass.result.is_none(),
+            "the new request retires the first pass's result"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while app.pass.commit_job.is_some() && std::time::Instant::now() < deadline {
+            app.poll_pass();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.pass.commit_job.is_none(), "the refusal timed out");
+        assert!(
+            matches!(&app.pass.note, Some(Err(note)) if note.contains("UNSUPPORTED_GEOMETRY")),
+            "{:?}",
+            app.pass.note
+        );
+        assert_eq!(before, run(&store, &["open-revision"]), "the store changed");
         drop(app);
         std::fs::remove_dir_all(root).unwrap();
     }

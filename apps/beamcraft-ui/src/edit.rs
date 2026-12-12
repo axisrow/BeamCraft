@@ -598,7 +598,7 @@ impl MemberAxis {
 
 /// The form's coordinate text: the plain form the properties panel uses too, unless it runs
 /// long, where the debug exponent form stays short and round-trips for every finite value.
-fn coordinate_text(value: f64) -> String {
+pub(crate) fn coordinate_text(value: f64) -> String {
     let plain = format!("{value}");
     if plain.chars().count() <= 16 {
         plain
