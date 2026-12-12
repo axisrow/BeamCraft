@@ -4,14 +4,21 @@
 //! D02 ordinary USD curves from real CLI-authored models and strict archived source snapshots.
 
 use super::*;
+use beamcraft_commands::drawing::document::DocumentStore;
+use beamcraft_commands::drawing::operations::{
+    DocumentContext, DocumentEdit, Format, capture_drawing, edit_drawing, resolve_published,
+};
 use beamcraft_commands::drawing::{archive::SourceArchive, codec, derived};
 use beamcraft_engine::drawing::*;
 use beamcraft_engine::query::feature::FeatureId;
+use beamcraft_host::revision::ExpectedBase;
 use beamcraft_layer_engine::{
     Asset, BACKEND, Budgets, Cancellation, Control, Identity, OpenRequest, Profile, Reader, Value,
 };
 use beamcraft_model::digest::Sha256;
-use beamcraft_model::id::{DimensionId, DrawingId, DrawingViewId, ElementId};
+use beamcraft_model::id::{
+    ActorId, DimensionId, DocumentVersionId, DrawingId, DrawingViewId, ElementId, OpId, Uuid7,
+};
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
@@ -206,4 +213,101 @@ fn rehashed_fabricated_or_stale_geometry_refuses_and_missing_features_store_no_v
         &deleted.inspect().unwrap().snapshot,
     )
     .unwrap();
+}
+
+const SUBJECT_ACTOR: &str = "01900000-0000-7000-8000-000000000004";
+const SUBJECT_OP1: &str = "01900000-0000-7000-8000-000000000005";
+const SUBJECT_REV1: &str = "01900000-0000-7000-8000-000000000006";
+const SUBJECT_OP2: &str = "01900000-0000-7000-8000-000000000007";
+const SUBJECT_REV2: &str = "01900000-0000-7000-8000-000000000008";
+const SUBJECT_VERSION: &str = "01900000-0000-7000-8000-000000000009";
+
+#[test]
+fn a_document_at_the_subject_cap_commits_reopens_publishes_and_exports() {
+    // The derived layer stays primary-member-only: the full subject cap commits, reopens,
+    // publishes and exports through the real store, and the derived bytes never grow with
+    // the member count, so the store's reader budgets stay untouched.
+    let f = Fixture::new();
+    f.model();
+    let profile = text(
+        at(
+            &f.ok("define-profile", &["--width", "100", "--height", "50"]),
+            &["definition"],
+        ),
+        "digest",
+    );
+    let mut subjects = Vec::new();
+    for index in 0..MAX_SUBJECTS as u64 {
+        let id = format!("01990000-0000-7000-8000-{index:012}");
+        f.ok(
+            "create-member",
+            &[
+                "--start",
+                "0,0,0",
+                "--end",
+                "3000,0,0",
+                "--translation",
+                &format!("0,{},0", 100_000 + index * 10_000),
+                "--profile-digest",
+                &profile,
+                "--new-id",
+                &id,
+            ],
+        );
+        subjects.push(ElementId::parse(&id).unwrap());
+    }
+    let store_path = f.shared.root.join("store");
+    let source = SourceArchive::capture(&store_path).unwrap();
+    let documents_path = f.shared.root.join("subject-doc");
+    {
+        let make = |pin| {
+            let mut spec = intent(pin).spec().clone();
+            spec.subjects = subjects.clone();
+            Drawing::admit(spec).map_err(Into::into)
+        };
+        // The derived bytes are sized for the cap: the primary member's wireframe only.
+        let geometry = derived::encode(
+            &make(source.pin()).unwrap(),
+            &source.inspect().unwrap().snapshot,
+        )
+        .unwrap();
+        assert!(geometry.bytes.len() <= derived::MAX_DERIVED_BYTES);
+        capture_drawing(
+            documents_path.as_path(),
+            store_path.as_path(),
+            DocumentContext {
+                expected: ExpectedBase::Initial,
+                revision: Uuid7::parse(SUBJECT_REV1).unwrap(),
+                operation: OpId::parse(SUBJECT_OP1).unwrap(),
+                actor: ActorId::parse(SUBJECT_ACTOR).unwrap(),
+            },
+            make,
+        )
+        .unwrap();
+    }
+    let documents = DocumentStore::open(documents_path.as_path()).unwrap();
+    let head = documents.head().unwrap();
+    assert_eq!(head.drawing.spec().subjects.len(), MAX_SUBJECTS);
+    let published = edit_drawing(
+        &documents,
+        DocumentContext {
+            expected: ExpectedBase::Revision(
+                beamcraft_host::revision::Uuid7::parse(SUBJECT_REV1).unwrap(),
+            ),
+            revision: Uuid7::parse(SUBJECT_REV2).unwrap(),
+            operation: OpId::parse(SUBJECT_OP2).unwrap(),
+            actor: ActorId::parse(SUBJECT_ACTOR).unwrap(),
+        },
+        DocumentEdit::Publish(DocumentVersionId::parse(SUBJECT_VERSION).unwrap()),
+    )
+    .unwrap();
+    assert_eq!(published.state.as_str(), "published");
+    let published = resolve_published(
+        &documents,
+        DocumentVersionId::parse(SUBJECT_VERSION).unwrap(),
+    )
+    .unwrap();
+    let destination = f.shared.root.join("subject-export.svg");
+    let bytes = published.export(Format::Svg, None, &destination).unwrap();
+    assert!(bytes > 0);
 }

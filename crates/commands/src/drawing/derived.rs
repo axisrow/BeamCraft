@@ -20,7 +20,7 @@ pub const ROOT_LAYER: &str = "root.usda";
 /// Tight derived-layer cap, including exact double coordinates and bounded labels.
 pub const MAX_DERIVED_BYTES: usize = 16_384;
 /// Closed encoding contract, independent of the source engineering schema.
-pub const SCHEMA_DESCRIPTOR: &str = "beamcraft-drawing-derived/1;linear-BasisCurves;paper-mm-XY;display-points=point3f;exact-points=double3[];dimension=projected-model-mm-double;resolved-or-unresolved;recompute-before-verify";
+pub const SCHEMA_DESCRIPTOR: &str = "beamcraft-drawing-derived/1;linear-BasisCurves;paper-mm-XY;display-points=point3f;exact-points=double3[];dimension=projected-model-mm-double;resolved-or-unresolved;recompute-before-verify;view=primary-member";
 
 /// Derived drawing schema digest.
 pub fn schema_identity() -> Result<ContentDigest, Refusal> {
@@ -50,7 +50,11 @@ pub fn root() -> Result<Asset, Refusal> {
 }
 
 fn curves(text: &mut String, segments: &[[[f64; 2]; 2]]) {
-    // All callers supply fixed engine output: at most twelve edges or three dimension strokes.
+    // All callers supply fixed engine output: the primary member's wireframe (the twelve
+    // box edges, or a reshaped member's boundary within BOUNDARY_WIREFRAME_BUDGET) or
+    // three dimension strokes. The layer stays primary-member-only: the assembly subject
+    // draws on the sheet exports, so a member count never grows these bytes, and the byte
+    // cap below refuses exactly what it refused before the assembly subject existed.
     let counts = segments.iter().map(|_| "2").collect::<Vec<_>>().join(", ");
     let points = segments
         .iter()
@@ -65,7 +69,7 @@ fn curves(text: &mut String, segments: &[[[f64; 2]; 2]]) {
 /// coordinates. Standard point3f display geometry accompanies exact double3 points and double
 /// measurement metadata. Missing geometry has a typed reason and no successful numeric value.
 pub fn encode(drawing: &Drawing, snapshot: &ViewSnapshot) -> Result<Asset, Refusal> {
-    let projection = projection::resolve(drawing, snapshot)?;
+    let projection = projection::resolve_primary(drawing, snapshot)?;
     let mut text = format!(
         "#usda 1.0\n(\n    metersPerUnit = 0.001\n    upAxis = \"Z\"\n)\nover \"Drawing\"\n{{\n    custom string drawing:derivedSchema = \"{}\"\n    custom string drawing:algorithm = \"{}\"\n    custom string drawing:derivedSourceManifest = \"{}\"\n    over \"View\"\n    {{\n",
         schema_identity()?,

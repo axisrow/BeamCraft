@@ -113,7 +113,7 @@ pub struct MemberSection {
 #[derive(Debug, Clone, PartialEq)]
 pub enum MembersSectionProjection {
     /// One section body per document member, primary first, then the subjects in caller
-    /// order; contours are ordered by element id.
+    /// order.
     Resolved(Vec<MemberSection>),
     /// The first failing member and its reason.
     Unresolved(AssemblyUnresolved),
@@ -488,6 +488,36 @@ pub fn resolve(drawing: &Drawing, snapshot: &ViewSnapshot) -> Result<Projection,
         // the same explicit unresolved reason, exactly as the D02 contract resolved them.
         MembersProjection::Unresolved(state) => return Ok(unresolved(state.reason)),
     };
+    projection_with_body(drawing, snapshot, body)
+}
+
+/// Resolves the D02 primary-member document preview: the primary view's wireframe of the
+/// primary member only, and its aligned dimension. The derived drawing layer keeps this
+/// exact D02 contract (one member, one dimension) while every sheet view draws the whole
+/// assembly subject — the sheet exports are the complete drawing surface, and the derived
+/// layer stays within its byte cap without growing the document store's reader budgets.
+pub fn resolve_primary(
+    drawing: &Drawing,
+    snapshot: &ViewSnapshot,
+) -> Result<Projection, CommandError> {
+    let spec = drawing.spec();
+    check_pin(&spec.source, snapshot)?;
+    let body = body_edges(&spec.view, spec.member, snapshot)?;
+    projection_with_body(drawing, snapshot, body)
+}
+
+/// Pairs one already-resolved body with the document's aligned dimension, or reports the
+/// explicit unresolved state: a body without its dimension never measures successfully.
+fn projection_with_body(
+    drawing: &Drawing,
+    snapshot: &ViewSnapshot,
+    body: BodyProjection,
+) -> Result<Projection, CommandError> {
+    let spec = drawing.spec();
+    let body = match body {
+        BodyProjection::Resolved(edges) => BodyProjection::Resolved(edges),
+        BodyProjection::Unresolved(reason) => return Ok(unresolved(reason)),
+    };
     let [first, second] = &spec.dimension.anchors;
     let vertex = |id: &FeatureId| match lookup_feature(snapshot, &id.to_string()) {
         Ok(found) => match found.world {
@@ -694,10 +724,9 @@ pub fn resolve_section(
 
 /// Resolves every member of the document subject in one section view from the exact pinned
 /// snapshot: one visible half and one cut contour per member — the same axis-aligned cut
-/// applied to each member, contours ordered by element id. A section outside the document
-/// refuses; a stale snapshot refuses before geometry; a member that does not resolve leaves
-/// the whole section explicitly unresolved, named with its element. All paper output is
-/// bounded.
+/// applied to each member, in document order. A section outside the document refuses; a
+/// stale snapshot refuses before geometry; a member that does not resolve leaves the whole
+/// section explicitly unresolved, named with its element. All paper output is bounded.
 pub fn resolve_members_section(
     drawing: &Drawing,
     section: &SectionSpec,

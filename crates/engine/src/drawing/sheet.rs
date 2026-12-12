@@ -12,7 +12,7 @@
 //! fit the frame refuses instead of being rescaled or clipped.
 
 use super::svg::{
-    MAX_EXPORT_BYTES, StrokeGroups, circle_strokes, dash_array, drafting_layers, escape,
+    MAX_EXPORT_BYTES, StrokeGroups, circle_strokes, dash_array, drafting_layers, draws, escape,
     flipped_about, normalized, path, path_element, stroke_groups, text_strokes, text_width,
 };
 use super::{Drawing, SheetSpec};
@@ -237,6 +237,18 @@ fn member_mark_layer<'a>(
         let Some(text) = marks.get(element) else {
             continue;
         };
+        // A mark text the stroke glyphs cannot draw advances a blank gap and the drawn
+        // export would silently lie about its content (visual audit finding 11): refuse
+        // the drawn surface honestly, exactly like an undrawable title block field.
+        if text.chars().any(|ch| !draws(ch)) {
+            return Err(CommandError::new(
+                ErrorCode::InvalidArgument,
+                "drawing_sheet",
+                "a member mark draws with the drawing's own stroke glyphs; a character \
+                 outside the supported set cannot be drawn faithfully (use ASCII \
+                 capitals, digits and , ; / ( ) + = # & _ % - : .)",
+            ));
+        }
         if edges.is_empty() {
             continue;
         }
@@ -253,8 +265,10 @@ fn member_mark_layer<'a>(
         let width = text_width(text);
         let start = [low[0], high[1] + MEMBER_MARK_GAP_MM];
         // The mark steps up one text line at a time, within the bounded search the detail
-        // callouts use; beyond it, the nearest line clear of the other marks wins.
-        let steps = (0..=DETAIL_CALLOUT_SEARCH_LINES)
+        // callouts use, grown by the marks already placed: the placed table is shared
+        // across views, so enough candidate lines always remain clear of the placed boxes
+        // for every marked member of every view, however many share one corner.
+        let steps = (0..=DETAIL_CALLOUT_SEARCH_LINES + placed.len())
             .map(|step| [start[0], start[1] + step as f64 * DETAIL_CALLOUT_LINE_MM]);
         let origin = clear_text_origin(start, width, steps, placed, drawn);
         strokes.extend(text_strokes(text, origin));
@@ -915,8 +929,8 @@ mod tests {
         MembersSectionProjection, ProjectedEdge, UnresolvedReason,
     };
     use crate::drawing::{
-        CutSide, DEFAULT_SCALE_DENOMINATOR, DetailSpec, DimensionSpec, Drawing, DrawingSpec, Plane,
-        SectionSpec, SourceModelPin, ViewSpec,
+        CutSide, DEFAULT_SCALE_DENOMINATOR, DetailSpec, DimensionSpec, Drawing, DrawingSpec,
+        MAX_SUBJECTS, Plane, SectionSpec, SourceModelPin, ViewSpec,
     };
     use crate::query::feature::FeatureId;
     use beamcraft_model::digest::ContentDigest;
@@ -1999,6 +2013,94 @@ mod tests {
         assert!(
             high - low >= GLYPH_HEIGHT_MM + 1.0,
             "the marks step apart: {high}..{low}"
+        );
+    }
+
+    #[test]
+    fn an_undrawable_member_mark_refuses_the_drawn_export() {
+        // A mark the stroke glyphs cannot draw would advance a blank gap and the export
+        // would silently lie about its content: the drawn surface refuses, typed.
+        let version = DocumentVersionId::parse(C).unwrap();
+        let drawing = sheet_drawing(Sheet::A4, &[]);
+        let named = marks(&[(MEMBER, "Б1")]);
+        let refusal = export_svg(
+            &drawing,
+            version,
+            &projection(),
+            &primary_members(),
+            &[],
+            &[],
+            &[],
+            &named,
+        )
+        .unwrap_err();
+        assert_eq!(refusal.code, ErrorCode::InvalidArgument);
+        assert_eq!(refusal.field, "drawing_sheet");
+    }
+
+    #[test]
+    fn seventeen_marks_of_one_corner_step_onto_distinct_lines() {
+        // The placed table is shared across views and the search grows with the marks
+        // already placed, so every marked member of one corner finds its own line: none
+        // of the seventeen names draws over another.
+        let version = DocumentVersionId::parse(C).unwrap();
+        let drawing = sheet_drawing(Sheet::A4, &[]);
+        let crowd: Vec<MemberBody> = std::iter::once(member_body([[35.0, 145.0], [45.0, 145.0]]))
+            .chain((0..MAX_SUBJECTS as u64).map(|index| MemberBody {
+                element: ElementId::parse(&format!("019e0000-0000-7000-8000-{index:012}")).unwrap(),
+                edges: vec![ProjectedEdge {
+                    feature: FeatureId::parse(&format!(
+                        "fid1:019e0000-0000-7000-8000-{index:012}:member:e.x0.z0"
+                    ))
+                    .unwrap(),
+                    paper_mm: [[35.0, 145.0], [45.0, 145.0]],
+                }],
+            }))
+            .collect();
+        let named: BTreeMap<ElementId, String> =
+            std::iter::once((ElementId::parse(MEMBER).unwrap(), "B1".to_owned()))
+                .chain((0..MAX_SUBJECTS as u64).map(|index| {
+                    (
+                        ElementId::parse(&format!("019e0000-0000-7000-8000-{index:012}")).unwrap(),
+                        format!("B{}", index + 2),
+                    )
+                }))
+                .collect();
+        let bytes = export_svg(
+            &drawing,
+            version,
+            &projection(),
+            &MembersProjection::Resolved(crowd),
+            &[],
+            &[],
+            &[],
+            &named,
+        )
+        .unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        let mark = text
+            .split(&format!(
+                "<path class=\"membermark\" data-view=\"{B}\" d=\""
+            ))
+            .nth(1)
+            .unwrap_or_default();
+        let mark = mark.split("\"/>").next().unwrap_or_default();
+        let numbers: Vec<f64> = mark
+            .split(|c: char| c == ' ' || c == ',' || c.is_ascii_alphabetic())
+            .filter_map(|t| t.parse().ok())
+            .collect();
+        let ys: Vec<f64> = numbers
+            .chunks(2)
+            .filter_map(|p| p.get(1).copied())
+            .collect();
+        let mut lines: Vec<u64> = ys.iter().map(|y| (*y * 10.0).round() as u64).collect();
+        lines.sort_unstable();
+        lines.dedup();
+        assert!(
+            lines.len() > MAX_SUBJECTS,
+            "every mark sits on its own line: {} lines for {} marks",
+            lines.len(),
+            1 + MAX_SUBJECTS
         );
     }
 

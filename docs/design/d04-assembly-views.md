@@ -63,7 +63,13 @@ scheme or silently drop a part. Neither is honest, so:
 - New resolution entries beside the frozen ones: `resolve_members` (primary or placed
   view), `resolve_members_section`, `resolve_members_detail`. The existing
   `resolve_view`/`resolve_section`/`resolve_detail` keep their exact single-member
-  contracts (the D02 preview and derived layer are unchanged code paths).
+  contracts, and the derived drawing layer keeps the D02 contract explicitly:
+  `projection::resolve_primary` (one member, one dimension) feeds `derived::encode`, so
+  the layer stays primary-member-only and sized within `MAX_DERIVED_BYTES` for every
+  admitted document — a member count never grows its bytes, and the document store's
+  reader budgets stay untouched. The complete assembly picture is the sheet export; the
+  derived layer is the D02 associative preview of the primary member, and its descriptor
+  pins that scoping (`view=primary-member`).
 - `projection::resolve` keeps its shape: the body becomes the union of the members'
   edges when `subjects` is non-empty (empty subjects resolve edge-for-edge as before,
   regression-tested); the dimension still binds `spec.member`'s anchors. When any
