@@ -35,6 +35,7 @@ fn drawing() -> Drawing {
             generation: u64::MAX,
         },
         member: ElementId::parse(MEMBER).unwrap(),
+        subjects: Vec::new(),
         view: ViewSpec {
             id: DrawingViewId::parse(VIEW).unwrap(),
             plane: Plane::Top,
@@ -112,6 +113,34 @@ fn ordinary_usd_round_trips_exact_ids_pins_units_settings_and_qualified_referenc
             admitted
         );
     }
+}
+
+#[test]
+fn assembly_subjects_round_trip_and_the_single_member_intent_authors_none() {
+    const SUBJECT: &str = "01900000-0000-7000-8000-000000000007";
+    let mut spec = drawing().spec().clone();
+    spec.subjects = vec![ElementId::parse(SUBJECT).unwrap()];
+    let admitted = Drawing::admit(spec).unwrap();
+    let asset = codec::encode(&admitted).unwrap();
+    let text = String::from_utf8(asset.bytes.clone()).unwrap();
+    assert!(
+        text.contains(&format!("drawing:subjects = [\"{SUBJECT}\"]")),
+        "{text}"
+    );
+    let decoded = codec::decode(asset.clone(), identity(), &control()).unwrap();
+    assert_eq!(decoded, admitted);
+    assert_eq!(codec::encode(&decoded).unwrap().bytes, asset.bytes);
+    // A single-member document authors no subjects attribute: its canonical bytes are
+    // exactly the frozen ones.
+    let bare = codec::encode(&drawing()).unwrap();
+    assert!(
+        !String::from_utf8(bare.bytes)
+            .unwrap()
+            .contains("drawing:subjects")
+    );
+    // A malformed subject identity is an integrity failure, never a repaired reference.
+    let hostile = changed(&asset, SUBJECT, "not-a-uuid");
+    assert!(codec::decode(hostile, identity(), &control()).is_err());
 }
 
 #[test]

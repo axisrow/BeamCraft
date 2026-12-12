@@ -143,6 +143,7 @@ fn document(
             generation: pin.generation,
         },
         member: ElementId::parse(MEMBER).unwrap(),
+        subjects: Vec::new(),
         view: ViewSpec {
             id: DrawingViewId::parse(VIEW).unwrap(),
             plane: Plane::Front,

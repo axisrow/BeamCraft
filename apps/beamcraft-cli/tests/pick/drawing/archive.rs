@@ -36,6 +36,7 @@ fn drawing(source: SourceModelPin) -> Drawing {
         name: "Member drawing".to_owned(),
         source,
         member: beamcraft_model::id::ElementId::parse(MEMBER).unwrap(),
+        subjects: Vec::new(),
         view: ViewSpec {
             id: beamcraft_model::id::DrawingViewId::parse(VIEW).unwrap(),
             plane: Plane::Front,

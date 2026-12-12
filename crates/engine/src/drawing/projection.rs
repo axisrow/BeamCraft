@@ -66,6 +66,82 @@ pub enum BodyProjection {
     Unresolved(UnresolvedReason),
 }
 
+/// One member's resolved wireframe within a multi-element view, each edge keeping its
+/// semantic feature address.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MemberBody {
+    /// The member this wireframe belongs to.
+    pub element: ElementId,
+    /// The member's projected edges.
+    pub edges: Vec<ProjectedEdge>,
+}
+
+/// The explicit unresolved state of an assembly view: the first member that failed, named.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AssemblyUnresolved {
+    /// The element that does not resolve at this source.
+    pub element: ElementId,
+    /// Why it does not resolve; never repaired by index/nearest geometry.
+    pub reason: UnresolvedReason,
+}
+
+/// Every member of the document subject resolved, or the explicit unresolved state. A
+/// multi-element view never draws a partial assembly: one unresolved member leaves the
+/// whole view unresolved.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MembersProjection {
+    /// One body per document member, primary first, then the subjects in caller order.
+    Resolved(Vec<MemberBody>),
+    /// The first failing member and its reason.
+    Unresolved(AssemblyUnresolved),
+}
+
+/// One member's resolved section geometry within a multi-element section view: the visible
+/// half and the member's own closed cut contour.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MemberSection {
+    /// The member this section body belongs to.
+    pub element: ElementId,
+    /// Wireframe edges of the visible half, clipped exactly like a single-member section.
+    pub edges: Vec<ProjectedEdge>,
+    /// The member's own cut contour in boundary order, paper millimetres, closed implicitly.
+    /// Empty when the cut plane misses this member's box.
+    pub cut_paper_mm: Vec<[f64; 2]>,
+}
+
+/// Every member's section geometry resolved, or the explicit unresolved state.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MembersSectionProjection {
+    /// One section body per document member, primary first, then the subjects in caller
+    /// order.
+    Resolved(Vec<MemberSection>),
+    /// The first failing member and its reason.
+    Unresolved(AssemblyUnresolved),
+}
+
+/// Every member's detail geometry resolved: the mapped per-member edges plus the detail's
+/// own mapped region, whose ring the sheet draws as part of the detail's picture.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MembersDetailGeometry {
+    /// One mapped body per document member, primary first, then the subjects in caller
+    /// order.
+    pub members: Vec<MemberBody>,
+    /// The mapped region centre in the detail's paper millimetres.
+    pub region_center_mm: [f64; 2],
+    /// The mapped region radius in the detail's paper millimetres.
+    pub region_radius_mm: f64,
+}
+
+/// Every member of the document subject resolved in one detail view, or the explicit
+/// unresolved state.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MembersDetailProjection {
+    /// The detail resolved at this exact source.
+    Resolved(MembersDetailGeometry),
+    /// The first failing member and its reason.
+    Unresolved(AssemblyUnresolved),
+}
+
 /// Aligned dimension with a projected model-unit label, separate from paper size.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DimensionGeometry {
@@ -275,20 +351,20 @@ fn face_boundary_edges(
     Ok(edges)
 }
 
-/// One view's body wireframe at the admitted intent's pin, or its explicit unresolved state.
-/// All paper output is bounded.
-fn body_edges(
+/// Projects one member's wireframe into the view's paper millimetres: the resolved edges,
+/// the member's explicit unresolved reason, or a hard bounded-projection failure. The
+/// boundary wireframe of a reshaped body drops edges that project to a point: they draw
+/// nothing and only print zero-length segments into the picture (visual audit finding 1).
+/// The canonical twelve keep the frozen contract exactly as it was.
+fn member_projection(
     view: &ViewSpec,
-    member: ElementId,
+    element: ElementId,
     snapshot: &ViewSnapshot,
-) -> Result<BodyProjection, CommandError> {
-    let world = match member_edges(member, snapshot) {
-        Ok(edges) => edges,
-        Err(reason) => return Ok(BodyProjection::Unresolved(reason)),
+) -> Result<Result<Vec<ProjectedEdge>, UnresolvedReason>, CommandError> {
+    let world = match member_edges(element, snapshot) {
+        Ok(world) => world,
+        Err(reason) => return Ok(Err(reason)),
     };
-    // The boundary wireframe of a reshaped body drops edges that project to a point: they
-    // draw nothing and only print zero-length segments into the picture (visual audit
-    // finding 1). The canonical twelve keep the frozen contract exactly as it was.
     let drop_degenerate = matches!(world, MemberWireframe::Boundary(_));
     let world = match world {
         MemberWireframe::Box(edges) | MemberWireframe::Boundary(edges) => edges,
@@ -307,7 +383,20 @@ fn body_edges(
             });
         }
     }
-    Ok(BodyProjection::Resolved(edges))
+    Ok(Ok(edges))
+}
+
+/// One view's body wireframe at the admitted intent's pin, or its explicit unresolved state.
+/// All paper output is bounded.
+fn body_edges(
+    view: &ViewSpec,
+    member: ElementId,
+    snapshot: &ViewSnapshot,
+) -> Result<BodyProjection, CommandError> {
+    Ok(match member_projection(view, member, snapshot)? {
+        Ok(edges) => BodyProjection::Resolved(edges),
+        Err(reason) => BodyProjection::Unresolved(reason),
+    })
 }
 
 /// Resolves one placed or primary view of an admitted document from its exact pinned snapshot:
@@ -330,14 +419,103 @@ pub fn resolve_view(
     body_edges(view, spec.member, snapshot)
 }
 
+/// The document subject's members in drawing order: the primary member first, then the
+/// assembly subjects in caller order.
+fn document_members(drawing: &Drawing) -> impl Iterator<Item = ElementId> + '_ {
+    let spec = drawing.spec();
+    std::iter::once(spec.member).chain(spec.subjects.iter().copied())
+}
+
+/// Every member of the document subject projected into one view's paper: one body per
+/// member, or the first failing member named. A multi-element view never draws a partial
+/// assembly.
+fn members_projection(
+    view: &ViewSpec,
+    drawing: &Drawing,
+    snapshot: &ViewSnapshot,
+) -> Result<MembersProjection, CommandError> {
+    let count = 1 + drawing.spec().subjects.len();
+    let mut members = Vec::with_capacity(count);
+    for element in document_members(drawing) {
+        match member_projection(view, element, snapshot)? {
+            Ok(edges) => members.push(MemberBody { element, edges }),
+            Err(reason) => {
+                return Ok(MembersProjection::Unresolved(AssemblyUnresolved {
+                    element,
+                    reason,
+                }));
+            }
+        }
+    }
+    Ok(MembersProjection::Resolved(members))
+}
+
+/// Resolves every member of the document subject in one placed or primary view from the
+/// exact pinned snapshot: one wireframe per member beside the others, each keeping its
+/// semantic feature addresses. A view outside the document refuses; a stale snapshot
+/// refuses before geometry; a member that does not resolve leaves the whole view
+/// explicitly unresolved, named with its element. All paper output is bounded.
+pub fn resolve_members(
+    drawing: &Drawing,
+    view: &ViewSpec,
+    snapshot: &ViewSnapshot,
+) -> Result<MembersProjection, CommandError> {
+    let spec = drawing.spec();
+    check_pin(&spec.source, snapshot)?;
+    if *view != spec.view && !spec.views.contains(view) {
+        return Err(failure(
+            ErrorCode::InvalidArgument,
+            "view does not belong to this document",
+        ));
+    }
+    members_projection(view, drawing, snapshot)
+}
+
 /// Resolves the D02 document: the primary view's wireframe and its aligned dimension.
+/// The body carries every document member's edges beside the others (empty subjects keep
+/// the single-member contract); the dimension still binds the primary member's anchors.
 pub fn resolve(drawing: &Drawing, snapshot: &ViewSnapshot) -> Result<Projection, CommandError> {
     let spec = drawing.spec();
     check_pin(&spec.source, snapshot)?;
-    let body = match body_edges(&spec.view, spec.member, snapshot)? {
-        BodyProjection::Resolved(edges) => BodyProjection::Resolved(edges),
+    let body = match members_projection(&spec.view, drawing, snapshot)? {
+        MembersProjection::Resolved(members) => BodyProjection::Resolved(
+            members
+                .into_iter()
+                .flat_map(|member| member.edges)
+                .collect(),
+        ),
         // A view without its body never reports a successfully measured dimension: both share
         // the same explicit unresolved reason, exactly as the D02 contract resolved them.
+        MembersProjection::Unresolved(state) => return Ok(unresolved(state.reason)),
+    };
+    projection_with_body(drawing, snapshot, body)
+}
+
+/// Resolves the D02 primary-member document preview: the primary view's wireframe of the
+/// primary member only, and its aligned dimension. The derived drawing layer keeps this
+/// exact D02 contract (one member, one dimension) while every sheet view draws the whole
+/// assembly subject — the sheet exports are the complete drawing surface, and the derived
+/// layer stays within its byte cap without growing the document store's reader budgets.
+pub fn resolve_primary(
+    drawing: &Drawing,
+    snapshot: &ViewSnapshot,
+) -> Result<Projection, CommandError> {
+    let spec = drawing.spec();
+    check_pin(&spec.source, snapshot)?;
+    let body = body_edges(&spec.view, spec.member, snapshot)?;
+    projection_with_body(drawing, snapshot, body)
+}
+
+/// Pairs one already-resolved body with the document's aligned dimension, or reports the
+/// explicit unresolved state: a body without its dimension never measures successfully.
+fn projection_with_body(
+    drawing: &Drawing,
+    snapshot: &ViewSnapshot,
+    body: BodyProjection,
+) -> Result<Projection, CommandError> {
+    let spec = drawing.spec();
+    let body = match body {
+        BodyProjection::Resolved(edges) => BodyProjection::Resolved(edges),
         BodyProjection::Unresolved(reason) => return Ok(unresolved(reason)),
     };
     let [first, second] = &spec.dimension.anchors;
@@ -475,29 +653,14 @@ fn cut_contour(mut points: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
     points
 }
 
-/// Resolves one section view of an admitted document from its exact pinned snapshot: the
-/// visible half of the member wireframe and the exact cut contour. A section outside the
-/// document refuses; a stale snapshot refuses before geometry; missing or unsupported
-/// geometry is explicitly unresolved. All paper output is bounded.
-pub fn resolve_section(
-    drawing: &Drawing,
+/// One member's visible-half edges and cut-contour crossings under one section: the same
+/// half-space clipping a single-member section applies, applied to one wireframe.
+fn section_member(
     section: &SectionSpec,
-    snapshot: &ViewSnapshot,
-) -> Result<SectionProjection, CommandError> {
-    let spec = drawing.spec();
-    check_pin(&spec.source, snapshot)?;
-    if !spec.sections.contains(section) {
-        return Err(failure(
-            ErrorCode::InvalidArgument,
-            "section does not belong to this document",
-        ));
-    }
-    let mut edges = Vec::with_capacity(12);
+    world: MemberEdges,
+) -> Result<(Vec<ProjectedEdge>, Vec<[f64; 2]>), CommandError> {
+    let mut edges = Vec::with_capacity(world.len());
     let mut crossings = Vec::new();
-    let world = match member_edges(spec.member, snapshot) {
-        Ok(MemberWireframe::Box(edges) | MemberWireframe::Boundary(edges)) => edges,
-        Err(reason) => return Ok(SectionProjection::Unresolved(reason)),
-    };
     for (id, ends) in world {
         let [a, b] = ends;
         let (da, db) = (section_depth(section, a), section_depth(section, b));
@@ -528,10 +691,75 @@ pub fn resolve_section(
             });
         }
     }
+    Ok((edges, crossings))
+}
+
+/// Resolves one section view of an admitted document from its exact pinned snapshot: the
+/// visible half of the member wireframe and the exact cut contour. A section outside the
+/// document refuses; a stale snapshot refuses before geometry; missing or unsupported
+/// geometry is explicitly unresolved. All paper output is bounded.
+pub fn resolve_section(
+    drawing: &Drawing,
+    section: &SectionSpec,
+    snapshot: &ViewSnapshot,
+) -> Result<SectionProjection, CommandError> {
+    let spec = drawing.spec();
+    check_pin(&spec.source, snapshot)?;
+    if !spec.sections.contains(section) {
+        return Err(failure(
+            ErrorCode::InvalidArgument,
+            "section does not belong to this document",
+        ));
+    }
+    let world = match member_edges(spec.member, snapshot) {
+        Ok(MemberWireframe::Box(edges) | MemberWireframe::Boundary(edges)) => edges,
+        Err(reason) => return Ok(SectionProjection::Unresolved(reason)),
+    };
+    let (edges, crossings) = section_member(section, world)?;
     Ok(SectionProjection::Resolved(SectionGeometry {
         edges,
         cut_paper_mm: cut_contour(crossings),
     }))
+}
+
+/// Resolves every member of the document subject in one section view from the exact pinned
+/// snapshot: one visible half and one cut contour per member — the same axis-aligned cut
+/// applied to each member, in document order. A section outside the document refuses; a
+/// stale snapshot refuses before geometry; a member that does not resolve leaves the whole
+/// section explicitly unresolved, named with its element. All paper output is bounded.
+pub fn resolve_members_section(
+    drawing: &Drawing,
+    section: &SectionSpec,
+    snapshot: &ViewSnapshot,
+) -> Result<MembersSectionProjection, CommandError> {
+    let spec = drawing.spec();
+    check_pin(&spec.source, snapshot)?;
+    if !spec.sections.contains(section) {
+        return Err(failure(
+            ErrorCode::InvalidArgument,
+            "section does not belong to this document",
+        ));
+    }
+    let count = 1 + spec.subjects.len();
+    let mut members = Vec::with_capacity(count);
+    for element in document_members(drawing) {
+        let world = match member_edges(element, snapshot) {
+            Ok(MemberWireframe::Box(edges) | MemberWireframe::Boundary(edges)) => edges,
+            Err(reason) => {
+                return Ok(MembersSectionProjection::Unresolved(AssemblyUnresolved {
+                    element,
+                    reason,
+                }));
+            }
+        };
+        let (edges, crossings) = section_member(section, world)?;
+        members.push(MemberSection {
+            element,
+            edges,
+            cut_paper_mm: cut_contour(crossings),
+        });
+    }
+    Ok(MembersSectionProjection::Resolved(members))
 }
 
 /// Clips the paper segment `a`–`b` to the closed disk (centre, radius): the visible
@@ -635,6 +863,88 @@ pub fn resolve_detail(
     }))
 }
 
+/// Resolves every member of the document subject in one detail view from the exact pinned
+/// snapshot: the parent view's per-member wireframes mapped by the two scales' ratio and
+/// clipped to the region, each keeping the parent view's semantic feature addresses. A
+/// detail outside the document refuses; a stale snapshot refuses before geometry; the
+/// parent's explicit unresolved state for any member is the detail's, named with its
+/// element. All paper output is bounded.
+pub fn resolve_members_detail(
+    drawing: &Drawing,
+    detail: &DetailSpec,
+    snapshot: &ViewSnapshot,
+) -> Result<MembersDetailProjection, CommandError> {
+    let spec = drawing.spec();
+    check_pin(&spec.source, snapshot)?;
+    if !spec.details.contains(detail) {
+        return Err(failure(
+            ErrorCode::InvalidArgument,
+            "detail does not belong to this document",
+        ));
+    }
+    // Admission guarantees the parent is the primary view or a placed view.
+    let parent = if detail.parent == spec.view.id {
+        &spec.view
+    } else {
+        spec.views
+            .iter()
+            .find(|placed| placed.id == detail.parent)
+            .ok_or_else(|| {
+                failure(
+                    ErrorCode::InvalidArgument,
+                    "detail parent is not a view of this document",
+                )
+            })?
+    };
+    let magnification = parent.scale_denominator / detail.scale_denominator;
+    let (centre, radius, origin) = (
+        detail.center_paper_mm,
+        detail.radius_mm,
+        detail.paper_origin_mm,
+    );
+    let map = |[x, y]: [f64; 2]| {
+        bounded([
+            (x - centre[0]) * magnification + origin[0],
+            (y - centre[1]) * magnification + origin[1],
+        ])
+    };
+    let count = 1 + spec.subjects.len();
+    let mut members = Vec::with_capacity(count);
+    for element in document_members(drawing) {
+        let edges = match member_projection(parent, element, snapshot)? {
+            Ok(edges) => edges,
+            Err(reason) => {
+                return Ok(MembersDetailProjection::Unresolved(AssemblyUnresolved {
+                    element,
+                    reason,
+                }));
+            }
+        };
+        let mut mapped = Vec::with_capacity(edges.len());
+        for edge in edges {
+            let ProjectedEdge {
+                feature,
+                paper_mm: [a, b],
+            } = edge;
+            if let Some([from, to]) = clip_disk_segment(a, b, centre, radius) {
+                mapped.push(ProjectedEdge {
+                    feature,
+                    paper_mm: [map(from)?, map(to)?],
+                });
+            }
+        }
+        members.push(MemberBody {
+            element,
+            edges: mapped,
+        });
+    }
+    Ok(MembersDetailProjection::Resolved(MembersDetailGeometry {
+        members,
+        region_center_mm: bounded(origin)?,
+        region_radius_mm: radius * magnification,
+    }))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -657,6 +967,275 @@ mod tests {
     const B: &str = "01900000-0000-7000-8000-000000000002";
     const C: &str = "01900000-0000-7000-8000-000000000003";
     const MEMBER: &str = "019a7bf0-0000-7000-8000-000000700002";
+    const SUBJECT: &str = "019a7bf0-0000-7000-8000-000000700003";
+    const PLATE_ELEMENT: &str = "019a7bf0-0000-7000-8000-000000700004";
+    const ABSENT: &str = "019a7bf0-0000-7000-8000-000000700005";
+    const SECTION: &str = "01900000-0000-7000-8000-000000000341";
+    const DETAIL: &str = "01900000-0000-7000-8000-000000000342";
+
+    /// One straight member's uncut box mesh, built from the real kernel.
+    fn member_mesh() -> SceneMesh {
+        let plate = rectangular_plate(RectangularPlate {
+            width_mm: 3000.0,
+            length_mm: 200.0,
+            thickness_mm: 300.0,
+        })
+        .expect("plate body");
+        let body = Body::from_plate(&plate).expect("kernel body");
+        let blob: Vec<u8> = body.to_blob();
+        let digest = Sha256::digest(&blob).expect("mesh digest");
+        let count =
+            u32::from_le_bytes(blob.get(12..16).expect("header").try_into().expect("count"));
+        let vertices = (0..count)
+            .map(|i| {
+                let at = 32 + i as usize * 24;
+                let mut p = [0.0; 3];
+                for (axis, value) in p.iter_mut().enumerate() {
+                    let bytes = blob
+                        .get(at + axis * 8..at + axis * 8 + 8)
+                        .expect("position");
+                    *value = f64::from_le_bytes(bytes.try_into().expect("f64"));
+                }
+                Point3::new(p[0], p[1], p[2])
+            })
+            .collect();
+        SceneMesh::new(blob, digest, vertices)
+    }
+
+    /// Two straight members at separate world positions (both keep canonical box topology)
+    /// and one plate element for the unsupported-subject refusal.
+    fn assembly_snapshot() -> (Drawing, ViewSnapshot) {
+        let member = ElementId::parse(MEMBER).unwrap();
+        let subject = ElementId::parse(SUBJECT).unwrap();
+        let plate_element = ElementId::parse(PLATE_ELEMENT).unwrap();
+        let scene = vec![
+            crate::scene::SceneElement::new(
+                member,
+                ElementKind::Beam,
+                Translation3::new(0.0, 0.0, 0.0).expect("placement"),
+                member_mesh(),
+            ),
+            crate::scene::SceneElement::new(
+                subject,
+                ElementKind::Beam,
+                Translation3::new(5000.0, 0.0, 0.0).expect("placement"),
+                member_mesh(),
+            ),
+            crate::scene::SceneElement::new(
+                plate_element,
+                ElementKind::Plate,
+                Translation3::new(10_000.0, 0.0, 0.0).expect("placement"),
+                member_mesh(),
+            ),
+        ];
+        let drawing = Drawing::admit(DrawingSpec {
+            id: DrawingId::parse(A).unwrap(),
+            name: "Assembly".to_owned(),
+            source: SourceModelPin {
+                project: ProjectId::parse(A).unwrap(),
+                revision: RevisionId::parse(B).unwrap(),
+                manifest: ContentDigest::from_bytes([1; 32]),
+                schema: ContentDigest::from_bytes([2; 32]),
+                generation: 42,
+            },
+            member,
+            subjects: vec![subject],
+            view: ViewSpec {
+                id: DrawingViewId::parse(B).unwrap(),
+                plane: Plane::Front,
+                scale_denominator: DEFAULT_SCALE_DENOMINATOR,
+                paper_origin_mm: [0.0, 0.0],
+                title: None,
+            },
+            dimension: DimensionSpec {
+                id: DimensionId::parse(C).unwrap(),
+                anchors: ["v.x0.y0.z0", "v.x0.y0.z1"]
+                    .map(|role| FeatureId::parse(&format!("fid1:{MEMBER}:member:{role}")).unwrap()),
+                paper_offset_mm: 10.0,
+                decimal_places: 0,
+            },
+            drafting: Vec::new(),
+            layers: Vec::new(),
+            views: Vec::new(),
+            sections: Vec::new(),
+            details: Vec::new(),
+            sheet: None,
+        })
+        .unwrap();
+        let pin = drawing.spec().source;
+        let snapshot = ViewSnapshot::build(
+            ViewPin::new(pin.manifest, pin.generation),
+            scene,
+            &Limits::default(),
+        )
+        .unwrap();
+        (drawing, snapshot)
+    }
+
+    /// The paper bounds of one resolved member body.
+    fn body_bounds(body: &MemberBody) -> ([f64; 2], [f64; 2]) {
+        let mut low = [f64::INFINITY; 2];
+        let mut high = [f64::NEG_INFINITY; 2];
+        for edge in &body.edges {
+            for [x, y] in edge.paper_mm {
+                low[0] = low[0].min(x);
+                low[1] = low[1].min(y);
+                high[0] = high[0].max(x);
+                high[1] = high[1].max(y);
+            }
+        }
+        (low, high)
+    }
+
+    #[test]
+    fn an_assembly_view_resolves_every_member_and_the_single_member_contract_stays_frozen() {
+        let (drawing, snapshot) = assembly_snapshot();
+        let view = drawing.spec().view.clone();
+        let members = resolve_members(&drawing, &view, &snapshot).unwrap();
+        let MembersProjection::Resolved(bodies) = members else {
+            panic!("both members resolve");
+        };
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[0].element, drawing.spec().member);
+        assert_eq!(bodies[1].element, drawing.spec().subjects[0]);
+        for body in &bodies {
+            assert_eq!(body.edges.len(), 12);
+            for edge in &body.edges {
+                assert_eq!(edge.feature.element(), body.element);
+            }
+        }
+        // The subject sits beside the primary member on the paper, not on top of it.
+        let (_, high_primary) = body_bounds(&bodies[0]);
+        let (low_subject, _) = body_bounds(&bodies[1]);
+        assert!(high_primary[0] < low_subject[0]);
+
+        // An empty subject resolves the primary member's edges exactly as the frozen
+        // single-member path did: byte-compatible output, edge for edge.
+        let mut single = drawing.spec().clone();
+        single.subjects = Vec::new();
+        let single = Drawing::admit(single).unwrap();
+        let single_members = resolve_members(&single, &view, &snapshot).unwrap();
+        let MembersProjection::Resolved(single_bodies) = single_members else {
+            panic!("the single member resolves");
+        };
+        let flat: Vec<ProjectedEdge> = single_bodies
+            .iter()
+            .flat_map(|body| body.edges.iter().cloned())
+            .collect();
+        match resolve(&single, &snapshot).unwrap().body {
+            BodyProjection::Resolved(edges) => assert_eq!(edges, flat),
+            BodyProjection::Unresolved(reason) => panic!("unexpected unresolved: {reason:?}"),
+        }
+    }
+
+    #[test]
+    fn an_unresolvable_subject_leaves_the_whole_view_explicitly_unresolved() {
+        // A subject absent from the pinned source is missing_owner, named with its element.
+        let (drawing, snapshot) = assembly_snapshot();
+        let mut spec = drawing.spec().clone();
+        spec.subjects.push(ElementId::parse(ABSENT).unwrap());
+        let drawing = Drawing::admit(spec).unwrap();
+        let view = drawing.spec().view.clone();
+        let members = resolve_members(&drawing, &view, &snapshot).unwrap();
+        let MembersProjection::Unresolved(unresolved) = members else {
+            panic!("the absent subject leaves the view unresolved");
+        };
+        assert_eq!(unresolved.element.to_string(), ABSENT);
+        assert_eq!(unresolved.reason, UnresolvedReason::MissingOwner);
+
+        // A plate subject is unsupported_body, and the primary resolution shares the
+        // reason across body and dimension: no partial assembly is ever reported resolved.
+        let (drawing, snapshot) = assembly_snapshot();
+        let mut spec = drawing.spec().clone();
+        spec.subjects.push(ElementId::parse(PLATE_ELEMENT).unwrap());
+        let drawing = Drawing::admit(spec).unwrap();
+        let view = drawing.spec().view.clone();
+        let members = resolve_members(&drawing, &view, &snapshot).unwrap();
+        let MembersProjection::Unresolved(unresolved) = members else {
+            panic!("the plate subject leaves the view unresolved");
+        };
+        assert_eq!(unresolved.element.to_string(), PLATE_ELEMENT);
+        assert_eq!(unresolved.reason, UnresolvedReason::UnsupportedBody);
+        let projection = resolve(&drawing, &snapshot).unwrap();
+        assert!(matches!(
+            projection.body,
+            BodyProjection::Unresolved(UnresolvedReason::UnsupportedBody)
+        ));
+        assert!(matches!(
+            projection.dimension,
+            DimensionProjection::Unresolved(UnresolvedReason::UnsupportedBody)
+        ));
+    }
+
+    #[test]
+    fn an_assembly_section_cuts_every_member_with_its_own_contour() {
+        let (drawing, snapshot) = assembly_snapshot();
+        let section = SectionSpec {
+            id: DrawingViewId::parse(SECTION).unwrap(),
+            plane: Plane::Right,
+            cut_mm: 2500.0,
+            side: CutSide::Positive,
+            scale_denominator: DEFAULT_SCALE_DENOMINATOR,
+            paper_origin_mm: [60.0, 140.0],
+            title: None,
+        };
+        let mut spec = drawing.spec().clone();
+        spec.sections = vec![section.clone()];
+        let drawing = Drawing::admit(spec).unwrap();
+        let members = resolve_members_section(&drawing, &section, &snapshot).unwrap();
+        let MembersSectionProjection::Resolved(bodies) = members else {
+            panic!("both members cut");
+        };
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[0].element, drawing.spec().member);
+        assert_eq!(bodies[1].element, drawing.spec().subjects[0]);
+        // The cut crosses the primary member: it keeps its visible half and its own contour.
+        assert!(bodies[0].cut_paper_mm.len() >= 3);
+        assert!(!bodies[0].edges.is_empty());
+        // The cut plane stops before the subject: the subject stays whole with no contour.
+        assert!(bodies[1].cut_paper_mm.is_empty());
+        assert!(!bodies[1].edges.is_empty());
+        for member in &bodies {
+            for edge in &member.edges {
+                assert_eq!(edge.feature.element(), member.element);
+            }
+        }
+    }
+
+    #[test]
+    fn an_assembly_detail_magnifies_every_member_of_its_parent() {
+        let (drawing, snapshot) = assembly_snapshot();
+        let detail = DetailSpec {
+            id: DrawingViewId::parse(DETAIL).unwrap(),
+            parent: drawing.spec().view.id,
+            center_paper_mm: [40.0, 1.5],
+            radius_mm: 60.0,
+            scale_denominator: 20.0,
+            paper_origin_mm: [120.0, 140.0],
+            title: None,
+        };
+        let mut spec = drawing.spec().clone();
+        spec.details = vec![detail.clone()];
+        let drawing = Drawing::admit(spec).unwrap();
+        let members = resolve_members_detail(&drawing, &detail, &snapshot).unwrap();
+        let MembersDetailProjection::Resolved(geometry) = members else {
+            panic!("both members magnify");
+        };
+        assert_eq!(geometry.members.len(), 2);
+        assert_eq!(geometry.members[0].element, drawing.spec().member);
+        assert_eq!(geometry.members[1].element, drawing.spec().subjects[0]);
+        assert!(geometry.region_radius_mm > 0.0);
+        for member in &geometry.members {
+            assert!(!member.edges.is_empty());
+            for edge in &member.edges {
+                assert_eq!(edge.feature.element(), member.element);
+            }
+        }
+        // The subject magnifies beside the primary, at the detail's own scale.
+        let (_, high_primary) = body_bounds(&geometry.members[0]);
+        let (low_subject, _) = body_bounds(&geometry.members[1]);
+        assert!(high_primary[0] < low_subject[0]);
+    }
 
     /// A cut member snapshot built with the real kernel: the R200x300 beam box cut by the
     /// visual audit's oblique plane, keeping the negative half.
@@ -741,6 +1320,7 @@ mod tests {
                 generation: 42,
             },
             member,
+            subjects: Vec::new(),
             view: ViewSpec {
                 id: DrawingViewId::parse(B).unwrap(),
                 plane: Plane::Front,
