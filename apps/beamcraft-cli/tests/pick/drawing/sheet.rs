@@ -651,9 +651,11 @@ fn the_whole_sheet_reaches_the_svg_and_the_pdf_alike() {
     assert!(pdf.contains("360.0000 28.3465 m"), "title block left edge");
     // The leader line reaches the page: (60, 95) mm -> pt.
     assert!(pdf.contains("170.0787 269.2913 m"), "leader endpoint");
-    // The drafted note's glyphs paint as fill operators over closed contours (issue 826).
+    // The drafted note's glyphs paint as fill operators over closed contours (issue 826);
+    // each contour closes with `h` and the run paints once.
     assert!(pdf.contains("0 0 0 rg\n"), "note glyph fills");
-    assert!(pdf.contains("h f\n"), "closed filled contours");
+    assert!(pdf.contains("\nh\n"), "closed contours");
+    assert!(pdf.contains("\nf\n"), "one fill per run");
     // The dashed circle paints with its authored line type: a 3 mm dash in points.
     assert!(
         pdf.contains("[8.5039 8.5039] 0 d"),

@@ -4,9 +4,11 @@
 //! D05: the whole-sheet renderer of one exact published document version.
 //!
 //! A sheet renders the admitted furniture — frame and title block — and every resolved
-//! view of the document side by side on the chosen fixed paper. Every stroke, glyph and
-//! line is contributor-original vector geometry, exactly as in the single-view export: no
-//! font, image or external resource is embedded or referenced. Output bytes depend only on
+//! view of the document side by side on the chosen fixed paper. Strokes, lines and
+//! arrowheads are contributor-original vector geometry, exactly as in the single-view
+//! export; the text glyphs are the outlines of the bundled Liberation Sans (SIL OFL-1.1,
+//! recorded in `ATTRIBUTION.md`) drawn as closed fill paths: no font, image or external
+//! resource is embedded or referenced. Output bytes depend only on
 //! the verified published inputs; the caller's model and document are never touched. A
 //! document without a sheet keeps the earlier loose-paper export, and content that does not
 //! fit the frame refuses instead of being rescaled or clipped.
@@ -131,7 +133,8 @@ fn layer_key(layer: &SheetLayer) -> Option<(&'static str, &str)> {
 /// Renders one view of the sheet: its resolved geometry strokes plus the annotation line
 /// (title and scale) centred below the geometry's lowest stroke — below the view origin
 /// when the geometry is empty, as for a section whose cut misses the member box.
-/// `dimension` carries the view's own dimension groups when it has one: the annotation
+/// `dimension` carries the flat stroke list of the view's own dimension when it has one:
+/// the four groups and the label's glyph contours together, so the annotation
 /// must clear them too, so a title never lands inside a dimension's extension lines
 /// (visual audit finding 9). The geometry and the annotation are validated and
 /// normalized; the id keys the SVG paths.
@@ -141,7 +144,7 @@ fn render_view(
     scale_denominator: f64,
     origin: [f64; 2],
     geometry: Vec<[[f64; 2]; 2]>,
-    dimension: Option<&StrokeGroups>,
+    dimension: Option<&[[[f64; 2]; 2]]>,
 ) -> Result<RenderedView, CommandError> {
     let strokes = normalized(geometry)?;
     // The annotation keeps the geometry's own horizontal centre and moves down to clear
@@ -159,11 +162,9 @@ fn render_view(
         }
     }
     let mut bottom = low[1];
-    for group in dimension.into_iter().flatten() {
-        for stroke in group {
-            for [_, y] in [stroke[0], stroke[1]] {
-                bottom = bottom.min(y);
-            }
+    for stroke in dimension.into_iter().flatten() {
+        for [_, y] in [stroke[0], stroke[1]] {
+            bottom = bottom.min(y);
         }
     }
     let label = annotation(title, scale_denominator);
@@ -420,6 +421,11 @@ fn layout(
     // Placed views draw their resolved wireframes in document order; the primary view's
     // geometry stays in the dimension groups, so only its annotation is a layer here.
     let spec = drawing.spec();
+    // The primary view's dimension hangs under its body; the annotation must clear the
+    // extension lines, the line, the arrowheads and the dimension label alike: the
+    // label's glyph contours join the groups as one flat stroke list.
+    let mut clearance: Vec<[[f64; 2]; 2]> = groups.iter().flatten().copied().collect();
+    clearance.extend(contour_strokes(&label_fills));
     let (_, _, primary_title) = render_view(
         &spec.view.id,
         &spec.view.title,
@@ -429,9 +435,7 @@ fn layout(
             .iter()
             .flat_map(|member| member.edges.iter().map(|edge| edge.paper_mm))
             .collect(),
-        // The primary view's dimension hangs under its body; the annotation must clear
-        // the extension lines, the line, the arrowheads and the dimension label alike.
-        Some(&groups),
+        Some(&clearance),
     )?;
     let mut layers = vec![
         SheetLayer {
@@ -576,6 +580,7 @@ fn layout(
                 .flat_map(|layer| contour_strokes(&layer.fills)),
         )
         .chain(groups.iter().flatten().copied())
+        .chain(contour_strokes(&label_fills))
         .collect();
     // Every member with a stored mark carries its position mark beside its own projected
     // outline in every view of the document (fork issue 825): the primary view first, then
@@ -609,6 +614,7 @@ fn layout(
         )?;
         if let Some(layer) = layer {
             drawn.extend(layer.strokes.iter().copied());
+            drawn.extend(contour_strokes(&layer.fills));
             layers.push(layer);
         }
     }
@@ -628,6 +634,7 @@ fn layout(
         )?;
         if let Some(layer) = layer {
             drawn.extend(layer.strokes.iter().copied());
+            drawn.extend(contour_strokes(&layer.fills));
             layers.push(layer);
         }
     }
@@ -648,6 +655,7 @@ fn layout(
         )?;
         if let Some(layer) = layer {
             drawn.extend(layer.strokes.iter().copied());
+            drawn.extend(contour_strokes(&layer.fills));
             layers.push(layer);
         }
     }
@@ -736,6 +744,7 @@ fn layout(
                 .flatten()
                 .flat_map(|stroke| [stroke[0], stroke[1]]),
         )
+        .chain(label_fills.iter().flatten().copied())
     {
         if x < inset || x > inner_x || y < inset || y > inner_y {
             return Err(CommandError::new(
@@ -762,6 +771,7 @@ fn layout(
                 .chain(contour_strokes(&layer.fills))
         })
         .chain(groups.iter().flatten().copied())
+        .chain(contour_strokes(&label_fills))
         .any(|stroke| crosses_interior(stroke, block_box));
     if overlaps_block {
         return Err(CommandError::new(
@@ -1132,8 +1142,15 @@ mod tests {
         )
         .unwrap();
         let text = std::str::from_utf8(&bytes).unwrap();
+        // The fill path is the SECOND titleblock element (the block's stroke path paints
+        // first), so the split must reach it: a prefix-only contains would pass on the
+        // stroke element alone.
+        let fills = text
+            .split("<path class=\"titleblock\" d=\"")
+            .nth(2)
+            .unwrap_or_default();
         assert!(
-            text.contains("<path class=\"titleblock\" d=\"M"),
+            fills.contains(" Z") && fills.contains("fill=\"#000000\""),
             "the title block's text paints as fills: {text}"
         );
         assert!(text.contains(" Z"), "{text}");
@@ -1316,23 +1333,25 @@ mod tests {
         )
         .unwrap();
         let text = std::str::from_utf8(&bytes).unwrap();
-        let title = text
-            .split("<path class=\"viewtitle\" data-view=\"B\" d=\"")
-            .nth(1)
-            .unwrap_or_default();
+        // The id prints as a UUID, so the prefix must be built: a literal here matched
+        // nothing and the test passed vacuously.
+        let prefix = format!("<path class=\"viewtitle\" data-view=\"{B}\" d=\"");
+        let title = text.split(&prefix).nth(1).unwrap_or_default();
         let title = title.split("\"/>").next().unwrap_or_default();
-        // The primary geometry's lowest stroke sits at paper y 45, flipped to svg y 252;
-        // every title point must be below it.
+        assert!(!title.is_empty(), "the primary title draws: {text}");
+        // The primary geometry's lowest stroke sits at paper y 145, flipped to svg y 152;
+        // the title hangs below the geometry, so even its topmost edge (the smallest svg
+        // y among the fill's points) stays under the stroke.
         let numbers: Vec<f64> = title
             .split_whitespace()
             .filter_map(|token| token.parse::<f64>().ok())
             .collect();
-        let highest_title_y = numbers
+        let topmost_title_y = numbers
             .iter()
             .enumerate()
             .filter(|(index, _)| index % 2 == 1)
             .fold(f64::INFINITY, |min, (_, value)| min.min(*value));
-        assert!(highest_title_y >= 252.0, "{title}");
+        assert!(topmost_title_y >= 152.0, "{title}");
     }
 
     #[test]
@@ -1818,10 +1837,10 @@ mod tests {
         )
         .unwrap();
         let text = std::str::from_utf8(&bytes).unwrap();
-        let title = text
-            .split("<path class=\"viewtitle\" data-view=\"B\" d=\"")
-            .nth(1)
-            .unwrap_or_default();
+        // The id prints as a UUID, so the prefix must be built: a literal here matched
+        // nothing and the test passed vacuously while the label regressed.
+        let prefix = format!("<path class=\"viewtitle\" data-view=\"{B}\" d=\"");
+        let title = text.split(&prefix).nth(1).unwrap_or_default();
         let title = title.split("\"/>").next().unwrap_or_default();
         // Paper y 130 is the dimension label's lowest reach; in flipped SVG space the
         // title must sit entirely below it.

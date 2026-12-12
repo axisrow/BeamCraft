@@ -40,7 +40,10 @@ across runs and processes — the render is a pure function of the published ver
 and the pinned font bytes, with no hinting or rasterizer — and anything unresolved, beyond
 the frame, or over the byte cap refuses instead of being rescaled or clipped; the cap grew
 from 64 KiB to 256 KiB, because filled glyph paths cost several times the old monoline
-strokes. Content may not cover the
+strokes. Advances follow the font's own proportional metrics: a wide capital takes roughly
+4.2–4.8 mm of text width against the retired atlas's fixed 3.0 mm per glyph, so a long
+title-block value can now refuse with `drawing content does not fit the sheet frame` where
+the atlas let it through. Content may not cover the
 title block either: every view, annotation, dimension and drawn-object stroke is clipped
 against the block rectangle, and one that crosses its interior refuses `LIMIT_EXCEEDED`
 (`drawing content overlaps the title block`) on both surfaces, since a stroke can cross the

@@ -299,6 +299,16 @@ pub(super) fn normalized(strokes: Vec<[[f64; 2]; 2]>) -> Result<Vec<[[f64; 2]; 2
         .collect()
 }
 
+/// Validates and normalizes every contour point of a text run's fills: the same
+/// nonfinite, paper-cap and negative-zero rule the strokes get, so no export surface
+/// writes a coordinate beyond [`MAX_PAPER_MM`].
+pub(super) fn checked_fills(fills: TextFills) -> Result<TextFills, CommandError> {
+    fills
+        .iter()
+        .map(|contour| contour.iter().map(|point| checked(*point)).collect())
+        .collect()
+}
+
 /// Renders one stroke list as path data at fixed four-decimal precision. A stroke whose
 /// start continues the previous stroke's end joins it into one polyline subpath, so a dash
 /// pattern runs along a tessellated circle or arc instead of restarting at every chord and
@@ -375,7 +385,7 @@ pub(super) fn stroke_groups(
         let [lo_x, lo_y, hi_x, hi_y] = bounds(&body);
         Some([lo_x, lo_y, hi_x, hi_y])
     };
-    let label = label_fills(label_mm, *line_paper_mm, anchor_mid, avoid);
+    let label = checked_fills(label_fills(label_mm, *line_paper_mm, anchor_mid, avoid))?;
     Ok((
         [body, extension, line, arrows],
         label,
@@ -480,7 +490,7 @@ pub(super) fn drafting_layers(drawing: &Drawing) -> Result<Vec<DraftingLayer>, C
                 fills: TextFills::new(),
             });
         }
-        let glyphs = text_fills_of(&entity.geometry);
+        let glyphs = checked_fills(text_fills_of(&entity.geometry))?;
         if !glyphs.is_empty() {
             layers.push(DraftingLayer {
                 id: entity.id.to_string(),
@@ -847,9 +857,10 @@ pub fn export(
     let line = flipped_about(line, 0.0);
     let arrows = flipped_about(arrows, 0.0);
     let label = fills_flipped_about(&label_fills, 0.0);
-    // Bounds live in the painted (flipped) space too: a drawn object outside the view's
-    // paper extent must widen the viewBox instead of painting outside it and being
-    // clipped from the export.
+    // Bounds live in the painted (flipped) space: a drawn object outside the view's paper
+    // extent must widen the viewBox instead of painting outside it and being clipped from
+    // the export. The flipped copies serve the bounds only; the element writers below flip
+    // their unflipped inputs about the same top themselves.
     let flipped_drafting: Vec<FlippedDrafting> = drafting
         .iter()
         .map(|layer| {
@@ -914,22 +925,22 @@ pub fn export(
         path(&line),
         path(&arrows),
     );
-    text.push_str(&fill_element("label", None, &label, 0.0));
-    for (layer, strokes, fills) in &flipped_drafting {
-        if !strokes.is_empty() {
+    text.push_str(&fill_element("label", None, &label_fills, 0.0));
+    for layer in &drafting {
+        if !layer.strokes.is_empty() {
             text.push_str(&path_element(
                 "drafting",
                 Some(("data-drafting", &layer.id)),
                 dash_array(layer.line_type),
-                strokes,
+                &layer.strokes,
                 0.0,
             ));
         }
-        if !fills.is_empty() {
+        if !layer.fills.is_empty() {
             text.push_str(&fill_element(
                 "drafting",
                 Some(("data-drafting", &layer.id)),
-                fills,
+                &layer.fills,
                 0.0,
             ));
         }
@@ -1095,6 +1106,22 @@ mod tests {
             .unwrap_or_default();
         assert!(view_box.contains("-515.00"), "{view_box}");
         assert!(!view_box.contains("495.00"), "{view_box}");
+        // The painted path data lives in the same flipped space the viewBox spans: the
+        // element writers flip the unflipped strokes and fills exactly once.
+        let painted = text
+            .split("<path class=\"drafting\" data-drafting=\"")
+            .nth(1)
+            .unwrap_or_default()
+            .split("d=\"")
+            .nth(1)
+            .unwrap_or_default()
+            .split('"')
+            .next()
+            .unwrap_or_default();
+        assert!(
+            painted.contains("M 10.0000 -500.0000 L 20.0000 -510.0000"),
+            "{painted}"
+        );
     }
 
     fn drawing_with_drafting(name: &str) -> Drawing {

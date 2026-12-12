@@ -108,6 +108,8 @@ fn content_stream(paths: &[PagePath], fills: &[PageFill], origin_mm: [f64; 2]) -
     }
     for fill in fills {
         path.push_str("0 0 0 rg\n");
+        // Every contour of a run joins one path before the single paint: the nonzero
+        // winding rule then pairs each counter with its outer ring, so holes stay holes.
         for contour in &fill.contours {
             for (index, [x, y]) in contour.iter().enumerate() {
                 let point = (pt(x - origin_mm[0]), pt(y - origin_mm[1]));
@@ -117,8 +119,9 @@ fn content_stream(paths: &[PagePath], fills: &[PageFill], origin_mm: [f64; 2]) -
                     path.push_str(&format!("{} {} l\n", point.0, point.1));
                 }
             }
-            path.push_str("h f\n");
+            path.push_str("h\n");
         }
+        path.push_str("f\n");
     }
     format!(
         "{:.4} w 1 J 1 j 0 0 0 RG 0 0 0 rg\n{path}",
@@ -375,7 +378,8 @@ mod tests {
         assert!(text.contains("0.7087 w"));
         // The label paints as fill operators over closed contours; no font anywhere.
         assert!(text.contains("0 0 0 rg\n"), "{text}");
-        assert!(text.contains("h f\n"), "{text}");
+        assert!(text.contains("h\n"), "{text}");
+        assert!(text.contains("\nf\n"), "{text}");
         assert!(!text.contains("/Font"));
         // The cross-reference table points at every object header exactly.
         let start = text
@@ -399,6 +403,24 @@ mod tests {
             export(&drawing, version, &projection("995")).unwrap(),
             first
         );
+    }
+
+    #[test]
+    fn a_glyph_counter_stays_a_hole_in_the_pdf_fill() {
+        // Every contour of a text run joins one path before the single fill operator: the
+        // nonzero winding rule then pairs each counter with its outer ring instead of
+        // painting every letter or digit with a hole solid.
+        let drawing = drawing("Member projection");
+        let version = DocumentVersionId::parse(C).unwrap();
+        let bytes = export(&drawing, version, &projection("800")).unwrap();
+        let text = std::str::from_utf8(&bytes).unwrap();
+        let fill_start = text.find("0 0 0 rg\n").unwrap_or(text.len());
+        let fills = &text[fill_start..];
+        // One text run paints once.
+        assert_eq!(fills.matches("\nf\n").count(), 1, "{fills}");
+        // `0` carries an outer ring and a counter, `8` adds a second counter: the run
+        // holds at least five subpaths before that one fill.
+        assert!(fills.matches(" m\n").count() >= 5, "{fills}");
     }
 
     #[test]

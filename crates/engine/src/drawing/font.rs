@@ -124,7 +124,9 @@ impl OutlineBuilder for ContourBuilder {
         let Some([x0, y0]) = self.current.last().copied() else {
             return;
         };
-        for step in 1..=4 {
+        // The bound follows the constant: a literal here would truncate every curve at
+        // `4 / CURVE_STEPS` of its length the day the constant moves.
+        for step in 1..=CURVE_STEPS as u32 {
             let t = step as f32 / CURVE_STEPS;
             let mt = 1.0 - t;
             self.current.push([
@@ -138,7 +140,8 @@ impl OutlineBuilder for ContourBuilder {
         let Some([x0, y0]) = self.current.last().copied() else {
             return;
         };
-        for step in 1..=4 {
+        // The bound follows the constant, as in `quad_to`.
+        for step in 1..=CURVE_STEPS as u32 {
             let t = step as f32 / CURVE_STEPS;
             let mt = 1.0 - t;
             self.current.push([
@@ -340,14 +343,18 @@ mod tests {
         let first_moved = moved[0][0];
         assert!((first_moved[0] - (10.0 + first_flat[0])).abs() < 1e-9);
         assert!((first_moved[1] - (20.0 + first_flat[1])).abs() < 1e-9);
-        // A quarter turn keeps every point at the anchor's distance.
+        // A quarter turn about the anchor keeps every point at its distance: compare each
+        // turned point with the same point rotated by nothing, at the same anchor and
+        // scale — a non-zero distance alone would pass on any transform.
+        let scaled = transformed_fills("А", [10.0, 10.0], 2.0, 0.0);
         let turned = transformed_fills("А", [10.0, 10.0], 2.0, std::f64::consts::FRAC_PI_2);
-        for contour in &turned {
-            for [x, y] in contour {
-                let dx = x - 10.0;
-                let dy = y - 10.0;
-                assert!((dx * dx + dy * dy).abs() > 0.0);
-                let _ = (dx, dy);
+        for (contour, straight) in turned.iter().zip(&scaled) {
+            for (point, base) in contour.iter().zip(straight) {
+                let dx = point[0] - 10.0;
+                let dy = point[1] - 10.0;
+                let ux = base[0] - 10.0;
+                let uy = base[1] - 10.0;
+                assert!(((dx * dx + dy * dy) - (ux * ux + uy * uy)).abs() < 1e-9);
             }
         }
     }
