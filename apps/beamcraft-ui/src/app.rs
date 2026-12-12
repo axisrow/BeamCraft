@@ -8659,7 +8659,7 @@ pub(crate) mod tests {
                     "--new-id",
                     new_id,
                     "--translation",
-                    "100,200,30",
+                    "100,200,30.24",
                 ],
             );
             let id = created
@@ -8817,9 +8817,17 @@ pub(crate) mod tests {
         };
         assert!((hit(0) - 400.0).abs() <= 1.0, "world x, got {}", hit(0));
         assert!((hit(1) - 300.0).abs() <= 1.0, "world y, got {}", hit(1));
-        // The start stays where the click hit (full precision, on the entry face): the
-        // command takes the part's local line and the engine admits a start on the face
-        // within its own tolerance, so the click-filled flow commits unedited.
+        // The top face sits at z = 35.24, which one-decimal formatting would move 0.04 mm
+        // into the material (35.2) and the engine would refuse the bench's own point as
+        // blind: the field keeps the hit's full precision.
+        assert!(
+            (hit(2) - 35.24).abs() <= 1e-9,
+            "full-precision z, got {}",
+            hit(2)
+        );
+        // The start stays where the click hit (on the entry face): the command takes the
+        // part's local line and the engine admits a start on the face within its own
+        // tolerance, so the click-filled flow commits unedited.
         app.pass.depth = "40".into();
         app.pass.diameter = "12".into();
         let cut = frame(&mut app, vec![])
@@ -8840,7 +8848,11 @@ pub(crate) mod tests {
             "{:?}",
             app.pass.note
         );
-        let made = app.pass.result.as_ref().expect("the pass reported its result");
+        let made = app
+            .pass
+            .result
+            .as_ref()
+            .expect("the pass reported its result");
         assert!(!made.replayed);
         assert_eq!(made.portions.len(), 1);
         let portion = &made.portions[0];
@@ -8881,7 +8893,7 @@ pub(crate) mod tests {
                 "--operation-id",
                 "019a7bf0-0000-7000-8000-0000000000b5",
                 "--point",
-                "300,100,20",
+                "300,100,5",
                 "--direction",
                 "0,0,-1",
                 "--depth",
