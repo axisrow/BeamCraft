@@ -1368,6 +1368,7 @@ pub const COMMANDS: &[Command] = &[
             req("--size", "MM"),
             req("--location", "workshop|site"),
             req("--side", "arrow|other|both"),
+            opt("--assemble", "auto|off"),
             opt("--type", "fillet"),
             opt("--path", "X,Y,Z;X,Y,Z;..."),
             opt("--all-around", "true|false"),

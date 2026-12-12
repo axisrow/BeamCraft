@@ -19,8 +19,10 @@ use beamcraft_model::id::{ElementId, OpId};
 use session::Refusal;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use steel::engine::weld::AssemblyWork;
 use steel::model::command::{
-    CreateWeld, WeldContour, WeldGeometry, WeldLocation, WeldSide, WeldSpec, WeldSymbol, WeldType,
+    CreateWeld, WeldAssemble, WeldContour, WeldGeometry, WeldLocation, WeldSide, WeldSpec,
+    WeldSymbol, WeldType,
 };
 
 type Run<T> = Result<T, Refusal>;
@@ -81,6 +83,7 @@ fn run(args: &[OsString]) -> Run<Json> {
             "--size",
             "--location",
             "--side",
+            "--assemble",
             "--path",
             "--all-around",
             "--contour",
@@ -174,6 +177,13 @@ fn run(args: &[OsString]) -> Run<Json> {
         side: WeldSide::parse(required("--side", "--side is required")?)
             .ok_or_else(|| invalid("--side is arrow, other or both"))?,
     };
+    // The assembly behaviour of the amendment: `auto` (the default) lets a workshop weld join
+    // its parts into one assembly; `off` never touches assemblies.
+    let assemble = match given("--assemble") {
+        None | Some("auto") => WeldAssemble::Auto,
+        Some("off") => WeldAssemble::Off,
+        Some(_) => return Err(invalid("--assemble is auto or off")),
+    };
     // The optional A15 geometry: a path switches the solid and its symbol data on; the symbol
     // options alone have no supported meaning.
     let geometry = match given("--path") {
@@ -232,6 +242,7 @@ fn run(args: &[OsString]) -> Run<Json> {
         secondary_id,
         weld,
         geometry,
+        assemble,
     };
     let change = create_weld(&store, &context, &command, &mut NoFault)?;
     Ok(change_json(new_id, context.op_id, &change))
@@ -289,10 +300,25 @@ fn change_json(subject: ElementId, op_id: OpId, change: &WeldChange) -> Json {
     } else {
         "weld_created"
     };
+    // The assembly work the amendment performed: the created assembly with its name, or the
+    // existing assembly the secondary part joined.
+    let assembly = match &change.assembly {
+        None => Json::Null,
+        Some(AssemblyWork::Create { assembly_id, name }) => Json::object([
+            ("role", Json::text("created")),
+            ("id", Json::text(assembly_id.to_string())),
+            ("name", Json::text(name.clone())),
+        ]),
+        Some(AssemblyWork::Join { assembly_id }) => Json::object([
+            ("role", Json::text("joined")),
+            ("id", Json::text(assembly_id.to_string())),
+        ]),
+    };
     Json::object([
         ("outcome", Json::text(outcome)),
         ("op_id", Json::text(op_id.to_string())),
         ("element_id", Json::text(subject.to_string())),
+        ("assembly", assembly),
         (
             "changed_layers",
             Json::Array(change.changed_layers.iter().map(Json::text).collect()),
