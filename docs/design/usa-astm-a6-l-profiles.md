@@ -121,7 +121,7 @@ its own pack under the standing pack discipline and never edits these rows in pl
 
 - Two independent public copies of the standard (a typeset text and a scan) agree on all
   nineteen rows the catalog rolls, in both unit columns, and the inch↔SI unit ratios close
-  on every row (area within the SI column's rounding; 16.7 in² = 10 777 mm² against 10 800,
+  on every row (area within the SI column's rounding; 16.7 in² = 10 774 mm² against 10 800,
   the column's own rounding).
 - The catalog's metric angle page equals the standard's SI values on all nineteen rows
   (area and mass row for row), and its thickness column is each designation's third token.

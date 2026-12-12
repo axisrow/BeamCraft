@@ -9993,12 +9993,13 @@ mod tests {
             );
             // The declared area and the nominal mass are the standard's SI values, which the
             // catalog's metric page equals row for row. The nominal SI mass follows the area
-            // at 7850 kg/m3 within half a percent on every row.
+            // at 7850 kg/m3 within seven tenths of a percent on every row (the widest,
+            // L203x102x19.0, sits 0.66 percent off).
             let area = section.area_mm2.unwrap();
             let mass = section.mass_per_meter_kg.unwrap();
             let mass_from_area = area * 7850.0 / 1.0e6;
             assert!(
-                (mass - mass_from_area).abs() / mass_from_area <= 0.05,
+                (mass - mass_from_area).abs() / mass_from_area <= 0.007,
                 "{}: mass {mass} kg/m vs area-derived {mass_from_area}",
                 entry.designation
             );

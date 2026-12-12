@@ -100,12 +100,12 @@ fn the_usa_environment_lists_and_carries_its_material_library() {
     // offered-grade reads, the two plates whose mass math uses the catalogue density, and
     // the refusals in their authored order.
     // The pre-spend offered-grade listing is read in its own process before the script: with
-    // 344 profile rows beside the grades, one full definitions listing fills the script's
+    // 363 profile rows beside the grades, one full definitions listing fills the script's
     // reply budget by itself.
     let mut lines = vec![
         // The environment listing names the material library; the material assertions read
         // that list alone (the profile libraries beside it are `usa_environment.rs`). One
-        // entry is asked for: the 344 profile rows would fill the script's reply budget.
+        // entry is asked for: the 363 profile rows would fill the script's reply budget.
         Scripted::ok(&["list-library", "--environment", ENVIRONMENT, "--limit", "1"]),
         // A grade of the set resolves through the project's own environment copy, with no
         // option naming any file, and the mass math uses the catalogue entry's density: a
@@ -130,7 +130,7 @@ fn the_usa_environment_lists_and_carries_its_material_library() {
         Scripted::ok(&["definitions", "--store", &store, "--name", "A36"]),
         // The spent grade is no longer offered to pickers; the other six still are. That
         // listing is read in its own process after the script: a project from this
-        // environment offers 344 profiles beside the grades, so two full listings would fill
+        // environment offers 363 profiles beside the grades, so two full listings would fill
         // the script's reply budget.
         // The seeded constants stay the neutral fallback: Steel still answers by name.
         Scripted::ok(&[
