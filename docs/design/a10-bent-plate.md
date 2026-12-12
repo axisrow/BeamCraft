@@ -146,10 +146,9 @@ strip directly: two holes in one seal, and a face that is not the authored strip
 CLI end-to-end tests run `add-hole`, `remove-hole` and bolt groups against the real binary: a
 fold is refused while a generating group owns a plate's records, lists a plate without drilling
 it, or lists an instance of its definition, and is served once the group gives its holes up.
-The directional pass of section 7 selects its portions on this foundation; native UI invocation
-is a later slice. The bolt panel of the native UI leaves a folded plate undecided in its
-preview and still draws the generated holes of the other parts; the commit refuses. That
-belongs to the UI slice.
+The directional pass of section 7 selects its portions on this foundation. The bolt panel of the
+native UI leaves a folded plate undecided in its preview and still draws the generated holes of the
+other parts; the commit refuses.
 
 ## 7. The directional pass: `cut-by-pass` (upstream #769, item 6a)
 
@@ -199,8 +198,17 @@ beamcraft cut-by-pass --store ROOT --id UUID --operation-id UUID --point X,Y,Z
   leaves one through an edge of the blank, crosses a bend region, runs along a portion, meets
   one more than 60 degrees off its normal, a hole that does not fit, a flat or rolled target.
   Record and ordinal caps: `LIMIT_EXCEEDED`.
+* **The native UI** (the Pass bench of the Steel tab's Detailing group, next to Hole): one click
+  picks the bent plate and fills the pass's start with the hit point, at the full-precision
+  coordinate text so the click never lands a rounding step inside the material. The form takes the
+  world direction, the penetration depth and the round diameter; the bench converts the world line
+  to the element-local one by the part's placement from the shown snapshot (the conjugate of the
+  placement quaternion, unit direction) and commits it through the worker operation
+  (`worker/pass.rs`, the typed pipe, no CLI process) as one revision over the same
+  `cut_by_pass_record` adapter. The bench lists each cut portion with its record identity and the
+  hole's developed centre; the status bar tells the refusal codes.
 * **Not done.** Rectangular or oval passes; bolt groups drilling a folded plate through a
-  pass; oblique openings; native UI invocation (the engine API and the CLI are this slice).
+  pass; oblique openings.
 
 The model tests (`crates/steel/src/model/command.rs`) pin the `A10/CutByPass/v1` fingerprint,
 the argument rules and the identities `derived_op_id` derives. The engine tests

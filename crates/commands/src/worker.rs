@@ -31,6 +31,7 @@ mod history;
 mod ifc_export;
 mod level;
 mod numbering;
+mod pass;
 mod property_batch;
 mod reference;
 mod update;
@@ -67,6 +68,7 @@ pub use numbering::{
     ApprovalCounts, NumberingApproval, NumberingGroup, NumberingPreview, approve_numbering_at,
     preview_numbering_at,
 };
+pub use pass::{CutPassEdit, PassCut, PassPortion, cut_by_pass_at};
 pub use property_batch::{PropertyBatch, PropertyChange, property_batch_at};
 pub use reference::{
     EditReference, ReferenceEdit, ReferencePosition, ReferenceUnits, edit_reference_at,
@@ -142,6 +144,7 @@ enum Request {
         store: PathBuf,
     },
     EditBoltGroup(Box<EditBoltGroup>),
+    CutByPass(Box<CutPassEdit>),
     PropertyBatch(PropertyBatch),
     InspectDrawing {
         directory: PathBuf,
@@ -218,6 +221,7 @@ enum Reply {
     PinnedFastener(Box<crate::bolt::PinnedFastener>),
     BoltGroups(bolt::BoltGroupListing),
     BoltGroupChanged(ChangedElement),
+    PassCut(PassCut),
     PropertyBatch(crate::catalog::Revision),
     DrawingHead(Box<DrawingHead>),
     DrawingVersions(Vec<DrawingVersion>),
@@ -429,6 +433,7 @@ fn exchange(
             | Request::ApproveNumbering(_)
             | Request::DefineProfile(_)
             | Request::EditBoltGroup(_)
+            | Request::CutByPass(_)
             | Request::PropertyBatch(_)
             | Request::EditDrawing(_)
             | Request::ExportDrawing(_)
@@ -942,6 +947,7 @@ pub fn serve(input: impl Read, mut output: impl Write) -> io::Result<()> {
         Request::LibraryFastener(query) => bolt::read_fastener(&query),
         Request::ListBoltGroups { store } => bolt::list_groups(&store),
         Request::EditBoltGroup(request) => bolt::commit(*request),
+        Request::CutByPass(request) => pass::commit(*request),
         Request::PropertyBatch(request) => property_batch::commit(request),
         Request::InspectDrawing {
             directory,
