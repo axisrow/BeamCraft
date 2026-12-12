@@ -7,8 +7,8 @@
 //! deterministic PDF page. Layout places the geometry 1:1 in paper millimetres, centred on
 //! the sheet. A drawing that cannot fit its sheet refuses instead of silently rescaling,
 //! because a rescaled print would misstate every drawn size against its model-millimetre
-//! label. The rendered page goes through the shared PDF writer, so fonts and symbols stay
-//! BeamCraft's own stroke geometry.
+//! label. The rendered page goes through the shared PDF writer, so text stays resolved
+//! filled glyph polygons and no font reaches the page.
 //!
 //! The page submits to the printer through CUPS `lp`, the native print service of macOS
 //! and Linux desktops: the PDF travels on stdin, so a submission leaves no temporary file.
@@ -43,14 +43,33 @@ pub fn export(
     // A stored revision with a now-undrawable name or title exports as blanks; refuse the
     // drawn surface honestly instead (visual audit finding 11).
     drawing.ensure_drawable_text()?;
-    let (groups, _) = stroke_groups(projection)?;
+    let (groups, label_fills, _) = stroke_groups(projection)?;
     let drafting = drafting_layers(drawing)?;
-    let [min_x, min_y, max_x, max_y] = bounds(
+    let mut page_fills: Vec<super::svg::TextFills> = vec![label_fills];
+    page_fills.extend(drafting.iter().map(|layer| layer.fills.clone()));
+    let fills: Vec<pdf::PageFill> = page_fills
+        .iter()
+        .filter(|run| !run.is_empty())
+        .map(|run| pdf::PageFill {
+            contours: run.clone(),
+        })
+        .collect();
+    let [mut min_x, mut min_y, mut max_x, mut max_y] = bounds(
         groups
             .iter()
             .flatten()
             .chain(drafting.iter().flat_map(|layer| layer.strokes.iter())),
     );
+    for run in &page_fills {
+        for contour in run {
+            for [x, y] in contour {
+                min_x = min_x.min(*x);
+                min_y = min_y.min(*y);
+                max_x = max_x.max(*x);
+                max_y = max_y.max(*y);
+            }
+        }
+    }
     let [width_mm, height_mm] = sheet.size_mm();
     if max_x - min_x > width_mm - 2.0 * SHEET_MARGIN_MM
         || max_y - min_y > height_mm - 2.0 * SHEET_MARGIN_MM
@@ -89,7 +108,9 @@ pub fn export(
         strokes: layer.strokes.clone(),
         dash_mm: dash_array(layer.line_type),
     }));
-    pdf::write_page(width_mm, height_mm, &paths, origin, &spec.name, &keywords)
+    pdf::write_page(
+        width_mm, height_mm, &paths, &fills, origin, &spec.name, &keywords,
+    )
 }
 
 /// One printer submission request for an exact rendered page: the PDF bytes, the job name

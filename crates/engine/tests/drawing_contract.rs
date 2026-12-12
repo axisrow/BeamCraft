@@ -88,7 +88,8 @@ fn typed_document_ids_are_full_uuidv7_and_distinct_objects_cannot_share_one_uuid
 fn titles_and_the_name_admit_only_what_the_stroke_glyphs_draw() {
     // Visual audit finding 11 over the whole sheet surface: a title or the drawing name
     // that silently blanked its own marks lied about its content. "ÎLE" draws as "LE",
-    // so it refuses exactly like a drawn text object would; the supported set admits.
+    // so it refuses exactly like a drawn text object would; the supported set admits —
+    // now including the Russian alphabet (issue 826).
     let mut s = spec();
     s.view.title = Some("ELEVATION (MAIN) 1:20".into());
     assert!(Drawing::admit(s.clone()).is_ok());
@@ -107,13 +108,13 @@ fn titles_and_the_name_admit_only_what_the_stroke_glyphs_draw() {
         paper_origin_mm: [100.0, 40.0],
         title: Some("РАЗРЕЗ".into()),
     }];
-    assert_eq!(
-        Drawing::admit(s).unwrap_err().code,
-        ErrorCode::InvalidArgument
-    );
+    assert!(Drawing::admit(s).is_ok(), "the Russian title admits");
+    let mut s = spec();
+    s.name = "Чертёж Ω".into();
+    assert_eq!(Drawing::admit(s).unwrap_err().field, "name");
     let mut s = spec();
     s.name = "Чертёж вала".into();
-    assert_eq!(Drawing::admit(s).unwrap_err().field, "name");
+    assert!(Drawing::admit(s).is_ok(), "the Cyrillic name admits");
     let mut s = spec();
     s.name = "SHAFT #7 (2 pcs) 50%".into();
     assert!(Drawing::admit(s).is_ok());
@@ -125,9 +126,10 @@ fn a_stored_revision_re_admits_text_the_glyph_set_grew_to_refuse_and_its_export_
     // while the name admitted any bounded label must still open after the upgrade, because
     // gating decode would refuse every document command on it with no migration path. The
     // authoring admission refuses the same text, and the stored revision's drawn export
-    // refuses honestly until the document is retitled.
+    // refuses honestly until the document is retitled. The set grew again with the Russian
+    // alphabet (issue 826), so the fixture name uses a character still outside it.
     let mut s = spec();
-    s.name = "Чертёж вала".into();
+    s.name = "Чертёж Ω".into();
     assert_eq!(Drawing::admit(s.clone()).unwrap_err().field, "name");
     let stored = Drawing::admit_stored(s).unwrap();
     assert_eq!(stored.ensure_drawable_text().unwrap_err().field, "name");

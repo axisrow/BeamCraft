@@ -19,6 +19,8 @@ path = "tests/engine.rs"
 beamcraft-geom.workspace = true
 beamcraft-model.workspace = true
 beamcraft-kernel = { path = "../kernel", version = "0.0.1" }
+# Sheet-text glyph outlines (issue 826): parses the pinned bundled Liberation Sans.
+ttf-parser = "0.25.1"
 
 [lints]
 workspace = true
