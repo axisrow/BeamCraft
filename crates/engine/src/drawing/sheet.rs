@@ -12,15 +12,19 @@
 //! fit the frame refuses instead of being rescaled or clipped.
 
 use super::svg::{
-    MAX_EXPORT_BYTES, StrokeGroups, circle_strokes, dash_array, drafting_layers, escape,
+    MAX_EXPORT_BYTES, StrokeGroups, circle_strokes, dash_array, drafting_layers, draws, escape,
     flipped_about, normalized, path, path_element, stroke_groups, text_strokes, text_width,
 };
 use super::{Drawing, SheetSpec};
 use crate::drawing::pdf::{self, PagePath};
-use crate::drawing::projection::{BodyProjection, DetailProjection, Projection, SectionProjection};
+use crate::drawing::projection::{
+    MemberBody, MemberSection, MembersDetailGeometry, MembersDetailProjection, MembersProjection,
+    MembersSectionProjection, ProjectedEdge, Projection,
+};
 use beamcraft_model::command::CommandError;
 use beamcraft_model::error::ErrorCode;
-use beamcraft_model::id::{DocumentVersionId, DrawingViewId};
+use beamcraft_model::id::{DocumentVersionId, DrawingViewId, ElementId};
+use std::collections::BTreeMap;
 
 /// Title block width in millimetres, anchored inside the frame's bottom-right corner. Public
 /// because the sheet editor preview draws the same block the export draws and enforces.
@@ -42,6 +46,9 @@ const DETAIL_CALLOUT_GAP_MM: f64 = 1.0;
 const DETAIL_CALLOUT_LINE_MM: f64 = 5.0;
 /// Glyph height of a detail callout name, the sheet text height.
 const GLYPH_HEIGHT_MM: f64 = 3.5;
+/// Gap between a member's projected bounding box and its position mark text (fork issue
+/// 825). Above the glyph height, so the mark clears the geometry it names.
+const MEMBER_MARK_GAP_MM: f64 = 2.0;
 /// Lines a detail callout may step beyond those other names can block, each way.
 const DETAIL_CALLOUT_SEARCH_LINES: usize = 6;
 /// Exact contract of the whole-sheet export, independent of the loose-paper contract.
@@ -78,7 +85,8 @@ type RenderedView = (String, Vec<[[f64; 2]; 2]>, Vec<[[f64; 2]; 2]>);
 /// One rendered sheet layer in draw order: the SVG class, its optional view or drafting
 /// key, its authored dash pattern and its paper-millimetre strokes.
 pub(super) struct SheetLayer {
-    /// The SVG class: frame, titleblock, body, viewtitle or drafting.
+    /// The SVG class: frame, titleblock, body, viewtitle, membermark, detailmark or
+    /// drafting.
     pub class: &'static str,
     /// The placed view, section or detail id, the SVG `data-view` key.
     pub data_view: Option<String>,
@@ -169,31 +177,184 @@ fn render_view(
     ))
 }
 
+/// Finds the first candidate origin whose bounded text box clears every placed text box
+/// and every stroke already on the sheet; when no candidate is clear of the strokes, the
+/// nearest one clear of the placed boxes wins, so names never overwrite each other; the
+/// start itself is the last resort. Shared by the detail callouts and the member position
+/// marks, which differ only in their candidate steps.
+fn clear_text_origin(
+    start: [f64; 2],
+    width: f64,
+    candidates: impl Iterator<Item = [f64; 2]>,
+    placed: &[[f64; 4]],
+    drawn: &[[[f64; 2]; 2]],
+) -> [f64; 2] {
+    let candidates: Vec<[f64; 2]> = candidates.collect();
+    let overlaps = |origin: [f64; 2], placed: &[[f64; 4]]| {
+        placed.iter().any(|[lx, ly, hx, hy]| {
+            origin[0] < *hx
+                && origin[0] + width > *lx
+                && origin[1] < *hy
+                && origin[1] + DETAIL_CALLOUT_LINE_MM > *ly
+        })
+    };
+    let struck = |origin: [f64; 2]| {
+        let area = [
+            [
+                origin[0] - DETAIL_CALLOUT_GAP_MM / 2.0,
+                origin[1] - DETAIL_CALLOUT_GAP_MM / 2.0,
+            ],
+            [
+                origin[0] + width + DETAIL_CALLOUT_GAP_MM / 2.0,
+                origin[1] + GLYPH_HEIGHT_MM + DETAIL_CALLOUT_GAP_MM / 2.0,
+            ],
+        ];
+        drawn.iter().any(|stroke| crosses_interior(*stroke, area))
+    };
+    candidates
+        .iter()
+        .copied()
+        .find(|at| !overlaps(*at, placed) && !struck(*at))
+        .or_else(|| candidates.iter().copied().find(|at| !overlaps(*at, placed)))
+        .unwrap_or(start)
+}
+
+/// One view's member position marks (fork issue 825): every member with a stored mark gets
+/// its mark beside its own projected bounding box, anchored at the box's top-left corner
+/// one gap outside the geometry, stepping up one text line at a time while the box would
+/// strike through strokes already on the sheet or sit on an earlier mark. A member with an
+/// empty projection (a detail clipped to nothing) carries no mark: nothing is fabricated.
+/// The marks draw as one layer keyed to the view, on top of the view's own strokes.
+fn member_mark_layer<'a>(
+    view_id: &DrawingViewId,
+    members: impl Iterator<Item = (&'a ElementId, &'a [ProjectedEdge])>,
+    marks: &BTreeMap<ElementId, String>,
+    placed: &mut Vec<[f64; 4]>,
+    drawn: &[[[f64; 2]; 2]],
+) -> Result<Option<SheetLayer>, CommandError> {
+    let mut strokes = Vec::new();
+    for (element, edges) in members {
+        let Some(text) = marks.get(element) else {
+            continue;
+        };
+        // A mark text the stroke glyphs cannot draw advances a blank gap and the drawn
+        // export would silently lie about its content (visual audit finding 11): refuse
+        // the drawn surface honestly, exactly like an undrawable title block field.
+        if text.chars().any(|ch| !draws(ch)) {
+            return Err(CommandError::new(
+                ErrorCode::InvalidArgument,
+                "drawing_sheet",
+                "a member mark draws with the drawing's own stroke glyphs; a character \
+                 outside the supported set cannot be drawn faithfully (use ASCII \
+                 capitals, digits and , ; / ( ) + = # & _ % - : .)",
+            ));
+        }
+        if edges.is_empty() {
+            continue;
+        }
+        let mut low = [f64::INFINITY; 2];
+        let mut high = [f64::NEG_INFINITY; 2];
+        for edge in edges {
+            for [x, y] in edge.paper_mm {
+                low[0] = low[0].min(x);
+                low[1] = low[1].min(y);
+                high[0] = high[0].max(x);
+                high[1] = high[1].max(y);
+            }
+        }
+        let width = text_width(text);
+        let start = [low[0], high[1] + MEMBER_MARK_GAP_MM];
+        // The mark steps up one text line at a time, within the bounded search the detail
+        // callouts use, grown by the marks already placed: the placed table is shared
+        // across views, so enough candidate lines always remain clear of the placed boxes
+        // for every marked member of every view, however many share one corner.
+        let steps = (0..=DETAIL_CALLOUT_SEARCH_LINES + placed.len())
+            .map(|step| [start[0], start[1] + step as f64 * DETAIL_CALLOUT_LINE_MM]);
+        let origin = clear_text_origin(start, width, steps, placed, drawn);
+        strokes.extend(text_strokes(text, origin));
+        placed.push([
+            origin[0],
+            origin[1],
+            origin[0] + width,
+            origin[1] + DETAIL_CALLOUT_LINE_MM,
+        ]);
+    }
+    if strokes.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(SheetLayer {
+        class: "membermark",
+        data_view: Some(view_id.to_string()),
+        data_drafting: None,
+        dash: None,
+        strokes: normalized(strokes)?,
+    }))
+}
+
 /// Lays out the exact resolved published geometry of every view plus every drawn object
 /// on a visible layer. The document must carry an admitted sheet, the primary projection
-/// must be fully resolved, and one resolved body must be supplied per placed view,
-/// section and detail in document order; anything unresolved, out of the frame or over
-/// the byte cap refuses. Every view is annotated below its geometry with its title and
-/// display scale.
+/// must be fully resolved, and one resolved members projection must be supplied per
+/// placed view, section and detail in document order; anything unresolved, out of the
+/// frame or over the byte cap refuses. Every view is annotated below its geometry with
+/// its title and display scale, and every member with a stored mark carries its position
+/// mark beside its projected outline in every view.
+#[allow(clippy::too_many_arguments)]
 fn layout(
     drawing: &Drawing,
     version: DocumentVersionId,
     primary: &Projection,
-    placed_bodies: &[BodyProjection],
-    section_bodies: &[SectionProjection],
-    detail_bodies: &[DetailProjection],
+    primary_members: &MembersProjection,
+    placed_members: &[MembersProjection],
+    section_members: &[MembersSectionProjection],
+    detail_members: &[MembersDetailProjection],
+    marks: &BTreeMap<ElementId, String>,
 ) -> Result<SheetLayout, CommandError> {
     let Some(sheet) = drawing.sheet() else {
         return Err(invalid("the document carries no sheet"));
     };
-    if placed_bodies.len() != drawing.views().len()
-        || section_bodies.len() != drawing.sections().len()
-        || detail_bodies.len() != drawing.details().len()
+    if placed_members.len() != drawing.views().len()
+        || section_members.len() != drawing.sections().len()
+        || detail_members.len() != drawing.details().len()
     {
         return Err(invalid(
-            "a sheet render needs one resolved body per placed view, section and detail",
+            "a sheet render needs one resolved members projection per placed view, section and detail",
         ));
     }
+    // Every view of the document draws the whole subject: one resolved members projection
+    // per view, the primary member first, then the assembly subjects in caller order.
+    let primary_resolved = match primary_members {
+        MembersProjection::Resolved(members) => members,
+        MembersProjection::Unresolved(_) => {
+            return Err(invalid("unresolved drawing geometry cannot be exported"));
+        }
+    };
+    let placed_resolved = placed_members
+        .iter()
+        .map(|projection| match projection {
+            MembersProjection::Resolved(members) => Ok(members.as_slice()),
+            MembersProjection::Unresolved(_) => {
+                Err(invalid("unresolved drawing geometry cannot be exported"))
+            }
+        })
+        .collect::<Result<Vec<&[MemberBody]>, _>>()?;
+    let section_resolved = section_members
+        .iter()
+        .map(|projection| match projection {
+            MembersSectionProjection::Resolved(members) => Ok(members.as_slice()),
+            MembersSectionProjection::Unresolved(_) => {
+                Err(invalid("unresolved drawing geometry cannot be exported"))
+            }
+        })
+        .collect::<Result<Vec<&[MemberSection]>, _>>()?;
+    let detail_resolved = detail_members
+        .iter()
+        .map(|projection| match projection {
+            MembersDetailProjection::Resolved(geometry) => Ok(geometry),
+            MembersDetailProjection::Unresolved(_) => {
+                Err(invalid("unresolved drawing geometry cannot be exported"))
+            }
+        })
+        .collect::<Result<Vec<&MembersDetailGeometry>, _>>()?;
     let (groups, _) = stroke_groups(primary)?;
     let [width_mm, height_mm] = sheet.size.size_mm();
     let inset = sheet.frame.inset_mm;
@@ -257,15 +418,15 @@ fn layout(
     // Placed views draw their resolved wireframes in document order; the primary view's
     // geometry stays in the dimension groups, so only its annotation is a layer here.
     let spec = drawing.spec();
-    let BodyProjection::Resolved(primary_edges) = &primary.body else {
-        return Err(invalid("unresolved drawing geometry cannot be exported"));
-    };
     let (_, _, primary_title) = render_view(
         &spec.view.id,
         &spec.view.title,
         spec.view.scale_denominator,
         spec.view.paper_origin_mm,
-        primary_edges.iter().map(|edge| edge.paper_mm).collect(),
+        primary_resolved
+            .iter()
+            .flat_map(|member| member.edges.iter().map(|edge| edge.paper_mm))
+            .collect(),
         // The primary view's dimension hangs under its body; the annotation must clear
         // the extension lines, the line, the arrowheads and the dimension label alike.
         Some(&groups),
@@ -286,16 +447,16 @@ fn layout(
             strokes: block,
         },
     ];
-    for (view, body) in drawing.views().iter().zip(placed_bodies) {
-        let BodyProjection::Resolved(edges) = body else {
-            return Err(invalid("unresolved drawing geometry cannot be exported"));
-        };
+    for (view, members) in drawing.views().iter().zip(placed_resolved.iter().copied()) {
         let (id, strokes, title) = render_view(
             &view.id,
             &view.title,
             view.scale_denominator,
             view.paper_origin_mm,
-            edges.iter().map(|edge| edge.paper_mm).collect(),
+            members
+                .iter()
+                .flat_map(|member| member.edges.iter().map(|edge| edge.paper_mm))
+                .collect(),
             None,
         )?;
         layers.push(SheetLayer {
@@ -313,19 +474,22 @@ fn layout(
             strokes: title,
         });
     }
-    for (section, projection) in drawing.sections().iter().zip(section_bodies) {
-        let SectionProjection::Resolved(geometry) = projection else {
-            return Err(invalid("unresolved drawing geometry cannot be exported"));
-        };
-        let mut strokes: Vec<[[f64; 2]; 2]> =
-            geometry.edges.iter().map(|edge| edge.paper_mm).collect();
-        // The exact cut contour closes along its boundary order.
-        let contour = &geometry.cut_paper_mm;
-        for (a, b) in contour.iter().zip(contour.iter().skip(1)) {
-            strokes.push([*a, *b]);
-        }
-        if let [first, .., last] = contour.as_slice() {
-            strokes.push([*last, *first]);
+    for (section, members) in drawing
+        .sections()
+        .iter()
+        .zip(section_resolved.iter().copied())
+    {
+        let mut strokes: Vec<[[f64; 2]; 2]> = Vec::new();
+        for member in members {
+            strokes.extend(member.edges.iter().map(|edge| edge.paper_mm));
+            // The member's exact cut contour closes along its boundary order.
+            let contour = &member.cut_paper_mm;
+            for (a, b) in contour.iter().zip(contour.iter().skip(1)) {
+                strokes.push([*a, *b]);
+            }
+            if let [first, .., last] = contour.as_slice() {
+                strokes.push([*last, *first]);
+            }
         }
         let (id, body, title) = render_view(
             &section.id,
@@ -350,14 +514,18 @@ fn layout(
             strokes: title,
         });
     }
-    for (detail, projection) in drawing.details().iter().zip(detail_bodies) {
-        let DetailProjection::Resolved(geometry) = projection else {
-            return Err(invalid("unresolved drawing geometry cannot be exported"));
-        };
+    for (detail, geometry) in drawing
+        .details()
+        .iter()
+        .zip(detail_resolved.iter().copied())
+    {
         // The detail draws its region's circular boundary: the ring is part of the view's
         // picture, so the annotation clears it too (visual audit finding 8).
-        let mut strokes: Vec<[[f64; 2]; 2]> =
-            geometry.edges.iter().map(|edge| edge.paper_mm).collect();
+        let mut strokes: Vec<[[f64; 2]; 2]> = geometry
+            .members
+            .iter()
+            .flat_map(|member| member.edges.iter().map(|edge| edge.paper_mm))
+            .collect();
         strokes.extend(circle_strokes(
             geometry.region_center_mm,
             geometry.region_radius_mm,
@@ -385,84 +553,126 @@ fn layout(
             strokes: title,
         });
     }
-    // Every detail marks its region on the parent view: the circular callout that says
-    // where the magnified content comes from (visual audit finding 8). The mark belongs
-    // to the detail and draws in the parent's paper space, which the sheet shares.
-    let mut callouts: Vec<[f64; 4]> = Vec::new();
     // Everything already drawn on the sheet, the primary view's dimension groups included:
-    // a callout name must not sit on a body edge, a title or a dimension, where a line
-    // would strike through its text (the recheck of visual audit finding 8).
+    // a member mark or a callout name must not sit on a body edge, a title or a dimension,
+    // where a line would strike through its text (the recheck of visual audit finding 8).
     let mut drawn: Vec<[[f64; 2]; 2]> = layers
         .iter()
         .flat_map(|layer| layer.strokes.iter().copied())
         .chain(groups.iter().flatten().copied())
         .collect();
-    for (detail, projection) in drawing.details().iter().zip(detail_bodies) {
-        let DetailProjection::Resolved(_) = projection else {
-            continue;
-        };
+    // Every member with a stored mark carries its position mark beside its own projected
+    // outline in every view of the document (fork issue 825): the primary view first, then
+    // the placed views, sections and details in document order. The mark text draws as one
+    // layer keyed to its view, on top of that view's strokes, and a later view's marks
+    // clear everything already placed.
+    let mut placed_marks: Vec<[f64; 4]> = Vec::new();
+    let primary_mark = member_mark_layer(
+        &spec.view.id,
+        primary_resolved
+            .iter()
+            .map(|member| (&member.element, member.edges.as_slice())),
+        marks,
+        &mut placed_marks,
+        &drawn,
+    )?;
+    if let Some(layer) = primary_mark {
+        drawn.extend(layer.strokes.iter().copied());
+        layers.push(layer);
+    }
+    for (view, members) in drawing.views().iter().zip(placed_resolved.iter().copied()) {
+        let layer = member_mark_layer(
+            &view.id,
+            members
+                .iter()
+                .map(|member| (&member.element, member.edges.as_slice())),
+            marks,
+            &mut placed_marks,
+            &drawn,
+        )?;
+        if let Some(layer) = layer {
+            drawn.extend(layer.strokes.iter().copied());
+            layers.push(layer);
+        }
+    }
+    for (section, members) in drawing
+        .sections()
+        .iter()
+        .zip(section_resolved.iter().copied())
+    {
+        let layer = member_mark_layer(
+            &section.id,
+            members
+                .iter()
+                .map(|member| (&member.element, member.edges.as_slice())),
+            marks,
+            &mut placed_marks,
+            &drawn,
+        )?;
+        if let Some(layer) = layer {
+            drawn.extend(layer.strokes.iter().copied());
+            layers.push(layer);
+        }
+    }
+    for (detail, geometry) in drawing
+        .details()
+        .iter()
+        .zip(detail_resolved.iter().copied())
+    {
+        let layer = member_mark_layer(
+            &detail.id,
+            geometry
+                .members
+                .iter()
+                .map(|member| (&member.element, member.edges.as_slice())),
+            marks,
+            &mut placed_marks,
+            &drawn,
+        )?;
+        if let Some(layer) = layer {
+            drawn.extend(layer.strokes.iter().copied());
+            layers.push(layer);
+        }
+    }
+    // Every detail marks its region on the parent view: the circular callout that says
+    // where the magnified content comes from (visual audit finding 8). The mark belongs
+    // to the detail and draws in the parent's paper space, which the sheet shares.
+    let mut callouts: Vec<[f64; 4]> = Vec::new();
+    for (detail, _) in drawing.details().iter().zip(detail_resolved) {
         let mut mark = circle_strokes(detail.center_paper_mm, detail.radius_mm)?;
+        // The detail's own circle strikes too: a later callout must clear it like any
+        // stroke already on the sheet.
+        drawn.extend(mark.iter().copied());
         // The callout names the detail beside its circle, at the circle's upper right, so
         // two marked regions on one parent never leave the reader guessing which detail
         // each one feeds (the recheck of visual audit finding 8). An untitled detail keeps
-        // the bare circle: nothing is fabricated.
+        // the bare circle: nothing is fabricated. The callout steps up, then down, one
+        // line at a time until its box clears every name already placed and every stroke
+        // already drawn; when no line within reach is clear of the strokes, the nearest
+        // line clear of the other names wins, so names never overwrite each other.
         if let Some(title) = &detail.title {
             let [cx, cy] = detail.center_paper_mm;
             let reach = detail.radius_mm * std::f64::consts::FRAC_1_SQRT_2 + DETAIL_CALLOUT_GAP_MM;
             let width = text_width(title);
             let start = [cx + reach, cy + reach];
-            // Two details of one region (or of overlapping regions) would write their names
-            // over each other, and a name beside a circle can land on the parent's own
-            // lines: the callout steps up, then down, one line at a time until its box
-            // clears every name already placed and every stroke already drawn. The search
-            // is bounded; when no line within reach is clear of the strokes, the nearest
-            // line clear of the other names wins, so names never overwrite each other.
-            let overlaps = |origin: [f64; 2], placed: &[[f64; 4]]| {
-                placed.iter().any(|[lx, ly, hx, hy]| {
-                    origin[0] < *hx
-                        && origin[0] + width > *lx
-                        && origin[1] < *hy
-                        && origin[1] + DETAIL_CALLOUT_LINE_MM > *ly
-                })
-            };
-            let struck = |origin: [f64; 2]| {
-                let area = [
-                    [
-                        origin[0] - DETAIL_CALLOUT_GAP_MM / 2.0,
-                        origin[1] - DETAIL_CALLOUT_GAP_MM / 2.0,
-                    ],
-                    [
-                        origin[0] + width + DETAIL_CALLOUT_GAP_MM / 2.0,
-                        origin[1] + GLYPH_HEIGHT_MM + DETAIL_CALLOUT_GAP_MM / 2.0,
-                    ],
-                ];
-                drawn
-                    .iter()
-                    .chain(mark.iter())
-                    .any(|stroke| crosses_interior(*stroke, area))
-            };
             let reach_lines = 2 * callouts.len() + DETAIL_CALLOUT_SEARCH_LINES;
-            let candidates = || {
-                (0..=reach_lines).flat_map(|step| {
-                    let offset = step as f64 * DETAIL_CALLOUT_LINE_MM;
-                    let up = [start[0], start[1] + offset];
-                    let down = [start[0], start[1] - offset];
-                    if step == 0 { vec![up] } else { vec![up, down] }
-                })
-            };
-            let origin = candidates()
-                .find(|at| !overlaps(*at, &callouts) && !struck(*at))
-                .or_else(|| candidates().find(|at| !overlaps(*at, &callouts)))
-                .unwrap_or(start);
+            let candidates = (0..=reach_lines).flat_map(|step| {
+                let offset = step as f64 * DETAIL_CALLOUT_LINE_MM;
+                let up = [start[0], start[1] + offset];
+                let down = [start[0], start[1] - offset];
+                if step == 0 { vec![up] } else { vec![up, down] }
+            });
+            let origin = clear_text_origin(start, width, candidates, &callouts, &drawn);
             callouts.push([
                 origin[0],
                 origin[1],
                 origin[0] + width,
                 origin[1] + DETAIL_CALLOUT_LINE_MM,
             ]);
-            mark.extend(text_strokes(title, origin));
+            let text = text_strokes(title, origin);
+            drawn.extend(text.iter().copied());
+            mark.extend(text);
         }
-        drawn.extend(mark.iter().copied());
         layers.push(SheetLayer {
             class: "detailmark",
             data_view: Some(detail.id.to_string()),
@@ -525,13 +735,20 @@ fn layout(
 
     let metadata = format!(
         "{SHEET_EXPORT_CONTRACT} drawing={} version={} sheet={} source_revision={} \
-         source_manifest={} scale_denominator={}",
+         source_manifest={} scale_denominator={}{}",
         escape(&spec.id.to_string()),
         escape(&version.to_string()),
         sheet.size.as_str(),
         escape(&spec.source.revision.to_string()),
         escape(&spec.source.manifest.to_string()),
         spec.view.scale_denominator,
+        // A single-member document keeps its exact metadata line; an assembly subject
+        // names its subject count beside the rest.
+        if spec.subjects.is_empty() {
+            String::new()
+        } else {
+            format!(" subjects={}", spec.subjects.len())
+        },
     );
     Ok(SheetLayout {
         width_mm,
@@ -547,13 +764,16 @@ fn layout(
 /// admitted sheet and fully resolved views; anything unresolved, out of the frame or over
 /// the byte cap refuses. Every view is annotated below its geometry with its title and
 /// display scale, and every drawn object on a visible layer renders on the sheet.
+#[allow(clippy::too_many_arguments)]
 pub fn export_svg(
     drawing: &Drawing,
     version: DocumentVersionId,
     primary: &Projection,
-    placed_bodies: &[BodyProjection],
-    section_bodies: &[SectionProjection],
-    detail_bodies: &[DetailProjection],
+    primary_members: &MembersProjection,
+    placed_members: &[MembersProjection],
+    section_members: &[MembersSectionProjection],
+    detail_members: &[MembersDetailProjection],
+    marks: &BTreeMap<ElementId, String>,
 ) -> Result<Vec<u8>, CommandError> {
     // A stored revision with a now-undrawable name, title or title block exports as blanks;
     // refuse the drawn surface honestly instead (visual audit finding 11).
@@ -562,9 +782,11 @@ pub fn export_svg(
         drawing,
         version,
         primary,
-        placed_bodies,
-        section_bodies,
-        detail_bodies,
+        primary_members,
+        placed_members,
+        section_members,
+        detail_members,
+        marks,
     )?;
     let spec = drawing.spec();
     let mut text = format!(
@@ -615,13 +837,16 @@ pub fn export_svg(
 /// sheet's own paper: the same fixed sheet the SVG surface renders, with the frame, the
 /// title block, every resolved view and every drawn object on a visible layer. Anything
 /// unresolved, out of the frame or over the byte cap refuses.
+#[allow(clippy::too_many_arguments)]
 pub fn export_pdf(
     drawing: &Drawing,
     version: DocumentVersionId,
     primary: &Projection,
-    placed_bodies: &[BodyProjection],
-    section_bodies: &[SectionProjection],
-    detail_bodies: &[DetailProjection],
+    primary_members: &MembersProjection,
+    placed_members: &[MembersProjection],
+    section_members: &[MembersSectionProjection],
+    detail_members: &[MembersDetailProjection],
+    marks: &BTreeMap<ElementId, String>,
 ) -> Result<Vec<u8>, CommandError> {
     // A stored revision with a now-undrawable name, title or title block exports as blanks;
     // refuse the drawn surface honestly instead (visual audit finding 11).
@@ -630,9 +855,11 @@ pub fn export_pdf(
         drawing,
         version,
         primary,
-        placed_bodies,
-        section_bodies,
-        detail_bodies,
+        primary_members,
+        placed_members,
+        section_members,
+        detail_members,
+        marks,
     )?;
     let mut paths: Vec<PagePath> = layout
         .layers
@@ -697,12 +924,13 @@ fn crosses_interior(segment: [[f64; 2]; 2], [min, max]: [[f64; 2]; 2]) -> bool {
 mod tests {
     use super::*;
     use crate::drawing::projection::{
-        DetailGeometry, DetailProjection, DimensionGeometry, DimensionProjection, ProjectedEdge,
-        SectionGeometry, SectionProjection, UnresolvedReason,
+        AssemblyUnresolved, BodyProjection, DimensionGeometry, DimensionProjection, MemberBody,
+        MemberSection, MembersDetailGeometry, MembersDetailProjection, MembersProjection,
+        MembersSectionProjection, ProjectedEdge, UnresolvedReason,
     };
     use crate::drawing::{
-        CutSide, DEFAULT_SCALE_DENOMINATOR, DetailSpec, DimensionSpec, Drawing, DrawingSpec, Plane,
-        SectionSpec, SourceModelPin, ViewSpec,
+        CutSide, DEFAULT_SCALE_DENOMINATOR, DetailSpec, DimensionSpec, Drawing, DrawingSpec,
+        MAX_SUBJECTS, Plane, SectionSpec, SourceModelPin, ViewSpec,
     };
     use crate::query::feature::FeatureId;
     use beamcraft_model::digest::ContentDigest;
@@ -716,6 +944,7 @@ mod tests {
     const C: &str = "01900000-0000-7000-8000-000000000003";
     const D: &str = "01900000-0000-7000-8000-000000000004";
     const MEMBER: &str = "01900000-0000-7000-8000-000000000005";
+    const SUBJECT: &str = "01900000-0000-7000-8000-000000000006";
 
     fn sheet(size: Sheet) -> SheetSpec {
         SheetSpec {
@@ -740,6 +969,7 @@ mod tests {
                 generation: 42,
             },
             member: ElementId::parse(MEMBER).unwrap(),
+            subjects: Vec::new(),
             view: ViewSpec {
                 id: DrawingViewId::parse(B).unwrap(),
                 plane: Plane::Front,
@@ -788,20 +1018,60 @@ mod tests {
         }
     }
 
-    fn placed_body(origin: [f64; 2]) -> BodyProjection {
-        BodyProjection::Resolved(vec![ProjectedEdge {
-            feature: FeatureId::parse(&format!("fid1:{MEMBER}:member:e.x0.z0")).unwrap(),
-            paper_mm: [origin, [origin[0] + 10.0, origin[1]]],
-        }])
+    fn member_body(paper_mm: [[f64; 2]; 2]) -> MemberBody {
+        MemberBody {
+            element: ElementId::parse(MEMBER).unwrap(),
+            edges: vec![ProjectedEdge {
+                feature: FeatureId::parse(&format!("fid1:{MEMBER}:member:e.x0.z0")).unwrap(),
+                paper_mm,
+            }],
+        }
+    }
+
+    /// The primary view's members projection: one resolved body for the document member.
+    fn primary_members() -> MembersProjection {
+        MembersProjection::Resolved(vec![member_body([[35.0, 145.0], [45.0, 145.0]])])
+    }
+
+    fn placed_members(origin: [f64; 2]) -> MembersProjection {
+        MembersProjection::Resolved(vec![member_body([origin, [origin[0] + 10.0, origin[1]]])])
+    }
+
+    /// The member position marks of one export: element id to its mark text.
+    fn marks(entries: &[(&str, &str)]) -> BTreeMap<ElementId, String> {
+        entries
+            .iter()
+            .map(|(id, text)| (ElementId::parse(id).unwrap(), (*text).to_owned()))
+            .collect()
     }
 
     #[test]
     fn the_same_sheet_reproduces_the_same_output() {
         let drawing = sheet_drawing(Sheet::A4, &[D]);
         let version = DocumentVersionId::parse(C).unwrap();
-        let bodies = vec![placed_body([65.0, 145.0])];
-        let first = export_svg(&drawing, version, &projection(), &bodies, &[], &[]).unwrap();
-        let second = export_svg(&drawing, version, &projection(), &bodies, &[], &[]).unwrap();
+        let bodies = vec![placed_members([65.0, 145.0])];
+        let first = export_svg(
+            &drawing,
+            version,
+            &projection(),
+            &primary_members(),
+            &bodies,
+            &[],
+            &[],
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let second = export_svg(
+            &drawing,
+            version,
+            &projection(),
+            &primary_members(),
+            &bodies,
+            &[],
+            &[],
+            &BTreeMap::new(),
+        )
+        .unwrap();
         assert_eq!(first, second);
         assert!(first.len() <= MAX_EXPORT_BYTES);
         let text = std::str::from_utf8(&first).unwrap();
@@ -818,9 +1088,11 @@ mod tests {
                 &sheet_drawing(Sheet::A3, &[D]),
                 version,
                 &projection(),
+                &primary_members(),
                 &bodies,
                 &[],
-                &[]
+                &[],
+                &BTreeMap::new(),
             )
             .unwrap(),
             first
@@ -830,7 +1102,17 @@ mod tests {
         spec.sheet.as_mut().unwrap().title.project = "Harbour".to_owned();
         let retitled = retitled.with_sheet(spec.sheet.clone().unwrap()).unwrap();
         assert_ne!(
-            export_svg(&retitled, version, &projection(), &bodies, &[], &[]).unwrap(),
+            export_svg(
+                &retitled,
+                version,
+                &projection(),
+                &primary_members(),
+                &bodies,
+                &[],
+                &[],
+                &BTreeMap::new()
+            )
+            .unwrap(),
             first
         );
         // Glyph text of the title block is drawn, not embedded as font text.
@@ -848,8 +1130,18 @@ mod tests {
         // smallest: A4 is 210 x 297 mm with a 10 mm inset.
         let drawing = sheet_drawing(Sheet::A4, &[D]);
         let version = DocumentVersionId::parse(C).unwrap();
-        let bodies = vec![placed_body([65.0, 145.0])];
-        let bytes = export_svg(&drawing, version, &projection(), &bodies, &[], &[]).unwrap();
+        let bodies = vec![placed_members([65.0, 145.0])];
+        let bytes = export_svg(
+            &drawing,
+            version,
+            &projection(),
+            &primary_members(),
+            &bodies,
+            &[],
+            &[],
+            &BTreeMap::new(),
+        )
+        .unwrap();
         let text = std::str::from_utf8(&bytes).unwrap();
         let frame = text
             .split("<path class=\"frame\" d=\"")
@@ -879,8 +1171,18 @@ mod tests {
         spec.view.title = Some("ELEVATION".to_owned());
         let drawing = Drawing::admit(spec).unwrap();
         let version = DocumentVersionId::parse(C).unwrap();
-        let bodies = vec![placed_body([65.0, 145.0])];
-        let bytes = export_svg(&drawing, version, &projection(), &bodies, &[], &[]).unwrap();
+        let bodies = vec![placed_members([65.0, 145.0])];
+        let bytes = export_svg(
+            &drawing,
+            version,
+            &projection(),
+            &primary_members(),
+            &bodies,
+            &[],
+            &[],
+            &BTreeMap::new(),
+        )
+        .unwrap();
         let text = std::str::from_utf8(&bytes).unwrap();
         let title = text
             .split("<path class=\"viewtitle\" data-view=\"B\" d=\"")
@@ -909,8 +1211,18 @@ mod tests {
         // block closes at the top.
         let drawing = sheet_drawing(Sheet::A4, &[D]);
         let version = DocumentVersionId::parse(C).unwrap();
-        let bodies = vec![placed_body([65.0, 145.0])];
-        let bytes = export_svg(&drawing, version, &projection(), &bodies, &[], &[]).unwrap();
+        let bodies = vec![placed_members([65.0, 145.0])];
+        let bytes = export_svg(
+            &drawing,
+            version,
+            &projection(),
+            &primary_members(),
+            &bodies,
+            &[],
+            &[],
+            &BTreeMap::new(),
+        )
+        .unwrap();
         let text = std::str::from_utf8(&bytes).unwrap();
         let block = text
             .split("<path class=\"titleblock\" d=\"")
@@ -934,13 +1246,22 @@ mod tests {
     #[test]
     fn a_sheet_refuses_unsupported_inputs_instead_of_approximating() {
         let version = DocumentVersionId::parse(C).unwrap();
-        let bodies = vec![placed_body([65.0, 145.0])];
+        let bodies = vec![placed_members([65.0, 145.0])];
         // A document without a sheet keeps the loose-paper export and refuses here.
         let loose = sheet_drawing(Sheet::A4, &[]).without_sheet();
         assert_eq!(
-            export_svg(&loose, version, &projection(), &[], &[], &[])
-                .unwrap_err()
-                .code,
+            export_svg(
+                &loose,
+                version,
+                &projection(),
+                &primary_members(),
+                &[],
+                &[],
+                &[],
+                &BTreeMap::new()
+            )
+            .unwrap_err()
+            .code,
             ErrorCode::InvalidArgument
         );
         // Unresolved geometry refuses, for the primary and for a placed view alike.
@@ -955,9 +1276,18 @@ mod tests {
         };
         let drawing = sheet_drawing(Sheet::A4, &[]);
         assert_eq!(
-            export_svg(&drawing, version, &unresolved, &[], &[], &[])
-                .unwrap_err()
-                .code,
+            export_svg(
+                &drawing,
+                version,
+                &unresolved,
+                &primary_members(),
+                &[],
+                &[],
+                &[],
+                &BTreeMap::new()
+            )
+            .unwrap_err()
+            .code,
             ErrorCode::InvalidArgument
         );
         let drawing = sheet_drawing(Sheet::A4, &[D]);
@@ -966,9 +1296,14 @@ mod tests {
                 &drawing,
                 version,
                 &projection(),
-                &[BodyProjection::Unresolved(UnresolvedReason::MissingOwner)],
+                &primary_members(),
+                &[MembersProjection::Unresolved(AssemblyUnresolved {
+                    element: ElementId::parse(MEMBER).unwrap(),
+                    reason: UnresolvedReason::MissingOwner,
+                })],
                 &[],
                 &[],
+                &BTreeMap::new(),
             )
             .unwrap_err()
             .code,
@@ -976,9 +1311,18 @@ mod tests {
         );
         // A body count that disagrees with the placed views, sections or details refuses.
         assert_eq!(
-            export_svg(&drawing, version, &projection(), &[], &[], &[])
-                .unwrap_err()
-                .code,
+            export_svg(
+                &drawing,
+                version,
+                &projection(),
+                &primary_members(),
+                &[],
+                &[],
+                &[],
+                &BTreeMap::new()
+            )
+            .unwrap_err()
+            .code,
             ErrorCode::InvalidArgument
         );
         assert_eq!(
@@ -986,20 +1330,31 @@ mod tests {
                 &drawing,
                 version,
                 &projection(),
+                &primary_members(),
                 &bodies,
-                &[section_body(Vec::new(), Vec::new())],
+                &[section_members(Vec::new(), Vec::new())],
                 &[],
+                &BTreeMap::new(),
             )
             .unwrap_err()
             .code,
             ErrorCode::InvalidArgument
         );
         // Content beyond the frame refuses instead of being clipped.
-        let far = vec![placed_body([900.0, 45.0])];
+        let far = vec![placed_members([900.0, 45.0])];
         assert_eq!(
-            export_svg(&drawing, version, &projection(), &far, &[], &[])
-                .unwrap_err()
-                .code,
+            export_svg(
+                &drawing,
+                version,
+                &projection(),
+                &primary_members(),
+                &far,
+                &[],
+                &[],
+                &BTreeMap::new()
+            )
+            .unwrap_err()
+            .code,
             ErrorCode::LimitExceeded
         );
         // A frame that leaves no room for the title block refuses before drawing.
@@ -1007,25 +1362,41 @@ mod tests {
         tight.sheet.as_mut().unwrap().frame.inset_mm = 100.0;
         let tight = drawing.with_sheet(tight.sheet.unwrap()).unwrap();
         assert_eq!(
-            export_svg(&tight, version, &projection(), &bodies, &[], &[])
-                .unwrap_err()
-                .code,
+            export_svg(
+                &tight,
+                version,
+                &projection(),
+                &primary_members(),
+                &bodies,
+                &[],
+                &[],
+                &BTreeMap::new()
+            )
+            .unwrap_err()
+            .code,
             ErrorCode::InvalidArgument
         );
     }
 
     /// A resolved section projection: the visible-half edges plus the closed cut contour.
-    fn section_body(edges: Vec<ProjectedEdge>, contour: Vec<[f64; 2]>) -> SectionProjection {
-        SectionProjection::Resolved(SectionGeometry {
+    fn section_members(
+        edges: Vec<ProjectedEdge>,
+        contour: Vec<[f64; 2]>,
+    ) -> MembersSectionProjection {
+        MembersSectionProjection::Resolved(vec![MemberSection {
+            element: ElementId::parse(MEMBER).unwrap(),
             edges,
             cut_paper_mm: contour,
-        })
+        }])
     }
 
     /// A resolved detail projection over the given mapped edges.
-    fn detail_body(edges: Vec<ProjectedEdge>) -> DetailProjection {
-        DetailProjection::Resolved(DetailGeometry {
-            edges,
+    fn detail_members(edges: Vec<ProjectedEdge>) -> MembersDetailProjection {
+        MembersDetailProjection::Resolved(MembersDetailGeometry {
+            members: vec![MemberBody {
+                element: ElementId::parse(MEMBER).unwrap(),
+                edges,
+            }],
             region_center_mm: [70.0, 145.0],
             region_radius_mm: 5.0,
         })
@@ -1074,19 +1445,21 @@ mod tests {
         s.sections = vec![section_spec(SECTION, Some("SECTION A-A"))];
         s.details = vec![detail_spec(DETAIL, B, None)];
         let drawing = Drawing::admit(s).unwrap();
-        let bodies = vec![placed_body([65.0, 145.0])];
-        let sections = vec![section_body(
+        let bodies = vec![placed_members([65.0, 145.0])];
+        let sections = vec![section_members(
             vec![section_edge(95.0, 145.0)],
             vec![[95.0, 142.0], [105.0, 142.0], [105.0, 148.0]],
         )];
-        let details = vec![detail_body(vec![section_edge(125.0, 145.0)])];
+        let details = vec![detail_members(vec![section_edge(125.0, 145.0)])];
         let bytes = export_svg(
             &drawing,
             version,
             &projection(),
+            &primary_members(),
             &bodies,
             &sections,
             &details,
+            &BTreeMap::new(),
         )
         .unwrap();
         let text = std::str::from_utf8(&bytes).unwrap();
@@ -1102,9 +1475,11 @@ mod tests {
                 &drawing,
                 version,
                 &projection(),
+                &primary_members(),
                 &bodies,
                 &sections,
-                &details
+                &details,
+                &BTreeMap::new(),
             )
             .unwrap()
         );
@@ -1116,9 +1491,11 @@ mod tests {
                 &retitled,
                 version,
                 &projection(),
+                &primary_members(),
                 &bodies,
                 &sections,
-                &details
+                &details,
+                &BTreeMap::new(),
             )
             .unwrap(),
             bytes
@@ -1133,9 +1510,11 @@ mod tests {
                 &scaled,
                 version,
                 &projection(),
+                &primary_members(),
                 &bodies,
                 &sections,
-                &details
+                &details,
+                &BTreeMap::new(),
             )
             .unwrap(),
             bytes
@@ -1146,31 +1525,48 @@ mod tests {
                 &drawing,
                 version,
                 &projection(),
+                &primary_members(),
                 &bodies,
-                &[SectionProjection::Unresolved(
-                    UnresolvedReason::MissingOwner,
-                )],
+                &[MembersSectionProjection::Unresolved(AssemblyUnresolved {
+                    element: ElementId::parse(MEMBER).unwrap(),
+                    reason: UnresolvedReason::MissingOwner,
+                })],
                 &details,
+                &BTreeMap::new(),
             ),
             export_svg(
                 &drawing,
                 version,
                 &projection(),
+                &primary_members(),
                 &bodies,
                 &sections,
-                &[DetailProjection::Unresolved(UnresolvedReason::MissingOwner)],
+                &[MembersDetailProjection::Unresolved(AssemblyUnresolved {
+                    element: ElementId::parse(MEMBER).unwrap(),
+                    reason: UnresolvedReason::MissingOwner,
+                })],
+                &BTreeMap::new(),
             ),
         ] {
             assert_eq!(refusal.unwrap_err().code, ErrorCode::InvalidArgument);
         }
         // An empty resolved section (the cut misses the member box) still annotates,
         // at the view origin instead of a fabricated bound.
-        let empty = vec![section_body(Vec::new(), Vec::new())];
+        let empty = vec![section_members(Vec::new(), Vec::new())];
         let mut origin_based = drawing.spec().clone();
         origin_based.details = Vec::new();
         let origin_based = Drawing::admit(origin_based).unwrap();
-        let annotated =
-            export_svg(&origin_based, version, &projection(), &bodies, &empty, &[]).unwrap();
+        let annotated = export_svg(
+            &origin_based,
+            version,
+            &projection(),
+            &primary_members(),
+            &bodies,
+            &empty,
+            &[],
+            &BTreeMap::new(),
+        )
+        .unwrap();
         assert!(
             String::from_utf8(annotated)
                 .unwrap()
@@ -1183,11 +1579,20 @@ mod tests {
         let version = DocumentVersionId::parse(C).unwrap();
         // The body stroke sits inside the frame, but its annotation line below falls outside.
         let drawing = sheet_drawing(Sheet::A4, &[D]);
-        let near = vec![placed_body([65.0, 12.0])];
+        let near = vec![placed_members([65.0, 12.0])];
         assert_eq!(
-            export_svg(&drawing, version, &projection(), &near, &[], &[])
-                .unwrap_err()
-                .code,
+            export_svg(
+                &drawing,
+                version,
+                &projection(),
+                &primary_members(),
+                &near,
+                &[],
+                &[],
+                &BTreeMap::new()
+            )
+            .unwrap_err()
+            .code,
             ErrorCode::LimitExceeded
         );
     }
@@ -1203,22 +1608,52 @@ mod tests {
         let mut s = base.spec().clone();
         s.details = vec![detail_spec(DETAIL, B, Some("DET-1"))];
         let drawing = Drawing::admit(s).unwrap();
-        let bodies = vec![placed_body([65.0, 145.0])];
-        let low = vec![detail_body(vec![section_edge(125.0, 58.0)])];
+        let bodies = vec![placed_members([65.0, 145.0])];
+        let low = vec![detail_members(vec![section_edge(125.0, 58.0)])];
         assert_eq!(
-            export_svg(&drawing, version, &projection(), &bodies, &[], &low)
-                .unwrap_err()
-                .code,
+            export_svg(
+                &drawing,
+                version,
+                &projection(),
+                &primary_members(),
+                &bodies,
+                &[],
+                &low,
+                &BTreeMap::new()
+            )
+            .unwrap_err()
+            .code,
             ErrorCode::LimitExceeded
         );
         assert_eq!(
-            export_pdf(&drawing, version, &projection(), &bodies, &[], &low)
-                .unwrap_err()
-                .code,
+            export_pdf(
+                &drawing,
+                version,
+                &projection(),
+                &primary_members(),
+                &bodies,
+                &[],
+                &low,
+                &BTreeMap::new()
+            )
+            .unwrap_err()
+            .code,
             ErrorCode::LimitExceeded
         );
-        let clear = vec![detail_body(vec![section_edge(125.0, 70.0)])];
-        assert!(export_svg(&drawing, version, &projection(), &bodies, &[], &clear).is_ok());
+        let clear = vec![detail_members(vec![section_edge(125.0, 70.0)])];
+        assert!(
+            export_svg(
+                &drawing,
+                version,
+                &projection(),
+                &primary_members(),
+                &bodies,
+                &[],
+                &clear,
+                &BTreeMap::new(),
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -1239,7 +1674,17 @@ mod tests {
             geometry.anchors_paper_mm = [[35.0, 145.0], [45.0, 145.0]];
             geometry.line_paper_mm = [[35.0, 135.0], [45.0, 135.0]];
         }
-        let bytes = export_svg(&drawing, version, &projected, &[], &[], &[]).unwrap();
+        let bytes = export_svg(
+            &drawing,
+            version,
+            &projected,
+            &primary_members(),
+            &[],
+            &[],
+            &[],
+            &BTreeMap::new(),
+        )
+        .unwrap();
         let text = std::str::from_utf8(&bytes).unwrap();
         let title = text
             .split("<path class=\"viewtitle\" data-view=\"B\" d=\"")
@@ -1274,9 +1719,19 @@ mod tests {
         let mut s = base.spec().clone();
         s.details = vec![detail_spec(DETAIL, B, Some("DET-1"))];
         let drawing = Drawing::admit(s).unwrap();
-        let bodies = vec![placed_body([65.0, 145.0])];
-        let details = vec![detail_body(vec![section_edge(125.0, 145.0)])];
-        let bytes = export_svg(&drawing, version, &projection(), &bodies, &[], &details).unwrap();
+        let bodies = vec![placed_members([65.0, 145.0])];
+        let details = vec![detail_members(vec![section_edge(125.0, 145.0)])];
+        let bytes = export_svg(
+            &drawing,
+            version,
+            &projection(),
+            &primary_members(),
+            &bodies,
+            &[],
+            &details,
+            &BTreeMap::new(),
+        )
+        .unwrap();
         let text = std::str::from_utf8(&bytes).unwrap();
         // The parent-side callout circle keyed to the detail.
         assert!(
@@ -1325,12 +1780,22 @@ mod tests {
         second.paper_origin_mm = [120.0, 60.0];
         s.details = vec![detail_spec(FIRST, B, Some("DET-1")), second];
         let drawing = Drawing::admit(s).unwrap();
-        let bodies = vec![placed_body([65.0, 145.0])];
+        let bodies = vec![placed_members([65.0, 145.0])];
         let details = vec![
-            detail_body(vec![section_edge(125.0, 145.0)]),
-            detail_body(vec![section_edge(125.0, 65.0)]),
+            detail_members(vec![section_edge(125.0, 145.0)]),
+            detail_members(vec![section_edge(125.0, 65.0)]),
         ];
-        let bytes = export_svg(&drawing, version, &projection(), &bodies, &[], &details).unwrap();
+        let bytes = export_svg(
+            &drawing,
+            version,
+            &projection(),
+            &primary_members(),
+            &bodies,
+            &[],
+            &details,
+            &BTreeMap::new(),
+        )
+        .unwrap();
         let text = std::str::from_utf8(&bytes).unwrap();
         // Both marks share one circle; the second name sits a line further from it, so the
         // second mark's vertical extent is a line taller, whatever the SVG's y direction.
@@ -1375,12 +1840,25 @@ mod tests {
         // The placed view's edge runs right through where the callout starts: the circle
         // is centred at (15, 20) with radius 5, so the name starts near (19.5, 24.5).
         let edge = [[12.0, 26.0], [40.0, 26.0]];
-        let bodies = vec![BodyProjection::Resolved(vec![ProjectedEdge {
-            feature: FeatureId::parse(&format!("fid1:{MEMBER}:member:e.x0.z0")).unwrap(),
-            paper_mm: edge,
+        let bodies = vec![MembersProjection::Resolved(vec![MemberBody {
+            element: ElementId::parse(MEMBER).unwrap(),
+            edges: vec![ProjectedEdge {
+                feature: FeatureId::parse(&format!("fid1:{MEMBER}:member:e.x0.z0")).unwrap(),
+                paper_mm: edge,
+            }],
         }])];
-        let details = vec![detail_body(vec![section_edge(125.0, 145.0)])];
-        let layout = layout(&drawing, version, &projection(), &bodies, &[], &details).unwrap();
+        let details = vec![detail_members(vec![section_edge(125.0, 145.0)])];
+        let layout = layout(
+            &drawing,
+            version,
+            &projection(),
+            &primary_members(),
+            &bodies,
+            &[],
+            &details,
+            &BTreeMap::new(),
+        )
+        .unwrap();
         let mark = layout
             .layers
             .iter()
@@ -1404,6 +1882,223 @@ mod tests {
         assert!(
             !crosses_interior(edge, [low, high]),
             "the body edge strikes through the callout {low:?}..{high:?}"
+        );
+    }
+
+    #[test]
+    fn an_assembly_sheet_draws_every_member_and_marks_the_marked_ones() {
+        let version = DocumentVersionId::parse(C).unwrap();
+        let base = sheet_drawing(Sheet::A4, &[D]);
+        let mut s = base.spec().clone();
+        s.subjects = vec![ElementId::parse(SUBJECT).unwrap()];
+        let drawing = Drawing::admit(s).unwrap();
+        // One members projection carrying both members side by side.
+        let two = |a: [f64; 2], b: [f64; 2]| {
+            MembersProjection::Resolved(vec![
+                member_body([a, [a[0] + 10.0, a[1]]]),
+                MemberBody {
+                    element: ElementId::parse(SUBJECT).unwrap(),
+                    edges: vec![ProjectedEdge {
+                        feature: FeatureId::parse(&format!("fid1:{SUBJECT}:member:e.x0.z0"))
+                            .unwrap(),
+                        paper_mm: [b, [b[0] + 10.0, b[1]]],
+                    }],
+                },
+            ])
+        };
+        let primary = two([35.0, 145.0], [55.0, 145.0]);
+        let placed = vec![two([65.0, 145.0], [85.0, 145.0])];
+        let named = marks(&[(MEMBER, "B1"), (SUBJECT, "B2")]);
+        let bytes = export_svg(
+            &drawing,
+            version,
+            &projection(),
+            &primary,
+            &placed,
+            &[],
+            &[],
+            &named,
+        )
+        .unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        // The metadata names the assembly subject, and both views carry their members'
+        // marks: the primary view and the placed view each draw one membermark layer.
+        assert!(text.contains("subjects=1"), "{text}");
+        assert!(
+            text.contains(&format!("class=\"membermark\" data-view=\"{B}\"")),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("class=\"membermark\" data-view=\"{D}\"")),
+            "{text}"
+        );
+        // Without marks nothing is fabricated: no membermark layer draws.
+        let unmarked = export_svg(
+            &drawing,
+            version,
+            &projection(),
+            &primary,
+            &placed,
+            &[],
+            &[],
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(!String::from_utf8(unmarked).unwrap().contains("membermark"));
+        // A single-member document keeps its exact metadata line.
+        let single = sheet_drawing(Sheet::A4, &[D]);
+        let single_placed = vec![placed_members([65.0, 145.0])];
+        let single_bytes = export_svg(
+            &single,
+            version,
+            &projection(),
+            &primary_members(),
+            &single_placed,
+            &[],
+            &[],
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let single_text = String::from_utf8(single_bytes).unwrap();
+        assert!(!single_text.contains("subjects="), "{single_text}");
+    }
+
+    #[test]
+    fn two_member_marks_of_the_same_bounds_step_apart() {
+        // Two members whose projected boxes coincide would write their marks over each
+        // other: the second steps up one text line, like stacked detail callouts.
+        let version = DocumentVersionId::parse(C).unwrap();
+        let drawing = sheet_drawing(Sheet::A4, &[]);
+        let overlapping = MembersProjection::Resolved(vec![
+            member_body([[35.0, 145.0], [45.0, 145.0]]),
+            MemberBody {
+                element: ElementId::parse(SUBJECT).unwrap(),
+                edges: vec![ProjectedEdge {
+                    feature: FeatureId::parse(&format!("fid1:{SUBJECT}:member:e.x0.z0")).unwrap(),
+                    paper_mm: [[35.0, 145.0], [45.0, 145.0]],
+                }],
+            },
+        ]);
+        let named = marks(&[(MEMBER, "B1"), (SUBJECT, "B2")]);
+        let bytes = export_svg(
+            &drawing,
+            version,
+            &projection(),
+            &overlapping,
+            &[],
+            &[],
+            &[],
+            &named,
+        )
+        .unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        let mark = text
+            .split(&format!(
+                "<path class=\"membermark\" data-view=\"{B}\" d=\""
+            ))
+            .nth(1)
+            .unwrap_or_default();
+        let mark = mark.split("\"/>").next().unwrap_or_default();
+        let numbers: Vec<f64> = mark
+            .split(|c: char| c == ' ' || c == ',' || c.is_ascii_alphabetic())
+            .filter_map(|t| t.parse().ok())
+            .collect();
+        let ys: Vec<f64> = numbers
+            .chunks(2)
+            .filter_map(|p| p.get(1).copied())
+            .collect();
+        let high = ys.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let low = ys.iter().copied().fold(f64::INFINITY, f64::min);
+        // Two text lines: the vertical extent spans more than one glyph height.
+        assert!(
+            high - low >= GLYPH_HEIGHT_MM + 1.0,
+            "the marks step apart: {high}..{low}"
+        );
+    }
+
+    #[test]
+    fn an_undrawable_member_mark_refuses_the_drawn_export() {
+        // A mark the stroke glyphs cannot draw would advance a blank gap and the export
+        // would silently lie about its content: the drawn surface refuses, typed.
+        let version = DocumentVersionId::parse(C).unwrap();
+        let drawing = sheet_drawing(Sheet::A4, &[]);
+        let named = marks(&[(MEMBER, "Б1")]);
+        let refusal = export_svg(
+            &drawing,
+            version,
+            &projection(),
+            &primary_members(),
+            &[],
+            &[],
+            &[],
+            &named,
+        )
+        .unwrap_err();
+        assert_eq!(refusal.code, ErrorCode::InvalidArgument);
+        assert_eq!(refusal.field, "drawing_sheet");
+    }
+
+    #[test]
+    fn seventeen_marks_of_one_corner_step_onto_distinct_lines() {
+        // The placed table is shared across views and the search grows with the marks
+        // already placed, so every marked member of one corner finds its own line: none
+        // of the seventeen names draws over another.
+        let version = DocumentVersionId::parse(C).unwrap();
+        let drawing = sheet_drawing(Sheet::A4, &[]);
+        let crowd: Vec<MemberBody> = std::iter::once(member_body([[35.0, 145.0], [45.0, 145.0]]))
+            .chain((0..MAX_SUBJECTS as u64).map(|index| MemberBody {
+                element: ElementId::parse(&format!("019e0000-0000-7000-8000-{index:012}")).unwrap(),
+                edges: vec![ProjectedEdge {
+                    feature: FeatureId::parse(&format!(
+                        "fid1:019e0000-0000-7000-8000-{index:012}:member:e.x0.z0"
+                    ))
+                    .unwrap(),
+                    paper_mm: [[35.0, 145.0], [45.0, 145.0]],
+                }],
+            }))
+            .collect();
+        let named: BTreeMap<ElementId, String> =
+            std::iter::once((ElementId::parse(MEMBER).unwrap(), "B1".to_owned()))
+                .chain((0..MAX_SUBJECTS as u64).map(|index| {
+                    (
+                        ElementId::parse(&format!("019e0000-0000-7000-8000-{index:012}")).unwrap(),
+                        format!("B{}", index + 2),
+                    )
+                }))
+                .collect();
+        let bytes = export_svg(
+            &drawing,
+            version,
+            &projection(),
+            &MembersProjection::Resolved(crowd),
+            &[],
+            &[],
+            &[],
+            &named,
+        )
+        .unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        let mark = text
+            .split(&format!(
+                "<path class=\"membermark\" data-view=\"{B}\" d=\""
+            ))
+            .nth(1)
+            .unwrap_or_default();
+        let mark = mark.split("\"/>").next().unwrap_or_default();
+        let numbers: Vec<f64> = mark
+            .split(|c: char| c == ' ' || c == ',' || c.is_ascii_alphabetic())
+            .filter_map(|t| t.parse().ok())
+            .collect();
+        let ys: Vec<f64> = numbers
+            .chunks(2)
+            .filter_map(|p| p.get(1).copied())
+            .collect();
+        // Sixteen line pitches plus one glyph height: any shared line undercuts the span.
+        let high = ys.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let low = ys.iter().copied().fold(f64::INFINITY, f64::min);
+        assert!(
+            high - low >= MAX_SUBJECTS as f64 * DETAIL_CALLOUT_LINE_MM + GLYPH_HEIGHT_MM,
+            "every mark sits on its own line: {high}..{low}"
         );
     }
 

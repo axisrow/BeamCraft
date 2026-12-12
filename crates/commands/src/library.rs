@@ -3321,11 +3321,12 @@ mod tests {
             environment.info.fastener_libraries,
             ["fasteners-rcsc-2025.usda"]
         );
-        // The profile namespace is unchanged by the fastener listing: both A6 packs keep
+        // The profile namespace is unchanged by the fastener listing: all three A6 packs keep
         // their entries.
-        assert_eq!(environment.sources.len(), 2);
+        assert_eq!(environment.sources.len(), 3);
         assert_eq!(environment.sources[0].library.entries.len(), 59);
         assert_eq!(environment.sources[1].library.entries.len(), 285);
+        assert_eq!(environment.sources[2].library.entries.len(), 19);
         // The RCSC fastener set rides the same environment, admitted with declared provenance.
         assert_eq!(environment.fastener_sources.len(), 1);
         let bolts = &environment.fastener_sources[0];
@@ -3683,9 +3684,9 @@ mod tests {
         assert_eq!(p.values(), [100.0, 55.0, 4.1, 5.7, 7.0]);
         assert_eq!(section.area_mm2, Some(1032.0));
         assert_eq!(section.mass_per_meter_kg, Some(8.1));
-        // Out of this library: the BS UB/UC/UBP/PFC series of South African practice (an open
-        // owner question), the other EN 10365 series, the sizes beyond IPE 600, and any other
-        // spelling of a shipped designation.
+        // Out of this library: the other EN 10365 series, the sizes beyond IPE 600, and any
+        // other spelling of a shipped designation. The UB, UC, UBP and PFC families live in
+        // their own south-africa libraries under the 2026-12-11 series decision.
         for absent in [
             "IPE250",
             "IPE280",
@@ -3700,6 +3701,192 @@ mod tests {
             "PFC200",
             "IPE 300",
             "ipe300",
+        ] {
+            assert_eq!(
+                library.entry(absent).unwrap_err().code,
+                ErrorCode::NotFound,
+                "{absent} is not in the series"
+            );
+        }
+    }
+
+    #[test]
+    fn the_shipped_south_africa_ub_uc_library_reads_with_every_entry_admitted() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../environments/south-africa/profiles-en-10365-ub-uc.usda"
+        );
+        let library = load(path).unwrap();
+        assert_eq!(library.info.id, "south-africa-en-10365-ub-uc-profiles");
+        assert_eq!(library.info.version.as_deref(), Some("1"));
+        assert!(
+            library
+                .info
+                .licence
+                .as_deref()
+                .is_some_and(|l| !l.is_empty()),
+            "the shipped library declares its licence"
+        );
+        assert!(
+            library
+                .info
+                .source
+                .as_deref()
+                .is_some_and(|s| !s.is_empty()),
+            "the shipped library declares its source"
+        );
+        // No transcription slips: every entry is admitted and none warns.
+        assert_eq!(library.rejected, []);
+        assert_eq!(library.entries.len(), 48);
+        for entry in &library.entries {
+            let DefinitionRecord::SectionProfile {
+                shape: SectionShape::Parametric(parametric),
+                section,
+            } = &entry.record
+            else {
+                panic!("{} is not a parametric section", entry.designation);
+            };
+            assert_eq!(parametric.family(), SectionFamily::IShape);
+            // The same declared standard as the pack's IPE rows: EN 10365:2017 carries the UB
+            // and UC series too, so the BS-or-EN series fork never had to be taken.
+            assert_eq!(
+                section.standard.as_deref(),
+                Some("EN 10365:2017"),
+                "{}",
+                entry.designation
+            );
+            // The D3 declared-area check: the declared catalogue area matches the exact
+            // filleted reference (the 1 percent warning never fires) and the declared mass is
+            // the area at 7850 kg/m3, the density the standard itself states it calculates
+            // its masses with.
+            assert!(
+                entry.record.declared_area_warning().is_none(),
+                "{}",
+                entry.designation
+            );
+            let area = section.area_mm2.unwrap();
+            let mass = section.mass_per_meter_kg.unwrap();
+            let mass_from_area = area * 7850.0 / 1.0e6;
+            assert!(
+                (mass - mass_from_area).abs() <= 0.55,
+                "{}: mass {mass} kg/m vs area-derived {mass_from_area}",
+                entry.designation
+            );
+            assert_eq!(section.area_convention, AreaConvention::ExactFilleted);
+        }
+        // The stocked series in the loader's designation order: exactly the designations the
+        // South African stockists list as stocked (Argon Steel, Stewarts & Lloyds, Macsteel
+        // Trading), UB through 533 and UC through 305. The 101, 109 and 122 kilogram rows and
+        // the UC 254 and 305 groups above 100 kg sort ahead of the two-digit masses.
+        let designations: Vec<&str> = library
+            .entries
+            .iter()
+            .map(|e| e.designation.as_str())
+            .collect();
+        assert_eq!(
+            designations,
+            [
+                "UB203x133x25",
+                "UB203x133x30",
+                "UB254x146x31",
+                "UB254x146x37",
+                "UB254x146x43",
+                "UB305x102x25",
+                "UB305x102x28",
+                "UB305x102x33",
+                "UB305x165x40",
+                "UB305x165x46",
+                "UB305x165x54",
+                "UB356x171x45",
+                "UB356x171x51",
+                "UB356x171x57",
+                "UB356x171x67",
+                "UB406x140x39",
+                "UB406x140x46",
+                "UB406x178x54",
+                "UB406x178x60",
+                "UB406x178x67",
+                "UB406x178x74",
+                "UB457x191x67",
+                "UB457x191x74",
+                "UB457x191x82",
+                "UB457x191x89",
+                "UB457x191x98",
+                "UB533x210x101",
+                "UB533x210x109",
+                "UB533x210x122",
+                "UB533x210x82",
+                "UB533x210x92",
+                "UC152x152x23",
+                "UC152x152x30",
+                "UC152x152x37",
+                "UC203x203x46",
+                "UC203x203x52",
+                "UC203x203x60",
+                "UC203x203x71",
+                "UC203x203x86",
+                "UC254x254x107",
+                "UC254x254x132",
+                "UC254x254x167",
+                "UC254x254x73",
+                "UC254x254x89",
+                "UC305x305x118",
+                "UC305x305x137",
+                "UC305x305x158",
+                "UC305x305x97",
+            ]
+        );
+        // Spot checks against the standard's published values (table 7 and table 8). The
+        // root radius is the one reproducing the published area: EN 10365 leaves the radii
+        // to the manufacturers, so the shipped value solves the exact filleted area from the
+        // declared one.
+        let spot = |designation: &str, values: [f64; 5], area: f64, mass: f64| {
+            let entry = library.entry(designation).unwrap();
+            let DefinitionRecord::SectionProfile {
+                shape: SectionShape::Parametric(p),
+                section,
+            } = &entry.record
+            else {
+                panic!("{designation} is not a parametric section");
+            };
+            assert_eq!(p.values(), values, "{designation}");
+            assert_eq!(section.area_mm2, Some(area), "{designation}");
+            assert_eq!(section.mass_per_meter_kg, Some(mass), "{designation}");
+        };
+        spot("UB254x146x31", [251.4, 146.1, 6.0, 8.6, 7.8], 3970.0, 31.1);
+        spot("UB305x165x40", [303.4, 165.0, 6.0, 10.2, 8.8], 5130.0, 40.3);
+        spot(
+            "UB457x191x98",
+            [467.2, 192.8, 11.4, 19.6, 10.4],
+            12530.0,
+            98.3,
+        );
+        spot(
+            "UC203x203x46",
+            [203.2, 203.6, 7.2, 11.0, 10.0],
+            5870.0,
+            46.1,
+        );
+        spot(
+            "UC254x254x73",
+            [254.1, 254.6, 8.6, 14.2, 12.7],
+            9310.0,
+            73.1,
+        );
+        // Out of this library: EN 10365 UB/UC rows no South African stockist lists as stocked
+        // (the pack carries the stocked subset, not the whole series), the deferred UBP and
+        // PFC series, the excluded IPEAA, and other spellings of a shipped designation.
+        for absent in [
+            "UB203x102x23",
+            "UB533x210x138",
+            "UB610x229x101",
+            "UC356x368x129",
+            "UC305x305x198",
+            "UBP254x254x85",
+            "PFC200x75x23",
+            "IPEAA200",
+            "UB 254x146x31",
+            "ub254x146x31",
         ] {
             assert_eq!(
                 library.entry(absent).unwrap_err().code,
@@ -3837,20 +4024,46 @@ mod tests {
         let environment = load_environment(path).unwrap();
         assert_eq!(environment.info.id, "south-africa");
         assert_eq!(environment.info.version.as_deref(), Some("1"));
-        assert_eq!(environment.info.libraries, ["profiles-en-10365-ipe.usda"]);
+        assert_eq!(
+            environment.info.libraries,
+            ["profiles-en-10365-ipe.usda", "profiles-en-10365-ub-uc.usda"]
+        );
         assert_eq!(
             environment.info.material_libraries,
             ["materials-sans-50025.usda"]
         );
         // The environment names no fastener library (#708), so that namespace stays empty.
         assert!(environment.info.fastener_libraries.is_empty());
-        assert_eq!(environment.sources.len(), 1);
+        assert_eq!(environment.sources.len(), 2);
         assert_eq!(environment.sources[0].library.entries.len(), 17);
         assert!(environment.sources[0].library.rejected.is_empty());
+        assert_eq!(environment.sources[1].library.entries.len(), 48);
+        assert!(environment.sources[1].library.rejected.is_empty());
         assert!(environment.fastener_sources.is_empty());
         assert_eq!(environment.material_sources.len(), 1);
         assert_eq!(environment.material_sources[0].library.entries.len(), 27);
         assert!(environment.material_sources[0].library.rejected.is_empty());
+        // The stocked UB and UC designations resolve through the same environment copy, and a
+        // designation outside the stocked list stays NOT_FOUND.
+        let opened = open_lookup(None, Some(path), None, None).unwrap();
+        let (source, ub) = opened.lookup.find("UB305x165x40").unwrap();
+        assert_eq!(
+            source.library.info.id,
+            "south-africa-en-10365-ub-uc-profiles"
+        );
+        assert!(matches!(
+            &ub.record,
+            DefinitionRecord::SectionProfile { section, .. }
+                if section.standard.as_deref() == Some("EN 10365:2017")
+        ));
+        assert_eq!(
+            opened.lookup.find("UC254x254x167").unwrap().1.designation,
+            "UC254x254x167"
+        );
+        assert_eq!(
+            opened.lookup.find("UB203x102x23").unwrap_err().code,
+            ErrorCode::NotFound
+        );
         // A grade rides the same resolver machinery, in its own namespace.
         let lookup = environment.material_lookup();
         let (source, s355) = lookup.find("S355J2").unwrap();
@@ -4042,12 +4255,16 @@ mod tests {
         let environment = load_environment(path).unwrap();
         assert_eq!(
             environment.info.libraries,
-            ["profiles-astm-a6-s-c.usda", "profiles-astm-a6-w-hp.usda"]
+            [
+                "profiles-astm-a6-s-c.usda",
+                "profiles-astm-a6-w-hp.usda",
+                "profiles-astm-a6-l.usda"
+            ]
         );
         assert_eq!(environment.info.material_libraries, ["materials-astm.usda"]);
-        // The environment carries its two profile libraries beside its material library and
+        // The environment carries its three profile libraries beside its material library and
         // its RCSC fastener set (the fastener slice of #708).
-        assert_eq!(environment.sources.len(), 2);
+        assert_eq!(environment.sources.len(), 3);
         assert_eq!(
             environment.sources[0].library.info.id,
             "usa-astm-a6-s-c-profiles"
@@ -4055,6 +4272,10 @@ mod tests {
         assert_eq!(
             environment.sources[1].library.info.id,
             "usa-astm-a6-w-hp-profiles"
+        );
+        assert_eq!(
+            environment.sources[2].library.info.id,
+            "usa-astm-a6-l-profiles"
         );
         assert_eq!(environment.fastener_sources.len(), 1);
         assert_eq!(
@@ -9657,8 +9878,9 @@ mod tests {
         assert_eq!(designations, expected);
         // Refused, never a near match: the M and MC shapes of the same annex (no admitted
         // source prints their inner-flange slope, which both tapered families need), the L
-        // shapes (their own slice; the model admits angles), the metric designation of a
-        // shipped row (no aliases), every other spelling, and a W shape of the other USA
+        // shapes (their own slice, shipped by the L library beside this one), the metric
+        // designation of a shipped row (no aliases), every other spelling, and a W shape of
+        // the other USA
         // library.
         for absent in [
             "M12X11.6",
@@ -9673,6 +9895,200 @@ mod tests {
             "S 24 X 121",
             "W12X40",
             "IPE300",
+        ] {
+            assert_eq!(
+                library.entry(absent).unwrap_err().code,
+                ErrorCode::NotFound,
+                "{absent} is not in the shipped series"
+            );
+        }
+    }
+
+    #[test]
+    fn the_shipped_usa_l_library_reads_with_every_entry_admitted() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../environments/usa/profiles-astm-a6-l.usda"
+        );
+        let library = load(path).unwrap();
+        assert_eq!(library.info.id, "usa-astm-a6-l-profiles");
+        assert_eq!(library.info.version.as_deref(), Some("1"));
+        assert!(
+            library
+                .info
+                .licence
+                .as_deref()
+                .is_some_and(|l| !l.is_empty()),
+            "the shipped library declares its licence"
+        );
+        assert!(
+            library
+                .info
+                .source
+                .as_deref()
+                .is_some_and(|s| !s.is_empty()),
+            "the shipped library declares its source"
+        );
+        // No transcription slips: every entry is admitted.
+        assert_eq!(library.rejected, []);
+        assert_eq!(library.entries.len(), 19);
+        // Every row rides the angle family with the long leg first, and every designation is
+        // the Nucor-Yamato catalog's metric name with the spaces dropped, byte for byte (the
+        // printed trailing zero of 19.0 stays). The root radius is the catalog's fillet
+        // radius R: 16 mm on every 203 x 203 row and 13 mm on the 203 x 152 and 203 x 102
+        // rows, the theoretical radius the catalog's general notes place, which may vary
+        // from those of other producers. The catalog's metric R cell of L203x203x22.2 is a
+        // print corruption (it reads s); the same catalog's inch page prints R 0.625 in for
+        // all seven L8 x 8 rows, so the row carries 16 like its group.
+        let equal_leg = [
+            "L203x203x28.6",
+            "L203x203x25.4",
+            "L203x203x22.2",
+            "L203x203x19.0",
+            "L203x203x15.9",
+            "L203x203x14.3",
+            "L203x203x12.7",
+        ];
+        let mut designations = Vec::new();
+        let mut warned: Vec<(String, f64)> = Vec::new();
+        for entry in &library.entries {
+            let DefinitionRecord::SectionProfile {
+                shape: SectionShape::Parametric(parametric),
+                section,
+            } = &entry.record
+            else {
+                panic!("{} is not a parametric section", entry.designation);
+            };
+            assert_eq!(
+                parametric.family(),
+                SectionFamily::Angle,
+                "{}",
+                entry.designation
+            );
+            let values = parametric.values();
+            // The designation's own tokens are the row's legs and thickness: the catalog's
+            // metric name is the geometry (the long leg first, h at least b).
+            let numbers: Vec<f64> = entry
+                .designation
+                .trim_start_matches('L')
+                .split('x')
+                .map(|token| token.parse().unwrap())
+                .collect();
+            assert_eq!(numbers.len(), 3, "{}", entry.designation);
+            assert!(numbers[0] >= numbers[1], "{}", entry.designation);
+            for (value, token) in values.iter().zip(numbers.iter()) {
+                assert_eq!(value, token, "{}", entry.designation);
+            }
+            let radius = if equal_leg.contains(&entry.designation.as_str()) {
+                16.0
+            } else {
+                13.0
+            };
+            assert_eq!(values[3], radius, "{}", entry.designation);
+            assert_eq!(
+                section.standard.as_deref(),
+                Some("ASTM A6/A6M-05a"),
+                "{}",
+                entry.designation
+            );
+            // The declared area and the nominal mass are the standard's SI values, which the
+            // catalog's metric page equals row for row. The nominal SI mass follows the area
+            // at 7850 kg/m3 within seven tenths of a percent on every row (the widest,
+            // L203x102x19.0, sits 0.66 percent off).
+            let area = section.area_mm2.unwrap();
+            let mass = section.mass_per_meter_kg.unwrap();
+            let mass_from_area = area * 7850.0 / 1.0e6;
+            assert!(
+                (mass - mass_from_area).abs() / mass_from_area <= 0.007,
+                "{}: mass {mass} kg/m vs area-derived {mass_from_area}",
+                entry.designation
+            );
+            // The declared-area warning: the standard's area carries the tapered legs' toe
+            // rounding while the row keeps a uniform thickness with the catalog's root
+            // radius. Two rows sit just over the one-percent bound, none beyond it (owner
+            // decision of 2026-10-18: a warning, never a refusal).
+            if let Some(warning) = entry.record.declared_area_warning() {
+                warned.push((entry.designation.clone(), warning.relative_difference));
+                assert_eq!(warning.declared_mm2, area, "{}", entry.designation);
+                assert!(
+                    warning.relative_difference < 0.05,
+                    "{}: declared area {area} mm2 is {} off the outline",
+                    entry.designation,
+                    warning.relative_difference
+                );
+            }
+            designations.push(entry.designation.clone());
+        }
+        warned.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            warned.iter().map(|(d, _)| d.as_str()).collect::<Vec<_>>(),
+            ["L203x102x12.7", "L203x102x14.3"],
+            "the rows carrying the declared-area warning"
+        );
+        for (designation, difference) in &warned {
+            assert!(
+                (difference - 0.0103).abs() < 0.0005,
+                "{designation}: difference {difference}"
+            );
+        }
+        // Spot checks against the standard's printed SI column and the catalog's radius:
+        // designation, [h, b, t, r], area mm2, nominal mass kg/m.
+        let spot = |designation: &str, values: [f64; 4], area: f64, mass: f64| {
+            let entry = library.entry(designation).unwrap();
+            let DefinitionRecord::SectionProfile {
+                shape: SectionShape::Parametric(p),
+                section,
+            } = &entry.record
+            else {
+                panic!("{designation} is not a parametric section");
+            };
+            assert_eq!(p.values(), values, "{designation}");
+            assert_eq!(section.area_mm2, Some(area), "{designation}");
+            assert_eq!(section.mass_per_meter_kg, Some(mass), "{designation}");
+        };
+        spot("L203x203x28.6", [203.0, 203.0, 28.6, 16.0], 10800.0, 84.7);
+        spot("L203x203x22.2", [203.0, 203.0, 22.2, 16.0], 8500.0, 67.0);
+        spot("L203x152x12.7", [203.0, 152.0, 12.7, 13.0], 4350.0, 34.1);
+        spot("L203x102x19.0", [203.0, 102.0, 19.0, 13.0], 5450.0, 42.5);
+        // The widest declared-area difference that stays inside the bound: L203x203x14.3 at
+        // just under one percent, and the heavy rows agree.
+        let difference = |designation: &str| {
+            library
+                .entry(designation)
+                .unwrap()
+                .record
+                .declared_area_warning()
+                .map(|w| w.relative_difference)
+        };
+        assert!((difference("L203x102x12.7").unwrap() - 0.0103).abs() < 0.0005);
+        assert_eq!(difference("L203x203x14.3"), None);
+        assert_eq!(difference("L203x203x28.6"), None);
+        assert_eq!(difference("L203x152x22.2"), None);
+        // The three groups exactly as the catalog's size list prints them, 7 + 6 + 6.
+        let assortment = [
+            "L203x203x28.6 L203x203x25.4 L203x203x22.2 L203x203x19.0 L203x203x15.9 L203x203x14.3 L203x203x12.7",
+            "L203x152x25.4 L203x152x22.2 L203x152x19.0 L203x152x15.9 L203x152x14.3 L203x152x12.7",
+            "L203x102x25.4 L203x102x22.2 L203x102x19.0 L203x102x15.9 L203x102x14.3 L203x102x12.7",
+        ];
+        let mut expected: Vec<&str> = assortment.iter().flat_map(|g| g.split(' ')).collect();
+        assert_eq!(expected.len(), 19, "the assortment");
+        expected.sort();
+        designations.sort();
+        assert_eq!(designations, expected);
+        // Refused, never a near match: the inch form of a shipped row (the pack names its
+        // rows in the catalog's metric form only), any other spelling of it, sizes and
+        // thicknesses of the annex's tables the catalog does not roll (availability is the
+        // catalog's), and the bare two-token form.
+        for absent in [
+            "L8X8X1",
+            "L8x8x1",
+            "L203X203X28.6",
+            "L203x203x19",
+            "L203x203x11.1",
+            "L152x152x12.7",
+            "L203x152x11.1",
+            "L178x102x19.0",
+            "L203x152",
         ] {
             assert_eq!(
                 library.entry(absent).unwrap_err().code,

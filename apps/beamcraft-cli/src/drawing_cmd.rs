@@ -501,6 +501,7 @@ fn document_drawing(options: &BTreeMap<&str, &str>, source: SourceModelPin) -> R
             .to_owned(),
         source,
         member,
+        subjects: Vec::new(),
         view: ViewSpec {
             id: view_id,
             plane: Plane::parse(options.get("--plane").copied().unwrap_or("front"))
@@ -1074,6 +1075,7 @@ fn run(args: &[OsString]) -> Run<Json> {
             .into(),
         source,
         member,
+        subjects: Vec::new(),
         view,
         dimension,
         drafting: Vec::new(),

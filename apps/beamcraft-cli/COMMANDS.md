@@ -1784,5 +1784,5 @@ batch-abort
 write.
 
 ```text
-run-script --store ROOT --file FILE [--atomic-base SHA256]
+run-script --store ROOT --file FILE [--task-screenshot FILE] [--atomic-base SHA256]
 ```

@@ -11,6 +11,8 @@
 //! reads the whole script up front, so a driver that cannot interleave pipe writes and
 //! reads (a test harness, a queued build step) amortizes the process start, the store open
 //! and the revision-chain verification of many commands into one invocation.
+//! A task screenshot adds approval preflight and a full check of the committed result.
+//! An atomic script pins the head digest and publishes all batchable edits as one revision.
 
 use beamcraft_host::revision::RevisionStore;
 use beamcraft_host::storage::BlobStore;
@@ -22,13 +24,10 @@ use std::ffi::OsString;
 /// Longest script file `run-script` reads; larger input is refused, never truncated.
 const MAX_SCRIPT_BYTES: usize = 32 * 1024 * 1024;
 
-/// The two options `run-script` itself takes.
-const SCRIPT_OPTIONS: &[&str] = &["--store", "--file", "--atomic-base"];
-
 /// Runs the script to the end. The process exit is 0 for a script that executed (a
 /// command-level refusal is an entry of the summary, not a process status, as in a
 /// session); every script-level problem — options, file, JSON shape, store, lease — is a
-/// JSON refusal with exit 2.
+/// JSON refusal with exit 2. Task delivery also requires a saved screenshot.
 pub fn execute(args: &[OsString]) -> std::process::ExitCode {
     let options = match script_options(args.get(1..).unwrap_or_default()) {
         Ok(options) => options,
@@ -37,7 +36,8 @@ pub fn execute(args: &[OsString]) -> std::process::ExitCode {
     // A serving script holds its store for as long as it runs, so a compaction cannot
     // start under it (U14) — the shared lease a compaction respects, under the
     // run-script word itself.
-    let lease = match crate::history_cmd::script_lease(args) {
+    let lease_args = ["run-script", "--store", &options.store].map(OsString::from);
+    let lease = match crate::history_cmd::script_lease(&lease_args) {
         Ok(lease) => lease,
         Err((json, _)) => {
             let _ = crate::session_cmd::print_json(&json);
@@ -51,23 +51,29 @@ pub fn execute(args: &[OsString]) -> std::process::ExitCode {
             return std::process::ExitCode::from(2);
         }
     };
+    if options.task_screenshot.is_some()
+        && let Err(rejected) = crate::check_cmd::task_preflight(&store)
+    {
+        return print_reply(&rejected, 2);
+    }
     let script = match read_script(&options.file) {
         Ok(script) => script,
         Err(refusal) => return print_refusal(&refusal),
     };
     // Bound by name: `let _` would drop the lease (and the lock) right here.
     let _lease = lease;
-    let mut session = crate::session_cmd::Session::new(&store, options.store);
+    let mut session = crate::session_cmd::Session::new(&store, options.store.clone());
     if let Some(base) = options.atomic_base {
         return execute_atomic(&mut session, script, base);
     }
     let mut replies = Vec::new();
     let mut failed = 0u64;
-    let mut total_commands;
+    let mut refused = false;
     for tokens in script {
         for (json, exit) in session.run_line(tokens) {
             if exit != 0 {
                 failed += 1;
+                refused |= json.get("outcome").and_then(Json::string) != Ok("model_checked");
             }
             replies.push(Json::object([
                 ("exit", Json::uint(u64::from(exit))),
@@ -75,11 +81,10 @@ pub fn execute(args: &[OsString]) -> std::process::ExitCode {
             ]));
         }
     }
-    total_commands = replies.len() as u64;
     // A script that ends with an open batch abandons it, exactly as a session's EOF does:
     // nothing was on disk, so there is nothing to recover and the summary says so.
-    if let Some(commands) = session.abandon_batch() {
-        total_commands += 1;
+    let abandoned = session.abandon_batch();
+    if let Some(commands) = abandoned {
         replies.push(Json::object([
             ("exit", Json::uint(0)),
             (
@@ -92,33 +97,26 @@ pub fn execute(args: &[OsString]) -> std::process::ExitCode {
             ),
         ]));
     }
-    // The envelope is one reply like any other and stays inside the output budget the
-    // way `check_cmd::insert_checks` shrinks a reply that grew too big. Everything has
-    // committed by now, so a bare LIMIT_EXCEEDED here would be indistinguishable from a
-    // script refused before running and would send a retry into duplicate-id refusals:
-    // the summary stays complete, the oldest replies stay, and the newest are counted in
-    // `replies_omitted`.
-    let mut kept = replies;
-    let mut omitted = 0u64;
-    let mut envelope = script_envelope(&kept, total_commands, failed, omitted);
-    while envelope.encode(&Limits::DEFAULT).is_err() {
-        match kept.pop() {
-            Some(reply) => {
-                if crate::check_cmd::task_configured()
-                    && let Ok(checks) = reply.get("reply").and_then(|reply| reply.get("checks"))
-                {
-                    crate::check_cmd::write_task_report(checks.clone());
-                }
-                omitted += 1;
-                envelope = script_envelope(&kept, total_commands, failed, omitted);
-            }
-            None => break,
+    let summary = Json::object([
+        ("outcome", Json::text("script_complete")),
+        ("commands", Json::uint(replies.len() as u64)),
+        ("failed", Json::uint(failed)),
+        ("replies", Json::Array(vec![])),
+    ]);
+    let (summary, exit) = match options.task_screenshot {
+        Some(out) => {
+            let reason = if abandoned.is_some() {
+                Some("the script ended with an open batch")
+            } else if refused {
+                Some("a script command was refused")
+            } else {
+                None
+            };
+            complete_task(&store, &options.store, &out, reason, summary)
         }
-    }
-    if crate::session_cmd::print_json(&envelope).is_err() {
-        return std::process::ExitCode::from(3);
-    }
-    std::process::ExitCode::SUCCESS
+        None => (summary, 0),
+    };
+    print_reply(&script_envelope(summary, replies), exit)
 }
 
 /// Runs eligible commands against a single pinned draft and publishes once. No line is
@@ -162,25 +160,59 @@ fn print_atomic_result(reply: &Json, exit: u8) -> std::process::ExitCode {
     std::process::ExitCode::from(exit)
 }
 
-/// The whole-script summary envelope over the replies kept so far.
-fn script_envelope(replies: &[Json], total: u64, failed: u64, omitted: u64) -> Json {
-    let mut fields = Json::Object(Default::default());
-    if let Json::Object(entries) = &mut fields {
-        entries.insert("outcome".to_owned(), Json::text("script_complete"));
-        entries.insert("commands".to_owned(), Json::uint(total));
-        entries.insert("failed".to_owned(), Json::uint(failed));
+fn complete_task(
+    store: &RevisionStore,
+    root: &str,
+    out: &str,
+    refused: Option<&'static str>,
+    mut summary: Json,
+) -> (Json, u8) {
+    let (checks, pin) = crate::check_cmd::task_delivery_check(store);
+    let (screenshot, exit) = match (refused, pin) {
+        (Some(reason), _) => (crate::session_cmd::refusal_json(&invalid_script(reason)), 2),
+        (None, Some(pin)) => {
+            let args = ["screenshot-view", "--store", root, "--out", out].map(OsString::from);
+            crate::view_screenshot::execute(&args, Some(pin))
+        }
+        (None, None) => return (crate::check_cmd::insert_checks(summary, checks), 2),
+    };
+    if let Json::Object(entries) = &mut summary {
+        entries.insert("task_screenshot".to_owned(), screenshot);
+    }
+    (crate::check_cmd::insert_checks(summary, checks), exit)
+}
+
+/// Adds as many per-command replies as fit alongside the final verdict.
+fn script_envelope(mut summary: Json, mut replies: Vec<Json>) -> Json {
+    // The envelope is one reply like any other and stays inside the output budget the
+    // same way as the write summaries. Retain the oldest replies and count omissions.
+    let mut omitted = 0u64;
+    while let Json::Object(entries) = &mut summary {
+        entries.insert("replies".to_owned(), Json::Array(replies.clone()));
         if omitted != 0 {
             entries.insert("replies_omitted".to_owned(), Json::uint(omitted));
         }
-        entries.insert("replies".to_owned(), Json::Array(replies.to_vec()));
+        if summary.encode(&Limits::DEFAULT).is_ok() {
+            break;
+        }
+        let Some(reply) = replies.pop() else {
+            break;
+        };
+        if crate::check_cmd::task_configured()
+            && let Ok(checks) = reply.get("reply").and_then(|reply| reply.get("checks"))
+        {
+            crate::check_cmd::write_task_report(checks.clone());
+        }
+        omitted += 1;
     }
-    fields
+    summary
 }
 
 /// The parsed options of one `run-script` invocation.
 struct ScriptOptions {
     store: String,
     file: String,
+    task_screenshot: Option<String>,
     atomic_base: Option<ContentDigest>,
 }
 
@@ -188,6 +220,7 @@ fn script_options(args: &[OsString]) -> Result<ScriptOptions, Refusal> {
     let (pairs, remainder) = args.as_chunks::<2>();
     let mut store = None;
     let mut file = None;
+    let mut task_screenshot = None;
     let mut atomic_base = None;
     for [key, value] in pairs {
         let key = key
@@ -196,17 +229,19 @@ fn script_options(args: &[OsString]) -> Result<ScriptOptions, Refusal> {
         let value = value
             .to_str()
             .ok_or_else(|| invalid_script("options are not text"))?;
-        if !SCRIPT_OPTIONS.contains(&key) {
-            return Err(invalid_script(
-                "unknown run-script option; use --store, --file and optionally --atomic-base",
-            ));
-        }
-        let slot = if key == "--store" {
-            &mut store
-        } else if key == "--file" {
-            &mut file
-        } else {
-            &mut atomic_base
+        let slot = match key {
+            "--store" => &mut store,
+            "--file" => &mut file,
+            "--task-screenshot" if !value.is_empty() && value.len() <= 4096 => &mut task_screenshot,
+            "--task-screenshot" => {
+                return Err(invalid_script("the screenshot path is not bounded"));
+            }
+            "--atomic-base" => &mut atomic_base,
+            _ => {
+                return Err(invalid_script(
+                    "unknown run-script option; use --store, --file and optionally --task-screenshot or --atomic-base",
+                ));
+            }
         };
         if slot.replace(value.to_owned()).is_some() {
             return Err(invalid_script("an option is given twice"));
@@ -217,6 +252,11 @@ fn script_options(args: &[OsString]) -> Result<ScriptOptions, Refusal> {
     }
     let store = store.ok_or_else(|| invalid_script("--store is required"))?;
     let file = file.ok_or_else(|| invalid_script("--file is required"))?;
+    if task_screenshot.is_some() && atomic_base.is_some() {
+        return Err(invalid_script(
+            "the task screenshot mode does not combine with --atomic-base",
+        ));
+    }
     let atomic_base = atomic_base
         .as_deref()
         .map(str::parse)
@@ -225,6 +265,7 @@ fn script_options(args: &[OsString]) -> Result<ScriptOptions, Refusal> {
     Ok(ScriptOptions {
         store,
         file,
+        task_screenshot,
         atomic_base,
     })
 }
@@ -267,10 +308,14 @@ fn invalid_script(message: &'static str) -> Refusal {
 }
 
 fn print_refusal(refusal: &Refusal) -> std::process::ExitCode {
-    if crate::session_cmd::print_json(&crate::session_cmd::refusal_json(refusal)).is_err() {
+    print_reply(&crate::session_cmd::refusal_json(refusal), 2)
+}
+
+fn print_reply(reply: &Json, exit: u8) -> std::process::ExitCode {
+    if crate::session_cmd::print_json(reply).is_err() {
         return std::process::ExitCode::from(3);
     }
-    std::process::ExitCode::from(2)
+    std::process::ExitCode::from(exit)
 }
 
 #[cfg(test)]
@@ -325,7 +370,7 @@ mod tests {
     }
 
     #[test]
-    fn options_take_store_and_file_only() {
+    fn options_require_store_and_file() {
         let args: Vec<OsString> = ["--store", "/tmp/s", "--file", "/tmp/c.json"]
             .iter()
             .map(OsString::from)
@@ -333,6 +378,7 @@ mod tests {
         let parsed = script_options(&args).unwrap();
         assert_eq!(parsed.store, "/tmp/s");
         assert_eq!(parsed.file, "/tmp/c.json");
+        assert!(parsed.task_screenshot.is_none());
         let unknown: Vec<OsString> = ["--store", "/tmp/s", "--tier", "core"]
             .iter()
             .map(OsString::from)
@@ -364,18 +410,15 @@ mod tests {
         };
         let replies: Vec<Json> = (0..512u64).map(line).collect();
         let total = replies.len() as u64;
-        let mut kept = replies;
-        let mut omitted = 0u64;
-        let mut envelope = script_envelope(&kept, total, 0, omitted);
-        while envelope.encode(&Limits::DEFAULT).is_err() {
-            match kept.pop() {
-                Some(_) => {
-                    omitted += 1;
-                    envelope = script_envelope(&kept, total, 0, omitted);
-                }
-                None => break,
-            }
-        }
+        let envelope = script_envelope(
+            Json::object([
+                ("outcome", Json::text("script_complete")),
+                ("commands", Json::uint(total)),
+                ("failed", Json::uint(0)),
+                ("checks", crate::check_cmd::task_unknown("test")),
+            ]),
+            replies,
+        );
         assert!(
             envelope.encode(&Limits::DEFAULT).is_ok(),
             "the shrunk envelope fits the budget"
@@ -386,7 +429,11 @@ mod tests {
         };
         assert_eq!(entries.get("outcome"), Some(&Json::text("script_complete")));
         assert_eq!(entries.get("commands"), Some(&Json::uint(total)));
-        assert_eq!(entries.get("replies_omitted"), Some(&Json::uint(omitted)));
+        assert_eq!(
+            entries.get("checks"),
+            Some(&crate::check_cmd::task_unknown("test"))
+        );
+        let omitted = envelope.get("replies_omitted").unwrap().unsigned().unwrap();
         assert!(omitted > 0, "the fat replies overflowed the budget");
         let kept_replies = match entries.get("replies") {
             Some(Json::Array(list)) => list.clone(),

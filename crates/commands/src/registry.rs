@@ -2945,6 +2945,7 @@ pub const COMMANDS: &[Command] = &[
         &[
             req("--store", "ROOT"),
             req("--file", "FILE"),
+            opt("--task-screenshot", "FILE"),
             opt("--atomic-base", "SHA256"),
         ],
     ),

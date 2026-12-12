@@ -258,6 +258,7 @@ fn a_placed_view_shows_exactly_its_own_basis_of_the_pinned_source() {
             generation: pin.generation,
         },
         member: ElementId::parse(MEMBER).unwrap(),
+        subjects: Vec::new(),
         view: ViewSpec {
             id: DrawingViewId::parse(VIEW).unwrap(),
             plane: Plane::Front,

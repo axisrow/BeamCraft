@@ -29,6 +29,7 @@ fn spec() -> DrawingSpec {
             generation: 42,
         },
         member: ElementId::parse(MEMBER).unwrap(),
+        subjects: Vec::new(),
         view: ViewSpec {
             id: DrawingViewId::parse(B).unwrap(),
             plane: Plane::Front,
@@ -708,6 +709,44 @@ fn placed_views_are_bounded_distinct_and_never_document_or_drawn_object_ids() {
             .unwrap_err()
             .code,
         ErrorCode::DuplicateId
+    );
+}
+
+#[test]
+fn assembly_subjects_are_bounded_distinct_and_never_the_primary_member() {
+    const SUBJECT: &str = "01900000-0000-7000-8000-00000000000a";
+    let subject = |text: &str| ElementId::parse(text).unwrap();
+    let with = |subjects: Vec<ElementId>| {
+        let mut s = spec();
+        s.subjects = subjects;
+        Drawing::admit(s)
+    };
+    let admitted = with(vec![subject(SUBJECT)]).unwrap();
+    assert_eq!(admitted.subjects().len(), 1);
+    assert_eq!(admitted.subjects()[0].to_string(), SUBJECT);
+
+    // The primary member is never a subject of itself, and subjects are pairwise distinct.
+    assert_eq!(
+        with(vec![spec().member]).unwrap_err().code,
+        ErrorCode::InvalidArgument
+    );
+    assert_eq!(
+        with(vec![subject(SUBJECT), subject(SUBJECT)])
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidArgument
+    );
+
+    // The cap refuses without partial state: sixteen subjects admit, seventeen refuse.
+    let crowd = |count: usize| {
+        (0..count as u64)
+            .map(|index| subject(&format!("019c0000-0000-7000-8000-{index:012}")))
+            .collect()
+    };
+    assert!(with(crowd(MAX_SUBJECTS)).is_ok());
+    assert_eq!(
+        with(crowd(MAX_SUBJECTS + 1)).unwrap_err().code,
+        ErrorCode::LimitExceeded
     );
 }
 
