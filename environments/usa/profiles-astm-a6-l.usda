@@ -1,0 +1,266 @@
+#usda 1.0
+(
+    doc = "BeamCraft USA environment: the equal-leg and unequal-leg angles (L) the Nucor-Yamato Steel Company Structural Shapes catalog rolls, of the ASTM A6/A6M-05a assortment. The nominal dimensions, areas and masses are the standard's own SI values (Annex A2, tables A2.7 and A2.8), re-entered by hand as our own data; no text or table is copied and nothing is converted. Designations are the catalog's metric names with the spaces dropped (L203x203x28.6), the owner decision of 2026-12-11; a size the catalog does not roll is not in the pack (catalog availability is the availability filter). The root radius, which the standard does not print, is the catalog's fillet radius R - the theoretical radius the catalog's general notes place, which may vary from those of other producers. Reference data for modelling; not a substitute for the standard itself."
+    metersPerUnit = 0.001
+    upAxis = "Z"
+    customLayerData = {
+        string "bim:library:id" = "usa-astm-a6-l-profiles"
+        string "bim:library:title" = "USA hot-rolled sections (ASTM A6/A6M: L)"
+        string "bim:library:version" = "1"
+        string "bim:library:source" = "ASTM A6/A6M-05a Annex A2 L facts (tables A2.7 and A2.8 SI column), re-entered by hand as our own data from two public copies (holapl.com, womicsteel.com); designations, availability and root radius from the Nucor-Yamato catalog; no table copied"
+        string "bim:library:licence" = "MPL-2.0"
+    }
+)
+
+def Scope "Library"
+{
+    def Scope "Profiles"
+    {
+        def Scope "L203x203x28_6"
+        {
+            string steel:profile:designation = "L203x203x28.6"
+            token steel:profile:family = "angle"
+            double steel:profile:hMm = 203
+            double steel:profile:bMm = 203
+            double steel:profile:tMm = 28.6
+            double steel:profile:rMm = 16
+            double steel:profile:areaMm2 = 10800
+            double steel:profile:massPerMeterKg = 84.7
+            string steel:profile:standard = "ASTM A6/A6M-05a"
+        }
+
+        def Scope "L203x203x25_4"
+        {
+            string steel:profile:designation = "L203x203x25.4"
+            token steel:profile:family = "angle"
+            double steel:profile:hMm = 203
+            double steel:profile:bMm = 203
+            double steel:profile:tMm = 25.4
+            double steel:profile:rMm = 16
+            double steel:profile:areaMm2 = 9680
+            double steel:profile:massPerMeterKg = 75.9
+            string steel:profile:standard = "ASTM A6/A6M-05a"
+        }
+
+        def Scope "L203x203x22_2"
+        {
+            string steel:profile:designation = "L203x203x22.2"
+            token steel:profile:family = "angle"
+            double steel:profile:hMm = 203
+            double steel:profile:bMm = 203
+            double steel:profile:tMm = 22.2
+            double steel:profile:rMm = 16
+            double steel:profile:areaMm2 = 8500
+            double steel:profile:massPerMeterKg = 67
+            string steel:profile:standard = "ASTM A6/A6M-05a"
+        }
+
+        def Scope "L203x203x19_0"
+        {
+            string steel:profile:designation = "L203x203x19.0"
+            token steel:profile:family = "angle"
+            double steel:profile:hMm = 203
+            double steel:profile:bMm = 203
+            double steel:profile:tMm = 19
+            double steel:profile:rMm = 16
+            double steel:profile:areaMm2 = 7360
+            double steel:profile:massPerMeterKg = 57.9
+            string steel:profile:standard = "ASTM A6/A6M-05a"
+        }
+
+        def Scope "L203x203x15_9"
+        {
+            string steel:profile:designation = "L203x203x15.9"
+            token steel:profile:family = "angle"
+            double steel:profile:hMm = 203
+            double steel:profile:bMm = 203
+            double steel:profile:tMm = 15.9
+            double steel:profile:rMm = 16
+            double steel:profile:areaMm2 = 6200
+            double steel:profile:massPerMeterKg = 48.7
+            string steel:profile:standard = "ASTM A6/A6M-05a"
+        }
+
+        def Scope "L203x203x14_3"
+        {
+            string steel:profile:designation = "L203x203x14.3"
+            token steel:profile:family = "angle"
+            double steel:profile:hMm = 203
+            double steel:profile:bMm = 203
+            double steel:profile:tMm = 14.3
+            double steel:profile:rMm = 16
+            double steel:profile:areaMm2 = 5600
+            double steel:profile:massPerMeterKg = 44
+            string steel:profile:standard = "ASTM A6/A6M-05a"
+        }
+
+        def Scope "L203x203x12_7"
+        {
+            string steel:profile:designation = "L203x203x12.7"
+            token steel:profile:family = "angle"
+            double steel:profile:hMm = 203
+            double steel:profile:bMm = 203
+            double steel:profile:tMm = 12.7
+            double steel:profile:rMm = 16
+            double steel:profile:areaMm2 = 5000
+            double steel:profile:massPerMeterKg = 39.3
+            string steel:profile:standard = "ASTM A6/A6M-05a"
+        }
+
+        def Scope "L203x152x25_4"
+        {
+            string steel:profile:designation = "L203x152x25.4"
+            token steel:profile:family = "angle"
+            double steel:profile:hMm = 203
+            double steel:profile:bMm = 152
+            double steel:profile:tMm = 25.4
+            double steel:profile:rMm = 13
+            double steel:profile:areaMm2 = 8390
+            double steel:profile:massPerMeterKg = 65.5
+            string steel:profile:standard = "ASTM A6/A6M-05a"
+        }
+
+        def Scope "L203x152x22_2"
+        {
+            string steel:profile:designation = "L203x152x22.2"
+            token steel:profile:family = "angle"
+            double steel:profile:hMm = 203
+            double steel:profile:bMm = 152
+            double steel:profile:tMm = 22.2
+            double steel:profile:rMm = 13
+            double steel:profile:areaMm2 = 7420
+            double steel:profile:massPerMeterKg = 57.9
+            string steel:profile:standard = "ASTM A6/A6M-05a"
+        }
+
+        def Scope "L203x152x19_0"
+        {
+            string steel:profile:designation = "L203x152x19.0"
+            token steel:profile:family = "angle"
+            double steel:profile:hMm = 203
+            double steel:profile:bMm = 152
+            double steel:profile:tMm = 19
+            double steel:profile:rMm = 13
+            double steel:profile:areaMm2 = 6410
+            double steel:profile:massPerMeterKg = 50.1
+            string steel:profile:standard = "ASTM A6/A6M-05a"
+        }
+
+        def Scope "L203x152x15_9"
+        {
+            string steel:profile:designation = "L203x152x15.9"
+            token steel:profile:family = "angle"
+            double steel:profile:hMm = 203
+            double steel:profile:bMm = 152
+            double steel:profile:tMm = 15.9
+            double steel:profile:rMm = 13
+            double steel:profile:areaMm2 = 5390
+            double steel:profile:massPerMeterKg = 42.2
+            string steel:profile:standard = "ASTM A6/A6M-05a"
+        }
+
+        def Scope "L203x152x14_3"
+        {
+            string steel:profile:designation = "L203x152x14.3"
+            token steel:profile:family = "angle"
+            double steel:profile:hMm = 203
+            double steel:profile:bMm = 152
+            double steel:profile:tMm = 14.3
+            double steel:profile:rMm = 13
+            double steel:profile:areaMm2 = 4880
+            double steel:profile:massPerMeterKg = 38.1
+            string steel:profile:standard = "ASTM A6/A6M-05a"
+        }
+
+        def Scope "L203x152x12_7"
+        {
+            string steel:profile:designation = "L203x152x12.7"
+            token steel:profile:family = "angle"
+            double steel:profile:hMm = 203
+            double steel:profile:bMm = 152
+            double steel:profile:tMm = 12.7
+            double steel:profile:rMm = 13
+            double steel:profile:areaMm2 = 4350
+            double steel:profile:massPerMeterKg = 34.1
+            string steel:profile:standard = "ASTM A6/A6M-05a"
+        }
+
+        def Scope "L203x102x25_4"
+        {
+            string steel:profile:designation = "L203x102x25.4"
+            token steel:profile:family = "angle"
+            double steel:profile:hMm = 203
+            double steel:profile:bMm = 102
+            double steel:profile:tMm = 25.4
+            double steel:profile:rMm = 13
+            double steel:profile:areaMm2 = 7100
+            double steel:profile:massPerMeterKg = 55.4
+            string steel:profile:standard = "ASTM A6/A6M-05a"
+        }
+
+        def Scope "L203x102x22_2"
+        {
+            string steel:profile:designation = "L203x102x22.2"
+            token steel:profile:family = "angle"
+            double steel:profile:hMm = 203
+            double steel:profile:bMm = 102
+            double steel:profile:tMm = 22.2
+            double steel:profile:rMm = 13
+            double steel:profile:areaMm2 = 6280
+            double steel:profile:massPerMeterKg = 49.3
+            string steel:profile:standard = "ASTM A6/A6M-05a"
+        }
+
+        def Scope "L203x102x19_0"
+        {
+            string steel:profile:designation = "L203x102x19.0"
+            token steel:profile:family = "angle"
+            double steel:profile:hMm = 203
+            double steel:profile:bMm = 102
+            double steel:profile:tMm = 19
+            double steel:profile:rMm = 13
+            double steel:profile:areaMm2 = 5450
+            double steel:profile:massPerMeterKg = 42.5
+            string steel:profile:standard = "ASTM A6/A6M-05a"
+        }
+
+        def Scope "L203x102x15_9"
+        {
+            string steel:profile:designation = "L203x102x15.9"
+            token steel:profile:family = "angle"
+            double steel:profile:hMm = 203
+            double steel:profile:bMm = 102
+            double steel:profile:tMm = 15.9
+            double steel:profile:rMm = 13
+            double steel:profile:areaMm2 = 4590
+            double steel:profile:massPerMeterKg = 36
+            string steel:profile:standard = "ASTM A6/A6M-05a"
+        }
+
+        def Scope "L203x102x14_3"
+        {
+            string steel:profile:designation = "L203x102x14.3"
+            token steel:profile:family = "angle"
+            double steel:profile:hMm = 203
+            double steel:profile:bMm = 102
+            double steel:profile:tMm = 14.3
+            double steel:profile:rMm = 13
+            double steel:profile:areaMm2 = 4150
+            double steel:profile:massPerMeterKg = 32.4
+            string steel:profile:standard = "ASTM A6/A6M-05a"
+        }
+
+        def Scope "L203x102x12_7"
+        {
+            string steel:profile:designation = "L203x102x12.7"
+            token steel:profile:family = "angle"
+            double steel:profile:hMm = 203
+            double steel:profile:bMm = 102
+            double steel:profile:tMm = 12.7
+            double steel:profile:rMm = 13
+            double steel:profile:areaMm2 = 3710
+            double steel:profile:massPerMeterKg = 29
+            string steel:profile:standard = "ASTM A6/A6M-05a"
+        }
+    }
+}

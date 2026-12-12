@@ -23,6 +23,22 @@ Open questions are at the end.
   alias onto an IPE row and needs its own admitted source or absence. The EN 10025:2019
   edition question stays open, exactly as it is.
 
+- **The USA L shapes take the Nucor-Yamato catalog's metric names, and the catalog's
+  availability with them.** Owner decision on the third USA profiles slice
+  ([#708](https://github.com/Apibim-com/BeamCraft/issues/708)), the form the S and C slice
+  left open: the `usa` environment's L designations are the metric names the Nucor-Yamato
+  Structural Shapes catalog prints, with the spaces dropped (`L203x203x28.6`), the
+  lowercase-`x` form its size list and metric pages use. The catalog permits reproduction
+  with attribution (its General Notes - 2: the latest revision date and Nucor-Yamato Steel
+  Company named as the source), so naming the rows from it is admitted, and the designations
+  being the catalog's makes the same catalog the availability filter — a size or thickness
+  of ASTM A6/A6M-05a Annex A2 tables A2.7 and A2.8 the catalog does not roll stays
+  `NOT_FOUND` — and the fillet-radius source, under the General Notes - 6 caveat that R is
+  the theoretical radius of Nucor-Yamato and may vary from those of other producers. The
+  dimensions, areas and masses stay the standard's own SI column, re-entered as the earlier
+  slices re-entered theirs. See
+  [usa-astm-a6-l-profiles.md](../design/usa-astm-a6-l-profiles.md).
+
 ## 2026-11-30
 
 - **Restore process isolation for model operations in both native clients.** Issue

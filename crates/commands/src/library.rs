@@ -3321,11 +3321,12 @@ mod tests {
             environment.info.fastener_libraries,
             ["fasteners-rcsc-2025.usda"]
         );
-        // The profile namespace is unchanged by the fastener listing: both A6 packs keep
+        // The profile namespace is unchanged by the fastener listing: all three A6 packs keep
         // their entries.
-        assert_eq!(environment.sources.len(), 2);
+        assert_eq!(environment.sources.len(), 3);
         assert_eq!(environment.sources[0].library.entries.len(), 59);
         assert_eq!(environment.sources[1].library.entries.len(), 285);
+        assert_eq!(environment.sources[2].library.entries.len(), 19);
         // The RCSC fastener set rides the same environment, admitted with declared provenance.
         assert_eq!(environment.fastener_sources.len(), 1);
         let bolts = &environment.fastener_sources[0];
@@ -4254,12 +4255,16 @@ mod tests {
         let environment = load_environment(path).unwrap();
         assert_eq!(
             environment.info.libraries,
-            ["profiles-astm-a6-s-c.usda", "profiles-astm-a6-w-hp.usda"]
+            [
+                "profiles-astm-a6-s-c.usda",
+                "profiles-astm-a6-w-hp.usda",
+                "profiles-astm-a6-l.usda"
+            ]
         );
         assert_eq!(environment.info.material_libraries, ["materials-astm.usda"]);
-        // The environment carries its two profile libraries beside its material library and
+        // The environment carries its three profile libraries beside its material library and
         // its RCSC fastener set (the fastener slice of #708).
-        assert_eq!(environment.sources.len(), 2);
+        assert_eq!(environment.sources.len(), 3);
         assert_eq!(
             environment.sources[0].library.info.id,
             "usa-astm-a6-s-c-profiles"
@@ -4267,6 +4272,10 @@ mod tests {
         assert_eq!(
             environment.sources[1].library.info.id,
             "usa-astm-a6-w-hp-profiles"
+        );
+        assert_eq!(
+            environment.sources[2].library.info.id,
+            "usa-astm-a6-l-profiles"
         );
         assert_eq!(environment.fastener_sources.len(), 1);
         assert_eq!(
@@ -9869,8 +9878,9 @@ mod tests {
         assert_eq!(designations, expected);
         // Refused, never a near match: the M and MC shapes of the same annex (no admitted
         // source prints their inner-flange slope, which both tapered families need), the L
-        // shapes (their own slice; the model admits angles), the metric designation of a
-        // shipped row (no aliases), every other spelling, and a W shape of the other USA
+        // shapes (their own slice, shipped by the L library beside this one), the metric
+        // designation of a shipped row (no aliases), every other spelling, and a W shape of
+        // the other USA
         // library.
         for absent in [
             "M12X11.6",
@@ -9885,6 +9895,200 @@ mod tests {
             "S 24 X 121",
             "W12X40",
             "IPE300",
+        ] {
+            assert_eq!(
+                library.entry(absent).unwrap_err().code,
+                ErrorCode::NotFound,
+                "{absent} is not in the shipped series"
+            );
+        }
+    }
+
+    #[test]
+    fn the_shipped_usa_l_library_reads_with_every_entry_admitted() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../environments/usa/profiles-astm-a6-l.usda"
+        );
+        let library = load(path).unwrap();
+        assert_eq!(library.info.id, "usa-astm-a6-l-profiles");
+        assert_eq!(library.info.version.as_deref(), Some("1"));
+        assert!(
+            library
+                .info
+                .licence
+                .as_deref()
+                .is_some_and(|l| !l.is_empty()),
+            "the shipped library declares its licence"
+        );
+        assert!(
+            library
+                .info
+                .source
+                .as_deref()
+                .is_some_and(|s| !s.is_empty()),
+            "the shipped library declares its source"
+        );
+        // No transcription slips: every entry is admitted.
+        assert_eq!(library.rejected, []);
+        assert_eq!(library.entries.len(), 19);
+        // Every row rides the angle family with the long leg first, and every designation is
+        // the Nucor-Yamato catalog's metric name with the spaces dropped, byte for byte (the
+        // printed trailing zero of 19.0 stays). The root radius is the catalog's fillet
+        // radius R: 16 mm on every 203 x 203 row and 13 mm on the 203 x 152 and 203 x 102
+        // rows, the theoretical radius the catalog's general notes place, which may vary
+        // from those of other producers. The catalog's metric R cell of L203x203x22.2 is a
+        // print corruption (it reads s); the same catalog's inch page prints R 0.625 in for
+        // all seven L8 x 8 rows, so the row carries 16 like its group.
+        let equal_leg = [
+            "L203x203x28.6",
+            "L203x203x25.4",
+            "L203x203x22.2",
+            "L203x203x19.0",
+            "L203x203x15.9",
+            "L203x203x14.3",
+            "L203x203x12.7",
+        ];
+        let mut designations = Vec::new();
+        let mut warned: Vec<(String, f64)> = Vec::new();
+        for entry in &library.entries {
+            let DefinitionRecord::SectionProfile {
+                shape: SectionShape::Parametric(parametric),
+                section,
+            } = &entry.record
+            else {
+                panic!("{} is not a parametric section", entry.designation);
+            };
+            assert_eq!(
+                parametric.family(),
+                SectionFamily::Angle,
+                "{}",
+                entry.designation
+            );
+            let values = parametric.values();
+            // The designation's own tokens are the row's legs and thickness: the catalog's
+            // metric name is the geometry (the long leg first, h at least b).
+            let numbers: Vec<f64> = entry
+                .designation
+                .trim_start_matches('L')
+                .split('x')
+                .map(|token| token.parse().unwrap())
+                .collect();
+            assert_eq!(numbers.len(), 3, "{}", entry.designation);
+            assert!(numbers[0] >= numbers[1], "{}", entry.designation);
+            for (value, token) in values.iter().zip(numbers.iter()) {
+                assert_eq!(value, token, "{}", entry.designation);
+            }
+            let radius = if equal_leg.contains(&entry.designation.as_str()) {
+                16.0
+            } else {
+                13.0
+            };
+            assert_eq!(values[3], radius, "{}", entry.designation);
+            assert_eq!(
+                section.standard.as_deref(),
+                Some("ASTM A6/A6M-05a"),
+                "{}",
+                entry.designation
+            );
+            // The declared area and the nominal mass are the standard's SI values, which the
+            // catalog's metric page equals row for row. The nominal SI mass follows the area
+            // at 7850 kg/m3 within seven tenths of a percent on every row (the widest,
+            // L203x102x19.0, sits 0.66 percent off).
+            let area = section.area_mm2.unwrap();
+            let mass = section.mass_per_meter_kg.unwrap();
+            let mass_from_area = area * 7850.0 / 1.0e6;
+            assert!(
+                (mass - mass_from_area).abs() / mass_from_area <= 0.007,
+                "{}: mass {mass} kg/m vs area-derived {mass_from_area}",
+                entry.designation
+            );
+            // The declared-area warning: the standard's area carries the tapered legs' toe
+            // rounding while the row keeps a uniform thickness with the catalog's root
+            // radius. Two rows sit just over the one-percent bound, none beyond it (owner
+            // decision of 2026-10-18: a warning, never a refusal).
+            if let Some(warning) = entry.record.declared_area_warning() {
+                warned.push((entry.designation.clone(), warning.relative_difference));
+                assert_eq!(warning.declared_mm2, area, "{}", entry.designation);
+                assert!(
+                    warning.relative_difference < 0.05,
+                    "{}: declared area {area} mm2 is {} off the outline",
+                    entry.designation,
+                    warning.relative_difference
+                );
+            }
+            designations.push(entry.designation.clone());
+        }
+        warned.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            warned.iter().map(|(d, _)| d.as_str()).collect::<Vec<_>>(),
+            ["L203x102x12.7", "L203x102x14.3"],
+            "the rows carrying the declared-area warning"
+        );
+        for (designation, difference) in &warned {
+            assert!(
+                (difference - 0.0103).abs() < 0.0005,
+                "{designation}: difference {difference}"
+            );
+        }
+        // Spot checks against the standard's printed SI column and the catalog's radius:
+        // designation, [h, b, t, r], area mm2, nominal mass kg/m.
+        let spot = |designation: &str, values: [f64; 4], area: f64, mass: f64| {
+            let entry = library.entry(designation).unwrap();
+            let DefinitionRecord::SectionProfile {
+                shape: SectionShape::Parametric(p),
+                section,
+            } = &entry.record
+            else {
+                panic!("{designation} is not a parametric section");
+            };
+            assert_eq!(p.values(), values, "{designation}");
+            assert_eq!(section.area_mm2, Some(area), "{designation}");
+            assert_eq!(section.mass_per_meter_kg, Some(mass), "{designation}");
+        };
+        spot("L203x203x28.6", [203.0, 203.0, 28.6, 16.0], 10800.0, 84.7);
+        spot("L203x203x22.2", [203.0, 203.0, 22.2, 16.0], 8500.0, 67.0);
+        spot("L203x152x12.7", [203.0, 152.0, 12.7, 13.0], 4350.0, 34.1);
+        spot("L203x102x19.0", [203.0, 102.0, 19.0, 13.0], 5450.0, 42.5);
+        // The widest declared-area difference that stays inside the bound: L203x203x14.3 at
+        // just under one percent, and the heavy rows agree.
+        let difference = |designation: &str| {
+            library
+                .entry(designation)
+                .unwrap()
+                .record
+                .declared_area_warning()
+                .map(|w| w.relative_difference)
+        };
+        assert!((difference("L203x102x12.7").unwrap() - 0.0103).abs() < 0.0005);
+        assert_eq!(difference("L203x203x14.3"), None);
+        assert_eq!(difference("L203x203x28.6"), None);
+        assert_eq!(difference("L203x152x22.2"), None);
+        // The three groups exactly as the catalog's size list prints them, 7 + 6 + 6.
+        let assortment = [
+            "L203x203x28.6 L203x203x25.4 L203x203x22.2 L203x203x19.0 L203x203x15.9 L203x203x14.3 L203x203x12.7",
+            "L203x152x25.4 L203x152x22.2 L203x152x19.0 L203x152x15.9 L203x152x14.3 L203x152x12.7",
+            "L203x102x25.4 L203x102x22.2 L203x102x19.0 L203x102x15.9 L203x102x14.3 L203x102x12.7",
+        ];
+        let mut expected: Vec<&str> = assortment.iter().flat_map(|g| g.split(' ')).collect();
+        assert_eq!(expected.len(), 19, "the assortment");
+        expected.sort();
+        designations.sort();
+        assert_eq!(designations, expected);
+        // Refused, never a near match: the inch form of a shipped row (the pack names its
+        // rows in the catalog's metric form only), any other spelling of it, sizes and
+        // thicknesses of the annex's tables the catalog does not roll (availability is the
+        // catalog's), and the bare two-token form.
+        for absent in [
+            "L8X8X1",
+            "L8x8x1",
+            "L203X203X28.6",
+            "L203x203x19",
+            "L203x203x11.1",
+            "L152x152x12.7",
+            "L203x152x11.1",
+            "L178x102x19.0",
+            "L203x152",
         ] {
             assert_eq!(
                 library.entry(absent).unwrap_err().code,
