@@ -105,6 +105,64 @@ fn task_finding_json(finding: TaskFinding) -> Json {
     ])
 }
 
+/// Requires an approved specification for this initialized store before a task script starts.
+pub(crate) fn task_preflight(store: &RevisionStore) -> Result<(), Json> {
+    let rejected = |refusal: Refusal, status, task| {
+        insert_checks(
+            crate::session_cmd::refusal_json(&refusal),
+            Json::object([("status", Json::text(status)), ("task", task)]),
+        )
+    };
+    let unavailable = |refusal| rejected(refusal, "unknown", task_unavailable(refusal));
+    let spec = match task_binding() {
+        TaskBinding::Approved(spec) => spec,
+        TaskBinding::Unconfigured => {
+            return Err(rejected(
+                invalid("the task screenshot requires an approved specification"),
+                "unknown",
+                task_unknown("TASK_APPROVAL_MISSING"),
+            ));
+        }
+        TaskBinding::Unavailable(refusal) => return Err(unavailable(*refusal)),
+    };
+    let revision = store.open().map_err(|error| unavailable(error.into()))?;
+    if let Some(finding) = spec.project_mismatch(&revision) {
+        return Err(rejected(
+            invalid(finding.message),
+            "red",
+            Json::object([
+                ("status", Json::text("red")),
+                ("findings", Json::Array(vec![task_finding_json(finding)])),
+            ]),
+        ));
+    }
+    Ok(())
+}
+
+/// Checks the committed head once and releases its render pin only for a whole-task pass.
+pub(crate) fn task_delivery_check(store: &RevisionStore) -> (Json, Option<ContentDigest>) {
+    let revision = match store.open() {
+        Ok(revision) => revision,
+        Err(error) => return (task_unavailable(error.into()), None),
+    };
+    let checks = summary_of_revision(&revision);
+    let pin = (checks
+        .get("task")
+        .and_then(|task| task.get("status"))
+        .and_then(Json::string)
+        == Ok("green"))
+    .then(|| revision.info().manifest_digest());
+    (checks, pin)
+}
+
+fn task_unavailable(refusal: Refusal) -> Json {
+    Json::object([
+        ("status", Json::text("unknown")),
+        ("code", Json::text(refusal.code.as_str())),
+        ("reason", Json::text(refusal.message)),
+    ])
+}
+
 fn check_revision(
     revision: &Revision,
     element: Option<ElementId>,
@@ -143,11 +201,7 @@ fn check_revision(
         if model.status != "red" {
             model.status = "unknown";
         }
-        Some(Json::object([
-            ("status", Json::text("unknown")),
-            ("code", Json::text(refusal.code.as_str())),
-            ("reason", Json::text(refusal.message)),
-        ]))
+        Some(task_unavailable(*refusal))
     } else {
         None
     };
