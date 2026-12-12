@@ -8,7 +8,7 @@
 
 use super::App;
 use crate::command;
-use crate::edit::Ray;
+use crate::edit::{Ray, coordinate_text};
 use crate::tools::ToolError;
 use beamcraft_commands::worker::{CutPassEdit, PassCut, cut_by_pass_at};
 use beamcraft_engine::solid::rotate_vector;
@@ -185,7 +185,11 @@ impl App {
         match picked {
             Ok(Some((id, point))) => {
                 self.pass.part = Some(id);
-                self.pass.point = point.map(|v| format!("{v:.1}"));
+                // Full precision (the properties panel's form): a one-decimal rounding can
+                // move the hit a few hundredths of a millimetre into the material, and a
+                // start inside the entry face is refused as blind for a point the bench
+                // itself filled.
+                self.pass.point = point.map(coordinate_text);
                 self.pass.result = None;
                 self.pass.note = Some(Ok(
                     "Part picked. Set direction, depth and diameter, then Cut pass.".into(),
@@ -209,6 +213,8 @@ impl App {
             ));
             return;
         }
+        // A new attempt, committed or refused, supersedes the last result here.
+        self.pass.result = None;
         let request = self.checked_pass_request();
         let Some(request) = request else {
             return;
@@ -377,10 +383,17 @@ impl App {
                             ui,
                             &format!("Portion {}", portion.portion),
                             Some(&portion.operation_id),
+                            "",
+                        );
+                        kit::prop_value(
+                            ui,
+                            "Centre, mm",
                             &format!(
-                                "centre {:.1}, {:.1} mm on the developed blank",
-                                portion.centre_mm[0], portion.centre_mm[1]
+                                "{}, {}",
+                                coordinate_text(portion.centre_mm[0]),
+                                coordinate_text(portion.centre_mm[1])
                             ),
+                            Some("developed blank"),
                         );
                     }
                 }

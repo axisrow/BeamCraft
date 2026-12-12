@@ -2658,6 +2658,7 @@ impl App {
             || self.annotation.commit_job.is_some()
             || self.weld.commit_job.is_some()
             || self.fit.commit_job.is_some()
+            || self.pass.commit_job.is_some()
             || self.bolt.commit_job.is_some()
             || self.bolt.entries_job.is_some()
             || self.bolt.groups_job.is_some()
@@ -3786,6 +3787,7 @@ impl App {
             || self.annotation.commit_job.is_some()
             || self.weld.commit_job.is_some()
             || self.fit.commit_job.is_some()
+            || self.pass.commit_job.is_some()
             || self.bolt.commit_job.is_some()
             || self.assembly.commit_job.is_some()
             || self.numbering.approve_job.is_some()
@@ -8815,9 +8817,9 @@ pub(crate) mod tests {
         };
         assert!((hit(0) - 400.0).abs() <= 1.0, "world x, got {}", hit(0));
         assert!((hit(1) - 300.0).abs() <= 1.0, "world y, got {}", hit(1));
-        // The user raises the start above the entry face and types the rest; the panel's
-        // fields stay in world coordinates and the command takes the part's local line.
-        app.pass.point[2] = "50".into();
+        // The start stays where the click hit (full precision, on the entry face): the
+        // command takes the part's local line and the engine admits a start on the face
+        // within its own tolerance, so the click-filled flow commits unedited.
         app.pass.depth = "40".into();
         app.pass.diameter = "12".into();
         let cut = frame(&mut app, vec![])
@@ -8838,11 +8840,7 @@ pub(crate) mod tests {
             "{:?}",
             app.pass.note
         );
-        let made = app
-            .pass
-            .result
-            .as_ref()
-            .expect("the pass reported its result");
+        let made = app.pass.result.as_ref().expect("the pass reported its result");
         assert!(!made.replayed);
         assert_eq!(made.portions.len(), 1);
         let portion = &made.portions[0];
@@ -8854,11 +8852,22 @@ pub(crate) mod tests {
         );
         assert!((portion.centre_mm[0] - 300.0).abs() <= 1e-6, "{portion:?}");
         assert!((portion.centre_mm[1] - 100.0).abs() <= 1e-6, "{portion:?}");
-        // The result section paints the portion row with its record identity and centre.
+        let centre = format!(
+            "{}, {}",
+            crate::edit::coordinate_text(portion.centre_mm[0]),
+            crate::edit::coordinate_text(portion.centre_mm[1])
+        );
+        // The result section paints the portion row with its record identity and its
+        // developed centre on their own rows.
         let labels = frame(&mut app, vec![]);
         assert!(
             labels.iter().any(|(text, _)| text == "Portion 0"),
             "missing the portion row in {:?}",
+            labels.iter().map(|(text, _)| text).collect::<Vec<_>>()
+        );
+        assert!(
+            labels.iter().any(|(text, _)| text == &centre),
+            "missing the centre row {centre} in {:?}",
             labels.iter().map(|(text, _)| text).collect::<Vec<_>>()
         );
         // The store holds exactly what the CLI's own cut-by-pass writes for the same pass,
@@ -8893,17 +8902,21 @@ pub(crate) mod tests {
             volume < 10.0 * 400.0 * 200.0 - 1000.0,
             "the pass removed its prism from {volume}"
         );
-        // A pass through the bend region refuses with its code and leaves the store alone.
+        // A pass through the bend region refuses with its code and leaves the store alone;
+        // the Cut pass click itself retires the first pass's result rows.
         let before = run(&store, &["open-revision"]);
         app.pass.part = Some(id.clone());
         app.pass.point = ["300".into(), "300".into(), "50".into()];
-        app.pass.result = None;
         let cut = frame(&mut app, vec![])
             .iter()
             .find(|(text, _)| text == "Cut pass")
             .map(|(_, pos)| *pos)
             .expect("the Pass bench still shows Cut pass");
         frame(&mut app, click(cut));
+        assert!(
+            app.pass.result.is_none(),
+            "the new request retires the first pass's result"
+        );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while app.pass.commit_job.is_some() && std::time::Instant::now() < deadline {
             app.poll_pass();

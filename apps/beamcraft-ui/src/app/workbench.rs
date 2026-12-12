@@ -2413,6 +2413,7 @@ mod tests {
             Bench::Cut,
             Bench::Fit,
             Bench::Hole,
+            Bench::Pass,
             Bench::Numbering,
             Bench::Reference,
         ] {
