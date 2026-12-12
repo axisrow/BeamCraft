@@ -25,14 +25,22 @@ with_sheet` / `without_sheet` are whole-document intent operations, exactly like
 
 ## Whole-sheet output
 
-`drawing::sheet::export_svg` renders one exact published version as stroke-only SVG bound
-to its version id: frame, title block, every resolved placed view in document order and the
-primary view's dimension groups. Text is contributor-original glyph strokes — the digit
-glyphs of D03 extended with angular capitals on the same 2.0 × 3.5 box, with ASCII
-lowercase folded onto its capitals and a drawn dot, so admissible title text keeps every
-mark — and no font, image or `<text>` element is embedded. The same sheet reproduces
-byte-identical output across runs and processes; anything unresolved, beyond the frame, or
-over the byte cap refuses instead of being rescaled or clipped. Content may not cover the
+`drawing::sheet::export_svg` renders one exact published version as vector SVG bound to its
+version id: frame, title block, every resolved placed view in document order and the
+primary view's dimension groups. Geometry draws as strokes; text draws as filled glyph
+paths derived from the bundled Liberation Sans (OFL-1.1, pinned release 2.1.5, provenance
+in `ATTRIBUTION.md`) — ASCII and Russian lowercase fold onto their capitals, so admissible
+title text keeps every mark, and no font file, image or `<text>` element is embedded in
+the output: the font leaves the engine only as resolved polygons. The admitted set is a
+bounded policy — ASCII capitals, digits, space, the drawing punctuation `,:;-/()+ =#&_% .`,
+the 33-letter Russian alphabet (А–Я plus Ё) and №; everything else refuses at admission
+with the same typed errors as before, older revisions still open at decode, and their drawn
+exports refuse honestly until retitled. The same sheet reproduces byte-identical output
+across runs and processes — the render is a pure function of the published version bytes
+and the pinned font bytes, with no hinting or rasterizer — and anything unresolved, beyond
+the frame, or over the byte cap refuses instead of being rescaled or clipped; the cap grew
+from 64 KiB to 256 KiB, because filled glyph paths cost several times the old monoline
+strokes. Content may not cover the
 title block either: every view, annotation, dimension and drawn-object stroke is clipped
 against the block rectangle, and one that crosses its interior refuses `LIMIT_EXCEEDED`
 (`drawing content overlaps the title block`) on both surfaces, since a stroke can cross the
@@ -44,7 +52,7 @@ A detail's callout name beside its circle on the parent view clears every stroke
 the sheet, the other callouts included: it steps one text line up, then down, until no body
 edge, title or dimension crosses it, so a line never strikes through the name (the recheck of
 visual audit item 8). An edit of the drawn objects authors every new or changed text, so a
-text the stroke glyphs cannot draw refuses at `edit-drafting` instead of publishing a version
+text outside the admitted set refuses at `edit-drafting` instead of publishing a version
 whose drawn export refuses; an unchanged standing object keeps the decode-time rule.
 
 ## Wire format and CLI

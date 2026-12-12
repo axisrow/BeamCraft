@@ -3,11 +3,16 @@
 
 //! D03 deterministic SVG export of one exact published drawing version.
 //!
-//! Every stroke, arrowhead and numeric glyph is contributor-original vector geometry: no font,
-//! image, script, URL or other external resource is embedded or referenced. Output bytes depend
-//! only on the verified published inputs; all textual metadata is escaped.
+//! Strokes, arrowheads and text glyphs are vector geometry: no font, image, script, URL or
+//! other external resource is embedded or referenced. Text renders as filled glyph paths
+//! derived from the pinned bundled font (`super::font`), never as `<text>` or an embedded
+//! font. Output bytes depend only on the verified published inputs; all textual metadata
+//! is escaped.
 
 use super::drafting::{DraftingGeometry, HatchPattern, LineType, PaperSymbol};
+/// The admitted set lives in the font module; the admission validators route through here.
+pub(super) use super::font::draws;
+use super::font::{TEXT_HEIGHT_MM, text_fills, text_width, transformed_fills};
 use super::{Drawing, MAX_PAPER_MM};
 use crate::drawing::projection::{
     ALGORITHM, BodyProjection, DimensionGeometry, DimensionProjection, Projection,
@@ -18,16 +23,14 @@ use beamcraft_model::id::DocumentVersionId;
 
 /// Version of the closed SVG export contract.
 pub const EXPORT_CONTRACT: &str = "beamcraft-drawing-export/1";
-/// Largest exported SVG, far above any bounded first-slice drawing.
-pub const MAX_EXPORT_BYTES: usize = 65_536;
+/// Largest exported SVG. Sized for fill-path text over a bounded drawing: the whole
+/// admitted-set inventory plus a full title block measures ~50 KB at four-decimal
+/// coordinates (measured 2026-12-12 on the pinned font), so the cap keeps an order of
+/// magnitude of headroom over any bounded drawing (issue 826).
+pub const MAX_EXPORT_BYTES: usize = 262_144;
 
 /// Paper margin around every stroke in the viewport.
 pub(super) const MARGIN_MM: f64 = 5.0;
-/// Stroke glyph digit box: 2.0 mm wide, 3.5 mm high, 1.0 mm advance gap.
-const GLYPH_WIDTH: f64 = 2.0;
-const GLYPH_HEIGHT: f64 = 3.5;
-const GLYPH_GAP: f64 = 1.0;
-const DOT_ADVANCE: f64 = 1.5;
 /// Nominal arrowhead length backwards from each dimension-line tip.
 const ARROW_MM: f64 = 3.0;
 /// A short dimension line shrinks its arrowheads to fit: each head takes at most this
@@ -49,19 +52,6 @@ const LABEL_MAX_STEPS: u32 = 7;
 /// Nominal ring radius of a drawn paper symbol at scale 1, in millimetres.
 const SYMBOL_RING_MM: f64 = 5.0;
 
-const SEGMENT_TOP: [[f64; 2]; 2] = [[0.0, 3.5], [2.0, 3.5]];
-const SEGMENT_MIDDLE: [[f64; 2]; 2] = [[0.0, 1.75], [2.0, 1.75]];
-const SEGMENT_BOTTOM: [[f64; 2]; 2] = [[0.0, 0.0], [2.0, 0.0]];
-const SEGMENT_LEFT_TOP: [[f64; 2]; 2] = [[0.0, 1.75], [0.0, 3.5]];
-const SEGMENT_RIGHT_TOP: [[f64; 2]; 2] = [[2.0, 1.75], [2.0, 3.5]];
-const SEGMENT_LEFT_BOTTOM: [[f64; 2]; 2] = [[0.0, 0.0], [0.0, 1.75]];
-const SEGMENT_RIGHT_BOTTOM: [[f64; 2]; 2] = [[2.0, 0.0], [2.0, 1.75]];
-// The digit 1 is a centred stem with a top-left flag, not the right-column pair: the
-// seven-segment 1 filled only the right edge of its cell, so it read as right-aligned and
-// split a number in two ("36 18.0", visual audit finding 10).
-const SEGMENT_FLAG_ONE: [[f64; 2]; 2] = [[0.3, 2.7], [0.65, 3.5]];
-const SEGMENT_STEM_ONE: [[f64; 2]; 2] = [[1.0, 3.5], [1.0, 0.0]];
-
 fn invalid(message: &'static str) -> CommandError {
     CommandError::new(ErrorCode::InvalidArgument, "drawing_export", message)
 }
@@ -82,321 +72,26 @@ pub(super) fn escape(text: &str) -> String {
     out
 }
 
-/// Original stroke glyphs for the bounded millimetre label; an unknown character advances a
-/// blank gap instead of a fabricated glyph.
-pub(super) fn glyph(digit: char) -> Option<&'static [[[f64; 2]; 2]]> {
-    match digit {
-        '0' => Some(&[
-            SEGMENT_TOP,
-            SEGMENT_LEFT_TOP,
-            SEGMENT_RIGHT_TOP,
-            SEGMENT_LEFT_BOTTOM,
-            SEGMENT_RIGHT_BOTTOM,
-            SEGMENT_BOTTOM,
-        ]),
-        '1' => Some(&[SEGMENT_FLAG_ONE, SEGMENT_STEM_ONE]),
-        '2' => Some(&[
-            SEGMENT_TOP,
-            SEGMENT_RIGHT_TOP,
-            SEGMENT_MIDDLE,
-            SEGMENT_LEFT_BOTTOM,
-            SEGMENT_BOTTOM,
-        ]),
-        '3' => Some(&[
-            SEGMENT_TOP,
-            SEGMENT_RIGHT_TOP,
-            SEGMENT_MIDDLE,
-            SEGMENT_RIGHT_BOTTOM,
-            SEGMENT_BOTTOM,
-        ]),
-        '4' => Some(&[
-            SEGMENT_LEFT_TOP,
-            SEGMENT_MIDDLE,
-            SEGMENT_RIGHT_TOP,
-            SEGMENT_RIGHT_BOTTOM,
-        ]),
-        '5' => Some(&[
-            SEGMENT_TOP,
-            SEGMENT_LEFT_TOP,
-            SEGMENT_MIDDLE,
-            SEGMENT_RIGHT_BOTTOM,
-            SEGMENT_BOTTOM,
-        ]),
-        '6' => Some(&[
-            SEGMENT_TOP,
-            SEGMENT_LEFT_TOP,
-            SEGMENT_MIDDLE,
-            SEGMENT_LEFT_BOTTOM,
-            SEGMENT_RIGHT_BOTTOM,
-            SEGMENT_BOTTOM,
-        ]),
-        '7' => Some(&[SEGMENT_TOP, SEGMENT_RIGHT_TOP, SEGMENT_RIGHT_BOTTOM]),
-        '8' => Some(&[
-            SEGMENT_TOP,
-            SEGMENT_LEFT_TOP,
-            SEGMENT_RIGHT_TOP,
-            SEGMENT_MIDDLE,
-            SEGMENT_LEFT_BOTTOM,
-            SEGMENT_RIGHT_BOTTOM,
-            SEGMENT_BOTTOM,
-        ]),
-        '9' => Some(&[
-            SEGMENT_TOP,
-            SEGMENT_LEFT_TOP,
-            SEGMENT_RIGHT_TOP,
-            SEGMENT_MIDDLE,
-            SEGMENT_RIGHT_BOTTOM,
-            SEGMENT_BOTTOM,
-        ]),
-        // Contributor-original angular capitals on the same 2.0 × 3.5 box as the digits:
-        // straight strokes only, so a title block renders without any font resource.
-        'A' => Some(&[
-            [[0.0, 0.0], [1.0, 3.5]],
-            [[1.0, 3.5], [2.0, 0.0]],
-            [[0.4, 1.2], [1.6, 1.2]],
-        ]),
-        // A B is not a narrower 8: its spine is straight and its two bowls round off on the
-        // right with chamfered corners, where the digit 8 keeps square corners on both sides
-        // and the letter keeps none on the left. The silhouette differs at every corner of
-        // the right side, so "DET B" never reads "DET 8" (visual audit finding 26).
-        'B' => Some(&[
-            [[0.0, 3.5], [0.0, 0.0]],
-            [[0.0, 3.5], [1.3, 3.5]],
-            [[1.3, 3.5], [1.8, 3.0]],
-            [[1.8, 3.0], [1.8, 2.25]],
-            [[1.8, 2.25], [1.3, 1.75]],
-            [[0.0, 1.75], [1.3, 1.75]],
-            [[1.3, 1.75], [2.0, 1.15]],
-            [[2.0, 1.15], [2.0, 0.6]],
-            [[2.0, 0.6], [1.4, 0.0]],
-            [[1.4, 0.0], [0.0, 0.0]],
-        ]),
-        'C' => Some(&[
-            [[2.0, 3.5], [0.0, 3.5]],
-            [[0.0, 3.5], [0.0, 0.0]],
-            [[0.0, 0.0], [2.0, 0.0]],
-        ]),
-        'D' => Some(&[
-            [[0.0, 3.5], [0.0, 0.0]],
-            [[0.0, 3.5], [1.6, 3.5]],
-            [[1.6, 3.5], [2.0, 2.5]],
-            [[2.0, 2.5], [2.0, 1.0]],
-            [[2.0, 1.0], [1.6, 0.0]],
-            [[1.6, 0.0], [0.0, 0.0]],
-        ]),
-        'E' => Some(&[
-            [[2.0, 3.5], [0.0, 3.5]],
-            [[0.0, 3.5], [0.0, 0.0]],
-            [[0.0, 0.0], [2.0, 0.0]],
-            [[0.0, 1.75], [1.5, 1.75]],
-        ]),
-        'F' => Some(&[
-            [[2.0, 3.5], [0.0, 3.5]],
-            [[0.0, 3.5], [0.0, 0.0]],
-            [[0.0, 1.75], [1.5, 1.75]],
-        ]),
-        'G' => Some(&[
-            [[2.0, 3.5], [0.0, 3.5]],
-            [[0.0, 3.5], [0.0, 0.0]],
-            [[0.0, 0.0], [2.0, 0.0]],
-            [[2.0, 0.0], [2.0, 1.2]],
-            [[2.0, 1.2], [1.2, 1.2]],
-        ]),
-        'H' => Some(&[
-            [[0.0, 3.5], [0.0, 0.0]],
-            [[2.0, 3.5], [2.0, 0.0]],
-            [[0.0, 1.75], [2.0, 1.75]],
-        ]),
-        'I' => Some(&[
-            [[1.0, 3.5], [1.0, 0.0]],
-            [[0.4, 3.5], [1.6, 3.5]],
-            [[0.4, 0.0], [1.6, 0.0]],
-        ]),
-        'J' => Some(&[[[1.8, 3.5], [1.8, 0.0]], [[1.8, 0.0], [0.2, 0.0]]]),
-        'K' => Some(&[
-            [[0.0, 3.5], [0.0, 0.0]],
-            [[0.0, 1.9], [2.0, 3.5]],
-            [[0.0, 1.9], [2.0, 0.0]],
-        ]),
-        'L' => Some(&[[[0.0, 3.5], [0.0, 0.0]], [[0.0, 0.0], [2.0, 0.0]]]),
-        'M' => Some(&[
-            [[0.0, 0.0], [0.0, 3.5]],
-            [[0.0, 3.5], [1.0, 1.75]],
-            [[1.0, 1.75], [2.0, 3.5]],
-            [[2.0, 3.5], [2.0, 0.0]],
-        ]),
-        'N' => Some(&[
-            [[0.0, 0.0], [0.0, 3.5]],
-            [[0.0, 3.5], [2.0, 0.0]],
-            [[2.0, 0.0], [2.0, 3.5]],
-        ]),
-        'O' => Some(&[
-            [[0.6, 3.5], [1.4, 3.5]],
-            [[1.4, 3.5], [2.0, 2.9]],
-            [[2.0, 2.9], [2.0, 0.6]],
-            [[2.0, 0.6], [1.4, 0.0]],
-            [[1.4, 0.0], [0.6, 0.0]],
-            [[0.6, 0.0], [0.0, 0.6]],
-            [[0.0, 0.6], [0.0, 2.9]],
-            [[0.0, 2.9], [0.6, 3.5]],
-        ]),
-        'P' => Some(&[
-            [[0.0, 3.5], [0.0, 0.0]],
-            [[0.0, 3.5], [1.8, 3.5]],
-            [[1.8, 3.5], [1.8, 1.75]],
-            [[1.8, 1.75], [0.0, 1.75]],
-        ]),
-        'Q' => Some(&[
-            [[0.0, 3.5], [2.0, 3.5]],
-            [[2.0, 3.5], [2.0, 0.0]],
-            [[2.0, 0.0], [0.0, 0.0]],
-            [[0.0, 0.0], [0.0, 3.5]],
-            [[1.2, 1.2], [2.0, 0.0]],
-        ]),
-        'R' => Some(&[
-            [[0.0, 3.5], [0.0, 0.0]],
-            [[0.0, 3.5], [1.8, 3.5]],
-            [[1.8, 3.5], [1.8, 1.75]],
-            [[1.8, 1.75], [0.0, 1.75]],
-            [[1.0, 1.75], [2.0, 0.0]],
-        ]),
-        // The S carries a diagonal spine and two short verticals, so it cannot read as the
-        // digit 5, whose horizontal middle bar and full-length verticals it used to share
-        // with only an offset (#490 finding 2). Straight strokes only, like every capital.
-        'S' => Some(&[
-            [[1.8, 3.5], [0.3, 3.5]],
-            [[0.3, 3.5], [0.3, 2.2]],
-            [[0.3, 2.2], [1.7, 1.3]],
-            [[1.7, 1.3], [1.7, 0.0]],
-            [[1.7, 0.0], [0.2, 0.0]],
-        ]),
-        'T' => Some(&[[[0.0, 3.5], [2.0, 3.5]], [[1.0, 3.5], [1.0, 0.0]]]),
-        'U' => Some(&[
-            [[0.0, 3.5], [0.0, 0.0]],
-            [[0.0, 0.0], [2.0, 0.0]],
-            [[2.0, 0.0], [2.0, 3.5]],
-        ]),
-        'V' => Some(&[[[0.0, 3.5], [1.0, 0.0]], [[1.0, 0.0], [2.0, 3.5]]]),
-        'W' => Some(&[
-            [[0.0, 3.5], [0.5, 0.0]],
-            [[0.5, 0.0], [1.0, 2.0]],
-            [[1.0, 2.0], [1.5, 0.0]],
-            [[1.5, 0.0], [2.0, 3.5]],
-        ]),
-        'X' => Some(&[[[0.0, 3.5], [2.0, 0.0]], [[0.0, 0.0], [2.0, 3.5]]]),
-        'Y' => Some(&[
-            [[0.0, 3.5], [1.0, 1.75]],
-            [[2.0, 3.5], [1.0, 1.75]],
-            [[1.0, 1.75], [1.0, 0.0]],
-        ]),
-        'Z' => Some(&[
-            [[0.0, 3.5], [2.0, 3.5]],
-            [[2.0, 3.5], [0.0, 0.0]],
-            [[0.0, 0.0], [2.0, 0.0]],
-        ]),
-        ':' => Some(&[[[1.0, 2.4], [1.0, 2.0]], [[1.0, 1.5], [1.0, 1.1]]]),
-        '-' => Some(&[[[0.3, 1.75], [1.7, 1.75]]]),
-        // The engineering punctuation set (visual audit finding 11): "LEVEL +3.500",
-        // "MARK B-1 (2 PCS) 50%" and friends keep every mark as original strokes. Straight
-        // strokes only, on the shared 2.0 x 3.5 box like every capital.
-        ',' => Some(&[[[0.9, 0.7], [0.6, -0.5]]]),
-        ';' => Some(&[[[1.0, 2.2], [1.0, 1.8]], [[0.9, 0.7], [0.6, -0.5]]]),
-        '/' => Some(&[[[0.2, 0.0], [1.8, 3.5]]]),
-        '(' => Some(&[[[1.3, 3.8], [0.6, 1.75]], [[0.6, 1.75], [1.3, -0.3]]]),
-        ')' => Some(&[[[0.6, 3.8], [1.3, 1.75]], [[1.3, 1.75], [0.6, -0.3]]]),
-        '+' => Some(&[[[0.2, 1.75], [1.8, 1.75]], [[1.0, 2.55], [1.0, 0.95]]]),
-        '=' => Some(&[[[0.2, 2.2], [1.8, 2.2]], [[0.2, 1.3], [1.8, 1.3]]]),
-        '#' => Some(&[
-            [[0.7, 0.0], [0.7, 3.5]],
-            [[1.3, 0.0], [1.3, 3.5]],
-            [[0.1, 2.4], [1.9, 2.4]],
-            [[0.1, 1.1], [1.9, 1.1]],
-        ]),
-        // An angular ampersand: an open upper loop and a crossed lower loop.
-        // An ampersand with a closed upper loop, a lower bowl and a tail: the earlier
-        // open strokes read as a section sign (the 562 recheck).
-        '&' => Some(&[
-            [[1.9, 0.0], [0.4, 2.4]],
-            [[0.4, 2.4], [0.4, 3.2]],
-            [[0.4, 3.2], [0.7, 3.5]],
-            [[0.7, 3.5], [1.2, 3.5]],
-            [[1.2, 3.5], [1.5, 3.2]],
-            [[1.5, 3.2], [1.5, 2.6]],
-            [[1.5, 2.6], [0.2, 1.2]],
-            [[0.2, 1.2], [0.2, 0.4]],
-            [[0.2, 0.4], [0.6, 0.0]],
-            [[0.6, 0.0], [1.2, 0.0]],
-            [[1.2, 0.0], [2.0, 1.2]],
-        ]),
-        '_' => Some(&[[[0.0, -0.6], [2.0, -0.6]]]),
-        // A full-height slash between two small boxes in opposite corners: the earlier
-        // narrow slash with dots read as squeezed against the digit before it.
-        '%' => Some(&[
-            [[0.0, 0.0], [2.0, 3.5]],
-            [[0.0, 2.7], [0.8, 2.7]],
-            [[0.8, 2.7], [0.8, 3.5]],
-            [[0.8, 3.5], [0.0, 3.5]],
-            [[0.0, 3.5], [0.0, 2.7]],
-            [[1.2, 0.0], [2.0, 0.0]],
-            [[2.0, 0.0], [2.0, 0.8]],
-            [[2.0, 0.8], [1.2, 0.8]],
-            [[1.2, 0.8], [1.2, 0.0]],
-        ]),
-        _ => None,
-    }
-}
-
-/// Whether one character draws as an original stroke glyph: everything [`glyph`] names,
-/// a drawn dot, or a blank space. Text admission admits only characters that draw, so an
-/// admissible text keeps every mark instead of losing them silently (visual audit
-/// finding 11).
-pub(super) fn draws(ch: char) -> bool {
-    ch == ' ' || ch == '.' || glyph(ch.to_ascii_uppercase()).is_some()
-}
-
-/// The decimal point's stroke for a dot cell starting at `x` with its baseline at `bottom`.
-/// The cell is narrower than a glyph and the previous glyph's gap precedes it, so the dot
-/// is centred in the free space between the previous glyph's right edge (`x - GLYPH_GAP`)
-/// and the next glyph's left edge (`x + DOT_ADVANCE`): equal clearance on both sides, so
-/// "3000.000" never reads "3000 .000" (visual audit finding 27). It sits just above the
-/// baseline, where a decimal point belongs.
-fn decimal_point(x: f64, bottom: f64) -> [[f64; 2]; 2] {
-    let centre = x + (DOT_ADVANCE - GLYPH_GAP) / 2.0;
-    [
-        [centre - 0.12, bottom + 0.15],
-        [centre + 0.12, bottom + 0.15],
-    ]
-}
-
-/// Positions the label glyphs past the dimension line, along the line's own normal on
-/// the side away from the anchors. `avoid` is the body's bounding box in the same paper
-/// space, when one is known: the label steps further along the normal until its glyph box
-/// clears it, so a label inside a body outline never coincides with the body's strokes
-/// (visual audit finding 27 — the 1:20 label's top strokes landed on the beam's top edge).
-pub(super) fn label_strokes(
+/// Positions the label glyphs past the dimension line, along the line's own normal on the
+/// side away from the anchors, and returns their filled glyph contours. `avoid` is the
+/// body's bounding box in the same paper space, when one is known: the label steps further
+/// along the normal until its glyph box clears it, so a label inside a body outline never
+/// coincides with the body's strokes (visual audit finding 27 — the 1:20 label's top
+/// strokes landed on the beam's top edge).
+pub(super) fn label_fills(
     label: &str,
     line: [[f64; 2]; 2],
     anchor_mid: [f64; 2],
     avoid: Option<[f64; 4]>,
-) -> Vec<[[f64; 2]; 2]> {
+) -> Vec<Vec<[f64; 2]>> {
     let [la, lb] = line;
     let line_mid = [(la[0] + lb[0]) / 2.0, (la[1] + lb[1]) / 2.0];
-    let width: f64 = label
-        .chars()
-        .map(|ch| {
-            if ch == '.' {
-                DOT_ADVANCE
-            } else {
-                GLYPH_WIDTH + GLYPH_GAP
-            }
-        })
-        .sum::<f64>()
-        - GLYPH_GAP;
-    // The label sits at the label gap past the line, along the line's own normal, on
-    // the side away from the anchors, and the box is offset by half its extent along
-    // that normal — so every line direction, the horizontal main frame and the 45
-    // degree knee brace alike, keeps its glyphs clear of the strokes (visual audit
-    // finding 4). Glyphs keep their own upright direction on every side.
+    let width = text_width(label);
+    // The label sits at the label gap past the line, along the line's own normal, on the
+    // side away from the anchors, and the box is offset by half its extent along that
+    // normal — so every line direction, the horizontal main frame and the 45 degree knee
+    // brace alike, keeps its glyphs clear of the strokes (visual audit finding 4). Glyphs
+    // keep their own upright direction on every side.
     let (dx, dy) = (lb[0] - la[0], lb[1] - la[1]);
     let length = dx.hypot(dy);
     let toward = [anchor_mid[0] - line_mid[0], anchor_mid[1] - line_mid[1]];
@@ -411,12 +106,12 @@ pub(super) fn label_strokes(
     } else {
         [0.0, -1.0]
     };
-    let extent = width * normal[0].abs() + GLYPH_HEIGHT * normal[1].abs();
+    let extent = width * normal[0].abs() + TEXT_HEIGHT_MM * normal[1].abs();
     // A label wider than its own line reaches over the extension lines, whose overshoot
-    // runs past the line by as much as the label gap: the label then keeps a clear gap past
-    // the overshoot instead of sitting on the extension lines' tips (a 2 mm free dimension's
-    // "2.0" sat on them, the 562 recheck).
-    let along = width * normal[1].abs() + GLYPH_HEIGHT * normal[0].abs();
+    // runs past the line by as much as the label gap: the label then keeps a clear gap
+    // past the overshoot instead of sitting on the extension lines' tips (a 2 mm free
+    // dimension's "2.0" sat on them, the 562 recheck).
+    let along = width * normal[1].abs() + TEXT_HEIGHT_MM * normal[0].abs();
     let gap = if along > length {
         LABEL_GAP_MM.max(EXTENSION_OVERSHOOT_MM + LABEL_CLEAR_OF_OVERSHOOT_MM)
     } else {
@@ -434,11 +129,11 @@ pub(super) fn label_strokes(
             ];
             let lo = [
                 center[0] - width / 2.0 - margin,
-                center[1] - GLYPH_HEIGHT / 2.0 - margin,
+                center[1] - TEXT_HEIGHT_MM / 2.0 - margin,
             ];
             let hi = [
                 center[0] + width / 2.0 + margin,
-                center[1] + GLYPH_HEIGHT / 2.0 + margin,
+                center[1] + TEXT_HEIGHT_MM / 2.0 + margin,
             ];
             lo[0] < hi_x && hi[0] > lo_x && lo[1] < hi_y && hi[1] > lo_y
         };
@@ -456,68 +151,78 @@ pub(super) fn label_strokes(
             .find(|o| !box_overlaps(*o))
             .unwrap_or(base);
     }
-    let mut x = line_mid[0] + normal[0] * offset - width / 2.0;
-    let bottom = line_mid[1] + normal[1] * offset - GLYPH_HEIGHT / 2.0;
-    let mut strokes = Vec::new();
-    for ch in label.chars() {
-        let advance = if ch == '.' {
-            DOT_ADVANCE
-        } else {
-            GLYPH_WIDTH + GLYPH_GAP
-        };
-        if ch == '.' {
-            strokes.push(decimal_point(x, bottom));
-        } else if let Some(segments) = glyph(ch) {
-            for [[ax, ay], [bx, by]] in segments {
-                strokes.push([[x + ax, bottom + ay], [x + bx, bottom + by]]);
-            }
-        }
-        x += advance;
-    }
-    strokes
+    text_fills(
+        label,
+        [
+            line_mid[0] + normal[0] * offset - width / 2.0,
+            line_mid[1] + normal[1] * offset - TEXT_HEIGHT_MM / 2.0,
+        ],
+    )
 }
 
-/// Left-aligned glyph strokes of one bounded text run with its bottom-left corner at
-/// `origin`. ASCII lowercase folds onto its capital and a `.` draws its dot, so admissible
-/// title-block text keeps every mark; a character without any glyph advances a blank gap
-/// instead of a fabricated mark, changing only the spacing, never the drawn strokes.
-pub(super) fn text_strokes(text: &str, origin: [f64; 2]) -> Vec<[[f64; 2]; 2]> {
-    let mut strokes = Vec::new();
-    let mut x = origin[0];
-    for ch in text.chars() {
-        let folded = ch.to_ascii_uppercase();
-        let advance = if folded == '.' {
-            DOT_ADVANCE
-        } else {
-            GLYPH_WIDTH + GLYPH_GAP
-        };
-        if folded == '.' {
-            strokes.push(decimal_point(x, origin[1]));
-        } else if let Some(segments) = glyph(folded) {
-            for [[ax, ay], [bx, by]] in segments {
-                strokes.push([[x + ax, origin[1] + ay], [x + bx, origin[1] + by]]);
-            }
-        }
-        x += advance;
-    }
-    strokes
-}
+/// Closed glyph contours of one text run, the paper-space fill data every export surface
+/// paints text with.
+pub(super) type TextFills = Vec<Vec<[f64; 2]>>;
 
-/// Total advance width of one text run exactly as [`text_strokes`] lays it out, so callers
-/// can centre a run without duplicating the advance rule. Never negative.
-pub(super) fn text_width(text: &str) -> f64 {
-    let advances: f64 = text
-        .chars()
-        .map(|ch| {
-            let folded = ch.to_ascii_uppercase();
-            if folded == '.' {
-                DOT_ADVANCE
+/// One drawn object's flipped paint for the loose export: the layer, its strokes and its
+/// text's fill contours.
+type FlippedDrafting<'a> = (&'a DraftingLayer, Vec<[[f64; 2]; 2]>, TextFills);
+
+/// Renders closed glyph contours as fill path data at fixed four-decimal precision,
+/// flipped into Y-down space about `top`: one path, one `M`–`Z` subpath per contour.
+pub(super) fn fill_path(contours: &TextFills, top: f64) -> String {
+    let mut text = String::new();
+    for contour in contours {
+        let mut subpath = String::new();
+        for (index, [x, y]) in contour.iter().enumerate() {
+            let point = format!("{x:.4} {:.4}", top - y);
+            if index == 0 {
+                subpath.push_str(&format!("M {point}"));
             } else {
-                GLYPH_WIDTH + GLYPH_GAP
+                subpath.push_str(&format!(" L {point}"));
             }
+        }
+        if !subpath.is_empty() {
+            subpath.push_str(" Z");
+            if !text.is_empty() {
+                text.push(' ');
+            }
+            text.push_str(&subpath);
+        }
+    }
+    text
+}
+
+/// One `<path>` element painting closed glyph contours as fills: the class, the optional
+/// `data-view`/`data-drafting` key and the contours flipped into Y-down space about `top`.
+pub(super) fn fill_element(
+    class: &str,
+    key: Option<(&'static str, &str)>,
+    contours: &TextFills,
+    top: f64,
+) -> String {
+    let data = key
+        .map(|(name, id)| format!(" {}=\"{}\"", name, escape(id)))
+        .unwrap_or_default();
+    format!(
+        "<path class=\"{class}\"{data} d=\"{}\" fill=\"#000000\" stroke=\"none\"/>\n",
+        fill_path(contours, top),
+    )
+}
+
+/// The closed polygon edges of a text run's contours, as stroke segments: a text's own
+/// geometry joins the strike-through and overlap checks like any drawn line.
+pub(super) fn contour_strokes(fills: &TextFills) -> Vec<[[f64; 2]; 2]> {
+    fills
+        .iter()
+        .flat_map(|contour| {
+            contour
+                .iter()
+                .zip(contour.iter().skip(1))
+                .map(|(a, b)| [*a, *b])
+                .chain(contour.last().zip(contour.first()).map(|(a, b)| [*a, *b]))
         })
-        .sum();
-    (advances - GLYPH_GAP).max(0.0)
+        .collect()
 }
 
 /// Two open-V strokes forming an arrowhead at `tip`, opening back along the unit
@@ -623,16 +328,18 @@ pub(super) fn path(strokes: &[[[f64; 2]; 2]]) -> String {
     text
 }
 
-/// The five published stroke groups in draw order: body, extension, dimension line,
-/// arrowheads and label glyphs. Every coordinate is validated and normalized.
-pub(super) type StrokeGroups = [Vec<[[f64; 2]; 2]>; 5];
+/// The four published stroke groups in draw order: body, extension, dimension line and
+/// arrowheads. The dimension label draws as filled glyph paths beside the line, not as a
+/// stroke group. Every coordinate is validated and normalized.
+pub(super) type StrokeGroups = [Vec<[[f64; 2]; 2]>; 4];
 
 /// Resolves and validates the exact published geometry once for every export surface
 /// (SVG, PDF, print). Unresolved geometry, an empty body and unbounded coordinates refuse;
-/// returns the groups and the model-unit dimension label used by export metadata.
+/// returns the groups, the label's filled glyph contours and the model-unit dimension
+/// label used by export metadata.
 pub(super) fn stroke_groups(
     projection: &Projection,
-) -> Result<(StrokeGroups, String), CommandError> {
+) -> Result<(StrokeGroups, TextFills, String), CommandError> {
     let (BodyProjection::Resolved(edges), DimensionProjection::Resolved(dimension)) =
         (&projection.body, &projection.dimension)
     else {
@@ -668,9 +375,10 @@ pub(super) fn stroke_groups(
         let [lo_x, lo_y, hi_x, hi_y] = bounds(&body);
         Some([lo_x, lo_y, hi_x, hi_y])
     };
-    let label = normalized(label_strokes(label_mm, *line_paper_mm, anchor_mid, avoid))?;
+    let label = label_fills(label_mm, *line_paper_mm, anchor_mid, avoid);
     Ok((
-        [body, extension, line, arrows, label],
+        [body, extension, line, arrows],
+        label,
         (*label_mm).to_owned(),
     ))
 }
@@ -690,6 +398,23 @@ pub(super) fn bounds<'a>(strokes: impl IntoIterator<Item = &'a [[f64; 2]; 2]>) -
     [low[0], low[1], high[0], high[1]]
 }
 
+/// Tight bounds of fill-contour points, the same box over text runs' polygons.
+pub(super) fn fill_bounds<'a>(fills: impl IntoIterator<Item = &'a TextFills>) -> [f64; 4] {
+    let mut low = [f64::INFINITY; 2];
+    let mut high = [f64::NEG_INFINITY; 2];
+    for run in fills {
+        for contour in run {
+            for point in contour {
+                low[0] = low[0].min(point[0]);
+                low[1] = low[1].min(point[1]);
+                high[0] = high[0].max(point[0]);
+                high[1] = high[1].max(point[1]);
+            }
+        }
+    }
+    [low[0], low[1], high[0], high[1]]
+}
+
 /// Maps paper strokes (Y-up) into SVG's Y-down space about `top`, the paper y shown at
 /// the viewport's top edge: loose paper flips about zero, a sheet about its height. Paper
 /// is Y-up and SVG renders the first view-box unit downward, so an unflipped export
@@ -698,6 +423,19 @@ pub(super) fn flipped_about(strokes: Vec<[[f64; 2]; 2]>, top: f64) -> Vec<[[f64;
     strokes
         .into_iter()
         .map(|[[ax, ay], [bx, by]]| [[ax, top - ay], [bx, top - by]])
+        .collect()
+}
+
+/// Maps paper fill contours (Y-up) into SVG's Y-down space about `top`.
+pub(super) fn fills_flipped_about(fills: &TextFills, top: f64) -> TextFills {
+    fills
+        .iter()
+        .map(|contour| {
+            contour
+                .iter()
+                .map(|[x, y]| [*x, top - *y])
+                .collect::<Vec<_>>()
+        })
         .collect()
 }
 
@@ -710,6 +448,8 @@ pub(super) struct DraftingLayer {
     pub line_type: LineType,
     /// Paper-millimetre strokes of the object's geometry.
     pub strokes: Vec<[[f64; 2]; 2]>,
+    /// Paper-millimetre filled glyph contours of the object's text, drawn unbroken.
+    pub fills: TextFills,
 }
 
 /// The dash pattern of one line type in millimetres; continuous stays unbroken.
@@ -722,12 +462,12 @@ pub(super) fn dash_array(line_type: LineType) -> Option<&'static [f64]> {
     }
 }
 
-/// Renders every drawn object on a visible layer as paper-millimetre strokes, in
-/// document order. Visibility is the paper-only filter of [`Drawing::visible_drafting`];
-/// the geometry was validated at admission, so rendering only maps it. Each entity
-/// contributes up to two layers: its pattern strokes under the authored line type, and
-/// its text glyphs under a continuous stroke — a dash pattern never cuts a letter into
-/// pieces (visual audit finding 29).
+/// Renders every drawn object on a visible layer as paper-millimetre strokes and text
+/// fills, in document order. Visibility is the paper-only filter of
+/// [`Drawing::visible_drafting`]; the geometry was validated at admission, so rendering
+/// only maps it. Each entity contributes up to two layers: its pattern strokes under the
+/// authored line type, and its text glyphs as fills — a dash pattern never cuts a letter
+/// into pieces (visual audit finding 29).
 pub(super) fn drafting_layers(drawing: &Drawing) -> Result<Vec<DraftingLayer>, CommandError> {
     let mut layers = Vec::new();
     for entity in drawing.visible_drafting() {
@@ -737,14 +477,16 @@ pub(super) fn drafting_layers(drawing: &Drawing) -> Result<Vec<DraftingLayer>, C
                 id: entity.id.to_string(),
                 line_type: entity.line_type,
                 strokes: pattern,
+                fills: TextFills::new(),
             });
         }
-        let glyphs = normalized(glyph_strokes(&entity.geometry))?;
+        let glyphs = text_fills_of(&entity.geometry);
         if !glyphs.is_empty() {
             layers.push(DraftingLayer {
                 id: entity.id.to_string(),
                 line_type: LineType::Continuous,
-                strokes: glyphs,
+                strokes: Vec::new(),
+                fills: glyphs,
             });
         }
     }
@@ -813,11 +555,11 @@ fn pattern_strokes(geometry: &DraftingGeometry) -> Vec<[[f64; 2]; 2]> {
 /// One stroke group of a drawn object.
 type Strokes = Vec<[[f64; 2]; 2]>;
 
-/// One free dimension's two stroke groups: the pattern strokes (witness lines, the
-/// offset line and the arrowheads, drawn under the authored line type) and the numeric
-/// label's glyphs, which always draw unbroken — a dash pattern never cuts the measured
+/// One free dimension's two groups: the pattern strokes (witness lines, the offset line
+/// and the arrowheads, drawn under the authored line type) and the numeric label's
+/// filled glyphs, which always draw unbroken — a dash pattern never cuts the measured
 /// number into pieces (visual audit finding 29).
-fn free_dimension_strokes(geometry: &DraftingGeometry) -> (Strokes, Strokes) {
+fn free_dimension_strokes(geometry: &DraftingGeometry) -> (Strokes, TextFills) {
     let DraftingGeometry::FreeDimension {
         from,
         to,
@@ -825,7 +567,7 @@ fn free_dimension_strokes(geometry: &DraftingGeometry) -> (Strokes, Strokes) {
         decimal_places,
     } = geometry
     else {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), TextFills::new());
     };
     let dx = to[0] - from[0];
     let dy = to[1] - from[1];
@@ -833,7 +575,7 @@ fn free_dimension_strokes(geometry: &DraftingGeometry) -> (Strokes, Strokes) {
     // Admission refuses equal endpoints, so this is only a bounds guard; an impossible
     // measure renders nothing instead of dividing by zero.
     if !length.is_finite() || length == 0.0 {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), TextFills::new());
     }
     let (nx, ny) = (-dy / length, dx / length);
     let line = |p: [f64; 2]| [p[0] + nx * offset, p[1] + ny * offset];
@@ -852,22 +594,22 @@ fn free_dimension_strokes(geometry: &DraftingGeometry) -> (Strokes, Strokes) {
             line_length,
         ))
         .collect();
-    let glyphs = label_strokes(&label, [la, lb], anchor_mid, None);
+    let glyphs = label_fills(&label, [la, lb], anchor_mid, None);
     (pattern, glyphs)
 }
 
-/// The glyph strokes of one drawn object: the text run and a free dimension's numeric
+/// The filled glyphs of one drawn object: the text run and a free dimension's numeric
 /// label, always drawn unbroken.
-fn glyph_strokes(geometry: &DraftingGeometry) -> Vec<[[f64; 2]; 2]> {
+fn text_fills_of(geometry: &DraftingGeometry) -> TextFills {
     match geometry {
         DraftingGeometry::Text {
             anchor,
             text,
             height,
             rotation,
-        } => transformed_text(text, *anchor, height / GLYPH_HEIGHT, *rotation),
+        } => transformed_fills(text, *anchor, height / TEXT_HEIGHT_MM, *rotation),
         DraftingGeometry::FreeDimension { .. } => free_dimension_strokes(geometry).1,
-        _ => Vec::new(),
+        _ => TextFills::new(),
     }
 }
 
@@ -1055,22 +797,6 @@ fn ring(
     strokes
 }
 
-/// Glyph strokes of `text` scaled from the unit glyph box, rotated counter-clockwise by
-/// `rotation` about the anchor. The box stays contributor-original geometry at every size.
-fn transformed_text(text: &str, anchor: [f64; 2], scale: f64, rotation: f64) -> Vec<[[f64; 2]; 2]> {
-    let (sin, cos) = rotation.sin_cos();
-    let place = |[x, y]: [f64; 2]| {
-        [
-            anchor[0] + (x * cos - y * sin) * scale,
-            anchor[1] + (x * sin + y * cos) * scale,
-        ]
-    };
-    text_strokes(text, [0.0, 0.0])
-        .into_iter()
-        .map(|[a, b]| [place(a), place(b)])
-        .collect()
-}
-
 /// One `<path>` element line: the class, the optional `data-view`/`data-drafting` key,
 /// the authored dash pattern and the stroke data flipped into Y-down space about `top`.
 pub(super) fn path_element(
@@ -1101,10 +827,10 @@ pub(super) fn path_element(
     )
 }
 
-/// Renders the exact resolved published geometry as deterministic stroke-only SVG bytes.
-/// Unresolved geometry, unbounded coordinates and an over-cap result refuse; every drawn
-/// object on a visible layer renders on the paper; the caller's model and document are
-/// never touched.
+/// Renders the exact resolved published geometry as deterministic vector SVG bytes:
+/// strokes for geometry, filled glyph paths for text. Unresolved geometry, unbounded
+/// coordinates and an over-cap result refuse; every drawn object on a visible layer
+/// renders on the paper; the caller's model and document are never touched.
 pub fn export(
     drawing: &Drawing,
     version: DocumentVersionId,
@@ -1113,27 +839,49 @@ pub fn export(
     // A stored revision with a now-undrawable name or title exports as blanks; refuse the
     // drawn surface honestly instead (visual audit finding 11).
     drawing.ensure_drawable_text()?;
-    let (groups, label_mm) = stroke_groups(projection)?;
+    let (groups, label_fills, label_mm) = stroke_groups(projection)?;
     let drafting = drafting_layers(drawing)?;
-    let [body, extension, line, arrows, label] = groups;
+    let [body, extension, line, arrows] = groups;
     let body = flipped_about(body, 0.0);
     let extension = flipped_about(extension, 0.0);
     let line = flipped_about(line, 0.0);
     let arrows = flipped_about(arrows, 0.0);
-    let label = flipped_about(label, 0.0);
+    let label = fills_flipped_about(&label_fills, 0.0);
     // Bounds live in the painted (flipped) space too: a drawn object outside the view's
     // paper extent must widen the viewBox instead of painting outside it and being
     // clipped from the export.
-    let flipped_drafting: Vec<Vec<[[f64; 2]; 2]>> = drafting
+    let flipped_drafting: Vec<FlippedDrafting> = drafting
         .iter()
-        .map(|layer| flipped_about(layer.strokes.clone(), 0.0))
+        .map(|layer| {
+            (
+                layer,
+                flipped_about(layer.strokes.clone(), 0.0),
+                fills_flipped_about(&layer.fills, 0.0),
+            )
+        })
         .collect();
-    let [min_x, min_y, max_x, max_y] = bounds(
-        [&body, &extension, &line, &arrows, &label]
+    let [mut min_x, mut min_y, mut max_x, mut max_y] = bounds(
+        [&body, &extension, &line, &arrows]
             .into_iter()
             .flatten()
-            .chain(flipped_drafting.iter().flatten()),
+            .chain(
+                flipped_drafting
+                    .iter()
+                    .flat_map(|(_, strokes, _)| strokes.iter()),
+            ),
     );
+    let [flx, fly, fhx, fhy] = fill_bounds([&label]);
+    min_x = min_x.min(flx);
+    min_y = min_y.min(fly);
+    max_x = max_x.max(fhx);
+    max_y = max_y.max(fhy);
+    for (_, _, fills) in &flipped_drafting {
+        let [flx, fly, fhx, fhy] = fill_bounds([fills]);
+        min_x = min_x.min(flx);
+        min_y = min_y.min(fly);
+        max_x = max_x.max(fhx);
+        max_y = max_y.max(fhy);
+    }
     let lo_x = ((min_x - MARGIN_MM) * 100.0).floor() / 100.0;
     let lo_y = ((min_y - MARGIN_MM) * 100.0).floor() / 100.0;
     let width = ((max_x + MARGIN_MM) * 100.0).ceil() / 100.0 - lo_x;
@@ -1159,23 +907,32 @@ pub fn export(
          <title>{}</title>\n<metadata>{metadata}</metadata>\n\
          <g fill=\"none\" stroke=\"#000000\" stroke-width=\"0.25\" stroke-linecap=\"round\">\n\
          <path class=\"body\" d=\"{}\"/>\n<path class=\"extension\" d=\"{}\"/>\n\
-         <path class=\"dimension\" d=\"{}\"/>\n<path class=\"arrow\" d=\"{}\"/>\n\
-         <path class=\"label\" d=\"{}\"/>\n",
+         <path class=\"dimension\" d=\"{}\"/>\n<path class=\"arrow\" d=\"{}\"/>\n",
         escape(&spec.name),
         path(&body),
         path(&extension),
         path(&line),
         path(&arrows),
-        path(&label),
     );
-    for layer in &drafting {
-        text.push_str(&path_element(
-            "drafting",
-            Some(("data-drafting", &layer.id)),
-            dash_array(layer.line_type),
-            &layer.strokes,
-            0.0,
-        ));
+    text.push_str(&fill_element("label", None, &label, 0.0));
+    for (layer, strokes, fills) in &flipped_drafting {
+        if !strokes.is_empty() {
+            text.push_str(&path_element(
+                "drafting",
+                Some(("data-drafting", &layer.id)),
+                dash_array(layer.line_type),
+                strokes,
+                0.0,
+            ));
+        }
+        if !fills.is_empty() {
+            text.push_str(&fill_element(
+                "drafting",
+                Some(("data-drafting", &layer.id)),
+                fills,
+                0.0,
+            ));
+        }
     }
     text.push_str("</g>\n</svg>\n");
     if text.len() > MAX_EXPORT_BYTES {
@@ -1457,9 +1214,9 @@ mod tests {
         // knee-brace dimension on the above/below path, where the shallow line crosses
         // the glyph box of a wide label. Every glyph point must sit at least the label
         // gap away from the line, measured across it.
-        let label = label_strokes("2500", [[0.0, 0.0], [100.0, 100.0]], [65.35, 35.3], None);
-        for stroke in &label {
-            for point in stroke {
+        let label = label_fills("2500", [[0.0, 0.0], [100.0, 100.0]], [65.35, 35.3], None);
+        for contour in &label {
+            for point in contour {
                 let distance = (point[1] - point[0]).abs() / std::f64::consts::SQRT_2;
                 assert!(
                     distance + 1e-6 >= 1.5,
@@ -1472,93 +1229,68 @@ mod tests {
     #[test]
     fn letters_b_s_and_o_have_shapes_of_their_own() {
         // Finding 7: S shared 5's strokes exactly, O shared 0's, and B differed from 8
-        // only by a 0.2 mm narrower box, so a mark B1 was indistinguishable from 81.
-        // Every letter draws a shape of its own on the shared glyph box.
-        let canonical = |ch: char| -> Vec<[[f64; 2]; 2]> {
-            let segments = glyph(ch).unwrap_or(&[]);
-            let min_x = segments
-                .iter()
-                .flat_map(|[[ax, _], [bx, _]]| [*ax, *bx])
-                .fold(f64::INFINITY, f64::min);
-            let min_y = segments
-                .iter()
-                .flat_map(|[[_, ay], [_, by]]| [*ay, *by])
-                .fold(f64::INFINITY, f64::min);
-            segments
-                .iter()
-                .map(|[[ax, ay], [bx, by]]| [[ax - min_x, ay - min_y], [bx - min_x, by - min_y]])
-                .collect()
+        // only by a 0.2 mm narrower box, so a mark B1 was indistinguishable from 81. The
+        // font's own glyphs keep the letter and the digit it resembles distinct shapes;
+        // canonicalized point sets catch even a coincidental outline reuse.
+        let canonical = |ch: char| -> Vec<[f64; 2]> {
+            let mut points: Vec<[f64; 2]> = text_fills(&ch.to_string(), [0.0, 0.0])
+                .into_iter()
+                .flatten()
+                .collect();
+            points.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
+            points
         };
         // Shifted to a common corner the letter and the digit it resembled must not
         // become the same shape.
         assert_ne!(canonical('S'), canonical('5'), "S must differ from 5");
         assert_ne!(canonical('O'), canonical('0'), "O must differ from 0");
         assert_ne!(canonical('B'), canonical('8'), "B must differ from 8");
-        // B is not a narrower 8: its bowls round off on the right with chamfered corners
-        // (strokes that are neither horizontal nor vertical), while 8 draws only square
-        // corners, and its left side is one straight spine (visual audit finding 26).
-        // Every stroke stays inside the shared glyph box.
-        let strokes = glyph('B').unwrap_or(&[]);
-        let widest = strokes
-            .iter()
-            .flat_map(|[[ax, _], [bx, _]]| [*ax, *bx])
-            .fold(f64::NEG_INFINITY, f64::max);
-        assert!(widest <= 2.0, "B stays inside its box: {widest}");
-        let chamfers = |ch: char| -> usize {
-            glyph(ch)
-                .unwrap_or(&[])
-                .iter()
-                .filter(|[[ax, ay], [bx, by]]| (ax - bx).abs() > 0.05 && (ay - by).abs() > 0.05)
-                .count()
-        };
-        assert!(chamfers('B') >= 4, "every right corner of B is chamfered");
-        assert_eq!(chamfers('8'), 0, "8 keeps square corners");
-        assert!(
-            strokes.contains(&[[0.0, 3.5], [0.0, 0.0]]),
-            "B has one straight spine"
-        );
-        // The shape test above passed while S still drew the digit 5 shifted: a corner
-        // alignment cannot catch a same-shape glyph on a differently sized box. What makes
-        // an S an S is the diagonal spine (#490 finding 2): it has a stroke that is neither
-        // horizontal nor vertical, and neither 5 nor 2 — the digits it is mistaken for —
-        // carries one; and its horizontal strokes never span the full box the way 5's
-        // middle bar does.
-        let diagonal = |ch: char| -> bool {
-            glyph(ch)
-                .unwrap_or(&[])
-                .iter()
-                .any(|[[ax, ay], [bx, by]]| (ax - bx).abs() > 0.05 && (ay - by).abs() > 0.05)
-        };
-        assert!(diagonal('S'), "S carries a diagonal spine");
-        assert!(!diagonal('5'), "5 has no diagonal");
-        assert!(!diagonal('2'), "2 has no diagonal");
     }
 
     #[test]
-    fn the_decimal_point_sits_midway_between_its_digits() {
-        // Visual audit finding 27: the point sat 0.4 mm before the next digit and 1.9 mm
-        // after the previous one, so "3000.000" read "3000 .000".
-        for strokes in [
-            text_strokes("0.0", [0.0, 0.0]),
-            label_strokes("0.0", [[0.0, -1.0], [9.0, -1.0]], [4.5, -10.0], None),
-        ] {
-            let xs = |s: &[[f64; 2]; 2]| [s[0][0], s[1][0]];
-            let left_digit = strokes
-                .iter()
-                .take(6)
-                .flat_map(xs)
-                .fold(f64::NEG_INFINITY, f64::max);
-            let dot = strokes.get(6).copied().unwrap_or_default();
-            let right_digit = strokes
-                .iter()
-                .skip(7)
-                .flat_map(xs)
-                .fold(f64::INFINITY, f64::min);
-            let before = dot[0][0].min(dot[1][0]) - left_digit;
-            let after = right_digit - dot[0][0].max(dot[1][0]);
-            assert!(before > 0.3 && after > 0.3, "{before} {after}");
-            assert!((before - after).abs() < 1e-9, "{before} vs {after}");
-        }
+    fn the_decimal_point_draws_low_between_its_digits() {
+        // The point is the font's own glyph: it advances between the digits and draws low,
+        // near the baseline, so "0.0" reads as one number, never "0 . 0".
+        let contours = text_fills("0.0", [0.0, 0.0]);
+        assert!(
+            contours.len() >= 5,
+            "two digits and the point draw contours: {}",
+            contours.len()
+        );
+        let spans: Vec<(f64, f64, f64)> = contours
+            .iter()
+            .map(|contour| {
+                let (mut min_x, mut max_x, mut max_y) =
+                    (f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+                for [x, y] in contour {
+                    min_x = min_x.min(*x);
+                    max_x = max_x.max(*x);
+                    max_y = max_y.max(*y);
+                }
+                (min_x, max_x, max_y)
+            })
+            .collect();
+        let digit_top = spans
+            .iter()
+            .map(|span| span.2)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let point = spans
+            .iter()
+            .copied()
+            .find(|span| span.2 < digit_top * 0.4)
+            .expect("the point draws in the low band of the glyph box");
+        let digit_left = spans
+            .iter()
+            .map(|span| span.0)
+            .fold(f64::INFINITY, f64::min);
+        let digit_right = spans
+            .iter()
+            .map(|span| span.1)
+            .fold(f64::NEG_INFINITY, f64::max);
+        assert!(
+            point.0 > digit_left && point.1 < digit_right,
+            "the point sits between the digits: {point:?} in {digit_left}..{digit_right}"
+        );
     }
 
     #[test]
@@ -1567,11 +1299,11 @@ mod tests {
         // long body box stepped its label along the body's length and landed it past the
         // far end, metres away from its own line. The label stays beside the line.
         let line = [[5.0, 0.0], [5.0, 15.0]];
-        let strokes = label_strokes("300", line, [0.0, 7.5], Some([0.0, 0.0, 150.0, 15.0]));
-        let nearest = strokes
+        let fills = label_fills("300", line, [0.0, 7.5], Some([0.0, 0.0, 150.0, 15.0]));
+        let nearest = fills
             .iter()
-            .flat_map(|[[ax, _], [bx, _]]| [*ax, *bx])
-            .map(|x| (x - 5.0).abs())
+            .flatten()
+            .map(|[x, _]| (x - 5.0).abs())
             .fold(f64::INFINITY, f64::min);
         // It may step a short way, here onto the other side of the line just past the body's
         // near edge, but never along the body: within the step cap of its line.
@@ -1579,9 +1311,10 @@ mod tests {
             nearest < 12.0,
             "the label sits beside its line: {nearest} mm away"
         );
-        let farthest = strokes
+        let farthest = fills
             .iter()
-            .flat_map(|[[ax, _], [bx, _]]| [*ax, *bx])
+            .flatten()
+            .map(|[x, _]| *x)
             .fold(f64::NEG_INFINITY, f64::max);
         assert!(
             farthest < 20.0,
@@ -1595,10 +1328,11 @@ mod tests {
         // on the body's strokes; the other side of the line is clear, so it goes there.
         let line = [[0.0, 0.0], [30.0, 0.0]];
         // Anchors below the line: the label's own side is above, where the body sits 0..40.
-        let strokes = label_strokes("300", line, [15.0, -5.0], Some([0.0, 0.0, 30.0, 40.0]));
-        let highest = strokes
+        let fills = label_fills("300", line, [15.0, -5.0], Some([0.0, 0.0, 30.0, 40.0]));
+        let highest = fills
             .iter()
-            .flat_map(|[[_, ay], [_, by]]| [*ay, *by])
+            .flatten()
+            .map(|[_, y]| *y)
             .fold(f64::NEG_INFINITY, f64::max);
         assert!(
             highest < 0.0,
@@ -1610,17 +1344,20 @@ mod tests {
     #[test]
     fn the_colon_draws_two_dots_not_one() {
         // Finding 9: the colon was one short stroke, so every scale read "1·20". A colon
-        // is two dots: two strokes whose vertical bands are disjoint and straddle the
-        // glyph box's midline, inside the box the digits use.
-        let strokes = glyph(':').unwrap_or(&[]);
-        assert_eq!(strokes.len(), 2, "a colon is two dots, got {strokes:?}");
-        let mut bands: Vec<[f64; 2]> = strokes
+        // draws two dots: two closed contours whose vertical bands are disjoint and
+        // straddle the glyph box's midline, inside the box the digits use.
+        let contours = text_fills(":", [0.0, 0.0]);
+        assert_eq!(contours.len(), 2, "a colon is two dots: {contours:?}");
+        let mut bands: Vec<[f64; 2]> = contours
             .iter()
-            .map(
-                |[[_, ay], [_, by]]| {
-                    if ay <= by { [*ay, *by] } else { [*by, *ay] }
-                },
-            )
+            .map(|contour| {
+                let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+                for [_, y] in contour {
+                    lo = lo.min(*y);
+                    hi = hi.max(*y);
+                }
+                [lo, hi]
+            })
             .collect();
         bands.sort_by(|a, b| a[0].total_cmp(&b[0]));
         assert!(
@@ -1628,7 +1365,7 @@ mod tests {
             "the dots must not touch: {bands:?}"
         );
         assert!(
-            bands[0][0] > 0.0 && bands[1][1] < 3.5,
+            bands[0][0] >= 0.0 && bands[1][1] < 3.5,
             "both dots stay inside the glyph box: {bands:?}"
         );
     }
@@ -1670,23 +1407,24 @@ mod tests {
     }
 
     #[test]
-    fn textual_metadata_is_escaped_and_label_glyphs_are_original_strokes() {
-        // The ampersand is admissible (it draws as strokes) and still exercises the XML
-        // escape: an undrawable name like a<b> refuses at admission now.
+    fn textual_metadata_is_escaped_and_text_draws_as_filled_glyphs() {
+        // The ampersand is admissible (it draws as filled glyph paths) and still exercises
+        // the XML escape: an undrawable name like a<b> refuses at admission now.
         let drawing = drawing("a&b");
         let version = DocumentVersionId::parse(C).unwrap();
         let bytes = export(&drawing, version, &projection("10.5")).unwrap();
         let text = std::str::from_utf8(&bytes).unwrap();
         assert!(text.contains("a&amp;b"));
         assert!(!text.contains("a&b"));
-        // "10.5" draws digit, point and digit glyphs as 2+6+1+5 original stroke subpaths,
-        // never font text; the digit segments touch but never follow each other, so none
-        // of them chain.
+        // "10.5" draws digit, point and digit glyphs as closed fill contours, never font
+        // text: the label paints one fill path and the hostile elements stay out.
         let label = text
             .split("<path class=\"label\" d=\"")
             .nth(1)
             .unwrap_or_default();
-        assert_eq!(label.matches("M ").count(), 14);
+        assert!(label.contains("M ") && label.contains(" Z"), "{label}");
+        assert!(text.contains("fill=\"#000000\" stroke=\"none\""), "{text}");
+        assert!(!text.contains("<text"));
     }
 
     #[test]
@@ -1779,19 +1517,18 @@ mod tests {
     #[test]
     fn title_text_folds_ascii_case_and_draws_the_dot_instead_of_blanking() {
         // Admissible mixed-case text with a dot keeps every mark: "st. mary" folds onto its
-        // capitals and draws the same strokes as its uppercase form.
+        // capitals and draws the same filled glyphs as its uppercase form.
         assert_eq!(
-            text_strokes("st. mary", [0.0, 0.0]),
-            text_strokes("ST. MARY", [0.0, 0.0])
+            text_fills("st. mary", [0.0, 0.0]),
+            text_fills("ST. MARY", [0.0, 0.0])
         );
-        // Five capitals, the dot and nothing for the space.
-        assert_eq!(text_strokes("st. mary", [0.0, 0.0]).len(), 23);
+        assert!(!text_fills("st. mary", [0.0, 0.0]).is_empty());
         // A space or a character without a glyph still advances blank, never fabricated.
-        assert!(text_strokes("    ", [0.0, 0.0]).is_empty());
+        assert!(text_fills("    ", [0.0, 0.0]).is_empty());
     }
 
     #[test]
-    fn the_engineering_punctuation_set_draws_as_strokes() {
+    fn the_engineering_punctuation_set_draws_as_filled_glyphs() {
         // Visual audit finding 11: admissible text kept only capitals, digits, dash and
         // colon; everything else silently blanked. The full set draws now, and the
         // admission gate matches the drawable set exactly.
@@ -1799,9 +1536,21 @@ mod tests {
             ',', ';', '/', '(', ')', '+', '=', '#', '&', '_', '%', '-', ':', 'A', '7', '.',
         ] {
             assert!(draws(ch), "{ch} draws");
+            assert!(
+                !text_fills(&ch.to_string(), [0.0, 0.0]).is_empty(),
+                "{ch} has filled glyphs"
+            );
         }
         assert!(draws(' '), "a space admits and advances blank");
-        assert!(!draws('ä'), "non-ASCII has no stroke glyph");
+        assert!(!draws('ä'), "non-ASCII outside the set refuses");
+        // The Russian alphabet and № draw too (issue 826).
+        for ch in "АБВГДЕЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯЁ№".chars() {
+            assert!(draws(ch), "{ch} draws");
+            assert!(
+                !text_fills(&ch.to_string(), [0.0, 0.0]).is_empty(),
+                "{ch} has filled glyphs"
+            );
+        }
     }
 
     #[test]
@@ -1831,28 +1580,32 @@ mod tests {
     #[test]
     fn a_label_inside_the_body_outline_steps_out_of_it() {
         // Visual audit finding 27: at 1:20 with offset 10 the dimension line sat inside
-        // the body and the label's top strokes landed on the beam's top edge. Given the
-        // body's box the label steps along its normal until the glyph box clears it.
+        // the body and the label's glyphs landed on the beam's top edge. Given the body's
+        // box the label steps along its normal until the glyph box clears it.
         let body_box = [0.0, 0.0, 150.0, 15.0];
-        let label = label_strokes(
+        let label = label_fills(
             "3000",
             [[10.0, 10.0], [140.0, 10.0]],
             [75.0, 0.0],
             Some(body_box),
         );
         let mut low_y = f64::INFINITY;
-        for [[_, ay], [_, by]] in &label {
-            low_y = low_y.min(*ay).min(*by);
+        for contour in &label {
+            for [_, y] in contour {
+                low_y = low_y.min(*y);
+            }
         }
         assert!(
             low_y >= 15.0,
             "every glyph sits past the body's top edge: {low_y}"
         );
         // Without a body to avoid, the placement keeps its base rule.
-        let plain = label_strokes("3000", [[10.0, 10.0], [140.0, 10.0]], [75.0, 0.0], None);
+        let plain = label_fills("3000", [[10.0, 10.0], [140.0, 10.0]], [75.0, 0.0], None);
         let mut plain_low = f64::INFINITY;
-        for [[_, ay], [_, by]] in &plain {
-            plain_low = plain_low.min(*ay).min(*by);
+        for contour in &plain {
+            for [_, y] in contour {
+                plain_low = plain_low.min(*y);
+            }
         }
         assert!(plain_low < 15.0, "the base placement clears the line only");
     }

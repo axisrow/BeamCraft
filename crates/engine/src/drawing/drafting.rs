@@ -609,18 +609,18 @@ fn validate_geometry_for(
             if text.chars().any(char::is_control) {
                 return Err(invalid("drafting", "text must not hold control characters"));
             }
-            // Every admitted character must draw as an original stroke glyph: a text that
+            // Every admitted character must draw as a filled glyph path: a text that
             // silently blanked the marks it cannot draw lied about its own content (visual
-            // audit finding 11). Supported set: capitals (ASCII lowercase folds onto
-            // them), digits, space and the drawing punctuation. The rule gates authoring
-            // only; the decode path re-admits what an older glyph set accepted and the
-            // drawn export refuses instead (the review on the 1111 batch).
+            // audit finding 11). Supported set: capitals (ASCII and Russian lowercase fold
+            // onto them), digits, space, № and the drawing punctuation. The rule gates
+            // authoring only; the decode path re-admits what an older glyph set accepted
+            // and the drawn export refuses instead (the review on the 1111 batch).
             if require_drawable && text.chars().find(|ch| !super::svg::draws(*ch)).is_some() {
                 return Err(invalid(
                     "drafting",
                     "text draws with the drawing's own stroke glyphs; a character outside \
-                     the supported set cannot be drawn faithfully (use ASCII capitals, \
-                     digits and , ; / ( ) + = # & _ % - : .)",
+                     the supported set cannot be drawn faithfully (use ASCII and Russian \
+                     capitals, №, digits and , ; / ( ) + = # & _ % - : .)",
                 ));
             }
         }
@@ -935,13 +935,16 @@ mod tests {
     fn text_admits_only_what_the_stroke_glyphs_draw() {
         // Visual audit finding 11: the CLI accepted text whose marks the export could not
         // draw and silently blanked them. Admission now refuses a character outside the
-        // drawable set, so an admissible text keeps every mark.
+        // drawable set, so an admissible text keeps every mark. The set covers ASCII and
+        // the Russian alphabet (issue 826).
         assert!(validate_geometry(&text("LEVEL +3.500")).is_ok());
         assert!(validate_geometry(&text("MARK B-1 (2 PCS) 50%")).is_ok());
         assert!(validate_geometry(&text("st. mary")).is_ok());
         assert!(validate_geometry(&text("SECTION A-A 1:20")).is_ok());
         assert!(validate_geometry(&text("R_#&=;,/")).is_ok());
-        for hostile in ["Уровень 3,5", "N° 7", "100 µm", "a\tb"] {
+        assert!(validate_geometry(&text("Уровень 3,5")).is_ok());
+        assert!(validate_geometry(&text("КМД 30899-1.3")).is_ok());
+        for hostile in ["Ω", "N° 7", "100 µm", "a\tb", "КМД Ω"] {
             assert!(validate_geometry(&text(hostile)).is_err(), "{hostile}");
         }
     }

@@ -11,12 +11,14 @@
 //! document without a sheet keeps the earlier loose-paper export, and content that does not
 //! fit the frame refuses instead of being rescaled or clipped.
 
+use super::font::{TEXT_HEIGHT_MM, draws, text_fills, text_width};
 use super::svg::{
-    MAX_EXPORT_BYTES, StrokeGroups, circle_strokes, dash_array, drafting_layers, draws, escape,
-    flipped_about, normalized, path, path_element, stroke_groups, text_strokes, text_width,
+    MAX_EXPORT_BYTES, StrokeGroups, TextFills, circle_strokes, contour_strokes, dash_array,
+    drafting_layers, escape, fill_element, flipped_about, normalized, path, path_element,
+    stroke_groups,
 };
 use super::{Drawing, SheetSpec};
-use crate::drawing::pdf::{self, PagePath};
+use crate::drawing::pdf::{self, PageFill, PagePath};
 use crate::drawing::projection::{
     MemberBody, MemberSection, MembersDetailGeometry, MembersDetailProjection, MembersProjection,
     MembersSectionProjection, ProjectedEdge, Projection,
@@ -78,12 +80,13 @@ fn annotation(title: &Option<String>, scale_denominator: f64) -> String {
     }
 }
 
-/// One view's rendered sheet contribution: its id, geometry strokes and annotation strokes,
-/// keyed for the SVG `data-view` paths.
-type RenderedView = (String, Vec<[[f64; 2]; 2]>, Vec<[[f64; 2]; 2]>);
+/// One view's rendered sheet contribution: its id, geometry strokes and annotation glyph
+/// fills, keyed for the SVG `data-view` paths.
+type RenderedView = (String, Vec<[[f64; 2]; 2]>, TextFills);
 
 /// One rendered sheet layer in draw order: the SVG class, its optional view or drafting
-/// key, its authored dash pattern and its paper-millimetre strokes.
+/// key, its authored dash pattern, its paper-millimetre strokes and its text's filled
+/// glyph contours.
 pub(super) struct SheetLayer {
     /// The SVG class: frame, titleblock, body, viewtitle, membermark, detailmark or
     /// drafting.
@@ -96,6 +99,8 @@ pub(super) struct SheetLayer {
     pub dash: Option<&'static [f64]>,
     /// Paper-millimetre strokes of the layer.
     pub strokes: Vec<[[f64; 2]; 2]>,
+    /// Paper-millimetre filled glyph contours of the layer's text.
+    pub fills: TextFills,
 }
 
 /// The whole rendered sheet in paper millimetres, shared by the SVG and PDF writers so
@@ -111,6 +116,8 @@ pub(super) struct SheetLayout {
     pub layers: Vec<SheetLayer>,
     /// The primary view's dimension groups, keeping the loose-paper classes.
     pub primary: StrokeGroups,
+    /// The primary view's dimension label, drawn as filled glyphs beside its line.
+    pub label_fills: TextFills,
 }
 
 /// The `data-view` or `data-drafting` key of one layer, for the SVG path element.
@@ -170,11 +177,7 @@ fn render_view(
         centre_x - text_width(&label) / 2.0,
         bottom - VIEW_TITLE_GAP_MM,
     ];
-    Ok((
-        id.to_string(),
-        strokes,
-        normalized(text_strokes(&label, place))?,
-    ))
+    Ok((id.to_string(), strokes, text_fills(&label, place)))
 }
 
 /// Finds the first candidate origin whose bounded text box clears every placed text box
@@ -232,21 +235,21 @@ fn member_mark_layer<'a>(
     placed: &mut Vec<[f64; 4]>,
     drawn: &[[[f64; 2]; 2]],
 ) -> Result<Option<SheetLayer>, CommandError> {
-    let mut strokes = Vec::new();
+    let mut fills: TextFills = TextFills::new();
     for (element, edges) in members {
         let Some(text) = marks.get(element) else {
             continue;
         };
-        // A mark text the stroke glyphs cannot draw advances a blank gap and the drawn
-        // export would silently lie about its content (visual audit finding 11): refuse
-        // the drawn surface honestly, exactly like an undrawable title block field.
+        // A mark text the admitted set cannot draw draws nothing and the export would
+        // silently lie about its content (visual audit finding 11): refuse the drawn
+        // surface honestly, exactly like an undrawable title block field.
         if text.chars().any(|ch| !draws(ch)) {
             return Err(CommandError::new(
                 ErrorCode::InvalidArgument,
                 "drawing_sheet",
                 "a member mark draws with the drawing's own stroke glyphs; a character \
-                 outside the supported set cannot be drawn faithfully (use ASCII \
-                 capitals, digits and , ; / ( ) + = # & _ % - : .)",
+                 outside the supported set cannot be drawn faithfully (use ASCII and \
+                 Russian capitals, №, digits and , ; / ( ) + = # & _ % - : .)",
             ));
         }
         if edges.is_empty() {
@@ -271,7 +274,7 @@ fn member_mark_layer<'a>(
         let steps = (0..=DETAIL_CALLOUT_SEARCH_LINES + placed.len())
             .map(|step| [start[0], start[1] + step as f64 * DETAIL_CALLOUT_LINE_MM]);
         let origin = clear_text_origin(start, width, steps, placed, drawn);
-        strokes.extend(text_strokes(text, origin));
+        fills.extend(text_fills(text, origin));
         placed.push([
             origin[0],
             origin[1],
@@ -279,7 +282,7 @@ fn member_mark_layer<'a>(
             origin[1] + DETAIL_CALLOUT_LINE_MM,
         ]);
     }
-    if strokes.is_empty() {
+    if fills.is_empty() {
         return Ok(None);
     }
     Ok(Some(SheetLayer {
@@ -287,7 +290,8 @@ fn member_mark_layer<'a>(
         data_view: Some(view_id.to_string()),
         data_drafting: None,
         dash: None,
-        strokes: normalized(strokes)?,
+        strokes: Vec::new(),
+        fills,
     }))
 }
 
@@ -355,7 +359,7 @@ fn layout(
             }
         })
         .collect::<Result<Vec<&MembersDetailGeometry>, _>>()?;
-    let (groups, _) = stroke_groups(primary)?;
+    let (groups, label_fills, _) = stroke_groups(primary)?;
     let [width_mm, height_mm] = sheet.size.size_mm();
     let inset = sheet.frame.inset_mm;
     let [inner_x, inner_y] = [width_mm - inset, height_mm - inset];
@@ -400,13 +404,11 @@ fn layout(
         &drawing.spec().name,
         format!("{}", drawing.spec().view.scale_denominator),
     );
+    let mut block_text: TextFills = TextFills::new();
     for (index, (label, value)) in rows.iter().enumerate() {
-        let baseline = inset + index as f64 * row_height + (row_height - 3.5) / 2.0;
-        block.extend(text_strokes(
-            label,
-            [block_x + TITLE_BLOCK_PAD_MM, baseline],
-        ));
-        block.extend(text_strokes(
+        let baseline = inset + index as f64 * row_height + (row_height - TEXT_HEIGHT_MM) / 2.0;
+        block_text.extend(text_fills(label, [block_x + TITLE_BLOCK_PAD_MM, baseline]));
+        block_text.extend(text_fills(
             value,
             [
                 block_x + TITLE_BLOCK_LABEL_MM + TITLE_BLOCK_PAD_MM,
@@ -438,6 +440,7 @@ fn layout(
             data_drafting: None,
             dash: None,
             strokes: frame,
+            fills: TextFills::new(),
         },
         SheetLayer {
             class: "titleblock",
@@ -445,6 +448,7 @@ fn layout(
             data_drafting: None,
             dash: None,
             strokes: block,
+            fills: block_text,
         },
     ];
     for (view, members) in drawing.views().iter().zip(placed_resolved.iter().copied()) {
@@ -465,13 +469,15 @@ fn layout(
             data_drafting: None,
             dash: None,
             strokes,
+            fills: TextFills::new(),
         });
         layers.push(SheetLayer {
             class: "viewtitle",
             data_view: Some(id),
             data_drafting: None,
             dash: None,
-            strokes: title,
+            strokes: Vec::new(),
+            fills: title,
         });
     }
     for (section, members) in drawing
@@ -505,13 +511,15 @@ fn layout(
             data_drafting: None,
             dash: None,
             strokes: body,
+            fills: TextFills::new(),
         });
         layers.push(SheetLayer {
             class: "viewtitle",
             data_view: Some(id),
             data_drafting: None,
             dash: None,
-            strokes: title,
+            strokes: Vec::new(),
+            fills: title,
         });
     }
     for (detail, geometry) in drawing
@@ -544,21 +552,29 @@ fn layout(
             data_drafting: None,
             dash: None,
             strokes: body,
+            fills: TextFills::new(),
         });
         layers.push(SheetLayer {
             class: "viewtitle",
             data_view: Some(id),
             data_drafting: None,
             dash: None,
-            strokes: title,
+            strokes: Vec::new(),
+            fills: title,
         });
     }
     // Everything already drawn on the sheet, the primary view's dimension groups included:
     // a member mark or a callout name must not sit on a body edge, a title or a dimension,
     // where a line would strike through its text (the recheck of visual audit finding 8).
+    // Text glyph contours contribute their polygon edges like any stroke.
     let mut drawn: Vec<[[f64; 2]; 2]> = layers
         .iter()
         .flat_map(|layer| layer.strokes.iter().copied())
+        .chain(
+            layers
+                .iter()
+                .flat_map(|layer| contour_strokes(&layer.fills)),
+        )
         .chain(groups.iter().flatten().copied())
         .collect();
     // Every member with a stored mark carries its position mark beside its own projected
@@ -578,6 +594,7 @@ fn layout(
     )?;
     if let Some(layer) = primary_mark {
         drawn.extend(layer.strokes.iter().copied());
+        drawn.extend(contour_strokes(&layer.fills));
         layers.push(layer);
     }
     for (view, members) in drawing.views().iter().zip(placed_resolved.iter().copied()) {
@@ -638,8 +655,9 @@ fn layout(
     // where the magnified content comes from (visual audit finding 8). The mark belongs
     // to the detail and draws in the parent's paper space, which the sheet shares.
     let mut callouts: Vec<[f64; 4]> = Vec::new();
+    let mut callout_fills: TextFills = TextFills::new();
     for (detail, _) in drawing.details().iter().zip(detail_resolved) {
-        let mut mark = circle_strokes(detail.center_paper_mm, detail.radius_mm)?;
+        let mark = circle_strokes(detail.center_paper_mm, detail.radius_mm)?;
         // The detail's own circle strikes too: a later callout must clear it like any
         // stroke already on the sheet.
         drawn.extend(mark.iter().copied());
@@ -669,9 +687,9 @@ fn layout(
                 origin[0] + width,
                 origin[1] + DETAIL_CALLOUT_LINE_MM,
             ]);
-            let text = text_strokes(title, origin);
-            drawn.extend(text.iter().copied());
-            mark.extend(text);
+            let text = text_fills(title, origin);
+            drawn.extend(contour_strokes(&text));
+            callout_fills.extend(text);
         }
         layers.push(SheetLayer {
             class: "detailmark",
@@ -679,6 +697,7 @@ fn layout(
             data_drafting: None,
             dash: None,
             strokes: normalized(mark)?,
+            fills: std::mem::take(&mut callout_fills),
         });
     }
     // Drawn objects on visible layers sit above the views they annotate.
@@ -689,6 +708,7 @@ fn layout(
             data_drafting: Some(layer.id),
             dash: dash_array(layer.line_type),
             strokes: layer.strokes,
+            fills: layer.fills,
         });
     }
     layers.push(SheetLayer {
@@ -696,15 +716,26 @@ fn layout(
         data_view: Some(spec.view.id.to_string()),
         data_drafting: None,
         dash: None,
-        strokes: primary_title,
+        strokes: Vec::new(),
+        fills: primary_title,
     });
     // Every stroke must lie inside the frame; content that does not fit refuses instead
     // of being silently rescaled or clipped.
     for [x, y] in layers
         .iter()
-        .flat_map(|layer| layer.strokes.iter())
-        .chain(groups.iter().flatten())
-        .flat_map(|stroke| [stroke[0], stroke[1]])
+        .flat_map(|layer| {
+            layer
+                .strokes
+                .iter()
+                .flat_map(|stroke| [stroke[0], stroke[1]])
+                .chain(layer.fills.iter().flatten().copied())
+        })
+        .chain(
+            groups
+                .iter()
+                .flatten()
+                .flat_map(|stroke| [stroke[0], stroke[1]]),
+        )
     {
         if x < inset || x > inner_x || y < inset || y > inner_y {
             return Err(CommandError::new(
@@ -717,15 +748,22 @@ fn layout(
     // Nor may any content stroke cross the title block's interior: a view, its annotation or
     // a drafting object drawn over the block refuses like content beyond the frame (issue
     // 546). Segments are clipped against the block, since a stroke can cross it with both
-    // ends outside; touching the block's border is allowed.
+    // ends outside; touching the block's border is allowed. A text's glyph contours
+    // contribute their polygon edges the same way.
     let block_box = [[block_x, inset], [inner_x, inset + TITLE_BLOCK_HEIGHT_MM]];
-    if layers
+    let overlaps_block = layers
         .iter()
         .filter(|layer| !matches!(layer.class, "frame" | "titleblock"))
-        .flat_map(|layer| layer.strokes.iter())
-        .chain(groups.iter().flatten())
-        .any(|stroke| crosses_interior(*stroke, block_box))
-    {
+        .flat_map(|layer| {
+            layer
+                .strokes
+                .iter()
+                .copied()
+                .chain(contour_strokes(&layer.fills))
+        })
+        .chain(groups.iter().flatten().copied())
+        .any(|stroke| crosses_interior(stroke, block_box));
+    if overlaps_block {
         return Err(CommandError::new(
             ErrorCode::LimitExceeded,
             "drawing_sheet",
@@ -756,14 +794,16 @@ fn layout(
         metadata,
         layers,
         primary: groups,
+        label_fills,
     })
 }
 
-/// Renders the exact resolved published geometry of every view as deterministic
-/// stroke-only sheet SVG bytes, upright in SVG's Y-down space. The document must carry an
-/// admitted sheet and fully resolved views; anything unresolved, out of the frame or over
-/// the byte cap refuses. Every view is annotated below its geometry with its title and
-/// display scale, and every drawn object on a visible layer renders on the sheet.
+/// Renders the exact resolved published geometry of every view as deterministic vector
+/// sheet SVG bytes, upright in SVG's Y-down space: strokes for geometry, filled glyph
+/// paths for text. The document must carry an admitted sheet and fully resolved views;
+/// anything unresolved, out of the frame or over the byte cap refuses. Every view is
+/// annotated below its geometry with its title and display scale, and every drawn object
+/// on a visible layer renders on the sheet.
 #[allow(clippy::too_many_arguments)]
 pub fn export_svg(
     drawing: &Drawing,
@@ -803,26 +843,36 @@ pub fn export_svg(
         layout.metadata,
     );
     for layer in &layout.layers {
-        text.push_str(&path_element(
-            layer.class,
-            layer_key(layer),
-            layer.dash,
-            &layer.strokes,
-            layout.height_mm,
-        ));
+        if !layer.strokes.is_empty() {
+            text.push_str(&path_element(
+                layer.class,
+                layer_key(layer),
+                layer.dash,
+                &layer.strokes,
+                layout.height_mm,
+            ));
+        }
+        if !layer.fills.is_empty() {
+            text.push_str(&fill_element(
+                layer.class,
+                layer_key(layer),
+                &layer.fills,
+                layout.height_mm,
+            ));
+        }
     }
-    let [body, extension, line, arrows, label] = layout.primary;
+    let [body, extension, line, arrows] = layout.primary;
     let top = layout.height_mm;
     text.push_str(&format!(
         "<path class=\"body\" d=\"{}\"/>\n<path class=\"extension\" d=\"{}\"/>\n\
-         <path class=\"dimension\" d=\"{}\"/>\n<path class=\"arrow\" d=\"{}\"/>\n\
-         <path class=\"label\" d=\"{}\"/>\n</g>\n</svg>\n",
+         <path class=\"dimension\" d=\"{}\"/>\n<path class=\"arrow\" d=\"{}\"/>\n",
         path(&flipped_about(body, top)),
         path(&flipped_about(extension, top)),
         path(&flipped_about(line, top)),
         path(&flipped_about(arrows, top)),
-        path(&flipped_about(label, top)),
     ));
+    text.push_str(&fill_element("label", None, &layout.label_fills, top));
+    text.push_str("</g>\n</svg>\n");
     if text.len() > MAX_EXPORT_BYTES {
         return Err(CommandError::new(
             ErrorCode::LimitExceeded,
@@ -833,9 +883,9 @@ pub fn export_svg(
     Ok(text.into_bytes())
 }
 
-/// Renders the exact resolved published sheet as a deterministic stroke-only PDF on the
-/// sheet's own paper: the same fixed sheet the SVG surface renders, with the frame, the
-/// title block, every resolved view and every drawn object on a visible layer. Anything
+/// Renders the exact resolved published sheet as a deterministic vector PDF on the sheet's
+/// own paper: the same fixed sheet the SVG surface renders, with the frame, the title
+/// block, every resolved view and every drawn object on a visible layer. Anything
 /// unresolved, out of the frame or over the byte cap refuses.
 #[allow(clippy::too_many_arguments)]
 pub fn export_pdf(
@@ -873,10 +923,24 @@ pub fn export_pdf(
         strokes: group.clone(),
         dash_mm: None,
     }));
+    let mut fill_runs: Vec<TextFills> = layout
+        .layers
+        .iter()
+        .map(|layer| layer.fills.clone())
+        .chain(std::iter::once(layout.label_fills.clone()))
+        .collect();
+    fill_runs.retain(|run| !run.is_empty());
+    let fills: Vec<PageFill> = fill_runs
+        .iter()
+        .map(|run| PageFill {
+            contours: run.clone(),
+        })
+        .collect();
     pdf::write_page(
         layout.width_mm,
         layout.height_mm,
         &paths,
+        &fills,
         [0.0, 0.0],
         &drawing.spec().name,
         &layout.metadata,
@@ -1043,6 +1107,74 @@ mod tests {
             .iter()
             .map(|(id, text)| (ElementId::parse(id).unwrap(), (*text).to_owned()))
             .collect()
+    }
+
+    #[test]
+    fn a_cyrillic_title_block_publishes_and_draws_filled_glyphs() {
+        // Issue 826: a Cyrillic title block passes admission, renders as filled glyph
+        // paths in the export and reproduces byte-identically across runs; the whole
+        // admitted-set inventory stays under the byte cap.
+        let fixture = sheet_drawing(Sheet::A4, &[]);
+        let mut s = fixture.spec().clone();
+        s.sheet.as_mut().unwrap().title.project = "30899-1.3-КМД".to_owned();
+        s.sheet.as_mut().unwrap().title.author = "Кузнецов".to_owned();
+        let drawing = Drawing::admit(s).unwrap();
+        let version = DocumentVersionId::parse(C).unwrap();
+        let bytes = export_svg(
+            &drawing,
+            version,
+            &projection(),
+            &primary_members(),
+            &[],
+            &[],
+            &[],
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let text = std::str::from_utf8(&bytes).unwrap();
+        assert!(
+            text.contains("<path class=\"titleblock\" d=\"M"),
+            "the title block's text paints as fills: {text}"
+        );
+        assert!(text.contains(" Z"), "{text}");
+        assert!(!text.contains("<text"), "{text}");
+        let second = export_svg(
+            &drawing,
+            version,
+            &projection(),
+            &primary_members(),
+            &[],
+            &[],
+            &[],
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            bytes, second,
+            "the Cyrillic sheet reproduces byte-identically"
+        );
+        // The whole admitted-set inventory draws inside the sheet and the cap: the
+        // alphabet across the project cell, the digits and punctuation in the author cell.
+        let mut s = fixture.spec().clone();
+        s.sheet.as_mut().unwrap().title.project = "АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ№".to_owned();
+        s.sheet.as_mut().unwrap().title.author = "0123456789 ,.;:/()+ =#&_%-".to_owned();
+        let drawing = Drawing::admit(s).unwrap();
+        let bytes = export_svg(
+            &drawing,
+            version,
+            &projection(),
+            &primary_members(),
+            &[],
+            &[],
+            &[],
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(
+            bytes.len() <= MAX_EXPORT_BYTES,
+            "the whole inventory stays under the cap: {}",
+            bytes.len()
+        );
     }
 
     #[test]
@@ -1738,21 +1870,28 @@ mod tests {
             text.contains(&format!("class=\"detailmark\" data-view=\"{DETAIL}\"")),
             "{text}"
         );
-        // The parent-side mark carries the detail's name beside the circle: more strokes
-        // than the circle's own chords, and the name's glyphs drawn outside the circle.
-        let mark = text
-            .split(&format!(
-                "<path class=\"detailmark\" data-view=\"{DETAIL}\" d=\""
-            ))
-            .nth(1)
-            .unwrap_or_default();
+        // The parent-side mark carries the detail's name beside the circle: the circle
+        // paints as the stroke path and the name as the layer's filled glyph path.
+        let prefix = format!("<path class=\"detailmark\" data-view=\"{DETAIL}\" d=\"");
+        let mut parts = text.split(&prefix);
+        assert!(
+            parts.next().is_some(),
+            "the circle stroke path draws: {text}"
+        );
+        let mark = parts.next().unwrap_or_default();
         let mark = mark.split("\"/>").next().unwrap_or_default();
         let circle_only = circle_strokes([0.0, 0.0], 5.0)
             .map(|c| c.len())
             .unwrap_or(0);
         assert!(
-            mark.matches(" L ").count() > circle_only,
-            "the callout names the detail beside its circle: {mark}"
+            mark.matches(" L ").count() >= circle_only - 1,
+            "the circle strokes draw: {mark}"
+        );
+        let fills = parts.next().unwrap_or_default();
+        let fills = fills.split("\"/>").next().unwrap_or_default();
+        assert!(
+            fills.contains(" Z"),
+            "the callout names the detail beside its circle: {fills}"
         );
         // The detail's own boundary ring: its body layer holds the mapped circle, at
         // least the 16-chord floor of the tessellation.
@@ -1797,14 +1936,15 @@ mod tests {
         )
         .unwrap();
         let text = std::str::from_utf8(&bytes).unwrap();
-        // Both marks share one circle; the second name sits a line further from it, so the
-        // second mark's vertical extent is a line taller, whatever the SVG's y direction.
-        let extent = |id: &str| -> f64 {
+        // Both marks share one circle; the second name sits a line further from it: the
+        // names' filled glyph paths (one per layer) sit on different lines, whatever the
+        // SVG's y direction.
+        let low_of = |id: &str| -> f64 {
             let mark = text
                 .split(&format!(
                     "<path class=\"detailmark\" data-view=\"{id}\" d=\""
                 ))
-                .nth(1)
+                .nth(2)
                 .unwrap_or_default();
             let mark = mark.split("\"/>").next().unwrap_or_default();
             let numbers: Vec<f64> = mark
@@ -1815,15 +1955,13 @@ mod tests {
                 .chunks(2)
                 .filter_map(|p| p.get(1).copied())
                 .collect();
-            let high = ys.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            let low = ys.iter().copied().fold(f64::INFINITY, f64::min);
-            high - low
+            ys.iter().copied().fold(f64::INFINITY, f64::min)
         };
         assert!(
-            extent(SECOND) - extent(FIRST) >= 3.5,
+            (low_of(SECOND) - low_of(FIRST)).abs() >= 3.5,
             "the two callouts sit on different lines: {} vs {}",
-            extent(FIRST),
-            extent(SECOND)
+            low_of(FIRST),
+            low_of(SECOND)
         );
     }
 
@@ -1864,18 +2002,19 @@ mod tests {
             .iter()
             .find(|layer| layer.class == "detailmark")
             .unwrap();
-        // The name's strokes are those off the circle.
+        // The name's glyph contours are those off the circle.
         let off_circle = |[x, y]: [f64; 2]| ((x - 15.0).powi(2) + (y - 20.0).powi(2)).sqrt() > 5.5;
-        let text: Vec<[[f64; 2]; 2]> = mark
-            .strokes
+        let text: Vec<[f64; 2]> = mark
+            .fills
             .iter()
+            .flatten()
             .copied()
-            .filter(|[a, b]| off_circle(*a) || off_circle(*b))
+            .filter(|point| off_circle(*point))
             .collect();
         assert!(!text.is_empty(), "the callout carries its name");
         let mut low = [f64::INFINITY; 2];
         let mut high = [f64::NEG_INFINITY; 2];
-        for point in text.iter().flatten() {
+        for point in &text {
             low = [low[0].min(point[0]), low[1].min(point[1])];
             high = [high[0].max(point[0]), high[1].max(point[1])];
         }
@@ -2017,12 +2156,25 @@ mod tests {
     }
 
     #[test]
-    fn an_undrawable_member_mark_refuses_the_drawn_export() {
-        // A mark the stroke glyphs cannot draw would advance a blank gap and the export
-        // would silently lie about its content: the drawn surface refuses, typed.
+    fn a_cyrillic_member_mark_draws_and_an_undrawable_one_refuses() {
+        // A mark the admitted set cannot draw would advance a blank gap and the export
+        // would silently lie about its content: the drawn surface refuses, typed. A
+        // Cyrillic mark draws (issue 826).
         let version = DocumentVersionId::parse(C).unwrap();
         let drawing = sheet_drawing(Sheet::A4, &[]);
         let named = marks(&[(MEMBER, "Б1")]);
+        export_svg(
+            &drawing,
+            version,
+            &projection(),
+            &primary_members(),
+            &[],
+            &[],
+            &[],
+            &named,
+        )
+        .expect("the Cyrillic mark draws");
+        let named = marks(&[(MEMBER, "Б1Ω")]);
         let refusal = export_svg(
             &drawing,
             version,
@@ -2118,30 +2270,44 @@ mod tests {
     }
 
     #[test]
-    fn the_title_block_admits_only_what_the_stroke_glyphs_draw() {
-        // Review round 2: the title block's project and author draw through the stroke
-        // glyphs, so an admitted Cyrillic field would blank its own marks in the drawn
-        // block. Both admission entry points refuse it.
+    fn the_title_block_admits_cyrillic_and_refuses_outside_the_set() {
+        // Issue 826: the title block draws Russian text as filled glyph paths, so a
+        // Cyrillic project or author admits at both entry points and renders its marks; a
+        // character outside the admitted set still refuses (visual audit finding 11).
         let fixture = sheet_drawing(Sheet::A4, &[]);
-        assert!(Drawing::admit(fixture.spec().clone()).is_ok());
         let mut s = fixture.spec().clone();
         s.sheet.as_mut().unwrap().title.author = "Кузнецов".to_owned();
+        assert!(
+            Drawing::admit(s.clone()).is_ok(),
+            "the Cyrillic author admits"
+        );
+        s.sheet.as_mut().unwrap().title.project = "Мост".to_owned();
+        assert!(Drawing::admit(s).is_ok(), "the Cyrillic project admits");
+        let mut project_sheet = sheet(Sheet::A4);
+        project_sheet.title.project = "Мост".to_owned();
+        assert!(
+            fixture
+                .clone()
+                .without_sheet()
+                .with_sheet(project_sheet)
+                .is_ok(),
+            "with_sheet admits Cyrillic like admit"
+        );
+        let mut s = fixture.spec().clone();
+        s.sheet.as_mut().unwrap().title.author = "Ω".to_owned();
         assert_eq!(
             Drawing::admit(s).unwrap_err().field,
             "sheet_author",
-            "the author refuses at admission"
+            "a character outside the set refuses"
         );
-        let mut s = fixture.spec().clone();
-        s.sheet.as_mut().unwrap().title.project = "Мост".to_owned();
+        let mut project_sheet = sheet(Sheet::A4);
+        project_sheet.title.project = "Ω".to_owned();
         assert_eq!(
-            Drawing::admit(s).unwrap_err().field,
-            "sheet_project",
-            "the project refuses at admission"
-        );
-        let mut sheet = sheet(Sheet::A4);
-        sheet.title.project = "Мост".to_owned();
-        assert_eq!(
-            fixture.without_sheet().with_sheet(sheet).unwrap_err().field,
+            fixture
+                .without_sheet()
+                .with_sheet(project_sheet)
+                .unwrap_err()
+                .field,
             "sheet_project",
             "with_sheet refuses like admit"
         );

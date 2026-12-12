@@ -8,6 +8,7 @@
 //! must enter through [`Drawing::admit`] before it can authorize any of them.
 
 pub mod drafting;
+mod font;
 pub mod pdf;
 pub mod print;
 pub mod projection;
@@ -294,11 +295,11 @@ fn validate_title(title: &Option<String>) -> Result<(), CommandError> {
     Ok(())
 }
 
-/// Validates the sheet's authored title block. Both fields draw through the stroke
-/// glyphs on the sheet's title block, so a character they cannot draw refuses here: an
-/// admitted Cyrillic author or project name would otherwise blank its own marks in the
-/// drawn title block (visual audit finding 11, review round 2). The bounded label rule
-/// itself stays `SheetSpec::admit`'s.
+/// Validates the sheet's authored title block. Both fields draw as filled glyph paths from
+/// the bundled font, so a character outside the admitted set refuses here: an admitted
+/// character without glyphs would otherwise blank its own marks in the drawn title block
+/// (visual audit finding 11, review round 2). The bounded label rule itself stays
+/// `SheetSpec::admit`'s.
 fn validate_title_block(sheet: &SheetSpec) -> Result<(), CommandError> {
     for (field, text) in [
         ("sheet_project", &sheet.title.project),
@@ -308,15 +309,15 @@ fn validate_title_block(sheet: &SheetSpec) -> Result<(), CommandError> {
             return Err(invalid(
                 field,
                 "title block draws with the drawing's own stroke glyphs; a character \
-                 outside the supported set cannot be drawn faithfully (use ASCII \
-                 capitals, digits and , ; / ( ) + = # & _ % - : .)",
+                 outside the supported set cannot be drawn faithfully (use ASCII and \
+                 Russian capitals, №, digits and , ; / ( ) + = # & _ % - : .)",
             ));
         }
     }
     Ok(())
 }
 
-/// The glyph half of one authored text field: a character the stroke glyphs cannot draw
+/// The glyph half of one authored text field: a character the admitted set cannot draw
 /// advances a blank gap in the drawn output and the text silently lies about its content
 /// (visual audit finding 11).
 fn refuse_undrawable(field: &'static str, text: &str) -> Result<(), CommandError> {
@@ -324,8 +325,8 @@ fn refuse_undrawable(field: &'static str, text: &str) -> Result<(), CommandError
         return Err(invalid(
             field,
             "text draws with the drawing's own stroke glyphs; a character outside the \
-             supported set cannot be drawn faithfully (use ASCII capitals, digits \
-             and , ; / ( ) + = # & _ % - : .)",
+             supported set cannot be drawn faithfully (use ASCII and Russian capitals, \
+             №, digits and , ; / ( ) + = # & _ % - : .)",
         ));
     }
     Ok(())
