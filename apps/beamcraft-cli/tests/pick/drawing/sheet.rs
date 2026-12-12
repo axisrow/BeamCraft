@@ -196,7 +196,8 @@ fn a_sized_sheet_reproduces_its_output_and_travels_the_wire() {
     assert!(text_out.contains("class=\"frame\""));
     assert!(text_out.contains("class=\"titleblock\""));
     assert!(text_out.contains(&format!("data-view=\"{TOP}\"")));
-    // The title block text is contributor-original strokes; no font text is embedded.
+    // The title block text paints as filled glyph paths of the bundled Liberation Sans;
+    // no font text element is embedded.
     assert!(!text_out.contains("<text"));
 
     // The pdf print honours the document's sheet size without --sheet.

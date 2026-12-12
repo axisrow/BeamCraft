@@ -231,8 +231,9 @@ budget. Placement changes only through `Drawing::with_sheet` / `without_sheet` (
 `edit-sheet`, same replay discipline and no model store).
 
 The whole-sheet export (`drawing::sheet::export_svg`) renders one exact published version as
-deterministic stroke-only SVG: frame, title block (contributor-original stroke glyphs, no
-font or embedded text), every resolved placed view and the primary view's dimension groups.
+deterministic vector SVG: frame, title block (text as filled glyph paths derived from the
+bundled Liberation Sans, no font or embedded text), every resolved placed view and the
+primary view's dimension groups.
 Anything unresolved refuses; every stroke must lie inside the frame — content that does not
 fit refuses instead of being rescaled or clipped. A document without a sheet keeps the
 loose-paper export of section 6, and `--format pdf` defaults its print sheet to the
@@ -247,8 +248,9 @@ document's sheet size.
 - `beamcraft-engine::drawing` — admission (`Drawing::admit`), view/dimension specs, placed
   views (`views`), drawn objects (`drafting`), the sheet (`sheet`), re-export of the pin and
   freshness states; `projection` (including per-view `resolve_view`), `svg`, `pdf`, `print`
-  and `sheet` submodules. `pdf` renders one published version as stroke-only PDF 1.4 (no
-  font is embedded or referenced); `print` is the print pipeline shape: resolved strokes laid
+  and `sheet` submodules. `pdf` renders one published version as PDF 1.4 of strokes and
+  filled glyph paths (no font is embedded or referenced); `print` is the print pipeline
+  shape: resolved strokes and fills laid
   out 1:1, centred on a fixed A4–A0 sheet, refusing instead of rescaling; `sheet` is the
   whole-sheet renderer of section 6c.
 - `apps/beamcraft-cli` — `preview-drawing`, `create-drawing`, `refresh-drawing`,
