@@ -628,15 +628,9 @@ fn delay(total: Duration) -> bool {
     !process::CANCELLED.load(Ordering::Relaxed)
 }
 
-/// Waits for a quiet machine before a slot holder launches; a platform without a load average
-/// starts at once.
+/// Waits for a quiet machine before a slot holder launches.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn quiet_window() -> Result<()> {
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        eprintln!("gate: this platform reports no load average; the quiet window is not checked");
-        return Ok(());
-    }
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     quiet_after(load_average, |pause| {
         if delay(pause) {
             Ok(())
@@ -644,6 +638,13 @@ pub fn quiet_window() -> Result<()> {
             fail("cancelled while waiting for a quiet machine")
         }
     })
+}
+
+/// Starts at once: this platform reports no load average to wait for.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn quiet_window() -> Result<()> {
+    eprintln!("gate: this platform reports no load average; the quiet window is not checked");
+    Ok(())
 }
 
 /// Waits until `PROBES` consecutive probes 30 seconds apart all sit below the ceilings; a probe
