@@ -146,6 +146,14 @@ yanked = "warn"
 # `legacy-zip` feature (Shrink/Reduce/Implode decoders); `openusd` enables neither, so that code is
 # not compiled. BeamCraft has no direct `zip` use. Revisit when `openusd` moves to `zip` 9, when
 # its `zip` features change, or when a USDZ extraction or streaming path is added.
+# RUSTSEC-2026-0192 is a maintenance notice, not a vulnerability: the author of `ttf-parser`
+# has stated the crate will not receive further fixes. BeamCraft pins the unmodified 0.25.1
+# release and uses it only to parse the bundled, SHA-256-pinned Liberation Sans file inside
+# `crates/engine/src/drawing/font.rs`; no font data from untrusted input is ever parsed, and
+# the crate is zero-unsafe and feature-complete for glyph outlines. The maintained
+# alternative (`skrifa`) is a larger API migration; revisit when the sheet-text follow-up in
+# Apibim-com/BeamCraft#954 lands, when a maintained drop-in fork appears, or when the bundled
+# font file changes.
 ignore = [
     { id = "RUSTSEC-2026-0367", reason = "zip extract() only; openusd 0.8.0 never extracts, BeamCraft never extracts archives" },
     { id = "RUSTSEC-2026-0368", reason = "zip extract() only; openusd 0.8.0 never extracts, BeamCraft never extracts archives" },
@@ -155,4 +163,5 @@ ignore = [
     { id = "RUSTSEC-2026-0546", reason = "zip extract() only; openusd 0.8.0 never extracts, BeamCraft never extracts archives" },
     { id = "RUSTSEC-2026-0547", reason = "zip legacy-zip feature only; openusd 0.8.0 builds zip without legacy-zip, so the Shrink/Reduce/Implode decoders are not compiled" },
     { id = "RUSTSEC-2026-0548", reason = "zip ZipStreamReader/read_zipfile_from_stream only; openusd 0.8.0 reads through ZipArchive and never streams, BeamCraft never extracts archives" },
+    { id = "RUSTSEC-2026-0192", reason = "ttf-parser maintenance notice only; the pinned 0.25.1 parses only the bundled SHA-256-pinned Liberation Sans asset, never untrusted font input" },
 ]
