@@ -124,6 +124,26 @@ fn a_base_update_during_ci_cannot_receive_a_current_verdict() {
 }
 
 #[test]
+fn a_green_pr_snapshot_can_lag_behind_the_target_branch() {
+    let old = "1".repeat(40);
+    let new = "2".repeat(40);
+    let pr = serde_json::json!({"head":{"sha":"head"},"base":{"ref":"release/v1","sha":old}});
+    // Both the event and the refreshed PR can still name yesterday's base.
+    github::current_pr_matches(&pr, &pr).unwrap();
+    let mut target = serde_json::json!({"ref":"refs/heads/release/v1","object":{"sha":old}});
+    github::check_base_ref(&pr, &target).unwrap();
+    target["object"]["sha"] = new.clone().into();
+    let error = github::check_base_ref(&pr, &target)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains(&old) && error.contains(&new), "{error}");
+    target["object"]["sha"] = old.into();
+    target["ref"] = "refs/heads/another".into();
+    assert!(github::check_base_ref(&pr, &target).is_err());
+    assert!(github::check_base_ref(&pr, &serde_json::Value::Null).is_err());
+}
+
+#[test]
 fn integration_receipt_matches_content_not_the_merge_method_commit_id() {
     let r = success();
     github::validate_merged(&r, &r.commit, &r.tree, &r.tree).unwrap();

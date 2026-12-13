@@ -84,6 +84,18 @@ the first one and no run ends cancelled because of a publish; the first run find
 through its own grace-window poll, and publication verifies the stored block and fails loudly
 instead of exiting silently without one.
 
+Immediately before an authorized merge, recheck the published evidence from a trusted checkout.
+
+```sh
+cargo run --locked -p beamcraft-test-gate -- verify-pr --pr NUMBER
+```
+
+GitHub can keep returning the old base SHA in an open PR after the target branch advances.
+`publish`, `ci-verdict` and `verify-pr` also read the target branch ref directly. A completed
+CI run can predate a later base update. `verify-pr` checks the open PR's receipt, head tree,
+scope and ancestry against the current target without modifying the PR. If the base moved,
+update the PR branch, rerun the gate and publish the new report. Recheck if either ref moves.
+
 Make `CI verdict` the required PR check and require branches to be up to date in the integration
 branch's GitHub protection/ruleset. The verdict rechecks live head/base before it succeeds;
 the repository rule also blocks previously completed green checks after a later base update.

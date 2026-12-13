@@ -9,6 +9,7 @@ fn usage() {
     eprintln!(
         "beamcraft-test-gate check [--scope full|cli] [--base REF] [--ui-independent-reason TEXT] [--report PATH]\n\
 beamcraft-test-gate publish --report PATH --pr NUMBER [--repo OWNER/NAME]\n\
+beamcraft-test-gate verify-pr --pr NUMBER [--repo OWNER/NAME]\n\
 beamcraft-test-gate ci-plan\n\
 beamcraft-test-gate ci-archive --output DIR\n\
 beamcraft-test-gate ci-test --archive PATH --partition I/N --output DIR\n\
@@ -67,8 +68,8 @@ fn run() -> Result<()> {
             ("check" | "publish" | "sync-trailer" | "verify-sync", "--report") => {
                 report = Some(absolute(&root, &value))
             }
-            ("publish", "--pr") => pr = Some(value.parse::<u64>()?),
-            ("publish", "--repo") => repo = Some(value),
+            ("publish" | "verify-pr", "--pr") => pr = Some(value.parse::<u64>()?),
+            ("publish" | "verify-pr", "--repo") => repo = Some(value),
             ("ci-archive" | "ci-test", "--output") => output = Some(absolute(&root, &value)),
             ("ci-test", "--archive") => archive = Some(absolute(&root, &value)),
             ("ci-test", "--partition") => partition = Some(value),
@@ -93,17 +94,21 @@ fn run() -> Result<()> {
             )?;
             println!("{}", path.display());
         }
-        "publish" => {
+        "publish" | "verify-pr" => {
             let repo = match repo {
                 Some(value) => value,
                 None => github::repository(&root)?,
             };
-            github::publish(
-                &root,
-                &repo,
-                pr.ok_or("--pr is required")?,
-                &report.ok_or("--report is required")?,
-            )?;
+            let number = pr.ok_or("--pr is required")?;
+            if action == "publish" {
+                github::publish(&root, &repo, number, &report.ok_or("--report is required")?)?;
+            } else {
+                let receipt = github::verify_pr(&root, &repo, number)?;
+                println!(
+                    "PR #{number} receipt verified for head {}, base {}, tree {}",
+                    receipt.commit, receipt.base, receipt.tree
+                );
+            }
         }
         "ci-plan" => {
             let event = std::env::var("GITHUB_EVENT_NAME")?;

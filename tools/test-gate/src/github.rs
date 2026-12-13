@@ -99,6 +99,35 @@ fn scope(root: &Path, report: &Report) -> Result<()> {
     Ok(())
 }
 
+/// A refreshed PR can still name the base from its last synchronization.
+/// Check the actual branch ref before relying on that snapshot.
+pub fn check_base_ref(pr: &Value, target: &Value) -> Result<()> {
+    let branch = field(pr, "/base/ref")?;
+    let base = field(pr, "/base/sha")?;
+    let tip = field(target, "/object/sha")?;
+    if field(target, "/ref")? != format!("refs/heads/{branch}") || !oid(tip) {
+        return fail("GitHub did not return the requested target branch");
+    }
+    if base != tip {
+        return fail(format!(
+            "PR base {base} is stale: {branch} is now {tip}. Update the PR branch, \
+             run the local gate again and publish the new report before merging"
+        ));
+    }
+    Ok(())
+}
+
+fn check_live_base(repo: &str, pr: &Value) -> Result<()> {
+    // Keep slashes in Git refs, but escape URL fragments and gh placeholders.
+    let branch = field(pr, "/base/ref")?
+        .replace('%', "%25")
+        .replace('#', "%23")
+        .replace('{', "%7B")
+        .replace('}', "%7D");
+    let target = api(repo, &format!("git/ref/heads/{branch}"))?;
+    check_base_ref(pr, &target)
+}
+
 /// Publishes only successful, current, clean-HEAD evidence, preserving the human description.
 pub fn publish(root: &Path, repo: &str, number: u64, report_path: &Path) -> Result<()> {
     let report: Report = serde_json::from_str(&read(report_path)?)?;
@@ -112,6 +141,7 @@ pub fn publish(root: &Path, repo: &str, number: u64, report_path: &Path) -> Resu
         return fail("local checkout no longer matches the PR head");
     }
     scope(root, &report)?;
+    check_live_base(repo, &pr)?;
     let body = pr.get("body").and_then(Value::as_str).unwrap_or("");
     let patched = with_report(body, &report)?;
     let payload = serde_json::to_vec(&serde_json::json!({"body":patched}))?;
@@ -260,7 +290,7 @@ pub fn refresh_pr(root: &Path, payload: &Value, repo: &str, oses: &[String]) -> 
     if selected.oses != oses {
         return fail("local OS evidence changed during CI");
     }
-    Ok(())
+    check_live_base(repo, &current)
 }
 
 /// Checks a sync receipt against actual merge parents and tree, independently of its message.
@@ -339,6 +369,22 @@ fn finalize_pr(root: &Path, pr: &Value, report: &Report) -> Result<Plan> {
     git(root, &["merge-base", "--is-ancestor", base, head])?;
     scope(root, report)?;
     select(report)
+}
+
+/// Recheck the published evidence immediately before integration, without writing to GitHub.
+pub fn verify_pr(root: &Path, repo: &str, number: u64) -> Result<Report> {
+    let pr = live_pr(repo, number)?;
+    if field(&pr, "/state")? != "open" {
+        return fail("verify-pr requires an open pull request");
+    }
+    let head = field(&pr, "/head/sha")?;
+    let base = field(&pr, "/base/sha")?;
+    let report = receipt_for(field(&pr, "/body")?, head, base, &tree(root, head)?)?;
+    // The tested head must already contain the target, so integrating it
+    // cannot introduce changes absent from the tested tree.
+    finalize_pr(root, &pr, &report)?;
+    check_live_base(repo, &pr)?;
+    Ok(report)
 }
 
 /// Reads the live PR description; the seam tests substitute for a fake publisher.
