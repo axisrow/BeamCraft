@@ -6,7 +6,12 @@
 //! A weld is a `connection` element with its own identity, explicitly authored properties
 //! (type, size, workshop or site, side) and one `connects` record towards two distinct parts; it
 //! has no body. Wrong parts and properties are refused with nothing written; a welded part cannot
-//! be deleted while the weld connects it, and a weld cannot be copied.
+//! be deleted while the weld connects it, and a weld cannot be copied. The F04 weld assembly
+//! amendment: a workshop weld under the default `assemble = auto` also joins its two parts into
+//! one assembly in the same revision — a new assembly named after the main part, or the second
+//! part attached to the main part's assembly — a conflicting membership refuses the whole
+//! command, one undo unit removes the weld and the assembly work, and deleting the weld keeps
+//! the assembly.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
@@ -24,6 +29,13 @@ use beamcraft_json::Json;
 const WELD: &str = "019a7bf0-0000-7000-8000-000000600001";
 const SECOND: &str = "019a7bf0-0000-7000-8000-000000600002";
 const FRAME: &str = "019a7bf0-0000-7000-8000-000000600003";
+const WELD_B: &str = "019a7bf0-0000-7000-8000-000000600004";
+/// The pinned parts of the amendment cases; the ascending order is also the stored parts order.
+const PART_A: &str = "019a7bf0-0000-7000-8000-000000600011";
+const PART_B: &str = "019a7bf0-0000-7000-8000-000000600012";
+const PART_C: &str = "019a7bf0-0000-7000-8000-000000600013";
+/// The second, explicit assembly of the two-assembly conflict case.
+const OTHER: &str = "019a7bf0-0000-7000-8000-000000600014";
 
 struct Fixture {
     shared: support::StoreFixture,
@@ -99,10 +111,59 @@ impl Fixture {
             "workshop",
             "--side",
             "both",
+            // The A06 core behaviour the older suites pin: the weld touches no assembly. The
+            // amendment's own tests below run the default `auto`.
+            "--assemble",
+            "off",
         ]
     }
     fn weld(&self, id: &str, main: &str, secondary: &str) -> Json {
         self.ok("create-weld", &Self::weld_args(id, main, secondary))
+    }
+    /// A plate with an explicit label, so the assembly the amendment names is pinned.
+    fn named_plate(&self, id: &str, name: &str) -> String {
+        let body = self.ok(
+            "create-plate",
+            &[
+                "--name",
+                name,
+                "--new-id",
+                id,
+                "--width",
+                "1000",
+                "--length",
+                "500",
+                "--thickness",
+                "10",
+            ],
+        );
+        text(at(&body, &["plate"]), "element_id")
+    }
+    /// The assemblies of the head.
+    fn assemblies(&self) -> Vec<Json> {
+        list(&self.ok("assemblies", &[]), "assemblies").to_vec()
+    }
+    /// A workshop weld with no `--assemble` option: the amendment default (`auto`).
+    fn amendment_weld(&self, id: &str, main: &str, secondary: &str) -> Json {
+        self.ok(
+            "create-weld",
+            &[
+                "--name",
+                "W",
+                "--new-id",
+                id,
+                "--main",
+                main,
+                "--secondary",
+                secondary,
+                "--size",
+                "6",
+                "--location",
+                "workshop",
+                "--side",
+                "both",
+            ],
+        )
     }
     /// Commits a head-based revision with edited layer text and no content verification, the way
     /// a layer edited outside BeamCraft would arrive through `commit-revision`.
@@ -444,6 +505,226 @@ fn a_path_weld_keeps_its_symbol_data_and_reports_the_analytic_volume() {
     assert_eq!(welds.len(), 2);
     let plain = welds.iter().find(|w| text(w, "id") == SECOND).unwrap();
     assert_eq!(at(plain, &["path_mm"]), &Json::Null);
+}
+
+#[test]
+fn a_workshop_weld_of_two_free_parts_builds_one_assembly_that_one_undo_removes() {
+    let f = Fixture::new();
+    let main = f.named_plate(PART_A, "Gusset");
+    let second = f.named_plate(PART_B, "Flange");
+    let created = f.amendment_weld(WELD, &main, &second);
+    assert_eq!(text(&created, "outcome"), "weld_created");
+    // The amendment's answer names the assembly it created.
+    assert_eq!(text(at(&created, &["assembly"]), "role"), "created");
+    assert_eq!(text(at(&created, &["assembly"]), "name"), "Gusset");
+    let assembly = text(at(&created, &["assembly"]), "id");
+    // The assembly is named after the main part, holds both parts and names the main part.
+    let listed = f.assemblies();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(text(&listed[0], "id"), assembly);
+    assert_eq!(text(&listed[0], "name"), "Gusset");
+    assert_eq!(text(&listed[0], "main"), main);
+    let parts = list(&listed[0], "parts");
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[0].string(), Ok(main.as_str()));
+    assert_eq!(parts[1].string(), Ok(second.as_str()));
+    // The whole command's footprint: the weld's groups, the assembly's, one relationship per part.
+    let writes = groups(&created, "writes");
+    assert_eq!(writes.len(), 16);
+    assert!(writes.contains(&(assembly.clone(), "lifecycle".to_owned())));
+    assert!(writes.contains(&(main.clone(), "relationship".to_owned())));
+    assert!(writes.contains(&(second.clone(), "relationship".to_owned())));
+    assert!(writes.iter().any(|(target, _)| target == WELD));
+    // One undo unit removes the weld, the assembly and both memberships; redo brings all back.
+    let undone = f.ok("undo-revision", &[]);
+    assert_eq!(text(&undone, "outcome"), "revision_undone");
+    assert!(f.welds().is_empty());
+    assert!(f.assemblies().is_empty());
+    let redone = f.ok("redo-revision", &[]);
+    assert_eq!(text(&redone, "outcome"), "revision_redone");
+    assert_eq!(f.welds().len(), 1);
+    assert_eq!(f.assemblies().len(), 1);
+    assert_eq!(list(&f.assemblies()[0], "parts").len(), 2);
+}
+
+#[test]
+fn a_second_workshop_weld_attaches_the_third_part_to_the_same_assembly() {
+    let f = Fixture::new();
+    let main = f.named_plate(PART_A, "Gusset");
+    let second = f.named_plate(PART_B, "Flange");
+    let third = f.named_plate(PART_C, "Rib");
+    f.amendment_weld(WELD, &main, &second);
+    let joined = f.amendment_weld(WELD_B, &main, &third);
+    assert_eq!(text(at(&joined, &["assembly"]), "role"), "joined");
+    let assembly = text(at(&joined, &["assembly"]), "id");
+    // The same assembly gained the third part; its main part did not change.
+    let listed = f.assemblies();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(text(&listed[0], "id"), assembly);
+    assert_eq!(text(&listed[0], "main"), main);
+    assert_eq!(list(&listed[0], "parts").len(), 3);
+    // The joined command writes the weld's own groups and the third part's relationship only.
+    let writes = groups(&joined, "writes");
+    assert_eq!(writes.len(), 8);
+    assert!(writes.contains(&(third.clone(), "relationship".to_owned())));
+    assert!(!writes.iter().any(|(target, _)| target == &assembly));
+}
+
+#[test]
+fn a_weld_inside_one_assembly_and_a_deleted_weld_change_no_membership() {
+    let f = Fixture::new();
+    let main = f.named_plate(PART_A, "Gusset");
+    let second = f.named_plate(PART_B, "Flange");
+    f.amendment_weld(WELD, &main, &second);
+    let listed = f.assemblies();
+    assert_eq!(listed.len(), 1);
+    // Two parts already in one assembly: only the weld is created, the assembly is untouched.
+    let inside = f.amendment_weld(WELD_B, &main, &second);
+    assert_eq!(at(&inside, &["assembly"]), &Json::Null);
+    assert_eq!(groups(&inside, "writes").len(), 7);
+    let after = f.assemblies();
+    assert_eq!(after, listed);
+    // Deleting a workshop weld keeps the assembly and its members.
+    f.ok("delete-element", &["--id", WELD_B]);
+    assert_eq!(f.welds().len(), 1);
+    assert_eq!(f.assemblies(), listed);
+    f.ok("delete-element", &["--id", WELD]);
+    assert!(f.welds().is_empty());
+    let kept = f.assemblies();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(text(&kept[0], "name"), "Gusset");
+    assert_eq!(text(&kept[0], "main"), main);
+    let parts = list(&kept[0], "parts");
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[0].string(), Ok(main.as_str()));
+    assert_eq!(parts[1].string(), Ok(second.as_str()));
+}
+
+#[test]
+fn a_site_weld_and_an_explicit_off_build_no_assembly() {
+    let f = Fixture::new();
+    let main = f.named_plate(PART_A, "Gusset");
+    let second = f.named_plate(PART_B, "Flange");
+    // A site weld of two free parts creates no assembly.
+    let site = f.ok(
+        "create-weld",
+        &[
+            "--name",
+            "W",
+            "--new-id",
+            WELD,
+            "--main",
+            &main,
+            "--secondary",
+            &second,
+            "--size",
+            "6",
+            "--location",
+            "site",
+            "--side",
+            "both",
+        ],
+    );
+    assert_eq!(at(&site, &["assembly"]), &Json::Null);
+    assert_eq!(groups(&site, "writes").len(), 7);
+    assert!(f.assemblies().is_empty());
+    // `--assemble off` never touches assemblies either.
+    let off = f.ok(
+        "create-weld",
+        &[
+            "--name",
+            "W",
+            "--new-id",
+            WELD_B,
+            "--main",
+            &main,
+            "--secondary",
+            &second,
+            "--size",
+            "6",
+            "--location",
+            "workshop",
+            "--side",
+            "both",
+            "--assemble",
+            "off",
+        ],
+    );
+    assert_eq!(at(&off, &["assembly"]), &Json::Null);
+    assert!(f.assemblies().is_empty());
+    assert_eq!(f.welds().len(), 2);
+}
+
+#[test]
+fn a_conflicting_membership_refuses_the_weld_and_changes_nothing() {
+    let f = Fixture::new();
+    let main = f.named_plate(PART_A, "Gusset");
+    let second = f.named_plate(PART_B, "Flange");
+    // The second part is a member of an explicit assembly and the first is free: refused, and
+    // the whole command changes nothing.
+    f.ok("create-assembly", &["--name", "Frame", "--new-id", FRAME]);
+    f.ok(
+        "attach-to-assembly",
+        &["--id", &second, "--assembly-id", FRAME],
+    );
+    let rejected = f.rejected(
+        "create-weld",
+        &[
+            "--name",
+            "W",
+            "--new-id",
+            WELD,
+            "--main",
+            &main,
+            "--secondary",
+            &second,
+            "--size",
+            "6",
+            "--location",
+            "workshop",
+            "--side",
+            "both",
+        ],
+    );
+    assert_eq!(rejected, "DEPENDENCY_CONFLICT");
+    assert!(f.welds().is_empty());
+    let listed = f.assemblies();
+    assert_eq!(listed.len(), 1);
+    let parts = list(&listed[0], "parts");
+    assert_eq!(parts.len(), 1);
+    assert_eq!(parts[0].string(), Ok(second.as_str()));
+    // The parts are in two different assemblies: the same refusal, still nothing changed.
+    f.ok("create-assembly", &["--name", "Other", "--new-id", OTHER]);
+    f.ok(
+        "attach-to-assembly",
+        &["--id", &main, "--assembly-id", OTHER],
+    );
+    let rejected = f.rejected(
+        "create-weld",
+        &[
+            "--name",
+            "W",
+            "--new-id",
+            WELD,
+            "--main",
+            &main,
+            "--secondary",
+            &second,
+            "--size",
+            "6",
+            "--location",
+            "workshop",
+            "--side",
+            "both",
+        ],
+    );
+    assert_eq!(rejected, "DEPENDENCY_CONFLICT");
+    assert!(f.welds().is_empty());
+    let listed = f.assemblies();
+    assert_eq!(listed.len(), 2);
+    for assembly in &listed {
+        assert_eq!(list(assembly, "parts").len(), 1);
+    }
 }
 
 fn as_strs(v: &[String]) -> Vec<&str> {

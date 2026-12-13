@@ -251,6 +251,10 @@ impl Fixture {
                     "workshop",
                     "--side",
                     "both",
+                    // The scene's membership is this suite's subject: the amendment would
+                    // pull the loose column into the beam's assembly.
+                    "--assemble",
+                    "off",
                 ],
             )
             .as_ref(),
