@@ -95,9 +95,10 @@ settings, neither of which changes what a gate verifies or moves a budget:
 One gate at a time, in queue order ([issue #827](https://github.com/axisrow/BeamCraft/issues/827),
 owner order 2026-12-12). On a shared machine a worker asks the runner for the gate queue and is
 answered with its place, an estimate and the current holder's liveness, so the runner waits for
-the worker instead of every worker probing the load. A request nobody keeps alive is released
-automatically, and the abandoned holder's process tree with it. A gate that holds the slot waits
-for the quiet window itself and leaves its duration in the queue's run log. The gate is unchanged
+the worker instead of every worker probing the load. The supervisor can stop only its own
+unresponsive child; peers discard unlocked, abandoned requests without signalling a PID.
+The holder takes the system lock before the quiet window and logs its total occupancy for
+the estimate, separately from the stage times. The gate is unchanged
 for anyone who does not use the queue. The discipline is in `tools/test-gate/README.md`.
 
 Measurement came first, and it moved the blame. The freezes were a leaked system daemon: on

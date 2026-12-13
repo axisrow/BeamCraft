@@ -186,41 +186,41 @@ cargo run --locked -p beamcraft-test-gate -- queue --list
 cargo run --locked -p beamcraft-test-gate -- queue --release
 ```
 
-`check --wait` is the monitor a worker starts and then leaves alone: the log names its place and
-the estimate whenever they change, and the command ends with the gate. To bring a branch up to
-date in its own turn, run `queue --wait` instead, synchronize once it returns, then run `check`.
-A gate never starts out of turn: `check` without the slot refuses with the position.
+`check --wait` names the position and ETA as the queue advances. For a branch that needs
+synchronizing at the front, use `queue --wait`, synchronize, then `check` in that checkout.
+An unattended reservation (`queue`, or a returned `queue --wait`) expires after ten minutes
+unless renewed with `queue`. Use `queue --wait` rather than sleeping for the estimated time.
+`queue --list` is read-only: it never joins, renews, deletes or stops anything. It shows the
+current checkout's place if registered and marks overdue heartbeats as stale.
 
-Nothing changes where the queue is not used. Without a live request the gate is exactly what it
-was, for one contributor on one machine: no files, no waiting, no extra output. The owner's
-no-PR sync (`--staged-merge`) never looks at the queue. The queue engages once a worktree has
-asked for the slot: that worktree runs while it holds the slot, and any other `check` waits. A
-worktree that cannot pass the gate's own checks is refused before it joins, so only a worktree
-that can run ever waits for a turn.
+With no requests, a plain `check` works as before. With a queue it requires the first place.
+The owner's no-PR sync (`--staged-merge`) never uses the queue. Checks that can reject the
+checkout run before joining and again under the system lock. Run the same launcher version
+across worktrees; older launchers still share the system lock but do not participate in FIFO.
 
-- **Where it lives.** `<cache home>/.beamcraft-test-gate/queue/`, beside the `heavy.lock` it
-  orders and through the same `XDG_CACHE_HOME`, `LocalAppData` or home lookup. The lock is per
-  user, so the queue covers exactly the gates that lock excludes; a `/tmp` directory would mix
-  users the lock never serializes, means nothing on Windows and is cleaned by the system.
-- **A request.** One file per worktree. Requests run oldest first; the estimate is the number
-  of requests ahead times the median of the last five successful full gates, 12 minutes until
-  there is a history.
-- **Liveness.** The file's modification time is the request's heartbeat. A running gate touches
-  it every five seconds, while it waits for a quiet machine or for the lock included, and every
-  `queue` command that asks for a place touches its worktree's request. Once nobody has touched
-  a request for `BEAMCRAFT_GATE_QUEUE_STALE_SECS` (600 by default; empty keeps the default, any
-  other value must be at least 60), or the operating system reports that its gate process has
-  exited, whoever reads the queue next releases the slot: the request is removed and, once the
-  recorded executable name confirms the pid and no live request names it, the abandoned gate's
-  process tree is terminated. A lookup that cannot tell whether that process runs leaves the
-  request to the heartbeat alone. A wedged runner or a dead session never needs a person to free
-  the machine. Keep the ceiling the same in every worktree; each reader applies its own.
-- **The quiet window.** Holding the slot, a gate on Linux or macOS waits for three load probes
-  30 seconds apart with a one-minute average below 4 and a five-minute average below 5, then
-  takes the lock and starts. Windows reports no load average and starts at once. Waiting workers
-  never probe: they read the queue. `--no-quiet-window` skips the wait, for a direct order of
-  the owner.
-- **The run log.** Each gate through the queue adds one JSON line to `runs.log` in the queue
-  directory: branch, scope, outcome, how long the slot was held, the summed stage durations and
-  the slow tests. A gate names the tests that ran longer than 60 seconds, half their budget, and
-  warns when it took more than one and a half times the recent norm.
+- **Storage.** `<cache home>/.beamcraft-test-gate/queue/` is beside `heavy.lock`, using the
+  same `XDG_CACHE_HOME`, `LocalAppData` or home lookup. A shared /tmp directory would mix
+  users that the lock does not serialize and is not portable to Windows. Never change the
+  cache location to run real gates in parallel.
+- **Ownership.** A short `queue.lock` serializes registration, claiming, cancellation and
+  cleanup. One request per worktree; creation timestamps increase under that lock. A live
+  command holds a separate OS lease on its ticket, so another command cannot steal it.
+  Cancel a waiting request with `queue --release`; stop an active check with Ctrl-C.
+  Only the first request waits for `heavy.lock`, which covers the probes and all stages.
+- **Liveness.** The runner's own control loops refresh the request's modification time
+  about every five seconds. A small parent watches only its own child. After
+  `BEAMCRAFT_GATE_QUEUE_STALE_SECS` of observed silence (default 600, minimum 60), it
+  stops that child's tree. A long observation gap resets this timer, so system sleep
+  alone is not a timeout. Stage watchdogs still bound long-running builds and tests.
+  The next writer clears crashed owners whose leases are unlocked and expired reservations.
+  A PID in the listing is informational, never authority to terminate a process. If the
+  supervisor itself is stopped along with the runner, peers wait for the OS lock rather
+  than starting a competing build.
+- **Quiet window.** Linux and macOS require three consecutive probes 30 seconds apart
+  with one-minute load below 4 and five-minute load below 5. Only the holder probes.
+  Windows has no load average. `--no-quiet-window` is for a direct order of the owner.
+- **Timing.** `runs.log` records completed gates as JSON lines with branch, scope, outcome,
+  slot occupancy, stage duration and slow tests. ETA is places ahead times median slot
+  occupancy (including lock and quiet-window waits) of the last five successful full gates,
+  or 12 minutes without history. The drift warning compares stage time instead, against
+  1.5 times the median for that scope. Tests over 60 seconds are named separately.

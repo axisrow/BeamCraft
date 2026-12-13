@@ -45,6 +45,7 @@ fn run() -> Result<()> {
     let mut archive = None;
     let mut partition = None;
     let mut staged_merge = false;
+    let mut ticket_path = None;
     let mut wait = false;
     let mut quiet_window = true;
     let mut list = false;
@@ -83,6 +84,7 @@ fn run() -> Result<()> {
                     _ => return fail("scope must be full or cli"),
                 }
             }
+            ("check" | "queue", "--queue-ticket") => ticket_path = Some(PathBuf::from(value)),
             ("check", "--base") => base = value,
             ("check", "--ui-independent-reason") => reason = Some(value),
             ("check" | "publish" | "sync-trailer" | "verify-sync", "--report") => {
@@ -102,7 +104,10 @@ fn run() -> Result<()> {
     }
     match action.as_str() {
         "check" => {
-            let path = local::check(
+            if staged_merge && (wait || ticket_path.is_some()) {
+                return fail("the staged merge gate does not use the queue");
+            }
+            if let Some(path) = local::check(
                 &root,
                 local::Options {
                     scope,
@@ -113,28 +118,36 @@ fn run() -> Result<()> {
                     wait,
                     quiet_window,
                 },
-            )?;
-            println!("{}", path.display());
+                ticket_path,
+            )? {
+                println!("{}", path.display());
+            }
         }
         "queue" => {
             let dir = queue::directory()?;
             let stale =
                 queue::stale_after(std::env::var_os("BEAMCRAFT_GATE_QUEUE_STALE_SECS").as_deref())?;
             let name = root.to_string_lossy().into_owned();
+            if u8::from(wait) + u8::from(list) + u8::from(release) > 1 {
+                return fail("choose only one of --wait, --list or --release");
+            }
+            if ticket_path.is_some() && !wait {
+                return fail("a queue ticket requires --wait");
+            }
             if release {
                 queue::release(&dir, &name, stale)?;
                 println!("gate queue: left the queue");
             } else {
-                if wait {
-                    queue::join(&dir, &root, stale)?;
-                    queue::wait(&dir, &name, stale)?;
+                if let Some(path) = ticket_path {
+                    queue::Ticket::wait(&dir, &name, &path, stale)?.reserve()?;
                 } else if !list {
-                    queue::join(&dir, &root, stale)?;
+                    let path =
+                        queue::reserve(&dir, &root, stale, true)?.ok_or("no gate request")?;
+                    if wait {
+                        return queue::supervise(&path, stale);
+                    }
                 }
-                println!(
-                    "{}",
-                    queue::listing(&dir, (!list).then_some(name.as_str()), stale)?
-                );
+                println!("{}", queue::listing(&dir, Some(&name), stale)?);
             }
         }
         "publish" => {

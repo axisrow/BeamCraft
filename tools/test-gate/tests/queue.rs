@@ -7,7 +7,7 @@
     clippy::panic
 )]
 
-use beamcraft_test_gate::{local, process, queue, queue::Request, queue::Run, report::Scope};
+use beamcraft_test_gate::{local, queue, queue::Request, queue::Run, report::Scope};
 use std::ffi::OsStr;
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -34,80 +34,13 @@ impl Drop for Temp {
     }
 }
 
-#[test]
-#[ignore = "subprocess fixture, invoked explicitly by the stale-holder tests"]
-fn queue_fixture() {
-    match std::env::var("GATE_FIXTURE_ROLE").unwrap().as_str() {
-        "exit" => {}
-        "park" => {
-            std::fs::write(
-                std::env::var_os("GATE_FIXTURE_PID").unwrap(),
-                std::process::id().to_string(),
-            )
-            .unwrap();
-            loop {
-                std::thread::park();
-            }
-        }
-        _ => panic!("unknown fixture role"),
-    }
-}
-
-fn fixture(role: &str) -> Command {
-    let mut cmd = Command::new(std::env::current_exe().unwrap());
-    cmd.args(["--ignored", "--exact", "queue_fixture", "--nocapture"])
-        .env("GATE_FIXTURE_ROLE", role);
-    cmd
-}
-
-/// A fixture process that parks and reports its pid.
-fn parked(ready: &Path) -> (std::process::Child, u32) {
-    let mut child = fixture("park")
-        .env("GATE_FIXTURE_PID", ready)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        let reported = std::fs::read_to_string(ready)
-            .unwrap_or_default()
-            .trim()
-            .parse::<u32>()
-            .ok();
-        match reported {
-            Some(pid) => return (child, pid),
-            None if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!("fixture did not report its pid");
-            }
-            None => std::thread::sleep(Duration::from_millis(50)),
-        }
-    }
-}
-
-fn image() -> String {
-    std::env::current_exe()
-        .unwrap()
-        .file_name()
-        .unwrap()
-        .to_string_lossy()
-        .into_owned()
-}
-
-fn running(pid: u32) -> bool {
-    matches!(process::lookup(pid), process::Presence::Running(_))
-}
-
 fn request(root: &str, created_ms: u64) -> Request {
     Request {
         root: root.into(),
         label: root.rsplit('/').next().unwrap().into(),
         created_ms,
         pid: None,
-        image: None,
+        state: String::new(),
     }
 }
 
@@ -129,15 +62,15 @@ fn place(dir: &Path, request: &Request, age: Duration) -> PathBuf {
     path
 }
 
-fn append(dir: &Path, gate_ms: u64, scope: Scope, ok: bool) {
+fn append(dir: &Path, held_ms: u64, scope: Scope, ok: bool) {
     use std::io::Write;
     let run = Run {
         ended_ms: 0,
         label: "earlier".into(),
         scope,
         ok,
-        held_ms: gate_ms,
-        gate_ms: Some(gate_ms),
+        held_ms,
+        gate_ms: Some(123_000),
         slow: Vec::new(),
     };
     std::fs::create_dir_all(dir).unwrap();
@@ -151,14 +84,6 @@ fn append(dir: &Path, gate_ms: u64, scope: Scope, ok: bool) {
         serde_json::to_string(&run).unwrap()
     )
     .unwrap();
-}
-
-fn labels(dir: &Path) -> Vec<String> {
-    queue::scan(dir, queue::DEFAULT_STALE)
-        .unwrap()
-        .into_iter()
-        .map(|entry| entry.request.label)
-        .collect()
 }
 
 fn json_files(dir: &Path) -> usize {
@@ -250,6 +175,27 @@ fn requests(dir: &Path, count: usize) {
     }
 }
 
+fn positioned(child: &mut std::process::Child, position: usize) {
+    use std::io::{BufRead, BufReader};
+    let mut reader = BufReader::new(child.stderr.as_mut().unwrap());
+    let mut line = String::new();
+    while !line.contains(&format!("position {position}, eta ~")) {
+        assert_ne!(reader.read_line(&mut line).unwrap(), 0, "{line}");
+    }
+}
+
+fn wait_for(dir: &Path, needle: &str) -> String {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let view = queue::listing(dir, None, queue::DEFAULT_STALE).unwrap();
+        if view.contains(needle) {
+            return view;
+        }
+        assert!(Instant::now() < deadline, "missing {needle}: {view}");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
 #[test]
 fn requests_run_oldest_first_and_the_wait_is_estimated_from_the_run_log() {
     let temp = Temp::new();
@@ -257,7 +203,8 @@ fn requests_run_oldest_first_and_the_wait_is_estimated_from_the_run_log() {
     place(&dir, &request("/w/c", 3000), Duration::ZERO);
     place(&dir, &request("/w/a", 1000), Duration::ZERO);
     place(&dir, &request("/w/b", 2000), Duration::ZERO);
-    assert_eq!(labels(&dir), ["a", "b", "c"]);
+    let ordered = queue::listing(&dir, None, queue::DEFAULT_STALE).unwrap();
+    assert!(ordered.find("waiting  b").unwrap() < ordered.find("waiting  c").unwrap());
     let listed = queue::listing(&dir, Some("/w/a"), queue::DEFAULT_STALE).unwrap();
     assert!(listed.contains("gate queue: slot is yours"), "{listed}");
     let listed = queue::listing(&dir, Some("/w/c"), queue::DEFAULT_STALE).unwrap();
@@ -274,8 +221,8 @@ fn requests_run_oldest_first_and_the_wait_is_estimated_from_the_run_log() {
     assert!(!listed.contains("<- yours"), "{listed}");
     // Three successful full gates of 10, 11 and 15 minutes put the median at 11 minutes; a
     // short CLI gate of another scope does not shorten the estimate.
-    for gate_ms in [600_000, 660_000, 900_000] {
-        append(&dir, gate_ms, Scope::Full, true);
+    for held_ms in [600_000, 660_000, 900_000] {
+        append(&dir, held_ms, Scope::Full, true);
     }
     append(&dir, 60_000, Scope::Cli, true);
     append(&dir, 60_000, Scope::Full, false);
@@ -284,113 +231,58 @@ fn requests_run_oldest_first_and_the_wait_is_estimated_from_the_run_log() {
         listed.contains("gate queue: position 2, eta ~22m (11m per gate)"),
         "{listed}"
     );
+    append(&dir, 1_200_000, Scope::Full, true);
+    let listed = queue::listing(&dir, Some("/w/c"), queue::DEFAULT_STALE).unwrap();
+    assert!(listed.contains("eta ~26m (13m per gate)"), "{listed}");
 }
 
 #[test]
-fn a_fresh_holder_keeps_the_slot_while_a_stale_or_dead_one_is_released() {
+fn listing_never_reaps_and_an_active_lease_survives_sleep() {
     let temp = Temp::new();
     let dir = temp.0.join("queue");
-    let fresh = place(
-        &dir,
-        &request("/w/fresh", 1000),
-        queue::DEFAULT_STALE - Duration::from_secs(1),
-    );
-    let stale = place(
-        &dir,
-        &request("/w/stale", 2000),
-        queue::DEFAULT_STALE + Duration::from_secs(1),
-    );
-    assert_eq!(labels(&dir), ["fresh"]);
-    assert!(fresh.exists());
-    assert!(!stale.exists());
-    // A gate whose process has gone is released at once, whatever its heartbeat says.
-    let mut exited = fixture("exit")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
+    let stale = queue::DEFAULT_STALE;
+    let path = place(&dir, &request("holder", 1), Duration::ZERO);
+    let ticket = queue::Ticket::wait(&dir, "holder", &path, stale).unwrap();
+    let old = SystemTime::now() - stale * 2;
+    File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(old)
         .unwrap();
-    exited.wait().unwrap();
-    let mut dead = request("/w/dead", 500);
-    dead.pid = Some(exited.id());
-    dead.image = Some(image());
-    let dead = place(&dir, &dead, Duration::ZERO);
-    assert_eq!(labels(&dir), ["fresh"]);
-    assert!(!dead.exists());
-    // A live process of its own is no reason to release a request.
-    let mut live = request("/w/live", 500);
-    live.pid = Some(std::process::id());
-    live.image = Some(image());
-    let live = place(&dir, &live, Duration::ZERO);
-    assert_eq!(labels(&dir), ["live", "fresh"]);
-    assert!(live.exists());
-}
-
-#[test]
-fn a_stale_gate_process_is_terminated_unless_the_pid_is_no_longer_its_own() {
-    let temp = Temp::new();
-    let dir = temp.0.join("queue");
-    let (mut held, held_pid) = parked(&temp.0.join("held.pid"));
-    let mut holder = request("/w/held", 1000);
-    holder.pid = Some(held_pid);
-    holder.image = Some(image());
-    let held_path = place(&dir, &holder, queue::DEFAULT_STALE + Duration::from_secs(1));
-    queue::scan(&dir, queue::DEFAULT_STALE).unwrap();
-    held.wait().unwrap();
-    assert!(!held_path.exists());
-    assert!(
-        process::lookup(held_pid) == process::Presence::Gone,
-        "the stale holder survived"
+    let expired = place(&dir, &request("expired", 2), stale * 2);
+    let before = std::fs::metadata(&path).unwrap().modified().unwrap();
+    let view = queue::listing(&dir, None, stale).unwrap();
+    assert!(view.contains("(stale)") && expired.exists());
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().modified().unwrap(),
+        before
     );
-    // A pid recycled by another program is left alone.
-    let (mut other, other_pid) = parked(&temp.0.join("other.pid"));
-    let mut recycled = request("/w/recycled", 1000);
-    recycled.pid = Some(other_pid);
-    recycled.image = Some("another-program".into());
-    let recycled = place(
-        &dir,
-        &recycled,
-        queue::DEFAULT_STALE + Duration::from_secs(1),
-    );
-    // So is a process that a live request still names.
-    let (mut named, named_pid) = parked(&temp.0.join("named.pid"));
-    let mut gone = request("/w/gone", 2000);
-    gone.pid = Some(named_pid);
-    gone.image = Some(image());
-    let gone = place(&dir, &gone, queue::DEFAULT_STALE + Duration::from_secs(1));
-    let mut keeper = request("/w/keeper", 3000);
-    keeper.pid = Some(named_pid);
-    keeper.image = Some(image());
-    place(&dir, &keeper, Duration::ZERO);
-    queue::scan(&dir, queue::DEFAULT_STALE).unwrap();
-    assert!(!recycled.exists() && !gone.exists());
-    assert!(
-        running(other_pid) && running(named_pid),
-        "a process that is not the stale holder was terminated"
-    );
-    process::terminate(other_pid);
-    other.wait().unwrap();
-    process::terminate(named_pid);
-    named.wait().unwrap();
-}
-
-#[test]
-fn release_keeps_a_request_held_by_a_running_gate() {
-    let temp = Temp::new();
-    let dir = temp.0.join("queue");
-    let (mut child, pid) = parked(&temp.0.join("pid"));
-    let mut held = request("/w/me", 1000);
-    held.pid = Some(pid);
-    held.image = Some(image());
-    let path = place(&dir, &held, Duration::ZERO);
-    assert!(queue::release(&dir, "/w/me", queue::DEFAULT_STALE).is_err());
+    assert!(queue::release(&dir, "holder", stale).is_err());
+    assert!(!expired.exists());
     assert!(path.exists());
-    process::terminate(pid);
-    child.wait().unwrap();
-    queue::release(&dir, "/w/me", queue::DEFAULT_STALE).unwrap();
+    assert!(queue::Ticket::wait(&dir, "holder", &path, stale).is_err());
+    drop(ticket);
     assert!(!path.exists());
-    // Leaving a queue that no longer holds the request is not an error.
-    queue::release(&dir, "/w/me", queue::DEFAULT_STALE).unwrap();
-    queue::release(&dir, "/w/nobody", queue::DEFAULT_STALE).unwrap();
+}
+
+#[test]
+fn the_first_writer_after_a_crash_releases_the_lost_lease() {
+    let temp = Temp::new();
+    let dir = temp.0.join("queue");
+    let mut dead = request("dead", 1);
+    // Even a recycled pid naming this live test grants no authority over it.
+    dead.pid = Some(std::process::id());
+    let path = place(&dir, &dead, Duration::ZERO);
+    File::create(path.with_extension("lease")).unwrap();
+    let next = place(&dir, &request("next", 2), Duration::ZERO);
+    let ticket = queue::Ticket::wait(&dir, "next", &next, queue::DEFAULT_STALE).unwrap();
+    assert!(!path.exists());
+    ticket.reserve().unwrap();
+    queue::release(&dir, "next", queue::DEFAULT_STALE).unwrap();
+    assert!(!next.exists());
+    place(&dir, &request("next", 3), Duration::ZERO);
+    assert!(queue::Ticket::wait(&dir, "next", &next, queue::DEFAULT_STALE).is_err());
 }
 
 #[test]
@@ -417,127 +309,21 @@ fn unreadable_and_foreign_files_do_not_break_the_queue() {
     std::fs::write(dir.join("1-1.json"), "{not json").unwrap();
     std::fs::write(dir.join("2-2.json"), "{\"nonsense\":true}").unwrap();
     let good = place(&dir, &request("/w/good", 3000), Duration::ZERO);
-    assert_eq!(labels(&dir), ["good"]);
+    let view = queue::listing(&dir, None, queue::DEFAULT_STALE).unwrap();
+    assert!(view.contains("holding  good"));
+    assert!(dir.join("1-1.json").exists());
+    queue::release(&dir, "absent", queue::DEFAULT_STALE).unwrap();
     assert!(good.exists());
     assert!(dir.join("notes.txt").exists());
     assert!(!dir.join("1-1.json").exists() && !dir.join("2-2.json").exists());
     // A queue that was never created is empty rather than an error.
+    let absent = temp.0.join("absent");
     assert!(
-        queue::scan(&temp.0.join("absent"), queue::DEFAULT_STALE)
+        queue::listing(&absent, None, queue::DEFAULT_STALE)
             .unwrap()
-            .is_empty()
+            .contains("0 request")
     );
-}
-
-#[test]
-fn only_a_reported_exit_releases_a_gate_at_once() {
-    let request = request("/w/me", 1000);
-    let stale = queue::DEFAULT_STALE;
-    let silent = Some(stale + Duration::from_secs(1));
-    let long_silent = |owner| queue::abandoned(Some(&request), silent, owner, stale);
-    assert_eq!(
-        long_silent(process::Presence::Unknown),
-        Some(queue::Reason::Silent)
-    );
-    assert_eq!(
-        long_silent(process::Presence::Running(image())),
-        Some(queue::Reason::Silent)
-    );
-    assert_eq!(
-        long_silent(process::Presence::Gone),
-        Some(queue::Reason::Silent)
-    );
-    let fresh = |owner| queue::abandoned(Some(&request), Some(Duration::ZERO), owner, stale);
-    assert_eq!(
-        fresh(process::Presence::Unknown),
-        None,
-        "a failed lookup leaves the request to the heartbeat rule"
-    );
-    assert_eq!(fresh(process::Presence::Running(image())), None);
-    assert_eq!(fresh(process::Presence::Gone), Some(queue::Reason::Exited));
-    assert_eq!(
-        queue::abandoned(
-            None,
-            Some(Duration::ZERO),
-            process::Presence::Unknown,
-            stale
-        ),
-        Some(queue::Reason::Unreadable)
-    );
-    assert_eq!(
-        queue::abandoned(Some(&request), None, process::Presence::Unknown, stale),
-        Some(queue::Reason::Unreadable)
-    );
-}
-
-#[test]
-fn a_holder_keeps_its_request_alive_logs_the_run_and_releases_the_slot() {
-    let temp = Temp::new();
-    let dir = temp.0.join("queue");
-    let path = place(&dir, &request("/w/me", 1000), Duration::ZERO);
-    let mut holder = queue::Holder::start(
-        &dir,
-        path.clone(),
-        &request("/w/me", 1000),
-        Scope::Full,
-        Duration::from_millis(20),
-    )
-    .unwrap();
-    File::options()
-        .write(true)
-        .open(&path)
-        .unwrap()
-        .set_modified(SystemTime::now() - Duration::from_secs(120))
-        .unwrap();
-    std::thread::sleep(Duration::from_millis(200));
-    assert!(
-        std::fs::metadata(&path).unwrap().modified().unwrap()
-            > SystemTime::now() - Duration::from_secs(60),
-        "the heartbeat did not touch the request"
-    );
-    let owned: Request = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    assert_eq!(owned.pid, Some(std::process::id()));
-    assert_eq!(owned.image, Some(image()));
-    holder.record(Some(700_000), vec!["cli::slow::case 90s".into()], true);
-    drop(holder);
-    assert!(!path.exists());
-    let run: Run = serde_json::from_str(
-        std::fs::read_to_string(dir.join("runs.log"))
-            .unwrap()
-            .trim(),
-    )
-    .unwrap();
-    assert!(run.ok);
-    assert_eq!(run.gate_ms, Some(700_000));
-    assert_eq!(run.scope, Scope::Full);
-    // The logged gate now estimates the wait of whoever queues behind.
-    place(&dir, &request("/w/ahead", 2000), Duration::ZERO);
-    let next = place(&dir, &request("/w/next", 3000), Duration::ZERO);
-    let listed = queue::listing(&dir, Some("/w/next"), queue::DEFAULT_STALE).unwrap();
-    assert!(
-        listed.contains("gate queue: position 1, eta ~11m (11m per gate)"),
-        "{listed}"
-    );
-    // A gate that stops before it can record still leaves a failed line and releases its slot.
-    drop(
-        queue::Holder::start(
-            &dir,
-            next,
-            &request("/w/next", 3000),
-            Scope::Cli,
-            Duration::from_secs(5),
-        )
-        .unwrap(),
-    );
-    let runs: Vec<Run> = std::fs::read_to_string(dir.join("runs.log"))
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
-    assert_eq!(runs.len(), 2);
-    assert!(!runs[1].ok);
-    assert_eq!(runs[1].scope, Scope::Cli);
-    assert_eq!(json_files(&dir), 1, "only the request ahead is left");
+    assert!(!absent.exists());
 }
 
 #[test]
@@ -646,11 +432,11 @@ fn the_queue_command_answers_with_a_place_and_wait_returns_with_the_slot() {
     assert_eq!(json_files(&dir), 1);
     let mut waiting = spawned(&b, &cache, &["queue", "--wait"]);
     requests(&dir, 2);
+    positioned(&mut waiting, 1);
     assert!(waiting.try_wait().unwrap().is_none());
     std::fs::remove_file(&head).unwrap();
     let woken = waiting.wait_with_output().unwrap();
     answered(&woken, true, "gate queue: slot is yours");
-    answered(&woken, false, "gate queue: position 1, eta ~12m");
     let left = gate(&b, &cache, &["queue", "--release"]);
     assert!(left.status.success(), "{}", text(&left.stderr));
     assert_eq!(json_files(&dir), 0);
@@ -724,10 +510,10 @@ fn check_wait_queues_behind_the_holder_and_runs_once_released() {
         ],
     );
     requests(&dir, 2);
+    positioned(&mut waiting, 1);
     assert!(waiting.try_wait().unwrap().is_none());
     std::fs::remove_file(&head).unwrap();
     let done = waiting.wait_with_output().unwrap();
-    refused(&done, "gate queue: position 1, eta ~12m");
     refused(&done, "gate queue: released the slot");
     assert_eq!(json_files(&dir), 0, "a finished gate releases its request");
     assert!(
@@ -735,4 +521,90 @@ fn check_wait_queues_behind_the_holder_and_runs_once_released() {
             .unwrap()
             .contains("\"ok\":false")
     );
+}
+
+#[test]
+fn parallel_joins_deduplicate_each_worktree_and_cancellation_advances_the_next() {
+    let temp = Temp::new();
+    let cache = temp.0.join("cache");
+    let dir = cache.join(".beamcraft-test-gate/queue");
+    let roots = ["alice", "bob", "carol"].map(|label| {
+        let path = temp.0.join(label);
+        repo(&path, label);
+        path
+    });
+    let workers: Vec<_> = roots
+        .iter()
+        .cycle()
+        .take(12)
+        .map(|root| spawned(root, &cache, &["queue"]))
+        .collect();
+    for worker in workers {
+        assert!(worker.wait_with_output().unwrap().status.success());
+    }
+    assert_eq!(json_files(&dir), 3);
+    let view = queue::listing(&dir, None, queue::DEFAULT_STALE).unwrap();
+    assert_eq!(view.matches("  holding  ").count(), 1, "{view}");
+    let ordered: Vec<_> = view
+        .lines()
+        .skip(1)
+        .map(|line| temp.0.join(line.split_whitespace().nth(1).unwrap()))
+        .collect();
+    let mut b = spawned(&ordered[1], &cache, &["queue", "--wait"]);
+    let mut c = spawned(&ordered[2], &cache, &["queue", "--wait"]);
+    positioned(&mut b, 1);
+    positioned(&mut c, 2);
+    answered(
+        &gate(&ordered[1], &cache, &["queue", "--release"]),
+        true,
+        "left the queue",
+    );
+    refused(&b.wait_with_output().unwrap(), "request is gone");
+    positioned(&mut c, 1);
+    answered(
+        &gate(&ordered[0], &cache, &["queue", "--release"]),
+        true,
+        "left the queue",
+    );
+    answered(&c.wait_with_output().unwrap(), true, "slot is yours");
+    assert_eq!(json_files(&dir), 1);
+}
+
+#[test]
+fn only_the_owner_waits_for_the_lock_and_renews_the_heartbeat() {
+    let temp = Temp::new();
+    let cache = temp.0.join("cache");
+    let dir = cache.join(".beamcraft-test-gate/queue");
+    let a = temp.0.join("a");
+    repo(&a, "feat/a");
+    std::fs::create_dir_all(&dir).unwrap();
+    let lock = File::create(dir.parent().unwrap().join("heavy.lock")).unwrap();
+    lock.try_lock().unwrap();
+    let args = ["check", "--wait", "--base", "HEAD", "--no-quiet-window"];
+    let owner = spawned(&a, &cache, &args);
+    wait_for(&dir, "waiting for lock pid");
+    let ticket = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|e| e == "json"))
+        .unwrap();
+    let stamp = || std::fs::metadata(&ticket).unwrap().modified().unwrap();
+    let before = stamp();
+    refused(&gate(&a, &cache, &args), "already owns");
+    refused(&gate(&a, &cache, &["queue", "--release"]), "owns this slot");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while stamp() == before {
+        assert!(
+            Instant::now() < deadline,
+            "no heartbeat while waiting for heavy.lock"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(!a.join("target").exists());
+    drop(lock);
+    // This tiny repo has no nextest profile, so it stops before doing any builds.
+    let result = owner.wait_with_output().unwrap();
+    refused(&result, "released the slot");
+    assert_eq!(json_files(&dir), 0);
 }

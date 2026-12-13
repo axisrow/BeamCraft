@@ -84,7 +84,22 @@ fn process_fixture() {
 }
 
 fn running(pid: u32) -> bool {
-    matches!(process::lookup(pid), process::Presence::Running(_))
+    #[cfg(unix)]
+    {
+        let result = capture(Command::new("ps").args(["-p", &pid.to_string(), "-o", "stat="]));
+        result.is_ok_and(|s| !s.trim().is_empty() && !s.trim_start().starts_with('Z'))
+    }
+    #[cfg(windows)]
+    {
+        capture(Command::new("tasklist").args([
+            "/FI",
+            &format!("PID eq {pid}"),
+            "/FO",
+            "CSV",
+            "/NH",
+        ]))
+        .is_ok_and(|s| s.contains(&format!("\",\"{pid}\",")))
+    }
 }
 
 fn assert_descendant_stopped(path: &Path) {
@@ -545,32 +560,18 @@ fn cli_gate_runs_real_tests_and_doctests_without_building_the_ui() {
     );
     git(&root, &["add", "."]);
     git(&root, &["commit", "-m", "source mutation fixture"]);
-    // Through the shared queue the same gate owns its request, releases it and logs the run.
-    let queue_dir = temp.0.join("cache").join(".beamcraft-test-gate/queue");
-    let request_path = queue_dir.join("1-1.json");
-    let request = beamcraft_test_gate::queue::Request {
-        root: git(&root, &["rev-parse", "--show-toplevel"]),
-        label: "fixture".into(),
-        created_ms: 1,
-        pid: None,
-        image: None,
-    };
-    write(
-        &queue_dir,
-        "1-1.json",
-        &serde_json::to_string(&request).unwrap(),
-    );
     let mut cmd = Command::new(&wrapper);
     cmd.current_dir(&root)
         .args([
             "check",
+            "--wait",
+            "--no-quiet-window",
             "--scope",
             "cli",
             "--base",
             &base,
             "--ui-independent-reason",
             "Only CLI tests changed; this fixture must detect a mutated source snapshot.",
-            "--no-quiet-window",
             "--report",
             "target/mutating/report.json",
         ])
@@ -579,10 +580,16 @@ fn cli_gate_runs_real_tests_and_doctests_without_building_the_ui() {
         .env("XDG_CACHE_HOME", temp.0.join("cache"));
     let failed = process::run("mutated-gate", &mut cmd, &temp.0, Duration::from_secs(180)).unwrap();
     assert_ne!(failed.exit_code, 0);
-    // A finished gate releases its request and leaves its run in the queue's log.
-    assert!(!request_path.exists());
-    let runs = std::fs::read_to_string(queue_dir.join("runs.log")).unwrap();
+    let queue = temp.0.join("cache/.beamcraft-test-gate/queue");
+    let runs = std::fs::read_to_string(queue.join("runs.log")).unwrap();
     assert!(runs.contains("\"ok\":false"), "{runs}");
+    assert!(!std::fs::read_dir(queue).unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .path()
+            .extension()
+            .is_some_and(|e| e == "json")
+    }));
     let changed: Report = serde_json::from_str(
         &std::fs::read_to_string(root.join("target/mutating/report.json")).unwrap(),
     )

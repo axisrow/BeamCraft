@@ -2,15 +2,13 @@
 //! The file-based order for the one heavy-gate slot — position, ETA and holder liveness — the
 //! quiet window a slot holder waits for, and the log of finished gates.
 
-use crate::{Result, fail, process, process::Presence, read, report::Scope};
+use crate::{Result, fail, process, read, report::Scope};
 use serde::{Deserialize, Serialize};
+use std::cell::Cell;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// A request nobody has touched for this long is abandoned; the default of
@@ -22,7 +20,7 @@ pub const DEFAULT_GATE: Duration = Duration::from_secs(12 * 60);
 pub const SLOW_TEST: Duration = Duration::from_secs(60);
 /// How often a slot holder touches its request.
 const HEARTBEAT: Duration = Duration::from_secs(5);
-/// Shortest sleep of a wait, so Ctrl-C and the stop flag are noticed between heartbeats.
+/// Polling slice of a wait, so Ctrl-C and the stop flag are noticed between heartbeats.
 const SLICE: Duration = Duration::from_millis(100);
 /// How often a waiter re-reads the queue.
 const POLL: Duration = Duration::from_secs(2);
@@ -50,12 +48,12 @@ pub struct Request {
     pub label: String,
     /// Wall-clock milliseconds at creation; requests run oldest first.
     pub created_ms: u64,
-    /// Process that holds the slot for this request.
+    /// For display only. The OS lease, not this pid, proves ownership.
     #[serde(default)]
     pub pid: Option<u32>,
-    /// Executable name of `pid`, checked before an abandoned holder is terminated.
+    /// Current activity of the command, empty for an unattended reservation.
     #[serde(default)]
-    pub image: Option<String>,
+    pub state: String,
 }
 
 /// One finished gate through the queue, a line of the run log.
@@ -146,16 +144,13 @@ fn write(path: &Path, request: &Request) -> Result<()> {
     Ok(written?)
 }
 
-/// Refreshes a request's heartbeat; `false` once the request no longer exists.
-fn touch(path: &Path) -> Result<bool> {
-    match File::options().write(true).open(path) {
-        Ok(file) => file
-            .set_modified(SystemTime::now())
-            .map(|()| true)
-            .map_err(Into::into),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error.into()),
-    }
+/// Only an existing reservation can be refreshed.
+fn touch(path: &Path) -> Result<()> {
+    File::options()
+        .write(true)
+        .open(path)?
+        .set_modified(SystemTime::now())?;
+    Ok(())
 }
 
 /// Time since a request's last heartbeat; a future timestamp counts as none.
@@ -166,149 +161,79 @@ fn age(path: &Path) -> Result<Duration> {
         .unwrap_or_default())
 }
 
-/// Whether a running process is the one a request recorded. Linux truncates `comm` to 15 bytes.
-fn same_image(live: &str, recorded: &str) -> bool {
-    live == recorded || (live.len() == 15 && recorded.starts_with(live))
+/// Serialize only the short queue transactions, never a wait, a Git call or a gate.
+fn transaction(dir: &Path) -> Result<File> {
+    let file = process::lock_file(&dir.join("queue.lock"))?;
+    file.lock()?;
+    Ok(file)
 }
 
-/// The gate process that owns a request, when it is another live process than this one. A
-/// lookup that could not tell leaves the request unowned here: nothing is refused on a guess.
-fn other_owner(request: &Request) -> Option<u32> {
-    let pid = request.pid?;
-    if pid == std::process::id() {
-        return None;
-    }
-    match process::lookup(pid) {
-        Presence::Running(live) => request
-            .image
-            .as_deref()
-            .filter(|recorded| same_image(&live, recorded))
-            .map(|_| pid),
-        _ => None,
-    }
-}
-
-/// Why a request no longer holds its place.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Reason {
-    /// Nobody touched it for longer than the stale ceiling.
-    Silent,
-    /// The operating system reports that the gate process it recorded has exited.
-    Exited,
-    /// The file is not a readable request.
-    Unreadable,
-}
-
-/// Whether a request is abandoned, and why. A gate process the operating system cannot be asked
-/// about keeps its request: only its reported exit releases at once, and silence alone is left
-/// to the heartbeat rule.
-pub fn abandoned(
-    request: Option<&Request>,
-    heartbeat: Option<Duration>,
-    owner: Presence,
-    stale: Duration,
-) -> Option<Reason> {
-    match (request, heartbeat) {
-        (Some(_), Some(age)) if age > stale => Some(Reason::Silent),
-        (Some(_), Some(_)) if owner == Presence::Gone => Some(Reason::Exited),
-        (Some(_), Some(_)) => None,
-        _ => Some(Reason::Unreadable),
-    }
-}
-
-/// Removes an abandoned request and, once its executable name confirms the pid and no live
-/// request names it, the process tree of the holder that stopped.
-fn reap(
-    path: &Path,
-    request: Option<&Request>,
-    heartbeat: Option<Duration>,
-    owner: &Presence,
-    owners: &[u32],
-    reason: Reason,
-) -> Result<()> {
-    let mut note = match (reason, request) {
-        (Reason::Silent, Some(request)) => format!(
-            "{}: no heartbeat for {}",
-            request.label,
-            heartbeat.map(ago).unwrap_or_default()
-        ),
-        (Reason::Exited, Some(request)) => {
-            format!("{}: its gate process has exited", request.label)
-        }
-        _ => "an unreadable request".to_owned(),
-    };
-    let image = request.and_then(|request| request.image.as_deref());
-    if let Some(pid) = request
-        .filter(|_| reason != Reason::Unreadable)
-        .and_then(|request| request.pid)
-        .filter(|pid| !owners.contains(pid))
-        && let Presence::Running(live) = owner
-        && image.is_some_and(|recorded| same_image(live, recorded))
-    {
-        process::terminate(pid);
-        note.push_str(&format!(" (pid {pid} terminated)"));
-    }
-    match std::fs::remove_file(path) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
-        _ => {}
-    }
-    eprintln!("gate queue: released {note}");
+fn remove(path: &Path) -> Result<()> {
+    std::fs::remove_file(path)?;
+    let _ = std::fs::remove_file(path.with_extension("lease"));
     Ok(())
 }
 
-/// Removes abandoned requests and returns the live ones oldest first; whoever sees an abandoned
-/// request releases it, so a dead or wedged holder never needs a person to free the slot.
-pub fn scan(dir: &Path, stale: Duration) -> Result<Vec<Entry>> {
+// A waiter or runner holds a separate file lock: Windows locks can exclude JSON readers.
+// A sleeping process retains it; a dead one cannot, even if its pid was reused.
+fn leased(path: &Path) -> Result<Option<bool>> {
+    let lease = path.with_extension("lease");
+    if !lease.try_exists()? {
+        return Ok(None);
+    }
+    match process::lock_file(&lease)?.try_lock() {
+        Ok(()) => Ok(Some(false)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(Some(true)),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Read a snapshot. Only a mutating command holding queue.lock may pass a stale limit.
+fn scan(dir: &Path, prune: Option<Duration>) -> Result<Vec<Entry>> {
     let listing = match std::fs::read_dir(dir) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         listing => listing?,
     };
-    let mut found = Vec::new();
-    for entry in listing.take(MAX_REQUESTS).flatten() {
-        let path = entry.path();
-        if !path
-            .extension()
-            .is_some_and(|extension| extension == "json")
-        {
+    let mut live = Vec::new();
+    for file in listing {
+        let file = file?;
+        let path = file.path();
+        if path.extension() != Some(OsStr::new("json")) {
             continue;
         }
-        let request = crate::read(&path)
-            .ok()
-            .and_then(|text| serde_json::from_str::<Request>(&text).ok());
-        let heartbeat = age(&path).ok();
-        found.push((path, request, heartbeat));
-    }
-    let mut live = Vec::new();
-    let mut dead = Vec::new();
-    for (path, request, heartbeat) in found {
-        // Nothing is asked about a request that records no process.
-        let owner = request
-            .as_ref()
-            .and_then(|request| request.pid)
-            .map(process::lookup)
-            .unwrap_or(Presence::Unknown);
-        let reason = abandoned(request.as_ref(), heartbeat, owner.clone(), stale);
-        match (reason, &request, heartbeat) {
-            (None, Some(request), Some(age)) => live.push(Entry {
-                path,
-                request: request.clone(),
-                age,
-            }),
-            (Some(reason), ..) => dead.push((path, request, heartbeat, owner, reason)),
-            // A request without content or heartbeat is always abandoned.
-            (None, ..) => {}
+        if live.len() >= MAX_REQUESTS {
+            return fail("too many requests in the gate queue");
+        }
+        if !file.file_type()?.is_file() || file.metadata()?.len() > 64 * 1024 {
+            return fail(format!("invalid gate request: {}", path.display()));
+        }
+        let text = read(&path)?;
+        let request = match serde_json::from_str(&text) {
+            Ok(request) => request,
+            Err(err) if prune.is_some() => {
+                if leased(&path)? == Some(true) {
+                    return Err(err.into());
+                }
+                // Only malformed content, never a transient read failure, is discarded.
+                remove(&path)?;
+                continue;
+            }
+            Err(_) => continue,
+        };
+        let entry = Entry {
+            age: age(&path)?,
+            path,
+            request,
+        };
+        if let Some(stale) = prune
+            && !leased(&entry.path)?.unwrap_or(entry.age <= stale)
+        {
+            remove(&entry.path)?;
+        } else {
+            live.push(entry);
         }
     }
-    let owners: Vec<u32> = live.iter().filter_map(|entry| entry.request.pid).collect();
-    for (path, request, heartbeat, owner, reason) in dead {
-        reap(&path, request.as_ref(), heartbeat, &owner, &owners, reason)?;
-    }
-    live.sort_by(|a, b| {
-        a.request
-            .created_ms
-            .cmp(&b.request.created_ms)
-            .then_with(|| a.path.cmp(&b.path))
-    });
+    live.sort_by_key(|entry| entry.request.created_ms);
     Ok(live)
 }
 
@@ -320,24 +245,24 @@ fn place<'a>(entries: &'a [Entry], root: &str) -> Option<(usize, &'a Entry)> {
 }
 
 /// Median duration of the last successful gates of a scope in the run log.
-fn norm(dir: &Path, scope: Scope) -> Option<Duration> {
+fn norm(dir: &Path, scope: Scope, metric: impl Fn(Run) -> Option<u64>) -> Option<Duration> {
     let text = read(&dir.join(RUNS)).ok()?;
     let mut gates: Vec<u64> = text
         .lines()
         .rev()
         .filter_map(|line| serde_json::from_str::<Run>(line).ok())
         .filter(|run| run.ok && run.scope == scope)
-        .filter_map(|run| run.gate_ms)
+        .filter_map(metric)
         .take(NORM_RUNS)
         .collect();
     gates.sort_unstable();
-    gates
-        .get(gates.len() / 2)
-        .map(|ms| Duration::from_millis(*ms))
+    let hi = *gates.get(gates.len() / 2)?;
+    let lo = *gates.get(gates.len().saturating_sub(1) / 2)?;
+    Some(Duration::from_millis(lo.midpoint(hi)))
 }
 
 fn per_gate(dir: &Path) -> Duration {
-    norm(dir, Scope::Full).unwrap_or(DEFAULT_GATE)
+    norm(dir, Scope::Full, |run| Some(run.held_ms)).unwrap_or(DEFAULT_GATE)
 }
 
 /// What a finished gate leaves in the log: the tests to speed up, and a run far above the norm.
@@ -387,13 +312,17 @@ fn headline(entries: &[Entry], mine: Option<usize>, per_gate: Duration) -> Strin
         Some(index) => {
             let eta = per_gate.saturating_mul(u32::try_from(index).unwrap_or(u32::MAX));
             format!(
-                "gate queue: position {index}, eta ~{} ({} per gate); holding: {}, heartbeat {}",
+                "gate queue: position {index}, eta ~{} ({} per gate); holding: {}, heartbeat {}{}",
                 ago(eta),
                 ago(per_gate),
                 holder
                     .map(|entry| entry.request.label.as_str())
                     .unwrap_or("nobody"),
-                holder.map(|entry| ago(entry.age)).unwrap_or_default()
+                holder.map(|entry| ago(entry.age)).unwrap_or_default(),
+                holder
+                    .filter(|e| !e.request.state.is_empty())
+                    .map(|e| format!(", {}", e.request.state))
+                    .unwrap_or_default()
             )
         }
         None => format!(
@@ -407,193 +336,308 @@ fn headline(entries: &[Entry], mine: Option<usize>, per_gate: Duration) -> Strin
 /// The queue as a waiter sees it: its own place first, then every request in order. `root` is
 /// absent for a reader that is not waiting itself.
 pub fn listing(dir: &Path, root: Option<&str>, stale: Duration) -> Result<String> {
-    let entries = scan(dir, stale)?;
+    // Listing an unused queue must not create any files.
+    let lock = dir.join("queue.lock");
+    let _guard = if lock.try_exists()? {
+        let file = File::open(lock)?;
+        file.lock_shared()?;
+        Some(file)
+    } else {
+        None
+    };
+    let entries = scan(dir, None)?;
+    drop(_guard);
     let mine = root.and_then(|root| place(&entries, root).map(|(index, _)| index));
     let mut lines = vec![headline(&entries, mine, per_gate(dir))];
     for (index, entry) in entries.iter().enumerate() {
         let state = if index == 0 { "holding" } else { "waiting" };
         let touched = match entry.request.pid {
-            Some(pid) => format!("gate pid {pid}, heartbeat {}", ago(entry.age)),
+            Some(pid) => format!(
+                "{} pid {pid}, heartbeat {}",
+                entry.request.state,
+                ago(entry.age)
+            ),
             None => format!("touched {}", ago(entry.age)),
         };
+        let stale_note = if entry.age > stale { " (stale)" } else { "" };
         let yours = if Some(index) == mine {
             "  <- yours"
         } else {
             ""
         };
         lines.push(format!(
-            "  {state}  {}  {touched}{yours}",
+            "  {state}  {}  {touched}{stale_note}{yours}",
             entry.request.label
         ));
     }
     Ok(lines.join("\n"))
 }
 
-/// Creates the worktree's request, or touches the one it already has, and returns its file.
-pub fn join(dir: &Path, root: &Path, stale: Duration) -> Result<PathBuf> {
-    std::fs::create_dir_all(dir)?;
-    let name = label(root)?;
+/// Reserve a place, or require the head reservation for a non-waiting check.
+/// A bare check with no queue needs neither a ticket nor a supervisor.
+pub fn reserve(dir: &Path, root: &Path, stale: Duration, join: bool) -> Result<Option<PathBuf>> {
+    if !join && !dir.try_exists()? {
+        return Ok(None);
+    }
+    let label = label(root)?;
     let root = root.to_string_lossy().into_owned();
-    if let Some((_, mine)) = place(&scan(dir, stale)?, &root)
-        && touch(&mine.path)?
-    {
-        return Ok(mine.path.clone());
-    }
-    let created = now_ms()?;
-    let path = dir.join(format!("{created}-{}.json", std::process::id()));
-    write(
-        &path,
-        &Request {
-            root,
-            label: name,
-            created_ms: created,
-            pid: None,
-            image: None,
-        },
-    )?;
-    Ok(path)
-}
-
-/// Blocks until the worktree's request holds the slot, keeping the request alive and naming
-/// each new place in the log.
-pub fn wait(dir: &Path, root: &str, stale: Duration) -> Result<()> {
-    let mut said = None;
-    loop {
-        let entries = scan(dir, stale)?;
-        let Some((index, entry)) = place(&entries, root) else {
-            return fail("the gate queue request is gone; join the queue again");
-        };
-        if !touch(&entry.path).unwrap_or(false) {
-            return fail("the gate queue request is gone; join the queue again");
+    std::fs::create_dir_all(dir)?;
+    let _guard = transaction(dir)?;
+    let entries = scan(dir, Some(stale))?;
+    if let Some((index, entry)) = place(&entries, &root) {
+        if !join && index != 0 {
+            return fail(format!(
+                "queue position {index}; run 'beamcraft-test-gate check --wait'"
+            ));
         }
-        if index == 0 {
-            return Ok(());
+        if entry.request.pid.is_none() {
+            touch(&entry.path)?;
         }
-        if said != Some(index) {
-            eprintln!("{}", headline(&entries, Some(index), per_gate(dir)));
-            said = Some(index);
-        }
-        if !delay(POLL) {
-            let _ = release(dir, root, stale);
-            return fail("cancelled while waiting in the gate queue");
-        }
+        return Ok(Some(entry.path.clone()));
     }
-}
-
-/// Removes the worktree's request. A request held by a running gate is kept: stop that gate.
-pub fn release(dir: &Path, root: &str, stale: Duration) -> Result<()> {
-    let entries = scan(dir, stale)?;
-    let Some((_, mine)) = place(&entries, root) else {
-        return Ok(());
-    };
-    if let Some(pid) = other_owner(&mine.request) {
-        return fail(format!(
-            "a gate is running for this worktree (pid {pid}); stop it before leaving the queue"
-        ));
-    }
-    std::fs::remove_file(&mine.path)?;
-    Ok(())
-}
-
-/// Lets a gate take its turn, or leaves a queue-less gate untouched. `wait_turn` first joins
-/// the queue and waits for the slot; otherwise a worktree runs only while its request holds the
-/// slot, or when nobody has a request at all.
-pub fn admit(root: &Path, scope: Scope, wait_turn: bool, quiet: bool) -> Result<Option<Holder>> {
-    let dir = directory()?;
-    let stale = stale_after(std::env::var_os("BEAMCRAFT_GATE_QUEUE_STALE_SECS").as_deref())?;
-    let name = root.to_string_lossy().into_owned();
-    if wait_turn {
-        join(&dir, root, stale)?;
-        wait(&dir, &name, stale)?;
-    }
-    let entries = scan(&dir, stale)?;
-    let Some((index, mine)) = place(&entries, &name) else {
+    if !join {
         return if entries.is_empty() {
             Ok(None)
         } else {
             fail(format!(
-                "{} gate(s) are queued ahead; run 'beamcraft-test-gate check --wait' first",
+                "{} gate(s) are queued ahead; run 'beamcraft-test-gate check --wait'",
                 entries.len()
             ))
         };
-    };
-    if index != 0 {
-        return fail(format!(
-            "queue position {index}; run 'beamcraft-test-gate queue --wait' first"
-        ));
     }
-    if let Some(pid) = other_owner(&mine.request) {
-        return fail(format!(
-            "a gate is already running for this worktree (pid {pid})"
-        ));
+    if entries.len() >= MAX_REQUESTS {
+        return fail("the gate queue is full");
     }
-    let holder = Holder::start(&dir, mine.path.clone(), &mine.request, scope, HEARTBEAT)?;
-    if quiet {
-        quiet_window()?;
+    // Allocate the timestamp under the lock, including ties and backwards clock steps.
+    let mut created_ms = now_ms()?;
+    if let Some(last) = entries.last() {
+        created_ms = created_ms.max(
+            last.request
+                .created_ms
+                .checked_add(1)
+                .ok_or("queue timestamp overflow")?,
+        );
     }
-    Ok(Some(holder))
+    let path = dir.join(format!("{created_ms}-{}.json", std::process::id()));
+    write(
+        &path,
+        &Request {
+            root,
+            label,
+            created_ms,
+            pid: None,
+            state: String::new(),
+        },
+    )?;
+    Ok(Some(path))
 }
 
-/// A gate's hold on the slot: its heartbeat keeps the request alive until the gate releases it
-/// and adds the run to the queue's log.
-pub struct Holder {
-    /// Queue directory, which holds the run log.
+pub(crate) fn require_empty() -> Result<()> {
+    let dir = directory()?;
+    let stale = stale_after(std::env::var_os("BEAMCRAFT_GATE_QUEUE_STALE_SECS").as_deref())?;
+    let _guard = transaction(&dir)?;
+    if !scan(&dir, Some(stale))?.is_empty() {
+        return fail("gate queue changed; run 'beamcraft-test-gate check --wait'");
+    }
+    Ok(())
+}
+
+/// Cancel a reservation or a waiting command, never an active gate.
+pub fn release(dir: &Path, root: &str, stale: Duration) -> Result<()> {
+    if dir.try_exists()? {
+        let _guard = transaction(dir)?;
+        let entries = scan(dir, Some(stale))?;
+        if let Some((index, mine)) = place(&entries, root) {
+            if index == 0 && mine.request.pid.is_some() {
+                return fail("a gate owns this slot; stop that command before leaving the queue");
+            }
+            remove(&mine.path)?;
+        }
+    }
+    Ok(())
+}
+
+/// Exclusive ownership of one request. Only the command running the gate can renew it.
+pub struct Ticket {
     dir: PathBuf,
-    /// The request being held.
     path: PathBuf,
-    label: String,
+    request: Request,
+    lease: File,
+    last: Cell<Instant>,
+}
+
+impl Ticket {
+    /// Claim exactly the reservation observed before launch. Never adopt its replacement.
+    pub fn wait(dir: &Path, root: &str, path: &Path, stale: Duration) -> Result<Self> {
+        let mut ticket = {
+            let _guard = transaction(dir)?;
+            let entries = scan(dir, Some(stale))?;
+            let (_, entry) = place(&entries, root)
+                .filter(|(_, e)| e.path == path)
+                .ok_or("the gate queue request is gone")?;
+            if entry.request.pid.is_some() {
+                return fail("a command already owns this gate request");
+            }
+            let lease = process::lock_file(&path.with_extension("lease"))?;
+            lease.try_lock()?;
+            let mut request = entry.request.clone();
+            request.pid = Some(std::process::id());
+            request.state = "waiting".into();
+            write(path, &request)?;
+            Self {
+                dir: dir.to_owned(),
+                path: path.to_owned(),
+                request,
+                lease,
+                last: Cell::new(Instant::now()),
+            }
+        };
+        let mut said = None;
+        loop {
+            let (index, entries) = {
+                let _guard = transaction(dir)?;
+                let entries = scan(dir, Some(stale))?;
+                let (index, _) = place(&entries, root)
+                    .filter(|(_, e)| e.path == path)
+                    .ok_or("the gate queue request is gone")?;
+                ticket.tick()?;
+                (index, entries)
+            };
+            if said != Some(index) {
+                eprintln!("{}", headline(&entries, Some(index), per_gate(dir)));
+                said = Some(index);
+            }
+            if index == 0 {
+                ticket.state("waiting for lock")?;
+                return Ok(ticket);
+            }
+            if !delay(POLL) {
+                return fail("cancelled while waiting in the gate queue");
+            }
+        }
+    }
+
+    /// Hand the slot to a subsequent check from this checkout.
+    pub fn reserve(mut self) -> Result<()> {
+        let _guard = transaction(&self.dir)?;
+        let mut reservation = self.request.clone();
+        reservation.pid = None;
+        reservation.state.clear();
+        write(&self.path, &reservation)?;
+        self.request = reservation;
+        self.lease.unlock()?;
+        let _ = std::fs::remove_file(self.path.with_extension("lease"));
+        Ok(())
+    }
+
+    pub(crate) fn state(&mut self, state: &str) -> Result<()> {
+        let _guard = transaction(&self.dir)?;
+        let current: Request = serde_json::from_str(&read(&self.path)?)?;
+        if current != self.request {
+            return fail("gate queue ownership changed");
+        }
+        self.request.state = state.into();
+        write(&self.path, &self.request)
+    }
+
+    // Called by the foreground control loops only, never by a timer thread.
+    pub(crate) fn tick(&self) -> Result<()> {
+        if self.last.get().elapsed() >= HEARTBEAT {
+            touch(&self.path)?;
+            self.last.set(Instant::now());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        if self.request.pid.is_some()
+            && let Ok(_guard) = transaction(&self.dir)
+            && let Ok(text) = read(&self.path)
+            && let Ok(current) = serde_json::from_str::<Request>(&text)
+            && current.pid == self.request.pid
+        {
+            let _ = self.lease.unlock();
+            let _ = remove(&self.path);
+        }
+    }
+}
+
+// Count observed silence, not wall-clock age. A stopped observer (e.g. system sleep)
+// must see another full deadline of silence after waking before it can stop its child.
+fn silence(previous: Duration, gap: Duration, renewed: bool) -> Duration {
+    if renewed || gap > HEARTBEAT * 2 {
+        Duration::ZERO
+    } else {
+        previous.saturating_add(gap)
+    }
+}
+
+/// Supervise our own child only. No process is ever signalled using data from a request.
+pub fn supervise(path: &Path, stale: Duration) -> Result<()> {
+    let mut cmd = std::process::Command::new(std::env::current_exe()?);
+    cmd.args(std::env::args_os().skip(1))
+        .arg("--queue-ticket")
+        .arg(path);
+    let result = watch(&mut cmd.spawn()?, path, stale);
+    if result.is_err()
+        && let Some(dir) = path.parent()
+        && let Ok(_guard) = transaction(dir)
+    {
+        // A killed runner cannot drop its ticket. Only prune unlocked entries.
+        let _ = scan(dir, Some(stale));
+    }
+    result
+}
+
+fn watch(child: &mut std::process::Child, path: &Path, stale: Duration) -> Result<()> {
+    let mut last = Instant::now();
+    let mut seen = None;
+    let mut silent = Duration::ZERO;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return if status.success() {
+                Ok(())
+            } else {
+                fail(format!("queued gate failed: {status}"))
+            };
+        }
+        let stamp = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+        silent = silence(silent, last.elapsed(), stamp.is_some() && stamp != seen);
+        last = Instant::now();
+        if stamp.is_some() {
+            seen = stamp;
+        }
+        if silent >= stale || process::CANCELLED.load(Ordering::Relaxed) {
+            process::kill_tree(child);
+            return fail(if silent >= stale {
+                "queued gate stopped sending heartbeats"
+            } else {
+                "queued gate cancelled"
+            });
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+pub(crate) struct Holder {
+    pub(crate) ticket: Ticket,
     scope: Scope,
-    /// Duration of earlier successful runs, for the drift warning.
     norm: Option<Duration>,
     held: Instant,
-    stop: Arc<AtomicBool>,
-    beat: Option<std::thread::JoinHandle<()>>,
     logged: bool,
 }
 
 impl Holder {
-    /// Records this process as the owner of the head request and starts touching it every
-    /// `heartbeat`.
-    pub fn start(
-        dir: &Path,
-        path: PathBuf,
-        request: &Request,
-        scope: Scope,
-        heartbeat: Duration,
-    ) -> Result<Self> {
-        let mut owned = request.clone();
-        owned.pid = Some(std::process::id());
-        owned.image = std::env::current_exe().ok().and_then(|exe| {
-            exe.file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-        });
-        write(&path, &owned)?;
-        let stop = Arc::new(AtomicBool::new(false));
-        let beating = Arc::clone(&stop);
-        let touched = path.clone();
-        let beat = std::thread::spawn(move || {
-            loop {
-                let mut waited = Duration::ZERO;
-                while !beating.load(Ordering::Relaxed) && waited < heartbeat {
-                    std::thread::sleep(SLICE.min(heartbeat.saturating_sub(waited)));
-                    waited += SLICE;
-                }
-                if beating.load(Ordering::Relaxed) || !touch(&touched).unwrap_or(false) {
-                    break;
-                }
-            }
-        });
-        Ok(Self {
-            norm: norm(dir, scope),
-            dir: dir.to_owned(),
-            path,
-            label: owned.label,
+    pub(crate) fn start(ticket: Ticket, scope: Scope) -> Self {
+        Self {
+            norm: norm(&ticket.dir, scope, |run| run.gate_ms),
+            ticket,
             scope,
             held: Instant::now(),
-            stop,
-            beat: Some(beat),
             logged: false,
-        })
+        }
     }
 
     fn held_ms(&self) -> u64 {
@@ -603,7 +647,7 @@ impl Holder {
     fn run(&self, ok: bool, gate_ms: Option<u64>, slow: Vec<String>) -> Run {
         Run {
             ended_ms: now_ms().unwrap_or(0),
-            label: self.label.clone(),
+            label: self.ticket.request.label.clone(),
             scope: self.scope,
             ok,
             held_ms: self.held_ms(),
@@ -618,7 +662,7 @@ impl Holder {
         for warning in warnings(&run, self.norm) {
             eprintln!("gate: warning: {warning}");
         }
-        match log(&self.dir, &run) {
+        match log(&self.ticket.dir, &run) {
             Ok(()) => self.logged = true,
             Err(error) => eprintln!("gate queue: cannot write the run log: {error}"),
         }
@@ -627,21 +671,11 @@ impl Holder {
 
 impl Drop for Holder {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(beat) = self.beat.take() {
-            let _ = beat.join();
-        }
         if !self.logged {
             let run = self.run(false, None, Vec::new());
-            if let Err(error) = log(&self.dir, &run) {
+            if let Err(error) = log(&self.ticket.dir, &run) {
                 eprintln!("gate queue: cannot write the run log: {error}");
             }
-        }
-        match std::fs::remove_file(&self.path) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                eprintln!("gate queue: cannot release the slot: {error}");
-            }
-            _ => {}
         }
         eprintln!(
             "gate queue: released the slot after {}",
@@ -664,19 +698,22 @@ fn delay(total: Duration) -> bool {
 
 /// Waits for a quiet machine before a slot holder launches.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub fn quiet_window() -> Result<()> {
+pub(crate) fn quiet_window(ticket: &Ticket) -> Result<()> {
     quiet_after(load_average, |pause| {
-        if delay(pause) {
-            Ok(())
-        } else {
-            fail("cancelled while waiting for a quiet machine")
+        let start = Instant::now();
+        while start.elapsed() < pause {
+            ticket.tick()?;
+            if !delay(HEARTBEAT.min(pause.saturating_sub(start.elapsed()))) {
+                return fail("cancelled while waiting for a quiet machine");
+            }
         }
+        Ok(())
     })
 }
 
 /// Starts at once: this platform reports no load average to wait for.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub fn quiet_window() -> Result<()> {
+pub(crate) fn quiet_window(_ticket: &Ticket) -> Result<()> {
     eprintln!("gate: this platform reports no load average; the quiet window is not checked");
     Ok(())
 }
@@ -693,8 +730,14 @@ pub fn quiet_after(
         APART.as_secs()
     );
     let mut calm = 0;
+    let mut previous = SystemTime::now();
     loop {
         let (one, five) = load()?;
+        // Don't carry calm probes across sleep or a clock reset.
+        if !previous.elapsed().is_ok_and(|elapsed| elapsed < APART * 2) {
+            calm = 0;
+        }
+        previous = SystemTime::now();
         calm = if one < LOAD1 && five < LOAD5 {
             calm + 1
         } else {
@@ -729,4 +772,38 @@ pub fn loads(text: &str) -> Result<(f64, f64)> {
         .ok_or("missing five-minute load average")?
         .parse::<f64>()?;
     Ok((one, five))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn sleep_is_not_evidence_of_a_stall() {
+        let almost = DEFAULT_STALE - HEARTBEAT;
+        assert_eq!(silence(almost, DEFAULT_STALE * 2, false), Duration::ZERO);
+        assert_eq!(silence(almost, HEARTBEAT, true), Duration::ZERO);
+        assert_eq!(silence(almost, HEARTBEAT, false), DEFAULT_STALE);
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn stalled_child_is_stopped_by_its_own_parent() {
+        const ROLE: &str = "BEAMCRAFT_TEST_STALLED_FIXTURE";
+        if std::env::var_os(ROLE).is_some() {
+            std::thread::sleep(Duration::from_secs(30));
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let mut child = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "queue::tests::stalled_child_is_stopped_by_its_own_parent",
+            ])
+            .env(ROLE, "1")
+            .spawn()
+            .unwrap();
+        let error = watch(&mut child, &exe, Duration::from_millis(500)).unwrap_err();
+        assert!(error.to_string().contains("stopped sending heartbeats"));
+        assert!(!child.wait().unwrap().success());
+    }
 }

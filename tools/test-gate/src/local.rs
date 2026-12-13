@@ -208,8 +208,14 @@ pub fn nextest(
     command
 }
 
-fn stage(name: &str, command: &mut Command, output: &Path, limit: Duration) -> Stage {
-    match process::run(name, command, output, limit) {
+fn stage(
+    name: &str,
+    command: &mut Command,
+    output: &Path,
+    limit: Duration,
+    ticket: Option<&queue::Ticket>,
+) -> Stage {
+    match process::run_with(name, command, output, limit, ticket) {
         Ok(result) => result,
         Err(error) => {
             eprintln!("gate: {name}: {error}");
@@ -414,17 +420,44 @@ fn finish_tests(step: &mut Stage, output: &Path, expected: u64, budget_ms: u64) 
 /// Executes and records the full local gate, retaining failed reports for diagnosis. A gate in
 /// the shared queue holds its slot for the run and leaves a line in the queue's run log; without
 /// a queue, and for the owner's no-PR sync, the gate is exactly what it always was.
-pub fn check(root: &Path, options: Options) -> Result<PathBuf> {
+/// The child inherits its supervisor's stdout; only the runner returns a path.
+pub fn check(
+    root: &Path,
+    options: Options,
+    ticket_path: Option<PathBuf>,
+) -> Result<Option<PathBuf>> {
     let jobs = max_jobs(std::env::var_os("BEAMCRAFT_GATE_MAX_JOBS").as_deref())?;
-    // A worktree that cannot run is refused before it takes a queue turn or waits for a quiet
-    // machine; the same checks run again under the lock.
-    preflight(root, &options, jobs)?;
     let mut slot = if options.staged_merge {
         None
     } else {
-        queue::admit(root, options.scope, options.wait, options.quiet_window)?
+        let dir = queue::directory()?;
+        let stale =
+            queue::stale_after(std::env::var_os("BEAMCRAFT_GATE_QUEUE_STALE_SECS").as_deref())?;
+        if let Some(path) = ticket_path {
+            let ticket = queue::Ticket::wait(&dir, &root.to_string_lossy(), &path, stale)?;
+            Some(queue::Holder::start(ticket, options.scope))
+        } else {
+            preflight(root, &options, jobs)?;
+            if let Some(path) = queue::reserve(&dir, root, stale, options.wait)? {
+                queue::supervise(&path, stale)?;
+                return Ok(None);
+            }
+            None
+        }
     };
-    let path = stages(root, options, jobs)?;
+    let _lock = process::lock_with(slot.as_ref().map(|s| &s.ticket))?;
+    if let Some(holder) = &mut slot {
+        if options.quiet_window {
+            source(root, &options)?;
+            holder.ticket.state("waiting for quiet window")?;
+            queue::quiet_window(&holder.ticket)?;
+        }
+        holder.ticket.state("running")?;
+    } else if !options.staged_merge && queue::directory()?.try_exists()? {
+        // The queue could have formed while a bare check was waiting for heavy.lock.
+        queue::require_empty()?;
+    }
+    let path = stages(root, options, jobs, slot.as_ref().map(|s| &s.ticket))?;
     let report: Report = serde_json::from_str(&read(&path)?)?;
     let verdict = report.validate();
     if let (Some(slot), Some(output)) = (&mut slot, path.parent()) {
@@ -438,7 +471,7 @@ pub fn check(root: &Path, options: Options) -> Result<PathBuf> {
         slot.record(Some(gate_ms), slow, verdict.is_ok());
     }
     verdict?;
-    Ok(path)
+    Ok(Some(path))
 }
 
 /// Everything a gate needs before its first stage, asked without taking the lock.
@@ -535,8 +568,12 @@ fn tool_versions(root: &Path, jobs: Option<u32>) -> Result<(String, String, Stri
 
 /// Runs the stages of a committed-source check and writes its report, valid or not. The checks
 /// of `preflight` run again here, under the lock.
-fn stages(root: &Path, options: Options, jobs: Option<u32>) -> Result<PathBuf> {
-    let _lock = process::lock()?;
+fn stages(
+    root: &Path,
+    options: Options,
+    jobs: Option<u32>,
+    ticket: Option<&queue::Ticket>,
+) -> Result<PathBuf> {
     let (before, base) = source(root, &options)?;
     let report_path = report_file(root, &options)?;
     let output = report_path
@@ -551,6 +588,7 @@ fn stages(root: &Path, options: Options, jobs: Option<u32>) -> Result<PathBuf> {
         cargo(root, jobs).args(["fmt", "--all", "--", "--check"]),
         output,
         BUILD_LIMIT,
+        ticket,
     )];
     stages.push(stage(
         "clippy",
@@ -563,6 +601,7 @@ fn stages(root: &Path, options: Options, jobs: Option<u32>) -> Result<PathBuf> {
         ]),
         output,
         BUILD_LIMIT,
+        ticket,
     ));
     let prepare = stage(
         "prepare",
@@ -571,6 +610,7 @@ fn stages(root: &Path, options: Options, jobs: Option<u32>) -> Result<PathBuf> {
             .args(["--locked", "--message-format", "json"]),
         output,
         BUILD_LIMIT,
+        ticket,
     );
     let prepared = prepare.exit_code == 0;
     stages.push(prepare);
@@ -599,6 +639,7 @@ fn stages(root: &Path, options: Options, jobs: Option<u32>) -> Result<PathBuf> {
                 ]),
             output,
             BUILD_LIMIT,
+            ticket,
         )
     } else {
         Stage {
@@ -620,6 +661,7 @@ fn stages(root: &Path, options: Options, jobs: Option<u32>) -> Result<PathBuf> {
             ]),
             output,
             DOC_LIMIT,
+            ticket,
         )
     } else {
         Stage {
@@ -648,6 +690,7 @@ fn stages(root: &Path, options: Options, jobs: Option<u32>) -> Result<PathBuf> {
             .env("RUSTDOCFLAGS", "-D warnings"),
         output,
         BUILD_LIMIT,
+        ticket,
     ));
     let ignored_tests = if prepared {
         ignored_inventory(&read(&output.join("prepare.stdout.log"))?)?
@@ -700,6 +743,7 @@ pub fn ci_archive(root: &Path, output: &Path) -> Result<()> {
             .arg(output.join("nextest-archive.tar.zst")),
         output,
         BUILD_LIMIT,
+        None,
     );
     let docs = if build.exit_code == 0 {
         stage(
@@ -707,6 +751,7 @@ pub fn ci_archive(root: &Path, output: &Path) -> Result<()> {
             cargo(root, None).args(["test", "--workspace", "--doc", "--locked", "--no-fail-fast"]),
             output,
             DOC_LIMIT,
+            None,
         )
     } else {
         Stage {
@@ -767,6 +812,7 @@ pub fn ci_test(root: &Path, output: &Path, archive: &Path, partition: &str) -> R
             .arg(extract),
         output,
         BUILD_LIMIT,
+        None,
     );
     let expected = if prepare.exit_code == 0 {
         inventory(&read(&output.join("prepare.stdout.log"))?)?
@@ -793,6 +839,7 @@ pub fn ci_test(root: &Path, output: &Path, archive: &Path, partition: &str) -> R
                 .arg(extract),
             output,
             BUILD_LIMIT,
+            None,
         )
     } else {
         Stage {
