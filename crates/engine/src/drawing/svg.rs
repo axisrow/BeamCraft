@@ -5,14 +5,16 @@
 //!
 //! Strokes, arrowheads and text glyphs are vector geometry: no font, image, script, URL or
 //! other external resource is embedded or referenced. Text renders as filled glyph paths
-//! derived from the pinned bundled font (`super::font`), never as `<text>` or an embedded
-//! font. Output bytes depend only on the verified published inputs; all textual metadata
-//! is escaped.
+//! derived from the chosen drawing font (`super::font`), never as `<text>` or an embedded
+//! font. Output bytes depend on the verified published inputs and the chosen drawing font:
+//! the default bundled Liberation Sans keeps them identical on every machine, while a
+//! chosen Arial makes them a pure function of the installed font file's bytes. All
+//! textual metadata is escaped.
 
 use super::drafting::{DraftingGeometry, HatchPattern, LineType, PaperSymbol};
 /// The admitted set lives in the font module; the admission validators route through here.
 pub(super) use super::font::draws;
-use super::font::{TEXT_HEIGHT_MM, text_fills, text_width, transformed_fills};
+use super::font::{DrawingFont, TEXT_HEIGHT_MM, text_fills, text_width, transformed_fills};
 use super::{Drawing, MAX_PAPER_MM};
 use crate::drawing::projection::{
     ALGORITHM, BodyProjection, DimensionGeometry, DimensionProjection, Projection,
@@ -23,11 +25,12 @@ use beamcraft_model::id::DocumentVersionId;
 
 /// Version of the closed SVG export contract.
 pub const EXPORT_CONTRACT: &str = "beamcraft-drawing-export/1";
-/// Largest exported SVG. Sized for fill-path text over a bounded drawing: the whole
-/// admitted-set inventory plus a full title block measures ~50 KB at four-decimal
-/// coordinates (measured 2026-12-12 on the pinned font), so the cap keeps an order of
-/// magnitude of headroom over any bounded drawing (issue 826).
-pub const MAX_EXPORT_BYTES: usize = 262_144;
+/// Largest exported SVG, per file: the drawing font setting's decided limit (upstream
+/// issue 954, the maintainer decision recorded in upstream PR 956). Fifty mebibytes keeps
+/// every bounded drawing far under the cap — the whole admitted-set inventory plus a full
+/// title block measures ~50 KB at four-decimal coordinates (measured 2026-12-12 on the
+/// pinned font) — while honest oversized output still refuses.
+pub const MAX_EXPORT_BYTES: usize = 52_428_800;
 
 /// Paper margin around every stroke in the viewport.
 pub(super) const MARGIN_MM: f64 = 5.0;
@@ -83,10 +86,11 @@ pub(super) fn label_fills(
     line: [[f64; 2]; 2],
     anchor_mid: [f64; 2],
     avoid: Option<[f64; 4]>,
-) -> Vec<Vec<[f64; 2]>> {
+    font: DrawingFont,
+) -> Result<Vec<Vec<[f64; 2]>>, CommandError> {
     let [la, lb] = line;
     let line_mid = [(la[0] + lb[0]) / 2.0, (la[1] + lb[1]) / 2.0];
-    let width = text_width(label);
+    let width = text_width(font, label)?;
     // The label sits at the label gap past the line, along the line's own normal, on the
     // side away from the anchors, and the box is offset by half its extent along that
     // normal — so every line direction, the horizontal main frame and the 45 degree knee
@@ -152,6 +156,7 @@ pub(super) fn label_fills(
             .unwrap_or(base);
     }
     text_fills(
+        font,
         label,
         [
             line_mid[0] + normal[0] * offset - width / 2.0,
@@ -349,6 +354,7 @@ pub(super) type StrokeGroups = [Vec<[[f64; 2]; 2]>; 4];
 /// label used by export metadata.
 pub(super) fn stroke_groups(
     projection: &Projection,
+    font: DrawingFont,
 ) -> Result<(StrokeGroups, TextFills, String), CommandError> {
     let (BodyProjection::Resolved(edges), DimensionProjection::Resolved(dimension)) =
         (&projection.body, &projection.dimension)
@@ -385,7 +391,13 @@ pub(super) fn stroke_groups(
         let [lo_x, lo_y, hi_x, hi_y] = bounds(&body);
         Some([lo_x, lo_y, hi_x, hi_y])
     };
-    let label = checked_fills(label_fills(label_mm, *line_paper_mm, anchor_mid, avoid))?;
+    let label = checked_fills(label_fills(
+        label_mm,
+        *line_paper_mm,
+        anchor_mid,
+        avoid,
+        font,
+    )?)?;
     Ok((
         [body, extension, line, arrows],
         label,
@@ -478,10 +490,13 @@ pub(super) fn dash_array(line_type: LineType) -> Option<&'static [f64]> {
 /// only maps it. Each entity contributes up to two layers: its pattern strokes under the
 /// authored line type, and its text glyphs as fills — a dash pattern never cuts a letter
 /// into pieces (visual audit finding 29).
-pub(super) fn drafting_layers(drawing: &Drawing) -> Result<Vec<DraftingLayer>, CommandError> {
+pub(super) fn drafting_layers(
+    drawing: &Drawing,
+    font: DrawingFont,
+) -> Result<Vec<DraftingLayer>, CommandError> {
     let mut layers = Vec::new();
     for entity in drawing.visible_drafting() {
-        let pattern = normalized(pattern_strokes(&entity.geometry))?;
+        let pattern = normalized(pattern_strokes(&entity.geometry, font)?)?;
         if !pattern.is_empty() {
             layers.push(DraftingLayer {
                 id: entity.id.to_string(),
@@ -490,7 +505,7 @@ pub(super) fn drafting_layers(drawing: &Drawing) -> Result<Vec<DraftingLayer>, C
                 fills: TextFills::new(),
             });
         }
-        let glyphs = checked_fills(text_fills_of(&entity.geometry))?;
+        let glyphs = checked_fills(text_fills_of(&entity.geometry, font)?)?;
         if !glyphs.is_empty() {
             layers.push(DraftingLayer {
                 id: entity.id.to_string(),
@@ -506,14 +521,17 @@ pub(super) fn drafting_layers(drawing: &Drawing) -> Result<Vec<DraftingLayer>, C
 /// One drawn object's stroke geometry: straight strokes only, exactly like every other
 /// export surface. Curved sweeps become chords at one chord per millimetre of arc,
 /// bounded so a huge radius cannot blow the byte cap.
-fn pattern_strokes(geometry: &DraftingGeometry) -> Vec<[[f64; 2]; 2]> {
+fn pattern_strokes(
+    geometry: &DraftingGeometry,
+    font: DrawingFont,
+) -> Result<Vec<[[f64; 2]; 2]>, CommandError> {
     match geometry {
-        DraftingGeometry::Line { a, b } => vec![[*a, *b]],
-        DraftingGeometry::Polyline { points } => points
+        DraftingGeometry::Line { a, b } => Ok(vec![[*a, *b]]),
+        DraftingGeometry::Polyline { points } => Ok(points
             .iter()
             .zip(points.iter().skip(1))
             .map(|(a, b)| [*a, *b])
-            .collect(),
+            .collect()),
         DraftingGeometry::Arc {
             center,
             radius,
@@ -522,21 +540,28 @@ fn pattern_strokes(geometry: &DraftingGeometry) -> Vec<[[f64; 2]; 2]> {
         } => {
             let sweep = (*end - *start).rem_euclid(std::f64::consts::TAU);
             let count = chord_count(*radius, sweep);
-            ring(*center, *radius, *start, sweep, count, false)
+            Ok(ring(*center, *radius, *start, sweep, count, false))
         }
         DraftingGeometry::Circle { center, radius } => {
             let count = chord_count(*radius, std::f64::consts::TAU);
-            ring(*center, *radius, 0.0, std::f64::consts::TAU, count, true)
+            Ok(ring(
+                *center,
+                *radius,
+                0.0,
+                std::f64::consts::TAU,
+                count,
+                true,
+            ))
         }
         DraftingGeometry::Rectangle { a, b } => {
             let [ax, ay] = *a;
             let [bx, by] = *b;
-            vec![
+            Ok(vec![
                 [*a, [bx, ay]],
                 [[bx, ay], *b],
                 [*b, [ax, by]],
                 [[ax, by], *a],
-            ]
+            ])
         }
         DraftingGeometry::Hatch { outline, pattern } => {
             // The named fill pattern draws as original strokes: parallel hatch lines at
@@ -549,16 +574,16 @@ fn pattern_strokes(geometry: &DraftingGeometry) -> Vec<[[f64; 2]; 2]> {
                 .chain(outline.last().zip(outline.first()).map(|(a, b)| [*a, *b]))
                 .collect();
             strokes.extend(hatch_fill(outline, *pattern));
-            strokes
+            Ok(strokes)
         }
         DraftingGeometry::Symbol {
             anchor,
             symbol,
             scale,
-        } => symbol_strokes(*anchor, *symbol, *scale),
-        DraftingGeometry::FreeDimension { .. } => free_dimension_strokes(geometry).0,
+        } => Ok(symbol_strokes(*anchor, *symbol, *scale)),
+        DraftingGeometry::FreeDimension { .. } => Ok(free_dimension_strokes(geometry, font)?.0),
         // Text glyphs take their own continuous layer; nothing pattern-shaped here.
-        DraftingGeometry::Text { .. } => Vec::new(),
+        DraftingGeometry::Text { .. } => Ok(Vec::new()),
     }
 }
 
@@ -569,7 +594,10 @@ type Strokes = Vec<[[f64; 2]; 2]>;
 /// and the arrowheads, drawn under the authored line type) and the numeric label's
 /// filled glyphs, which always draw unbroken — a dash pattern never cuts the measured
 /// number into pieces (visual audit finding 29).
-fn free_dimension_strokes(geometry: &DraftingGeometry) -> (Strokes, TextFills) {
+fn free_dimension_strokes(
+    geometry: &DraftingGeometry,
+    font: DrawingFont,
+) -> Result<(Strokes, TextFills), CommandError> {
     let DraftingGeometry::FreeDimension {
         from,
         to,
@@ -577,7 +605,7 @@ fn free_dimension_strokes(geometry: &DraftingGeometry) -> (Strokes, TextFills) {
         decimal_places,
     } = geometry
     else {
-        return (Vec::new(), TextFills::new());
+        return Ok((Vec::new(), TextFills::new()));
     };
     let dx = to[0] - from[0];
     let dy = to[1] - from[1];
@@ -585,7 +613,7 @@ fn free_dimension_strokes(geometry: &DraftingGeometry) -> (Strokes, TextFills) {
     // Admission refuses equal endpoints, so this is only a bounds guard; an impossible
     // measure renders nothing instead of dividing by zero.
     if !length.is_finite() || length == 0.0 {
-        return (Vec::new(), TextFills::new());
+        return Ok((Vec::new(), TextFills::new()));
     }
     let (nx, ny) = (-dy / length, dx / length);
     let line = |p: [f64; 2]| [p[0] + nx * offset, p[1] + ny * offset];
@@ -604,22 +632,27 @@ fn free_dimension_strokes(geometry: &DraftingGeometry) -> (Strokes, TextFills) {
             line_length,
         ))
         .collect();
-    let glyphs = label_fills(&label, [la, lb], anchor_mid, None);
-    (pattern, glyphs)
+    let glyphs = label_fills(&label, [la, lb], anchor_mid, None, font)?;
+    Ok((pattern, glyphs))
 }
 
 /// The filled glyphs of one drawn object: the text run and a free dimension's numeric
 /// label, always drawn unbroken.
-fn text_fills_of(geometry: &DraftingGeometry) -> TextFills {
+fn text_fills_of(
+    geometry: &DraftingGeometry,
+    font: DrawingFont,
+) -> Result<TextFills, CommandError> {
     match geometry {
         DraftingGeometry::Text {
             anchor,
             text,
             height,
             rotation,
-        } => transformed_fills(text, *anchor, height / TEXT_HEIGHT_MM, *rotation),
-        DraftingGeometry::FreeDimension { .. } => free_dimension_strokes(geometry).1,
-        _ => TextFills::new(),
+        } => transformed_fills(font, text, *anchor, height / TEXT_HEIGHT_MM, *rotation),
+        DraftingGeometry::FreeDimension { .. } => {
+            free_dimension_strokes(geometry, font).map(|(_pattern, glyphs)| glyphs)
+        }
+        _ => Ok(TextFills::new()),
     }
 }
 
@@ -838,19 +871,20 @@ pub(super) fn path_element(
 }
 
 /// Renders the exact resolved published geometry as deterministic vector SVG bytes:
-/// strokes for geometry, filled glyph paths for text. Unresolved geometry, unbounded
-/// coordinates and an over-cap result refuse; every drawn object on a visible layer
-/// renders on the paper; the caller's model and document are never touched.
+/// strokes for geometry, filled glyph paths for text drawn from `font`. Unresolved
+/// geometry, unbounded coordinates and an over-cap result refuse; every drawn object on a
+/// visible layer renders on the paper; the caller's model and document are never touched.
 pub fn export(
     drawing: &Drawing,
     version: DocumentVersionId,
     projection: &Projection,
+    font: DrawingFont,
 ) -> Result<Vec<u8>, CommandError> {
     // A stored revision with a now-undrawable name or title exports as blanks; refuse the
     // drawn surface honestly instead (visual audit finding 11).
     drawing.ensure_drawable_text()?;
-    let (groups, label_fills, label_mm) = stroke_groups(projection)?;
-    let drafting = drafting_layers(drawing)?;
+    let (groups, label_fills, label_mm) = stroke_groups(projection, font)?;
+    let drafting = drafting_layers(drawing, font)?;
     let [body, extension, line, arrows] = groups;
     let body = flipped_about(body, 0.0);
     let extension = flipped_about(extension, 0.0);
@@ -976,6 +1010,35 @@ mod tests {
     const C: &str = "01900000-0000-7000-8000-000000000003";
     const MEMBER: &str = "01900000-0000-7000-8000-000000000004";
 
+    // These tests pin the default drawing font's bytes; a choice test lives in the font
+    // module, where the choice is made.
+    fn export(
+        drawing: &Drawing,
+        version: DocumentVersionId,
+        projection: &Projection,
+    ) -> Result<Vec<u8>, CommandError> {
+        super::export(drawing, version, projection, DrawingFont::Liberation)
+    }
+
+    fn label_fills(
+        label: &str,
+        line: [[f64; 2]; 2],
+        anchor_mid: [f64; 2],
+        avoid: Option<[f64; 4]>,
+    ) -> Vec<Vec<[f64; 2]>> {
+        super::label_fills(label, line, anchor_mid, avoid, DrawingFont::Liberation)
+            .expect("the bundled font always draws")
+    }
+
+    fn text_fills(text: &str, origin: [f64; 2]) -> Vec<Vec<[f64; 2]>> {
+        super::text_fills(DrawingFont::Liberation, text, origin)
+            .expect("the bundled font always draws")
+    }
+
+    fn drafting_layers(drawing: &Drawing) -> Result<Vec<DraftingLayer>, CommandError> {
+        super::drafting_layers(drawing, DrawingFont::Liberation)
+    }
+
     fn drawing(name: &str) -> Drawing {
         Drawing::admit(DrawingSpec {
             id: DrawingId::parse(A).unwrap(),
@@ -1050,6 +1113,15 @@ mod tests {
             export(&drawing, version, &projection("995")).unwrap(),
             first
         );
+    }
+
+    #[test]
+    fn the_export_cap_is_the_decided_fifty_mebibytes_per_file() {
+        // The drawing font setting's limit (upstream issue 954, recorded upstream PR 956):
+        // a regression to the old 256 KiB cap must not land silently, and a silent raise
+        // must not either — this pins the decided value.
+        assert_eq!(MAX_EXPORT_BYTES, 52_428_800);
+        assert_eq!(MAX_EXPORT_BYTES, 50 * 1024 * 1024);
     }
 
     #[test]

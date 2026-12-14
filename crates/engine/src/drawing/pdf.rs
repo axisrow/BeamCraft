@@ -11,6 +11,7 @@
 //! are never touched.
 
 use super::Drawing;
+use super::font::DrawingFont;
 use super::projection::{ALGORITHM, Projection};
 use super::svg::{MARGIN_MM, MAX_EXPORT_BYTES, TextFills, bounds, drafting_layers, stroke_groups};
 use beamcraft_model::command::CommandError;
@@ -188,17 +189,19 @@ pub(super) fn write_page(
 
 /// Renders the exact resolved published geometry as a deterministic vector PDF bound to
 /// `version`, on a tight page with the SVG export's margin, with every drawn object on a
-/// visible layer. Unresolved geometry, unbounded coordinates and an over-cap result refuse.
+/// visible layer. Text draws as filled glyph paths from `font`. Unresolved geometry,
+/// unbounded coordinates and an over-cap result refuse.
 pub fn export(
     drawing: &Drawing,
     version: DocumentVersionId,
     projection: &Projection,
+    font: DrawingFont,
 ) -> Result<Vec<u8>, CommandError> {
     // A stored revision with a now-undrawable name or title exports as blanks; refuse the
     // drawn surface honestly instead (visual audit finding 11).
     drawing.ensure_drawable_text()?;
-    let (groups, label_fills, _) = stroke_groups(projection)?;
-    let drafting = drafting_layers(drawing)?;
+    let (groups, label_fills, _) = stroke_groups(projection, font)?;
+    let drafting = drafting_layers(drawing, font)?;
     let mut page_fills: Vec<TextFills> = vec![label_fills];
     page_fills.extend(drafting.iter().map(|layer| layer.fills.clone()));
     let fills: Vec<PageFill> = page_fills
@@ -326,6 +329,16 @@ mod tests {
             sheet: None,
         })
         .unwrap()
+    }
+
+    // These tests pin the default drawing font's bytes; a choice test lives in the font
+    // module, where the choice is made.
+    fn export(
+        drawing: &Drawing,
+        version: DocumentVersionId,
+        projection: &Projection,
+    ) -> Result<Vec<u8>, CommandError> {
+        super::export(drawing, version, projection, DrawingFont::Liberation)
     }
 
     fn projection(label: &str) -> Projection {
