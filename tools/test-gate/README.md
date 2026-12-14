@@ -171,9 +171,24 @@ outside them; to lower that build as well, start the runner under the same polic
 
 ## Gate queue
 
-On a machine that several agent sessions share, the quiet window alone is not enough: nobody
-schedules, every session probes the load and each monitor runs for hours. The gate queue is the
-schedule. One heavy gate runs at a time, in the order worktrees asked for it.
+The queue is **off by default**. A normal `check` ignores all requests, even in a shared
+cache, and uses the existing `heavy.lock` without a queue supervisor, probes or run log.
+
+For Agent Orchestrator (AO), the clone owner can opt in once for all linked worktrees:
+
+```sh
+git config --local beamcraft.gateQueue true   # enable automatic waiting for AO workers
+git config --local beamcraft.gateQueue false  # disable it again
+```
+
+With a nonempty `AO_SESSION_ID` and that local setting enabled, the usual
+`cargo run --locked -p beamcraft-test-gate -- check --scope full` automatically joins the
+queue, waits for its turn and the quiet window, runs, then releases the slot. Workers need
+neither a separate monitor nor a manual grant. The switch is not committed. A global Git
+setting, GitHub Actions, or an ordinary terminal without an AO session cannot enable it.
+
+For a one-off run, use `check --wait` regardless of the setting. Explicit queue commands
+are also available without AO:
 
 ```sh
 # One background command: join the queue, wait for the turn, wait for the quiet window, run.
@@ -187,16 +202,17 @@ cargo run --locked -p beamcraft-test-gate -- queue --release
 ```
 
 `check --wait` names the position and ETA as the queue advances. For a branch that needs
-synchronizing at the front, use `queue --wait`, synchronize, then `check` in that checkout.
+synchronizing at the front, use `queue --wait`, synchronize, then `check --wait` there.
 An unattended reservation (`queue`, or a returned `queue --wait`) expires after ten minutes
 unless renewed with `queue`. Use `queue --wait` rather than sleeping for the estimated time.
 `queue --list` is read-only: it never joins, renews, deletes or stops anything. It shows the
 current checkout's place if registered and marks overdue heartbeats as stale.
 
-With no requests, a plain `check` works as before. With a queue it requires the first place.
 The owner's no-PR sync (`--staged-merge`) never uses the queue. Checks that can reject the
-checkout run before joining and again under the system lock. Run the same launcher version
-across worktrees; older launchers still share the system lock but do not participate in FIFO.
+checkout run before joining and again under the system lock. FIFO covers only participants;
+nonparticipants still take the system lock but need not wait for a particular queue position.
+Before retiring manual grants, update all workers and verify the handoff with one real gate
+and two waiting workers. Keep the same cache home across worktrees.
 
 - **Storage.** `<cache home>/.beamcraft-test-gate/queue/` is beside `heavy.lock`, using the
   same `XDG_CACHE_HOME`, `LocalAppData` or home lookup. A shared /tmp directory would mix

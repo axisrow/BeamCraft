@@ -141,8 +141,7 @@ fn run() -> Result<()> {
                 if let Some(path) = ticket_path {
                     queue::Ticket::wait(&dir, &name, &path, stale)?.reserve()?;
                 } else if !list {
-                    let path =
-                        queue::reserve(&dir, &root, stale, true)?.ok_or("no gate request")?;
+                    let path = queue::reserve(&dir, &root, stale)?;
                     if wait {
                         return queue::supervise(&path, stale);
                     }

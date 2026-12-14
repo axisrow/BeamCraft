@@ -373,37 +373,38 @@ pub fn listing(dir: &Path, root: Option<&str>, stale: Duration) -> Result<String
     Ok(lines.join("\n"))
 }
 
-/// Reserve a place, or require the head reservation for a non-waiting check.
-/// A bare check with no queue needs neither a ticket nor a supervisor.
-pub fn reserve(dir: &Path, root: &Path, stale: Duration, join: bool) -> Result<Option<PathBuf>> {
-    if !join && !dir.try_exists()? {
-        return Ok(None);
+/// Automatic waiting is local to this clone and to orchestrated checks.
+pub(crate) fn automatic(root: &Path) -> Result<bool> {
+    if std::env::var_os("AO_SESSION_ID").is_none_or(|id| id.is_empty())
+        || std::env::var_os("GITHUB_ACTIONS").is_some()
+    {
+        return Ok(false);
     }
+    Ok(crate::git(
+        root,
+        &[
+            "config",
+            "--local",
+            "--type=bool",
+            "--default=false",
+            "--get",
+            "beamcraft.gateQueue",
+        ],
+    )? == "true")
+}
+
+/// Reserve or reuse this checkout's place in the queue.
+pub fn reserve(dir: &Path, root: &Path, stale: Duration) -> Result<PathBuf> {
     let label = label(root)?;
     let root = root.to_string_lossy().into_owned();
     std::fs::create_dir_all(dir)?;
     let _guard = transaction(dir)?;
     let entries = scan(dir, Some(stale))?;
-    if let Some((index, entry)) = place(&entries, &root) {
-        if !join && index != 0 {
-            return fail(format!(
-                "queue position {index}; run 'beamcraft-test-gate check --wait'"
-            ));
-        }
+    if let Some((_, entry)) = place(&entries, &root) {
         if entry.request.pid.is_none() {
             touch(&entry.path)?;
         }
-        return Ok(Some(entry.path.clone()));
-    }
-    if !join {
-        return if entries.is_empty() {
-            Ok(None)
-        } else {
-            fail(format!(
-                "{} gate(s) are queued ahead; run 'beamcraft-test-gate check --wait'",
-                entries.len()
-            ))
-        };
+        return Ok(entry.path.clone());
     }
     if entries.len() >= MAX_REQUESTS {
         return fail("the gate queue is full");
@@ -429,17 +430,7 @@ pub fn reserve(dir: &Path, root: &Path, stale: Duration, join: bool) -> Result<O
             state: String::new(),
         },
     )?;
-    Ok(Some(path))
-}
-
-pub(crate) fn require_empty() -> Result<()> {
-    let dir = directory()?;
-    let stale = stale_after(std::env::var_os("BEAMCRAFT_GATE_QUEUE_STALE_SECS").as_deref())?;
-    let _guard = transaction(&dir)?;
-    if !scan(&dir, Some(stale))?.is_empty() {
-        return fail("gate queue changed; run 'beamcraft-test-gate check --wait'");
-    }
-    Ok(())
+    Ok(path)
 }
 
 /// Cancel a reservation or a waiting command, never an active gate.

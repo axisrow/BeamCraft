@@ -128,15 +128,18 @@ fn gate(cwd: &Path, cache: &Path, args: &[&str]) -> std::process::Output {
 
 /// Starts the real gate command with piped output, to be observed while it waits.
 fn spawned(cwd: &Path, cache: &Path, args: &[&str]) -> std::process::Child {
-    Command::new(env!("CARGO_BIN_EXE_beamcraft-test-gate"))
-        .current_dir(cwd)
+    gate_command(cwd, cache, args).spawn().unwrap()
+}
+
+fn gate_command(cwd: &Path, cache: &Path, args: &[&str]) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_beamcraft-test-gate"));
+    cmd.current_dir(cwd)
         .args(args)
         .env("XDG_CACHE_HOME", cache)
         .env_remove("BEAMCRAFT_GATE_QUEUE_STALE_SECS")
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap()
+        .stderr(Stdio::piped());
+    cmd
 }
 
 /// The command must have failed, naming `needle` in its stderr.
@@ -443,7 +446,7 @@ fn the_queue_command_answers_with_a_place_and_wait_returns_with_the_slot() {
 }
 
 #[test]
-fn a_queue_less_check_is_unchanged_and_refuses_while_others_are_queued() {
+fn early_refusals_do_not_create_a_queue() {
     let temp = Temp::new();
     let cache = temp.0.join("cache");
     let dir = cache.join(".beamcraft-test-gate/queue");
@@ -459,11 +462,102 @@ fn a_queue_less_check_is_unchanged_and_refuses_while_others_are_queued() {
     // The owner's no-PR sync never looks at the queue.
     let sync = gate(&a, &cache, &["check", "--scope", "full", "--staged-merge"]);
     refused(&sync, "untracked source files");
-    std::fs::remove_file(&untracked).unwrap();
-    place(&dir, &request("/w/neighbour", 1000), Duration::ZERO);
-    let queued = gate(&a, &cache, &["check", "--scope", "full", "--base", "HEAD"]);
-    refused(&queued, "1 gate(s) are queued ahead");
-    assert!(!a.join("target").exists());
+    assert!(!dir.exists());
+}
+
+#[test]
+fn automatic_queue_requires_both_an_ao_session_and_a_local_opt_in() {
+    let temp = Temp::new();
+    let cache = temp.0.join("cache");
+    let dir = cache.join(".beamcraft-test-gate/queue");
+    let head = place(&dir, &request("/w/neighbour", 1), Duration::ZERO);
+    let plain = temp.0.join("plain");
+    repo(&plain, "plain");
+    // Reject deterministically after admission and the heavy lock, before any builds.
+    std::fs::create_dir(plain.join(".config")).unwrap();
+    std::fs::write(plain.join(".config/nextest.toml"), "").unwrap();
+    git(&plain, &["add", "-f", ".config/nextest.toml"]);
+    git(&plain, &["commit", "-qm", "test configuration"]);
+    for value in ["true", "false"] {
+        git(
+            &temp.0,
+            &[
+                "clone",
+                "-q",
+                "--config",
+                &format!("beamcraft.gateQueue={value}"),
+                "plain",
+                value,
+            ],
+        );
+    }
+    let enabled = temp.0.join("true");
+    let disabled = temp.0.join("false");
+    let args = ["check", "--base", "HEAD"];
+    let command = |root: &Path| {
+        let mut cmd = gate_command(root, &cache, &args);
+        cmd.env_remove("GITHUB_ACTIONS").env_remove("AO_SESSION_ID");
+        cmd
+    };
+    for (root, session, ci) in [
+        (&plain, None, false),
+        (&disabled, None, false),
+        (&enabled, None, false),
+        (&plain, Some("worker"), false),
+        (&disabled, Some("worker"), false),
+        (&enabled, Some(""), false),
+        (&enabled, Some("worker"), true),
+    ] {
+        let mut cmd = command(root);
+        if let Some(id) = session {
+            cmd.env("AO_SESSION_ID", id);
+        }
+        if ci {
+            cmd.env("GITHUB_ACTIONS", "true");
+        }
+        let result = cmd
+            .env("BEAMCRAFT_GATE_QUEUE_STALE_SECS", "invalid")
+            .output()
+            .unwrap();
+        refused(&result, "gate profiles must write JUnit reports");
+        assert!(!text(&result.stderr).contains("gate queue"));
+    }
+    assert!(head.exists() && !dir.join("queue.lock").exists());
+    assert!(!dir.join("runs.log").exists());
+    assert!(cache.join(".beamcraft-test-gate/heavy.lock").exists());
+    // A linked worktree inherits its clone's opt-in; a one-off command still works elsewhere.
+    git(
+        &enabled,
+        &["worktree", "add", "-q", "--detach", "../linked", "HEAD"],
+    );
+    let linked = temp.0.join("linked");
+    let explicit = command(&disabled)
+        .arg("--wait")
+        .env("BEAMCRAFT_GATE_QUEUE_STALE_SECS", "invalid")
+        .output()
+        .unwrap();
+    refused(&explicit, "BEAMCRAFT_GATE_QUEUE_STALE_SECS");
+    std::fs::write(enabled.join("untracked.txt"), "untracked").unwrap();
+    let sync = command(&enabled)
+        .env("AO_SESSION_ID", "worker")
+        .env("BEAMCRAFT_GATE_QUEUE_STALE_SECS", "invalid")
+        .arg("--staged-merge")
+        .output()
+        .unwrap();
+    refused(&sync, "untracked source files");
+    let mut waiting = command(&linked)
+        .arg("--no-quiet-window")
+        .env("AO_SESSION_ID", "worker")
+        .spawn()
+        .unwrap();
+    positioned(&mut waiting, 1);
+    assert_eq!(json_files(&dir), 2);
+    std::fs::remove_file(head).unwrap();
+    let result = waiting.wait_with_output().unwrap();
+    refused(&result, "gate profiles must write JUnit reports");
+    refused(&result, "released the slot");
+    assert_eq!(json_files(&dir), 0);
+    assert!(dir.join("runs.log").exists());
 }
 
 #[test]

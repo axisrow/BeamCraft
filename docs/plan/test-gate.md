@@ -98,8 +98,10 @@ answered with its place, an estimate and the current holder's liveness, so the r
 the worker instead of every worker probing the load. The supervisor can stop only its own
 unresponsive child; peers discard unlocked, abandoned requests without signalling a PID.
 The holder takes the system lock before the quiet window and logs its total occupancy for
-the estimate, separately from the stage times. The gate is unchanged
-for anyone who does not use the queue. The discipline is in `tools/test-gate/README.md`.
+the estimate, separately from the stage times. Participation is explicit (`check --wait`)
+or automatic for AO workers in a clone opted in with `beamcraft.gateQueue=true`.
+By default a check ignores even an active queue and still takes the system lock.
+The discipline is in `tools/test-gate/README.md`.
 
 Measurement came first, and it moved the blame. The freezes were a leaked system daemon: on
 the shared Mac `fseventsd` held 47 GB with 55 of 56 GB of swap in use, and the machine was

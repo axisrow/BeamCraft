@@ -427,24 +427,21 @@ pub fn check(
     ticket_path: Option<PathBuf>,
 ) -> Result<Option<PathBuf>> {
     let jobs = max_jobs(std::env::var_os("BEAMCRAFT_GATE_MAX_JOBS").as_deref())?;
-    let mut slot = if options.staged_merge {
-        None
-    } else {
+    let mut slot = None;
+    // The child must finish the same request even if the setting changes after launch.
+    if !options.staged_merge && (ticket_path.is_some() || options.wait || queue::automatic(root)?) {
         let dir = queue::directory()?;
         let stale =
             queue::stale_after(std::env::var_os("BEAMCRAFT_GATE_QUEUE_STALE_SECS").as_deref())?;
-        if let Some(path) = ticket_path {
-            let ticket = queue::Ticket::wait(&dir, &root.to_string_lossy(), &path, stale)?;
-            Some(queue::Holder::start(ticket, options.scope))
-        } else {
+        let Some(path) = ticket_path else {
             preflight(root, &options, jobs)?;
-            if let Some(path) = queue::reserve(&dir, root, stale, options.wait)? {
-                queue::supervise(&path, stale)?;
-                return Ok(None);
-            }
-            None
-        }
-    };
+            let path = queue::reserve(&dir, root, stale)?;
+            queue::supervise(&path, stale)?;
+            return Ok(None);
+        };
+        let ticket = queue::Ticket::wait(&dir, &root.to_string_lossy(), &path, stale)?;
+        slot = Some(queue::Holder::start(ticket, options.scope));
+    }
     let _lock = process::lock_with(slot.as_ref().map(|s| &s.ticket))?;
     if let Some(holder) = &mut slot {
         if options.quiet_window {
@@ -453,12 +450,8 @@ pub fn check(
             queue::quiet_window(&holder.ticket)?;
         }
         holder.ticket.state("running")?;
-    } else if !options.staged_merge && queue::directory()?.try_exists()? {
-        // The queue could have formed while a bare check was waiting for heavy.lock.
-        queue::require_empty()?;
     }
-    let path = stages(root, options, jobs, slot.as_ref().map(|s| &s.ticket))?;
-    let report: Report = serde_json::from_str(&read(&path)?)?;
+    let (path, report) = stages(root, options, jobs, slot.as_ref().map(|s| &s.ticket))?;
     let verdict = report.validate();
     if let (Some(slot), Some(output)) = (&mut slot, path.parent()) {
         let gate_ms = report
@@ -573,7 +566,7 @@ fn stages(
     options: Options,
     jobs: Option<u32>,
     ticket: Option<&queue::Ticket>,
-) -> Result<PathBuf> {
+) -> Result<(PathBuf, Report)> {
     let (before, base) = source(root, &options)?;
     let report_path = report_file(root, &options)?;
     let output = report_path
@@ -724,7 +717,7 @@ fn stages(
     };
     std::fs::write(&report_path, serde_json::to_vec_pretty(&report)?)?;
     eprintln!("gate: report {}", report_path.display());
-    Ok(report_path)
+    Ok((report_path, report))
 }
 
 /// Builds a CI archive and checks doctests, preserving both failure statuses.
