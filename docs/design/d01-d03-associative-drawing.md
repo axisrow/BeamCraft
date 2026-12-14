@@ -115,8 +115,10 @@ and export of one exact document version. It reports source pins, state and type
 reasons. Required operation/document identities and expected heads are bounded, canonical inputs.
 
 SVG export uses the exact published version, f64 projection, model-unit dimension values and
-paper-unit geometry. Its strokes, arrowheads and numeric glyphs are contributor-original vector
-geometry, with no embedded external font, image, script, URL or commercial drawing asset. Escape
+paper-unit geometry. Its strokes and arrowheads are contributor-original vector geometry; the
+text glyphs are the filled outlines of the bundled Liberation Sans (SIL OFL-1.1, recorded in
+`ATTRIBUTION.md`), with no embedded external font, image, script, URL or commercial drawing
+asset. Escape
 all textual metadata. Output is deterministic for identical version bytes, created without
 overwriting an existing file, and never mutates the model/document during export. PDF and native
 print are D08, not simulated by naming SVG as PDF.
@@ -125,7 +127,8 @@ Keep one view/dimension for the first slice. Bound document bytes, reference len
 versions/history, copied layer bytes, output size and numerical ranges before allocation/work.
 Reject nonfinite values, invalid scales and unsafe paths; no unsafe, unchecked input indexing or
 production panic. Reuse existing model/stage caps instead of raising them for a drawing. All
-fixtures, glyphs and symbols are original MPL-2.0 with existing fixture attribution.
+fixtures and symbols are original MPL-2.0 with existing fixture attribution; the sheet-text
+glyph outlines come from the bundled Liberation Sans under SIL OFL-1.1 (`ATTRIBUTION.md`).
 
 ## Executable acceptance before completion
 

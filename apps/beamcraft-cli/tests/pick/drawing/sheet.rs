@@ -196,7 +196,8 @@ fn a_sized_sheet_reproduces_its_output_and_travels_the_wire() {
     assert!(text_out.contains("class=\"frame\""));
     assert!(text_out.contains("class=\"titleblock\""));
     assert!(text_out.contains(&format!("data-view=\"{TOP}\"")));
-    // The title block text is contributor-original strokes; no font text is embedded.
+    // The title block text paints as filled glyph paths of the bundled Liberation Sans;
+    // no font text element is embedded.
     assert!(!text_out.contains("<text"));
 
     // The pdf print honours the document's sheet size without --sheet.
@@ -478,7 +479,9 @@ fn the_whole_sheet_reaches_the_svg_and_the_pdf_alike() {
             "--sheet-size",
             "a3",
             "--sheet-project",
-            "NORTH WAREHOUSE EXTENSION PHASE TWO 2026",
+            // The value paints as proportional font glyphs now (issue 826), so the
+            // fixture keeps the line inside the title block's project cell.
+            "NORTH WAREHOUSE PHASE 2",
             "--sheet-author",
             "J. Smith",
         ]
@@ -591,11 +594,39 @@ fn the_whole_sheet_reaches_the_svg_and_the_pdf_alike() {
     // The frame's sides run into each other, so the second edge continues the first
     // polyline instead of opening its own subpath (#490 finding 1).
     assert!(svg.contains("L 287.0000 10.0000 L 10.0000 10.0000"));
-    // The drafted note's first glyph stroke starts at its anchor (30, 80); the 5 mm
-    // glyphs rise to paper y 85, flipped to svg y 335.
+    // The drafted note's glyphs paint as fills anchored at (30, 80) mm: the 5 mm caps
+    // rise to paper y 85, flipped to svg y 335..340 (issue 826).
+    let note_fills = svg
+        .split(&format!("data-drafting=\"{NOTE}\" d=\""))
+        .nth(1)
+        .unwrap_or_default()
+        .split(" fill=")
+        .next()
+        .unwrap_or_default();
+    let numbers: Vec<f64> = note_fills
+        .split(|c: char| !c.is_ascii_digit() && c != '.' && c != '-')
+        .filter_map(|t| t.parse::<f64>().ok())
+        .collect();
+    let xs: Vec<f64> = numbers
+        .chunks(2)
+        .filter_map(|p| p.first().copied())
+        .collect();
+    let ys: Vec<f64> = numbers
+        .chunks(2)
+        .filter_map(|p| p.get(1).copied())
+        .collect();
+    let min_x = xs.iter().cloned().fold(f64::INFINITY, f64::min);
     assert!(
-        svg.contains("M 30.0000 340.0000 L 30.0000 335.0000"),
-        "note anchor"
+        (29.5..=31.5).contains(&min_x),
+        "the note glyphs start at their anchor: {min_x} ({note_fills})"
+    );
+    assert!(
+        ys.iter().all(|y| (334.0..=342.0).contains(y)),
+        "the 5 mm note rises from paper y 80 (svg 340) to y 85 (svg 335): {ys:?}"
+    );
+    assert!(
+        note_fills.contains(" Z"),
+        "the note's glyphs are closed filled contours"
     );
 
     // The PDF renders the same sheet: A3 paper, the title block, the placed views and
@@ -621,8 +652,11 @@ fn the_whole_sheet_reaches_the_svg_and_the_pdf_alike() {
     assert!(pdf.contains("360.0000 28.3465 m"), "title block left edge");
     // The leader line reaches the page: (60, 95) mm -> pt.
     assert!(pdf.contains("170.0787 269.2913 m"), "leader endpoint");
-    // The drafted note's first glyph stroke starts at its anchor (30, 80) mm -> pt.
-    assert!(pdf.contains("85.0394 226.7717 m"), "note anchor");
+    // The drafted note's glyphs paint as fill operators over closed contours (issue 826);
+    // each contour closes with `h` and the run paints once.
+    assert!(pdf.contains("0 0 0 rg\n"), "note glyph fills");
+    assert!(pdf.contains("\nh\n"), "closed contours");
+    assert!(pdf.contains("\nf\n"), "one fill per run");
     // The dashed circle paints with its authored line type: a 3 mm dash in points.
     assert!(
         pdf.contains("[8.5039 8.5039] 0 d"),
