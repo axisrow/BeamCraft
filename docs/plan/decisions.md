@@ -4,6 +4,26 @@ Decisions that shape the plan, newest first. Each names its date and, where one 
 document that records it in detail. A later decision overrides an earlier one where they differ.
 Open questions are at the end.
 
+## 2026-12-15
+
+- **The USA MC shapes take the Nucor-Yamato catalog's metric names and availability, and
+  ride the parallel-flange channel family with no slope.** Owner decision on the fourth USA
+  profiles slice ([#708](https://github.com/axisrow/BeamCraft/issues/708)), reopening what
+  the 2026-11-25 S and C decision held: "a source that prints their slope, or an owner
+  convention declaring one, reopens them". The catalog is admitted for the MC shapes on the
+  L decision's terms — the designations are its metric names with the spaces dropped
+  (`MC460x86`), catalog availability is the availability filter (thirteen MC rows in three
+  groups; every other row of Annex A2 table A2.6 stays `NOT_FOUND`), and the fillet radius
+  R is its, under the General Notes - 6 theoretical-radius caveat. The slope convention is
+  the new half: the catalog's general notes state that the slope of the inside flange
+  surfaces of MC shapes varies and print no per-row value, so no slope is carried — the
+  rows ride the `channel` family, whose parameters carry no slope, instead of inventing a
+  value the sources contradict. The catalog rolls no M shape at all, so the annex's M table
+  ships nothing under the same filter. The dimensions, areas and masses stay the standard's
+  own SI column (table A2.6), re-entered as every slice re-entered theirs; the
+  parallel-flange closed form stays within one percent of every declared area. See
+  [usa-astm-a6-mc-profiles.md](../design/usa-astm-a6-mc-profiles.md).
+
 ## 2026-12-11
 
 - **The South Africa pack adds the locally stocked UB and UC series beside its IPE series.**
