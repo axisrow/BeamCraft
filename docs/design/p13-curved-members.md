@@ -36,7 +36,10 @@ The distinct algorithm label makes obsolete derived records stale.
 The mesh is G12's certified sweep with a requested **0.1 mm path-surface chord bound** (the
 maintainer decision of 2026-12-13 on upstream
 [#769](https://github.com/Apibim-com/BeamCraft/issues/769); the default was 0.05 mm before
-it). `arc_deviation_mm` reports the achieved bound for transport of the section's detailed
+it). The change alters the certified output of identical authored inputs, so the F06
+tolerance policy is versioned: the curved-beam volume label carries
+`tolerance-policy-4`, and stored records signed under policy 3 read stale.
+`arc_deviation_mm` reports the achieved bound for transport of the section's detailed
 polygon outline; it does not claim that the original section's own rounded corners have
 that same bound. `axis_length_mm` reports the true path length. Geometry consumers use
 the certified mesh; its faceted volume is checked separately against analytical references.

@@ -49,20 +49,20 @@ use beamcraft_model::id::{ElementId, OpId};
 /// the effective section area (the declared catalogue area, else `width * height`) times the
 /// axis length.
 pub const MEMBER_VOLUME_ALGORITHM: &str =
-    "pmass-member-area-x-length/1;rectangle;tolerance-policy-3";
+    "pmass-member-area-x-length/1;rectangle;tolerance-policy-4";
 
 /// Version label of the volume algorithm of a member of an A07.1 section: the effective section
 /// area (the declared catalogue area, else the exact closed-form area with true arcs) times the
 /// axis length. The mesh is still the detailed polygon outline; its volume is not this number.
 pub const SECTION_VOLUME_ALGORITHM: &str =
-    "pmass-member-area-x-length/1;section-exact-area;tolerance-policy-3";
+    "pmass-member-area-x-length/1;section-exact-area;tolerance-policy-4";
 
 /// Version label of the volume algorithm of a polybeam (P12): the effective section area (the
 /// declared catalogue area, else the exact area) times the polyline path length. The G12 seal
 /// cross-checks the mesh against the analytic truncated-prism value, which drops the mitres for
 /// a section centred on the path.
 pub const POLYBEAM_VOLUME_ALGORITHM: &str =
-    "pmass-member-area-x-path-length/1;polybeam;tolerance-policy-3";
+    "pmass-member-area-x-path-length/1;polybeam;tolerance-policy-4";
 
 /// Labels that earlier slices stored for members. A stored record that carries one is a
 /// superseded value: it reads as `stale` and is recomputed by the next edit that rewrites the
@@ -649,7 +649,7 @@ fn evaluate_polybeam_body(
             solid,
             path_length_mm,
             if authored.curved {
-                "pmass-member-area-x-arc-length/1;curved-beam;tolerance-policy-3"
+                "pmass-member-area-x-arc-length/1;curved-beam;tolerance-policy-4"
             } else {
                 POLYBEAM_VOLUME_ALGORITHM
             },

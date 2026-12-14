@@ -20,8 +20,11 @@ pub const PLATE_SIZE_CAP_MM: f64 = 2_000_000.0;
 pub const CONTOUR_POINT_CAP: usize = 1024;
 /// Inclusive roll cap in radians (F06's binary64 literal).
 pub const ROLL_CAP_RAD: f64 = core::f64::consts::TAU;
-/// Version of the implemented F06 geometric tolerance policy.
-pub const TOLERANCE_POLICY_VERSION: u16 = 3;
+/// Version of the implemented F06 geometric tolerance policy. Version 4 is the recorded
+/// 0.1 mm modeling tolerance (the maintainer decision of 2026-12-13 on upstream #769): the
+/// default chord deviation of a curved member changed runtime behaviour, so the policy is
+/// versioned and every shape key and measurement key of version 3 reads stale.
+pub const TOLERANCE_POLICY_VERSION: u16 = 4;
 
 /// Validated local scale and geometric floor; placement never enters this type.
 #[derive(Debug, Clone, Copy, PartialEq)]
