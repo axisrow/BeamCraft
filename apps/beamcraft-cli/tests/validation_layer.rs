@@ -377,6 +377,10 @@ fn seeded() -> Fixture {
             "workshop",
             "--side",
             "both",
+            // The sample welds a part that is already in an assembly on purpose; the
+            // amendment would refuse it, and this suite's subject is the validation rules.
+            "--assemble",
+            "off",
         ],
     );
     f.ok(

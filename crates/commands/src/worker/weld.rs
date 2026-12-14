@@ -8,7 +8,7 @@ use beamcraft_model::id::ElementId;
 use serde::{Deserialize, Serialize};
 use session::Refusal;
 use std::path::{Path, PathBuf};
-use steel::model::command::{CreateWeld, WeldLocation, WeldSide, WeldSpec, WeldType};
+use steel::model::command::{CreateWeld, WeldAssemble, WeldLocation, WeldSide, WeldSpec, WeldType};
 
 #[derive(Serialize, Deserialize)]
 #[serde(remote = "WeldLocation")]
@@ -79,6 +79,8 @@ pub(super) fn commit(request: NewWeld) -> Result<(Reply, Vec<u8>), Refusal> {
             side: request.side,
         },
         geometry: None,
+        // The amendment default: a workshop weld joins its parts into one assembly.
+        assemble: WeldAssemble::Auto,
     };
     let change = crate::weld::create_weld(&store, &context, &command, &mut NoFault)?;
     Ok((

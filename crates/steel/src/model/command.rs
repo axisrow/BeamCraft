@@ -3096,11 +3096,41 @@ pub struct WeldGeometry {
     pub symbol: WeldSymbol,
 }
 
+/// Whether creating a weld may also join its two parts into one assembly (the F04 weld assembly
+/// amendment). `auto` is the default; the argument exists so a caller can opt out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WeldAssemble {
+    /// A workshop weld joins its parts; a site weld does not.
+    #[default]
+    Auto,
+    /// The weld never touches assemblies.
+    Off,
+}
+
+impl WeldAssemble {
+    /// The stored token.
+    pub const fn as_token(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Off => "off",
+        }
+    }
+    /// Parses an exact token.
+    pub fn parse(token: &str) -> Option<Self> {
+        match token {
+            "auto" => Some(Self::Auto),
+            "off" => Some(Self::Off),
+            _ => None,
+        }
+    }
+}
+
 /// A06 `CreateWeld`: a new `connection` element (domain vocabulary section 2.3) that is a weld. Its
 /// one `connects` record (section 5.1) names exactly two distinct parts in order, the main part
-/// first; the record lives with the weld, so the parts are only read. It carries the common base
-/// and the weld properties; it has no body, material or derived geometry, and its placement is
-/// the identity in this slice.
+/// first; the record lives with the weld. It carries the common base and the weld properties; it
+/// has no body, material or derived geometry, and its placement is the identity in this slice.
+/// A workshop weld under `assemble = auto` (the default) also joins its parts into one assembly
+/// in the same command (the F04 weld assembly amendment); the engine decides the assembly step.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CreateWeld {
     /// Identity of the new weld.
@@ -3116,6 +3146,9 @@ pub struct CreateWeld {
     /// Optional geometry (A15): the path the weld runs along and its symbol data. `None` is an
     /// A06 weld without a body; `Some` derives the solid and stores the symbol data.
     pub geometry: Option<WeldGeometry>,
+    /// The assembly behaviour (the amendment): `auto` (the default) lets a workshop weld join
+    /// its parts into one assembly; `off` never touches assemblies.
+    pub assemble: WeldAssemble,
 }
 
 impl CreateWeld {
@@ -3286,6 +3319,14 @@ impl CreateWeld {
             let contour = geometry.symbol.contour.as_token();
             bytes.extend_from_slice(&(contour.len() as u64).to_le_bytes());
             bytes.extend_from_slice(contour.as_bytes());
+        }
+        if self.assemble == WeldAssemble::Off {
+            // A second domain keeps every request at the default assembly behaviour at its exact
+            // v1 bytes.
+            bytes.extend_from_slice(b"BeamCraft/A06.2/CreateWeldAssemble/v1\0");
+            let assemble = self.assemble.as_token();
+            bytes.extend_from_slice(&(assemble.len() as u64).to_le_bytes());
+            bytes.extend_from_slice(assemble.as_bytes());
         }
         Sha256::digest(&bytes).map_err(|_| {
             CommandError::new(ErrorCode::LimitExceeded, "content", "content is too large")
@@ -5023,8 +5064,8 @@ mod tests {
         AddHole, BoltGroupInputs, BoltLength, BoltSpacing, BoltSpec, CreateBolt, CreateBoltGroup,
         CreatePlate, CreatePolybeam, CreateStraightMember, CreateWeld, CutByPlane, FastenerSpec,
         HOLE_POINT_CAP, HoleSpec, KeepSide, MAX_HOLES, MemberKind, SectionPlacement,
-        SectionPlanePosition, UpdateBoltGroup, WeldContour, WeldGeometry, WeldLocation, WeldSide,
-        WeldSpec, WeldSymbol, WeldType,
+        SectionPlanePosition, UpdateBoltGroup, WeldAssemble, WeldContour, WeldGeometry,
+        WeldLocation, WeldSide, WeldSpec, WeldSymbol, WeldType,
     };
     use beamcraft_model::id::OpId;
     use beamcraft_model::limits::MAX_BOLT_GROUP_SIZE;
@@ -6113,6 +6154,7 @@ mod tests {
                 side: WeldSide::Arrow,
             },
             geometry: None,
+            assemble: WeldAssemble::Auto,
         };
         assert!(weld.validate_arguments().is_ok());
         let base = weld.content_fingerprint().unwrap();
@@ -6142,6 +6184,10 @@ mod tests {
                     size_mm: 8.0,
                     ..weld.weld
                 },
+                ..weld.clone()
+            },
+            CreateWeld {
+                assemble: WeldAssemble::Off,
                 ..weld.clone()
             },
         ];
@@ -6224,6 +6270,7 @@ mod tests {
                     contour: WeldContour::None,
                 },
             }),
+            assemble: WeldAssemble::Auto,
         };
         assert!(weld.validate_arguments().is_ok());
         let plain = CreateWeld {

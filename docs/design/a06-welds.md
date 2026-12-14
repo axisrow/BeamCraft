@@ -7,6 +7,38 @@ Plan row: A06 / M, depends on A01 and P03. Result: relationships and properties 
 weld without promising full solid geometry. Acceptance: API/CLI end to end; workshop/site and the
 side are authored explicitly; BC-WELD coverage is limited and listed.
 
+## Amendment: a workshop weld builds an assembly (A06.2)
+
+Slice A06.2 implements `docs/contracts/f04-weld-assembly-amendment-draft-v0.1.md` (the draft stays
+a draft until the owner accepts it). `CreateWeld` carries one optional argument `assemble`:
+`auto` (the default) or `off`; CLI `create-weld ... [--assemble auto|off]`. A workshop weld under
+`auto` joins its two parts into one assembly in the same transaction, the same revision and the
+same undo unit as the weld:
+
+| State before | Result |
+|--------------|--------|
+| Neither part is in an assembly | A new assembly is created: named after the main part's label, the first part as its main part, both parts attached |
+| The first part is in an assembly | The second part is attached to that assembly; the main part does not change |
+| Both parts are in the same assembly | Only the weld is created |
+| The second part is in an assembly and the first is not, or the parts are in two different assemblies | `DEPENDENCY_CONFLICT` (`DV-REL-004`); nothing is created |
+| `location = site`, or `assemble = off` | Only the weld is created |
+
+The engine decision is `steel::engine::weld::Parts::plan`: the adapter reads the kinds,
+membership and labels of the model into `Parts`, and the decision returns the whole command's
+`WeldPlan` — the footprint of the weld and of the assembly step together, and the step to author
+(`AssemblyWork::Create` with the derived assembly identity and the main part's label, or
+`AssemblyWork::Join`). The assembly identity is derived from the operation id (slot
+`assembly_id/0`), so a verbatim retry names the same assembly and replays. The footprint composes
+`for_weld` with `for_create`, two `for_part_of` and `for_main_part` (create), or with the attach
+engine's footprint (join), so a concurrent change of a part's membership or of the chain above
+the assembly conflicts as for any attach. The layer engine's same-batch rule now admits a
+`MainPart` change on an assembly created in the same batch; the candidate snapshot re-validates
+the records as a whole.
+
+Deleting the weld keeps the assembly; only an explicit detach or explode removes it. A refused
+assembly step refuses the whole command and writes nothing. Welding a finished sub-assembly to a
+main part stays refused (the draft's open question O-W1); nested assemblies are A16.
+
 ## What is implemented
 
 ```text
@@ -97,12 +129,28 @@ used.
 
 ## Not done
 
-- No command renames, edits, moves or deletes a weld other than `delete-element`; no weld in an
-  assembly (`part-of` from a connection is in the vocabulary but not in `attach-to-assembly` yet).
-- No weld geometry, length or quantity; nothing is exported to IFC or a BOM (E02/E03).
+- No command renames, edits, moves or deletes a weld other than `delete-element`; changing a
+  weld from workshop to site has no command yet and will not change the assembly when it comes.
+- No weld geometry, length or quantity beyond A15's path solid; nothing is exported to IFC or a
+  BOM (E02/E03). The amendment's assembly is exported the way any A01 assembly is.
 - `bim:discipline` is still not authored (no first-slice element writes it).
 - Domain vocabulary 0.1.0 lists `connection` as reserved (`DV-KIND-004`); implementing it needs
   the owner to admit the kind, with the weld attributes, in the next vocabulary version. This PR
   implements it as specified above and records that decision as open.
 - The schema descriptor changed: other open PRs that also edit it will conflict and need the
   earlier-descriptor list extended.
+
+## A06.2 evidence
+
+- `crates/steel/src/engine/weld.rs` unit tests: each amendment case (create named, join third,
+  both in one assembly, site, off, both conflicts, assembly identity), the composed footprint
+  and its reads.
+- `apps/beamcraft-cli/tests/welds.rs` end to end through the binary: the created assembly is
+  listed with its name, main part and both parts; one `undo-revision` removes the weld, the
+  assembly and both memberships and `redo-revision` brings all back; the second weld attaches
+  the third part; a weld inside one assembly writes only the weld; deleting welds keeps the
+  assembly; a site weld and `--assemble off` build nothing; both conflict cases write no
+  revision, create no assembly and move no part. The older A06 suites pin `--assemble off`.
+- Suites whose subject is another behaviour keep the opt-out explicitly: `validation_layer.rs`
+  (welds across an assembly boundary on purpose), `rebase.rs` (the plain weld's read
+  dependency), `export_ifc.rs` (the scene's membership).
