@@ -1,0 +1,131 @@
+#usda 1.0
+(
+    doc = "BeamCraft Canada profile library: the four W shapes the Nucor-Yamato Structural Shapes catalog marks CSA - the sizes its size list footnotes with CSA and whose dimension pages carry CSA in the prime-section-group cell, the only W sizes it marks for CSA G40.21. Every row resolves under both of its names: the metric designation its metric page prints (W460x61) and the EDI inch designation of the same row (W18X41) as the alias entry; the catalog prints both. The dimensions and areas are the catalog's own SI values, re-entered by hand as our own data; nothing is copied or converted. The mass per metre is the nominal SI mass of the designation. The openly readable edition of the standard the assortment follows (A6/A6M-05a) does not carry these four rows, so the catalog - which permits reproduction with attribution and computes from the current standard's theoretical dimensions - is the declared source on every row. The root radius is the catalog's theoretical fillet radius R. Reference data for modelling."
+    metersPerUnit = 0.001
+    upAxis = "Z"
+    customLayerData = {
+        string "bim:library:id" = "canada-csa-g4021-profiles"
+        string "bim:library:title" = "Canada hot-rolled sections (CSA-marked W shapes)"
+        string "bim:library:version" = "1"
+        string "bim:library:source" = "CSA-marked W facts (metric designations, EDI inch names, dimensions and areas), re-entered by hand as our own data from the Nucor-Yamato Structural Shapes catalog (nucoryamato.com, its metric dimension pages stamped March 2024); no table copied"
+        string "bim:library:licence" = "MPL-2.0"
+    }
+)
+
+def Scope "Library"
+{
+    def Scope "Profiles"
+    {
+        def Scope "W610x91"
+        {
+            string steel:profile:designation = "W610x91"
+            token steel:profile:family = "i_shape"
+            double steel:profile:hMm = 598
+            double steel:profile:bMm = 227
+            double steel:profile:twMm = 9.7
+            double steel:profile:tfMm = 12.7
+            double steel:profile:rMm = 30
+            double steel:profile:areaMm2 = 11500
+            double steel:profile:massPerMeterKg = 91
+            string steel:profile:standard = "Nucor-Yamato Structural Shapes, March 2024"
+        }
+
+        def Scope "W24X61"
+        {
+            string steel:profile:designation = "W24X61"
+            token steel:profile:family = "i_shape"
+            double steel:profile:hMm = 598
+            double steel:profile:bMm = 227
+            double steel:profile:twMm = 9.7
+            double steel:profile:tfMm = 12.7
+            double steel:profile:rMm = 30
+            double steel:profile:areaMm2 = 11500
+            double steel:profile:massPerMeterKg = 91
+            string steel:profile:standard = "Nucor-Yamato Structural Shapes, March 2024"
+        }
+
+        def Scope "W610x84"
+        {
+            string steel:profile:designation = "W610x84"
+            token steel:profile:family = "i_shape"
+            double steel:profile:hMm = 596
+            double steel:profile:bMm = 226
+            double steel:profile:twMm = 9
+            double steel:profile:tfMm = 11.7
+            double steel:profile:rMm = 30
+            double steel:profile:areaMm2 = 10600
+            double steel:profile:massPerMeterKg = 84
+            string steel:profile:standard = "Nucor-Yamato Structural Shapes, March 2024"
+        }
+
+        def Scope "W24X56"
+        {
+            string steel:profile:designation = "W24X56"
+            token steel:profile:family = "i_shape"
+            double steel:profile:hMm = 596
+            double steel:profile:bMm = 226
+            double steel:profile:twMm = 9
+            double steel:profile:tfMm = 11.7
+            double steel:profile:rMm = 30
+            double steel:profile:areaMm2 = 10600
+            double steel:profile:massPerMeterKg = 84
+            string steel:profile:standard = "Nucor-Yamato Structural Shapes, March 2024"
+        }
+
+        def Scope "W460x67"
+        {
+            string steel:profile:designation = "W460x67"
+            token steel:profile:family = "i_shape"
+            double steel:profile:hMm = 454
+            double steel:profile:bMm = 190
+            double steel:profile:twMm = 8.5
+            double steel:profile:tfMm = 12.7
+            double steel:profile:rMm = 15
+            double steel:profile:areaMm2 = 8570
+            double steel:profile:massPerMeterKg = 67
+            string steel:profile:standard = "Nucor-Yamato Structural Shapes, March 2024"
+        }
+
+        def Scope "W18X45"
+        {
+            string steel:profile:designation = "W18X45"
+            token steel:profile:family = "i_shape"
+            double steel:profile:hMm = 454
+            double steel:profile:bMm = 190
+            double steel:profile:twMm = 8.5
+            double steel:profile:tfMm = 12.7
+            double steel:profile:rMm = 15
+            double steel:profile:areaMm2 = 8570
+            double steel:profile:massPerMeterKg = 67
+            string steel:profile:standard = "Nucor-Yamato Structural Shapes, March 2024"
+        }
+
+        def Scope "W460x61"
+        {
+            string steel:profile:designation = "W460x61"
+            token steel:profile:family = "i_shape"
+            double steel:profile:hMm = 450
+            double steel:profile:bMm = 189
+            double steel:profile:twMm = 8.1
+            double steel:profile:tfMm = 10.8
+            double steel:profile:rMm = 15
+            double steel:profile:areaMm2 = 7660
+            double steel:profile:massPerMeterKg = 61
+            string steel:profile:standard = "Nucor-Yamato Structural Shapes, March 2024"
+        }
+
+        def Scope "W18X41"
+        {
+            string steel:profile:designation = "W18X41"
+            token steel:profile:family = "i_shape"
+            double steel:profile:hMm = 450
+            double steel:profile:bMm = 189
+            double steel:profile:twMm = 8.1
+            double steel:profile:tfMm = 10.8
+            double steel:profile:rMm = 15
+            double steel:profile:areaMm2 = 7660
+            double steel:profile:massPerMeterKg = 61
+            string steel:profile:standard = "Nucor-Yamato Structural Shapes, March 2024"
+        }
+    }
+}
