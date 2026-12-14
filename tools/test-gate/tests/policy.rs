@@ -49,7 +49,7 @@ fn each_native_os_excludes_itself_and_selects_two_complete_lanes() {
     for os in [Os::Linux, Os::Macos, Os::Windows] {
         let mut r = success();
         r.os = os;
-        let p = github::select(&r).unwrap();
+        let p = github::select(&r, "test/repo").unwrap();
         assert_eq!(p.oses.len(), 2);
         assert!(!p.oses.iter().any(|s| s == os.runner()));
         assert!(p.oses.contains(&p.primary));
@@ -186,7 +186,7 @@ fn cli_selection_is_whole_package_and_requires_explicit_ui_independence() {
     r.ui_independent_reason =
         Some("Only an independent console command changed; UI replies are unchanged.".into());
     r.validate().unwrap();
-    assert!(!github::select(&r).unwrap().local_ui_tested);
+    assert!(!github::select(&r, "test/repo").unwrap().local_ui_tested);
 }
 
 #[test]
@@ -232,7 +232,10 @@ fn sync_report_must_bind_full_scope_tree_and_both_actual_parents() {
 
 #[test]
 fn required_ci_jobs_cannot_be_skipped_or_failed_while_platform_tests_run_beside_the_pipeline() {
-    let oses = vec!["macos-15".into(), "windows-latest".into()];
+    let oses = vec!["ubuntu-latest".into(), "windows-latest".into()];
+    let verdict = |needs: &serde_json::Value, lanes: &[String], event: &str| {
+        github::verdict(needs, lanes, event, github::FORK, Os::Linux)
+    };
     let mut needs = serde_json::json!({});
     for name in ["plan", "quality", "wasm", "deny"] {
         needs[name] = serde_json::json!({"result":"success"});
@@ -240,21 +243,38 @@ fn required_ci_jobs_cannot_be_skipped_or_failed_while_platform_tests_run_beside_
     needs["build-timings"] = serde_json::json!({"result":"skipped"});
     // Platform test lanes are absent from the CI wall: the verdict accepts their
     // hand-off to ci-platform.yml and must not require them here.
-    github::verdict(&needs, &oses, "pull_request").unwrap();
+    verdict(&needs, &oses, "pull_request").unwrap();
+    assert!(
+        verdict(
+            &needs,
+            &["macos-15".into(), "windows-latest".into()],
+            "pull_request"
+        )
+        .is_err()
+    );
+    assert!(verdict(&needs, &["ubuntu-latest".into()], "pull_request").is_err());
+    assert!(
+        verdict(
+            &needs,
+            &["ubuntu-latest".into(), "ubuntu-latest".into()],
+            "pull_request"
+        )
+        .is_err()
+    );
     for bad in ["failure", "cancelled", "skipped"] {
         let mut changed = needs.clone();
         changed["quality"]["result"] = bad.into();
-        assert!(github::verdict(&changed, &oses, "pull_request").is_err());
+        assert!(verdict(&changed, &oses, "pull_request").is_err());
     }
     needs["plan"]["result"] = "failure".into();
-    assert!(github::verdict(&needs, &oses, "pull_request").is_err());
+    assert!(verdict(&needs, &oses, "pull_request").is_err());
     // A push keeps the cold release gate required.
     let mut push = needs.clone();
     push["plan"]["result"] = "success".into();
     push["build-timings"] = serde_json::json!({"result":"success"});
-    github::verdict(&push, &oses, "push").unwrap();
+    verdict(&push, &oses, "push").unwrap();
     push["build-timings"] = serde_json::json!({"result":"skipped"});
-    assert!(github::verdict(&push, &oses, "push").is_err());
+    assert!(verdict(&push, &oses, "push").is_err());
 }
 
 #[test]

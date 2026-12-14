@@ -13,6 +13,9 @@ runs:
       env:
         SHARD: ${{ inputs.shard }}
       run: |
+        mkdir -p "target/test-gate/partition-$SHARD"
+        printf '%s %s %s %s\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$SHARD" \
+          > "target/test-gate/partition-$SHARD/source.txt"
         target/test-gate/archive/beamcraft-test-gate ci-test \
           --archive target/test-gate/archive/nextest-archive.tar.zst \
           --partition "$SHARD/6" --output "target/test-gate/partition-$SHARD"

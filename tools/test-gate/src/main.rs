@@ -10,6 +10,7 @@ fn usage() {
         "beamcraft-test-gate check [--scope full|cli] [--base REF] [--ui-independent-reason TEXT] [--report PATH]\n\
 beamcraft-test-gate publish --report PATH --pr NUMBER [--repo OWNER/NAME]\n\
 beamcraft-test-gate verify-pr --pr NUMBER [--repo OWNER/NAME]\n\
+beamcraft-test-gate mac-recheck [--dry-run|install|status|uninstall]\n\
 beamcraft-test-gate ci-plan\n\
 beamcraft-test-gate ci-archive --output DIR\n\
 beamcraft-test-gate ci-test --archive PATH --partition I/N --output DIR\n\
@@ -32,6 +33,14 @@ fn run() -> Result<()> {
     if action == "--help" || action == "help" {
         usage();
         return Ok(());
+    }
+    // The per-user agent runs outside the developer's checkout.
+    if action == "mac-recheck" {
+        let mode = args.next().unwrap_or_default();
+        if args.next().is_some() {
+            return fail("mac-recheck accepts only one action");
+        }
+        return beamcraft_test_gate::mac_recheck::run(&mode);
     }
     let cwd = std::env::current_dir()?;
     let root = PathBuf::from(git(&cwd, &["rev-parse", "--show-toplevel"])?);
@@ -126,6 +135,8 @@ fn run() -> Result<()> {
                 use std::io::Write;
                 let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
                 writeln!(file, "oses={serialized}\nprimary={}", plan.primary)?;
+                let os = serde_json::to_value(plan.local_os)?;
+                writeln!(file, "local_os={}", os.as_str().ok_or("invalid local OS")?)?;
             }
             println!("{}", serde_json::to_string_pretty(&plan)?);
         }
@@ -138,12 +149,25 @@ fn run() -> Result<()> {
                 return fail("CI planning failed: a current successful local report is required");
             }
             let oses = serde_json::from_str::<Vec<String>>(&std::env::var("GATE_OSES")?)?;
+            let repo = std::env::var("GITHUB_REPOSITORY")?;
+            let local = serde_json::from_value(
+                needs
+                    .pointer("/plan/outputs/local_os")
+                    .ok_or("missing planned local OS")?
+                    .clone(),
+            )?;
             if std::env::var("GITHUB_EVENT_NAME")? == "pull_request" {
                 let payload =
                     serde_json::from_str(&read(Path::new(&std::env::var("GITHUB_EVENT_PATH")?))?)?;
-                github::refresh_pr(&root, &payload, &std::env::var("GITHUB_REPOSITORY")?, &oses)?;
+                github::refresh_pr(&root, &payload, &repo, &oses, local)?;
             }
-            github::verdict(&needs, &oses, &std::env::var("GITHUB_EVENT_NAME")?)?;
+            github::verdict(
+                &needs,
+                &oses,
+                &std::env::var("GITHUB_EVENT_NAME")?,
+                &repo,
+                local,
+            )?;
             println!("CI verdict: required checks passed on the selected quality lanes");
         }
         "ci-archive" => local::ci_archive(&root, &output.ok_or("--output is required")?)?,

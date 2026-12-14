@@ -46,6 +46,7 @@ jobs:
     outputs:
       oses: ${{ steps.plan.outputs.oses }}
       primary: ${{ steps.plan.outputs.primary }}
+      local_os: ${{ steps.plan.outputs.local_os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -56,7 +57,7 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
       - id: plan
-        name: Require fresh evidence and select the two other platforms
+        name: Require fresh evidence and select the required quality platforms
         run: cargo run --locked -p beamcraft-test-gate -- ci-plan
         env:
           GH_TOKEN: ${{ github.token }}
@@ -107,10 +108,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The fork runs no hosted macOS CI (#752): the macOS test evidence is
-        # the recorded local gate on the owner's Mac, hosted arm64 runners
-        # suffer capacity cancellations, and release-cut timing stays with
-        # upstream (#153).
+        # The fork's cold release timing remains Linux-only (#752).
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
