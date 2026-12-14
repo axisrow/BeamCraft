@@ -448,7 +448,7 @@ fn map_sweep(failure: &SweepFailure) -> CommandError {
         ),
         SweepFailure::Path(PathCode::DeviationUnreachable) => (
             "path_points_mm",
-            "the 0.05 mm chord bound needs more than 1021 facets on this arc: split it into \
+            "the 0.1 mm chord bound needs more than 1021 facets on this arc: split it into \
              shorter arcs",
         ),
         SweepFailure::Path(_) => ("path_points_mm", "polybeam path evaluation failed"),
@@ -632,7 +632,10 @@ fn evaluate_polybeam_body(
         // The detailed outline of the section, like a straight member of the same section.
         representation: Representation::Detailed,
         // Unused by a pure polyline, which has no curve; a positive value is required anyway.
-        chord_deviation_mm: 0.05,
+        // The recorded modeling tolerance (maintainer decision of 2026-12-13 on upstream
+        // #769): the default chord deviation of a curved member, long arcs included, is
+        // 0.1 mm.
+        chord_deviation_mm: 0.1,
     })
     .map_err(|failure| map_sweep(&failure))?;
     *arc_deviation = swept.chord_deviation_bound_mm();
@@ -2137,7 +2140,7 @@ mod tests {
         let out = create_curved_beam(&curved, &none, &lookup, &no_materials).unwrap();
         let analytic_length = std::f64::consts::PI * 1000.;
         assert!((out.body.axis_length_mm - analytic_length).abs() < 1e-9);
-        assert!(out.body.arc_deviation_mm.unwrap() <= 0.05);
+        assert!(out.body.arc_deviation_mm.unwrap() <= 0.1);
         let true_volume = 600. * analytic_length;
         assert!((out.body.volume_mm3 - true_volume).abs() < 1e-8);
         assert_eq!(out.body.volume_mm3, 600. * out.body.axis_length_mm);

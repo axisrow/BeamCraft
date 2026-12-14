@@ -33,14 +33,16 @@ effective section area times **true arc length**, with catalogue/computed area p
 and density rules unchanged. A replayed cut uses the certified cut-body volume, as before.
 The distinct algorithm label makes obsolete derived records stale.
 
-The mesh is G12's certified sweep with a requested **0.05 mm path-surface chord bound**.
-`arc_deviation_mm` reports the achieved bound for transport of the section's detailed
+The mesh is G12's certified sweep with a requested **0.1 mm path-surface chord bound** (the
+maintainer decision of 2026-12-13 on upstream
+[#769](https://github.com/Apibim-com/BeamCraft/issues/769); the default was 0.05 mm before
+it). `arc_deviation_mm` reports the achieved bound for transport of the section's detailed
 polygon outline; it does not claim that the original section's own rounded corners have
 that same bound. `axis_length_mm` reports the true path length. Geometry consumers use
 the certified mesh; its faceted volume is checked separately against analytical references.
 The existing radius, dimension and mesh-vertex/triangle caps remain enforced, and an arc has
 at most 1021 facets; G05's per-turn profile-curve cap no longer limits the radius (a 30 m
-arc is built at 0.05 mm when its facets fit the mesh budget). An unreachable deviation is
+arc is built at the 0.1 mm default when its facets fit the mesh budget). An unreachable deviation is
 refused, never silently coarsened, and the refusal names the facet or mesh budget it hit. No cross-platform byte
 identity is claimed for trigonometric functions.
 

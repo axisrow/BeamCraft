@@ -2479,7 +2479,7 @@ fn curved_and_poly_members_run_their_own_published_store() {
         at(arc_member, &["axis_length_mm"]).float().unwrap(),
         arc_length,
     );
-    assert!(at(arc_member, &["arc_deviation_mm"]).float().unwrap() <= 0.05);
+    assert!(at(arc_member, &["arc_deviation_mm"]).float().unwrap() <= 0.1);
     let arc_volume = at(arc_member, &["quantities", "volume", "mm3"])
         .float()
         .unwrap();
