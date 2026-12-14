@@ -5,7 +5,7 @@ use crate::{
     Result, capture, fail, git,
     local::{changed_paths, snapshot},
     read,
-    report::{Report, Scope, cli_paths, from_body, oid, with_report},
+    report::{Os, Report, Scope, cli_paths, from_body, oid, with_report},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -21,7 +21,7 @@ const GRACE: Duration = Duration::from_secs(120);
 /// Pause between live-description polls inside the grace window.
 const POLL: Duration = Duration::from_secs(5);
 
-fn api(repo: &str, path: &str) -> Result<Value> {
+pub(crate) fn api(repo: &str, path: &str) -> Result<Value> {
     check_repo(repo)?;
     let text = capture(Command::new("gh").args(["api", &format!("repos/{repo}/{path}")]))?;
     Ok(serde_json::from_str(&text)?)
@@ -99,6 +99,35 @@ fn scope(root: &Path, report: &Report) -> Result<()> {
     Ok(())
 }
 
+/// A refreshed PR can still name the base from its last synchronization.
+/// Check the actual branch ref before relying on that snapshot.
+pub fn check_base_ref(pr: &Value, target: &Value) -> Result<()> {
+    let branch = field(pr, "/base/ref")?;
+    let base = field(pr, "/base/sha")?;
+    let tip = field(target, "/object/sha")?;
+    if field(target, "/ref")? != format!("refs/heads/{branch}") || !oid(tip) {
+        return fail("GitHub did not return the requested target branch");
+    }
+    if base != tip {
+        return fail(format!(
+            "PR base {base} is stale: {branch} is now {tip}. Update the PR branch, \
+             run the local gate again and publish the new report before merging"
+        ));
+    }
+    Ok(())
+}
+
+fn check_live_base(repo: &str, pr: &Value) -> Result<()> {
+    // Keep slashes in Git refs, but escape URL fragments and gh placeholders.
+    let branch = field(pr, "/base/ref")?
+        .replace('%', "%25")
+        .replace('#', "%23")
+        .replace('{', "%7B")
+        .replace('}', "%7D");
+    let target = api(repo, &format!("git/ref/heads/{branch}"))?;
+    check_base_ref(pr, &target)
+}
+
 /// Publishes only successful, current, clean-HEAD evidence, preserving the human description.
 pub fn publish(root: &Path, repo: &str, number: u64, report_path: &Path) -> Result<()> {
     let report: Report = serde_json::from_str(&read(report_path)?)?;
@@ -112,6 +141,7 @@ pub fn publish(root: &Path, repo: &str, number: u64, report_path: &Path) -> Resu
         return fail("local checkout no longer matches the PR head");
     }
     scope(root, &report)?;
+    check_live_base(repo, &pr)?;
     let body = pr.get("body").and_then(Value::as_str).unwrap_or("");
     let patched = with_report(body, &report)?;
     let payload = serde_json::to_vec(&serde_json::json!({"body":patched}))?;
@@ -160,10 +190,22 @@ pub fn confirm_stored(body: &str, report: &Report) -> Result<()> {
     Ok(())
 }
 
-/// Pure, serializable CI selection. Exactly one locally checked OS is excluded.
+/// The fork delegates native Mac checks to the independent platform workflow.
+pub const FORK: &str = "axisrow/BeamCraft";
+
+fn quality_lanes(repo: &str, local: Os) -> Vec<String> {
+    let lanes = if repo.eq_ignore_ascii_case(FORK) {
+        vec![Os::Linux, Os::Windows]
+    } else {
+        local.others()
+    };
+    lanes.into_iter().map(|os| os.runner().to_owned()).collect()
+}
+
+/// Pure, serializable CI selection.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Plan {
-    /// Stable hosted-runner labels of the two complete workspace lanes.
+    /// Stable hosted-runner labels of the required quality lanes.
     pub oses: Vec<String>,
     /// The selected lane that also runs platform-independent fmt/docs checks.
     pub primary: String,
@@ -174,14 +216,9 @@ pub struct Plan {
 }
 
 /// Selects two platforms only after validating the complete local report.
-pub fn select(report: &Report) -> Result<Plan> {
+pub fn select(report: &Report, repo: &str) -> Result<Plan> {
     report.validate()?;
-    let oses: Vec<_> = report
-        .os
-        .others()
-        .into_iter()
-        .map(|os| os.runner().to_owned())
-        .collect();
+    let oses = quality_lanes(repo, report.os);
     let primary = oses.first().ok_or("empty CI selection")?.clone();
     Ok(Plan {
         oses,
@@ -192,13 +229,9 @@ pub fn select(report: &Report) -> Result<Plan> {
 }
 
 /// Aggregates every required lane, rejecting failures, missing jobs and unexpected skips.
-pub fn verdict(needs: &Value, oses: &[String], event: &str) -> Result<()> {
-    let valid = ["ubuntu-latest", "macos-15", "windows-latest"];
-    if oses.len() != 2
-        || oses.first() == oses.get(1)
-        || oses.iter().any(|s| !valid.contains(&s.as_str()))
-    {
-        return fail("CI must select exactly two distinct supported platforms");
+pub fn verdict(needs: &Value, oses: &[String], event: &str, repo: &str, local: Os) -> Result<()> {
+    if oses != quality_lanes(repo, local) {
+        return fail("CI quality lanes differ from the required platform selection");
     }
     let require = |job: &str, expected: &str| -> Result<()> {
         if needs
@@ -241,7 +274,13 @@ pub fn current_pr_matches(event_pr: &Value, current_pr: &Value) -> Result<()> {
 }
 
 /// Revalidates live PR metadata before the final verdict, not only the event payload.
-pub fn refresh_pr(root: &Path, payload: &Value, repo: &str, oses: &[String]) -> Result<()> {
+pub fn refresh_pr(
+    root: &Path,
+    payload: &Value,
+    repo: &str,
+    oses: &[String],
+    local: Os,
+) -> Result<()> {
     let event_pr = payload.get("pull_request").ok_or("missing PR event")?;
     let number = event_pr
         .get("number")
@@ -257,10 +296,10 @@ pub fn refresh_pr(root: &Path, payload: &Value, repo: &str, oses: &[String]) -> 
         field(event_pr, "/head/sha")?,
         repo,
     )?;
-    if selected.oses != oses {
+    if selected.local_os != local || selected.oses != oses {
         return fail("local OS evidence changed during CI");
     }
-    Ok(())
+    check_live_base(repo, &current)
 }
 
 /// Checks a sync receipt against actual merge parents and tree, independently of its message.
@@ -332,13 +371,29 @@ fn receipt_for(body: &str, head: &str, base: &str, tested_tree: &str) -> Result<
 }
 
 /// Completes PR planning once a receipt is bound: source topology, scope, platforms.
-fn finalize_pr(root: &Path, pr: &Value, report: &Report) -> Result<Plan> {
+fn finalize_pr(root: &Path, pr: &Value, report: &Report, repo: &str) -> Result<Plan> {
     let head = field(pr, "/head/sha")?;
     let base = field(pr, "/base/sha")?;
     ensure_commit(root, base)?;
     git(root, &["merge-base", "--is-ancestor", base, head])?;
     scope(root, report)?;
-    select(report)
+    select(report, repo)
+}
+
+/// Recheck the published evidence immediately before integration, without writing to GitHub.
+pub fn verify_pr(root: &Path, repo: &str, number: u64) -> Result<Report> {
+    let pr = live_pr(repo, number)?;
+    if field(&pr, "/state")? != "open" {
+        return fail("verify-pr requires an open pull request");
+    }
+    let head = field(&pr, "/head/sha")?;
+    let base = field(&pr, "/base/sha")?;
+    let report = receipt_for(field(&pr, "/body")?, head, base, &tree(root, head)?)?;
+    // The tested head must already contain the target, so integrating it
+    // cannot introduce changes absent from the tested tree.
+    finalize_pr(root, &pr, &report, repo)?;
+    check_live_base(repo, &pr)?;
+    Ok(report)
 }
 
 /// Reads the live PR description; the seam tests substitute for a fake publisher.
@@ -405,7 +460,7 @@ pub fn plan_with(
                 &tested_tree,
             )
         {
-            return finalize_pr(root, pr, &report);
+            return finalize_pr(root, pr, &report, repo);
         }
         // Startup race: publication follows the push that started this run, so
         // the event snapshot usually predates the receipt. Poll the live
@@ -424,7 +479,7 @@ pub fn plan_with(
                 base,
                 &tested_tree,
             ) {
-                return finalize_pr(root, pr, &report);
+                return finalize_pr(root, pr, &report, repo);
             }
             if Instant::now() >= deadline {
                 return fail(
@@ -452,7 +507,7 @@ pub fn plan_with(
             .map(str::to_owned)
             .collect();
         validate_sync(&report, &actual_tree, &parents)?;
-        return select(&report);
+        return select(&report, repo);
     }
     // A dispatch may identify an open PR; a push must identify a PR that was actually merged.
     let dispatch = payload
@@ -498,7 +553,7 @@ pub fn plan_with(
         if matched.is_some() {
             return fail("ambiguous source PR receipts");
         }
-        matched = Some(select(&report)?);
+        matched = Some(select(&report, repo)?);
     }
     matched.ok_or_else(|| {
         std::io::Error::other(

@@ -62,12 +62,18 @@ PR head/base and local clean snapshot. No publication happens during `check`. A 
 base requires another local gate and publication. A PR edit no longer retriggers CI selection:
 `ci.yml` does not trigger on the `edited` event.
 
-CI selects exactly the two operating systems other than the one recorded locally for the
-quality lanes of `ci.yml`: format, Clippy, fixtures, boundaries, docs on the first selected
-lane, plus WASM, licences and the cold release gate. The complete workspace runs on all three
-operating systems in the separate platform-track workflow (`ci-platform.yml`) on every
-integration push, nightly and manual dispatch, with the same fixed budgets and evidence; it
-does not wait inside the CI wall. A local CLI-only receipt deliberately omits UI on that
+In **axisrow/BeamCraft**, `ci.yml` requires Linux and Windows quality checks for every
+valid receipt, including one from a Mac. Ubuntu runs format and documentation checks.
+Both lanes run Clippy, fixture verification and boundary checks. WASM, licences and the
+cold release gate retain their existing triggers. The verdict revalidates the original
+receipt OS separately because the hosted matrix no longer identifies it. Other repositories
+retain the selection of the two systems other than the one tested locally.
+
+The separate `ci-platform.yml` runs the full workspace on all three systems on every
+integration push, nightly and on manual dispatch. The fork runs the Mac archive, six
+partitions and native quality checks on one Mac. Its failures stay visible in Platform
+tests and can be fixed in a follow-up PR. They do not hold up the main CI verdict.
+Release checks remain unchanged. A local CLI-only receipt deliberately omits UI on that
 native OS; the report and CI plan say so explicitly. Missing/stale/incomplete reports fail
 the plan and the aggregate `CI verdict`, instead of silently choosing a default matrix.
 Manual CI can name a source PR with the `pr_number` workflow input.
@@ -83,6 +89,18 @@ fires nothing: `ci.yml` does not trigger on the `edited` event, so no receipt-be
 the first one and no run ends cancelled because of a publish; the first run finds the receipt
 through its own grace-window poll, and publication verifies the stored block and fails loudly
 instead of exiting silently without one.
+
+Immediately before an authorized merge, recheck the published evidence from a trusted checkout.
+
+```sh
+cargo run --locked -p beamcraft-test-gate -- verify-pr --pr NUMBER
+```
+
+GitHub can keep returning the old base SHA in an open PR after the target branch advances.
+`publish`, `ci-verdict` and `verify-pr` also read the target branch ref directly. A completed
+CI run can predate a later base update. `verify-pr` checks the open PR's receipt, head tree,
+scope and ancestry against the current target without modifying the PR. If the base moved,
+update the PR branch, rerun the gate and publish the new report. Recheck if either ref moves.
 
 Make `CI verdict` the required PR check and require branches to be up to date in the integration
 branch's GitHub protection/ruleset. The verdict rechecks live head/base before it succeeds;
@@ -102,6 +120,46 @@ The artifact builder uses `ci-archive --output DIR`; it supervises doctests and 
 matching native gate executable beside the archive. `ci-test --archive PATH --partition I/N
 --output DIR` validates the partition inventory and fresh JUnit evidence. `ci-plan` and
 `ci-verdict` consume the GitHub event/needs context and fail closed.
+
+## Optional MacBook fallback for axisrow/BeamCraft
+
+Run these commands from a trusted checkout. Installation is per user and opt-in.
+It installs a copy of the gate and a LaunchAgent. It does not register a GitHub runner.
+The Mac must have Git, authenticated GitHub CLI read access to the fork's Actions reports,
+Rust 1.99.1 with Clippy and rustfmt, stable with Clippy, and cargo-nextest 0.9.149.
+The agent looks in `~/.cargo/bin`, Homebrew's standard bin directories and the system PATH.
+
+```sh
+# Inspect the current master and platform attempt without building the checkout.
+cargo run --locked -p beamcraft-test-gate -- mac-recheck --dry-run
+# Enable nightly checks on the Mac.
+cargo run --locked -p beamcraft-test-gate -- mac-recheck install
+cargo run --locked -p beamcraft-test-gate -- mac-recheck status
+# Optional immediate check outside the scheduling window.
+cargo run --locked -p beamcraft-test-gate -- mac-recheck
+# Stop and remove the installed copy. Run before installing an updated copy.
+cargo run --locked -p beamcraft-test-gate -- mac-recheck uninstall
+```
+
+While logged in, the agent checks every 15 minutes from 01:00 through 05:45 local time.
+It requires AC power and 15 minutes without input. It never schedules a wake-up.
+A late wake outside the window skips the job. Activity, loss of power or reaching 06:00
+stops an active run. At most one automatic test attempt starts per local night, including
+an interrupted attempt. Manual runs bypass these scheduling limits.
+
+Only the current fork master is eligible. A successful Mac job with all six reports
+needs no work, including when another OS failed. A pending workflow gets until the last
+slot. For ordinary failures, all six partitions must match the SHA, run, attempt and
+inventory. The agent rebuilds from source and repeats the exact binary/test pairs once.
+Missing, expired or inconsistent evidence, runner cancellation, build and quality failures
+select the full local gate plus the Mac quality checks. No previous commits are queued.
+
+The agent runs integrated code under your account in a disposable checkout. Enable it
+only if you trust the fork's master. Downloaded evidence is data only. The agent writes
+the selection, source run, test evidence and result under
+`~/Library/Application Support/BeamCraft/MacRecheck`. The nightly log is local.
+No status, issue, email, PR comment or receipt is published. A local pass leaves the
+original GitHub failure intact. GitHub may still send its own workflow notifications.
 
 ## Fixed execution budgets
 

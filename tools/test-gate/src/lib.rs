@@ -3,6 +3,7 @@
 
 pub mod github;
 pub mod local;
+pub mod mac_recheck;
 pub mod process;
 pub mod report;
 

@@ -20,8 +20,8 @@ Thanks for helping. Humans and AI agents follow the same rules.
    Independent CLI changes may use `--scope cli --ui-independent-reason "..."`; shared code,
    contracts, build settings and dependencies require full verification. Explicitly publish
    the resulting report with `publish --report PATH --pr NUMBER`. CI requires a current
-   head/base/tree report and runs the quality lanes on the two other operating systems;
-   the complete workspace runs in the separate platform track on integration pushes,
+   head/base/tree report. The fork runs Linux and Windows quality checks in CI.
+   Mac quality checks and the complete three-OS test suite run on integration pushes,
    nightly and dispatch. See [the gate guide](tools/test-gate/README.md).
 4. Add a test for new behaviour. For a bug fix, confirm the test fails without the fix.
 5. Open a PR with the template filled in. CI must be green.
