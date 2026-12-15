@@ -590,9 +590,8 @@ fn stages(
     let (rustc, cargo_version, nextest_version) = tool_versions(root, jobs)?;
     let cfg = config(root, output)?;
     let selection = options.scope.cargo_args();
-    let run = |name, command: &mut Command, limit| {
-        supervised(name, command, output, limit, Some(guard))
-    };
+    let run =
+        |name, command: &mut Command, limit| supervised(name, command, output, limit, Some(guard));
     let mut stages = vec![run(
         "format",
         cargo(root, jobs).args(["fmt", "--all", "--", "--check"]),

@@ -401,9 +401,16 @@ pub fn listing(dir: &Path, root: Option<&str>, stale: Duration) -> Result<String
             detail.push_str(&format!(", pid {pid}, heartbeat {}", ago(entry.age)));
         }
         let stale_note = if entry.age > stale { " (stale)" } else { "" };
-        let yours = if Some(index) == mine { "  <- yours" } else { "" };
+        let yours = if Some(index) == mine {
+            "  <- yours"
+        } else {
+            ""
+        };
         let number = index + 1;
-        lines.push(format!("  #{number}  {}  {detail}{stale_note}{yours}", r.label));
+        lines.push(format!(
+            "  #{number}  {}  {detail}{stale_note}{yours}",
+            r.label
+        ));
     }
     Ok(lines.join("\n"))
 }
