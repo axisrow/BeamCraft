@@ -564,6 +564,8 @@ fn cli_gate_runs_real_tests_and_doctests_without_building_the_ui() {
     cmd.current_dir(&root)
         .args([
             "check",
+            "--wait",
+            "--no-quiet-window",
             "--scope",
             "cli",
             "--base",
@@ -574,10 +576,21 @@ fn cli_gate_runs_real_tests_and_doctests_without_building_the_ui() {
             "target/mutating/report.json",
         ])
         .env("BEAMCRAFT_GATE_MAX_JOBS", "2")
+        .env_remove("BEAMCRAFT_GATE_QUEUE_STALE_SECS")
         .env("CARGO_TARGET_DIR", root.join("target"))
         .env("XDG_CACHE_HOME", temp.0.join("cache"));
     let failed = process::run("mutated-gate", &mut cmd, &temp.0, Duration::from_secs(180)).unwrap();
     assert_ne!(failed.exit_code, 0);
+    let queue = temp.0.join("cache/.beamcraft-test-gate/queue");
+    let runs = std::fs::read_to_string(queue.join("runs.log")).unwrap();
+    assert!(runs.contains("\"ok\":false"), "{runs}");
+    assert!(!std::fs::read_dir(queue).unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .path()
+            .extension()
+            .is_some_and(|e| e == "json")
+    }));
     let changed: Report = serde_json::from_str(
         &std::fs::read_to_string(root.join("target/mutating/report.json")).unwrap(),
     )
