@@ -152,9 +152,8 @@ fn label(root: &Path) -> Result<String> {
 }
 
 fn now_ms() -> Result<u64> {
-    Ok(u64::try_from(
-        SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis(),
-    )?)
+    let ms = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
+    Ok(u64::try_from(ms)?)
 }
 
 /// A duration for people: seconds under a minute, then whole minutes, then hours and minutes.
@@ -192,9 +191,7 @@ fn touch(path: &Path) -> Result<()> {
 /// Time since a request's last heartbeat; a future timestamp counts as none.
 fn age(path: &Path) -> Result<Duration> {
     let modified = std::fs::metadata(path)?.modified()?;
-    Ok(SystemTime::now()
-        .duration_since(modified)
-        .unwrap_or_default())
+    Ok(modified.elapsed().unwrap_or_default())
 }
 
 /// Serialize only the short queue transactions, never a wait, a Git call or a gate.
@@ -217,11 +214,8 @@ fn leased(path: &Path) -> Result<Option<bool>> {
     if !lease.try_exists()? {
         return Ok(None);
     }
-    match process::lock_file(&lease)?.try_lock() {
-        Ok(()) => Ok(Some(false)),
-        Err(std::fs::TryLockError::WouldBlock) => Ok(Some(true)),
-        Err(err) => Err(err.into()),
-    }
+    let file = process::lock_file(&lease)?;
+    Ok(Some(!process::try_take(&file)?))
 }
 
 /// Read a snapshot. Only a mutating command holding queue.lock may pass a stale limit.
@@ -308,13 +302,8 @@ fn per_gate(dir: &Path) -> Duration {
 pub fn warnings(run: &Run, norm: Option<Duration>) -> Vec<String> {
     let mut warnings = Vec::new();
     if !run.slow.is_empty() {
-        let listed = run
-            .slow
-            .iter()
-            .take(LISTED)
-            .cloned()
-            .collect::<Vec<_>>()
-            .join(", ");
+        let names = run.slow.get(..LISTED).unwrap_or(&run.slow);
+        let listed = names.join(", ");
         warnings.push(format!(
             "{} test(s) ran longer than {}; make them faster before a loaded machine eats their budget: {listed}",
             run.slow.len(),
@@ -351,6 +340,9 @@ fn headline(entries: &[Entry], mine: Option<usize>, per_gate: Duration) -> Strin
         None => "no queued gate running".into(),
     };
     let position = match mine {
+        Some(i) if entries.get(i).is_some_and(|e| e.request.state == Running) => {
+            "slot is yours".into()
+        }
         Some(i) => {
             let state = entries.get(i).map(|e| e.request.state);
             let earlier = entries
@@ -361,7 +353,7 @@ fn headline(entries: &[Entry], mine: Option<usize>, per_gate: Duration) -> Strin
                         || (state != Some(Ready) && e.request.state == WaitingLoad)
                 })
                 .count();
-            let ahead = earlier + usize::from(owner.is_some() && state != Some(Running));
+            let ahead = earlier + usize::from(owner.is_some());
             let eta = per_gate.saturating_mul(u32::try_from(ahead).unwrap_or(u32::MAX));
             format!("position {i}, eta ~{} excluding load wait", ago(eta))
         }
@@ -409,16 +401,9 @@ pub fn listing(dir: &Path, root: Option<&str>, stale: Duration) -> Result<String
             detail.push_str(&format!(", pid {pid}, heartbeat {}", ago(entry.age)));
         }
         let stale_note = if entry.age > stale { " (stale)" } else { "" };
-        let yours = if Some(index) == mine {
-            "  <- yours"
-        } else {
-            ""
-        };
-        lines.push(format!(
-            "  #{}  {}  {detail}{stale_note}{yours}",
-            index + 1,
-            r.label
-        ));
+        let yours = if Some(index) == mine { "  <- yours" } else { "" };
+        let number = index + 1;
+        lines.push(format!("  #{number}  {}  {detail}{stale_note}{yours}", r.label));
     }
     Ok(lines.join("\n"))
 }
@@ -462,23 +447,17 @@ pub fn reserve(dir: &Path, root: &Path, stale: Duration) -> Result<PathBuf> {
     // Allocate the timestamp under the lock, including ties and backwards clock steps.
     let mut created_ms = now_ms()?;
     if let Some(last) = entries.last() {
-        created_ms = created_ms.max(
-            last.request
-                .created_ms
-                .checked_add(1)
-                .ok_or("queue timestamp overflow")?,
-        );
+        let prev = last.request.created_ms;
+        created_ms = created_ms.max(prev.checked_add(1).ok_or("queue timestamp overflow")?);
     }
     let path = dir.join(format!("{created_ms}-{}.json", std::process::id()));
-    write(
-        &path,
-        &Request {
-            root,
-            label,
-            created_ms,
-            ..Request::default()
-        },
-    )?;
+    let request = Request {
+        root,
+        label,
+        created_ms,
+        ..Request::default()
+    };
+    write(&path, &request)?;
     Ok(path)
 }
 
@@ -748,7 +727,7 @@ fn watch(child: &mut std::process::Child, path: &Path, stale: Duration) -> Resul
 
 pub(crate) struct Holder {
     pub(crate) ticket: Ticket,
-    _lock: File,
+    pub(crate) lock: File,
     held: Instant,
     run: Run,
 }
@@ -774,7 +753,7 @@ impl Holder {
         tests::step("running")?;
         Ok(Self {
             ticket,
-            _lock: lock,
+            lock,
             held: Instant::now(),
             run,
         })
@@ -951,14 +930,8 @@ mod tests {
         if let Ok(role) = std::env::var("GATE_TEST_CLOCK") {
             let path = crate::git(Path::new("."), &["rev-parse", "--show-toplevel"])?;
             let ticket = reserve(&directory()?, Path::new(&path), DEFAULT_STALE)?;
-            let mut args = vec![
-                "check",
-                "--wait",
-                "--base",
-                "HEAD",
-                "--queue-ticket",
-                ticket.to_str().unwrap(),
-            ];
+            let mut args = vec!["check", "--wait", "--base", "HEAD"];
+            args.extend(["--queue-ticket", ticket.to_str().unwrap()]);
             step("joined")?;
             // Model a scheduled check with its own admission policy, independent of load.
             if role == "eligible" {
@@ -991,19 +964,13 @@ mod tests {
                 let root = tmp.join(format!("{role}-{policy}"));
                 std::fs::create_dir(&root)?;
                 crate::git(&root, &["init", "-q", "-b", role])?;
-                let user = [
-                    "-c",
-                    "user.name=test",
-                    "-c",
-                    "user.email=test@example.invalid",
-                ];
-                crate::git(
-                    &root,
-                    &[&user[..], &["commit", "-qm", "init", "--allow-empty"]].concat(),
-                )?;
+                let who = ["-c", "user.name=test", "-c", "user.email=t@example.invalid"];
+                let commit = ["commit", "-qm", "init", "--allow-empty"];
+                crate::git(&root, &[&who[..], &commit[..]].concat())?;
                 let mut cmd = Command::new(std::env::current_exe()?);
                 cmd.args(["--exact", "queue::tests::scheduled_cli", "--nocapture"])
                     .env("XDG_CACHE_HOME", &tmp)
+                    .env_remove("BEAMCRAFT_GATE_QUEUE_STALE_SECS")
                     .env("GATE_TEST_CLOCK", role)
                     .current_dir(root);
                 let mut child = cmd
@@ -1026,12 +993,16 @@ mod tests {
             b.advance(0, "joined");
             if policy == "eligible" {
                 b.advance(13500, "running"); // 03:45
-                assert_eq!(snapshot()[1].request.state, Running);
+                let runner = &snapshot()[1].request;
+                assert_eq!(runner.state, Running);
+                let view = listing(&dir, Some(&runner.root), DEFAULT_STALE)?;
+                assert!(view.contains("slot is yours"), "{view}");
+                assert!(!view.contains("eta ~"), "{view}");
                 assert!(matches!(
                     heavy.try_lock(),
                     Err(std::fs::TryLockError::WouldBlock)
                 ));
-                assert!(release(&dir, &snapshot()[1].request.root, DEFAULT_STALE).is_err());
+                assert!(release(&dir, &runner.root, DEFAULT_STALE).is_err());
                 for at in [14400, 14430, 14460] {
                     a.advance(at, "waiting");
                 }

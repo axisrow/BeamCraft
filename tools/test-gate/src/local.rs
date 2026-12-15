@@ -217,9 +217,9 @@ fn supervised(
     command: &mut Command,
     output: &Path,
     limit: Duration,
-    ticket: Option<&queue::Ticket>,
+    guard: Option<&process::Gate<'_>>,
 ) -> Stage {
-    match process::run_with(name, command, output, limit, ticket) {
+    match process::run_with(name, command, output, limit, guard) {
         Ok(result) => result,
         Err(error) => {
             eprintln!("gate: {name}: {error}");
@@ -431,7 +431,6 @@ pub fn check(
     ticket_path: Option<PathBuf>,
 ) -> Result<Option<PathBuf>> {
     let jobs = max_jobs(std::env::var_os("BEAMCRAFT_GATE_MAX_JOBS").as_deref())?;
-    let _direct_lock;
     let mut slot = None;
     // The child must finish the same request even if the setting changes after launch.
     if !options.staged_merge && (ticket_path.is_some() || options.wait || queue::automatic(root)?) {
@@ -451,10 +450,22 @@ pub fn check(
         };
         let ticket = queue::Ticket::claim(&dir, &root.to_string_lossy(), &path, stale, state)?;
         slot = Some(queue::Holder::start(ticket, options.scope)?);
-    } else {
-        _direct_lock = process::lock()?;
     }
-    let (path, report) = stages(root, options, jobs, slot.as_ref().map(|s| &s.ticket))?;
+    let direct;
+    let guard = match &slot {
+        Some(s) => process::Gate {
+            lock: &s.lock,
+            ticket: Some(&s.ticket),
+        },
+        None => {
+            direct = process::lock()?;
+            process::Gate {
+                lock: &direct,
+                ticket: None,
+            }
+        }
+    };
+    let (path, report) = stages(root, options, jobs, &guard)?;
     let verdict = report.validate();
     if let (Some(slot), Some(output)) = (&mut slot, path.parent()) {
         let gate_ms = report
@@ -568,7 +579,7 @@ fn stages(
     root: &Path,
     options: Options,
     jobs: Option<u32>,
-    ticket: Option<&queue::Ticket>,
+    guard: &process::Gate<'_>,
 ) -> Result<(PathBuf, Report)> {
     let (before, base) = source(root, &options)?;
     let report_path = report_file(root, &options)?;
@@ -579,14 +590,15 @@ fn stages(
     let (rustc, cargo_version, nextest_version) = tool_versions(root, jobs)?;
     let cfg = config(root, output)?;
     let selection = options.scope.cargo_args();
-    let mut stages = vec![supervised(
+    let run = |name, command: &mut Command, limit| {
+        supervised(name, command, output, limit, Some(guard))
+    };
+    let mut stages = vec![run(
         "format",
         cargo(root, jobs).args(["fmt", "--all", "--", "--check"]),
-        output,
         BUILD_LIMIT,
-        ticket,
     )];
-    stages.push(supervised(
+    stages.push(run(
         "clippy",
         cargo(root, jobs).arg("clippy").args(selection).args([
             "--all-targets",
@@ -595,18 +607,14 @@ fn stages(
             "-D",
             "warnings",
         ]),
-        output,
         BUILD_LIMIT,
-        ticket,
     ));
-    let prepare = supervised(
+    let prepare = run(
         "prepare",
         nextest(root, "list", options.scope.profile(), &cfg, jobs)
             .args(selection)
             .args(["--locked", "--message-format", "json"]),
-        output,
         BUILD_LIMIT,
-        ticket,
     );
     let prepared = prepare.exit_code == 0;
     stages.push(prepare);
@@ -621,7 +629,7 @@ fn stages(
         0
     };
     let mut tests = if expected > 0 {
-        supervised(
+        run(
             "tests",
             nextest(root, "run", options.scope.profile(), &cfg, jobs)
                 .args(selection)
@@ -633,9 +641,7 @@ fn stages(
                     "--no-tests",
                     "fail",
                 ]),
-            output,
             BUILD_LIMIT,
-            ticket,
         )
     } else {
         Stage {
@@ -648,16 +654,14 @@ fn stages(
     let executed = finish_tests(&mut tests, output, expected, options.scope.budget_ms());
     stages.push(tests);
     let mut docs = if prepared {
-        supervised(
+        run(
             "doctests",
             cargo(root, jobs).arg("test").args(selection).args([
                 "--doc",
                 "--locked",
                 "--no-fail-fast",
             ]),
-            output,
             DOC_LIMIT,
-            ticket,
         )
     } else {
         Stage {
@@ -677,16 +681,14 @@ fn stages(
         docs.exit_code = 0;
     }
     stages.push(docs);
-    stages.push(supervised(
+    stages.push(run(
         "docs",
         cargo(root, jobs)
             .arg("doc")
             .args(selection)
             .args(["--no-deps", "--locked"])
             .env("RUSTDOCFLAGS", "-D warnings"),
-        output,
         BUILD_LIMIT,
-        ticket,
     ));
     let ignored_tests = if prepared {
         ignored_inventory(&read(&output.join("prepare.stdout.log"))?)?

@@ -576,6 +576,7 @@ fn cli_gate_runs_real_tests_and_doctests_without_building_the_ui() {
             "target/mutating/report.json",
         ])
         .env("BEAMCRAFT_GATE_MAX_JOBS", "2")
+        .env_remove("BEAMCRAFT_GATE_QUEUE_STALE_SECS")
         .env("CARGO_TARGET_DIR", root.join("target"))
         .env("XDG_CACHE_HOME", temp.0.join("cache"));
     let failed = process::run("mutated-gate", &mut cmd, &temp.0, Duration::from_secs(180)).unwrap();

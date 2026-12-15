@@ -125,12 +125,17 @@ pub fn run(name: &str, command: &mut Command, output: &Path, limit: Duration) ->
     run_with(name, command, output, limit, None)
 }
 
+pub(crate) struct Gate<'a> {
+    pub lock: &'a File,
+    pub ticket: Option<&'a crate::queue::Ticket>,
+}
+
 pub(crate) fn run_with(
     name: &str,
     command: &mut Command,
     output: &Path,
     limit: Duration,
-    ticket: Option<&crate::queue::Ticket>,
+    gate: Option<&Gate<'_>>,
 ) -> Result<Stage> {
     if CANCELLED.load(Ordering::Relaxed) {
         return Ok(Stage {
@@ -143,7 +148,14 @@ pub(crate) fn run_with(
     std::fs::create_dir_all(output)?;
     let stdout = File::create(output.join(format!("{name}.stdout.log")))?;
     let stderr = File::create(output.join(format!("{name}.stderr.log")))?;
-    command.stdin(Stdio::null()).stdout(stdout).stderr(stderr);
+    // The empty lock file supplies EOF and pins exclusion in the stage even if
+    // the runner is killed. Never signal a process identified by a queue file.
+    let input = match gate {
+        Some(g) if g.lock.metadata()?.len() == 0 => Stdio::from(g.lock.try_clone()?),
+        Some(_) => return fail("expected an empty heavy.lock for the stage"),
+        None => Stdio::null(),
+    };
+    command.stdin(input).stdout(stdout).stderr(stderr);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -151,10 +163,12 @@ pub(crate) fn run_with(
     }
     eprintln!("gate: {name}");
     let started = Instant::now();
-    let mut child = command.spawn()?;
+    let spawned = command.spawn();
+    command.stdin(Stdio::null()); // don't keep the duplicate in a reusable Command
+    let mut child = spawned?;
     loop {
         let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        if let Some(ticket) = ticket
+        if let Some(ticket) = gate.and_then(|g| g.ticket)
             && let Err(error) = ticket.tick()
         {
             kill_tree(&mut child);
@@ -181,4 +195,59 @@ pub(crate) fn run_with(
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+#[test]
+fn live_stage_keeps_lock_after_runner_death() -> Result<()> {
+    const ROLE: &str = "BEAMCRAFT_PIN_FIXTURE";
+    let mut child = Command::new(std::env::current_exe()?);
+    child.args([
+        "--exact",
+        "process::live_stage_keeps_lock_after_runner_death",
+    ]);
+    let timeout = Duration::from_secs(20);
+    let start = Instant::now();
+    let live = Path::new("stage.live");
+    match std::env::var(ROLE).as_deref() {
+        Ok("stage") => {
+            std::fs::write(live, "")?;
+            while live.exists() && start.elapsed() < timeout {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            return Ok(());
+        }
+        Ok("runner") => {
+            let gate = Gate {
+                lock: &lock()?,
+                ticket: None,
+            };
+            child.env(ROLE, "stage");
+            run_with("live", &mut child, Path::new("."), timeout, Some(&gate))?;
+            return Ok(());
+        }
+        _ => {}
+    }
+    let dir = std::env::temp_dir().join(format!("gate-pin-{}", std::process::id()));
+    std::fs::create_dir(&dir)?;
+    child
+        .current_dir(&dir)
+        .env(ROLE, "runner")
+        .env("XDG_CACHE_HOME", &dir);
+    let mut runner = child.spawn()?;
+    let marker = dir.join(live);
+    while !marker.exists() && start.elapsed() < timeout {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = runner.kill(); // leave the separate stage group alive
+    runner.wait()?;
+    let contender = lock_file(&dir.join(".beamcraft-test-gate/heavy.lock"))?;
+    let blocked = !try_take(&contender)?;
+    std::fs::remove_file(marker)?;
+    assert!(blocked, "next gate overlapped the live stage");
+    while !try_take(&contender)? {
+        assert!(start.elapsed() < timeout, "stage did not release its lock");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(contender);
+    Ok(std::fs::remove_dir_all(dir)?)
 }

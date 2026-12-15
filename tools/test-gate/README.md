@@ -171,79 +171,44 @@ outside them; to lower that build as well, start the runner under the same polic
 
 ## Gate queue
 
-The queue is **off by default**. A normal `check` ignores all requests, even in a shared
-cache, and uses the existing `heavy.lock` without a queue supervisor, probes or run log.
-
-For Agent Orchestrator (AO), the clone owner can opt in once for all linked worktrees:
+By default `check` ignores all tickets, even in a shared cache, and takes only the existing
+`heavy.lock`. The no-PR `--staged-merge` sync never queues. To opt in all linked worktrees
+of a clone for Agent Orchestrator (AO), the owner can set:
 
 ```sh
-git config --local beamcraft.gateQueue true   # enable automatic waiting for AO workers
-git config --local beamcraft.gateQueue false  # disable it again
+git config --local beamcraft.gateQueue true   # false to disable
 ```
 
-With a nonempty `AO_SESSION_ID` and that local setting enabled, the usual
-`cargo run --locked -p beamcraft-test-gate -- check --scope full` automatically joins the
-queue, waits for its turn and the quiet window, runs, then releases the slot. Workers need
-neither a separate monitor nor a manual grant. The switch is not committed. A global Git
-setting, GitHub Actions, or an ordinary terminal without an AO session cannot enable it.
-
-For a one-off run, use `check --wait` regardless of the setting. Explicit queue commands
-are also available without AO:
+Only a nonempty `AO_SESSION_ID` and that clone-local setting enable automatic waiting;
+GitHub Actions, a global setting and a plain terminal do not. Use the same launcher and
+cache home across workers. No agent dispatch or per-worker monitor is required.
 
 ```sh
-# One background command: join the queue, wait for the turn, wait for the quiet window, run.
+# One run with scheduling, independent of the setting:
 cargo run --locked -p beamcraft-test-gate -- check --wait --scope full
-# Reserve a place, not a lock. Position counts earlier requests.
+# Reserve a place, wait to prepare a checkout, inspect without joining, cancel:
 cargo run --locked -p beamcraft-test-gate -- queue
-# Wait to prepare the checkout; inspect without joining; cancel a waiting ticket.
 cargo run --locked -p beamcraft-test-gate -- queue --wait
 cargo run --locked -p beamcraft-test-gate -- queue --list
 cargo run --locked -p beamcraft-test-gate -- queue --release
 ```
 
-`check --wait` names the position and ETA as the queue advances. For a branch that needs
-synchronizing at the front, use `queue --wait`, synchronize, then `check --wait` there.
-An unattended reservation (`queue`, or a returned `queue --wait`) expires after ten minutes
-unless renewed with `queue`. Use `queue --wait` rather than sleeping for the estimated time.
-`queue --list` is read-only: it never joins, renews, deletes or stops anything. It shows the
-current checkout's place if registered and marks overdue heartbeats as stale.
-
-The owner's no-PR sync (`--staged-merge`) never uses the queue. Checks that can reject the
-checkout run before joining and again under the system lock. FIFO covers ready participants;
-nonparticipants still take the system lock but need not wait for a particular queue position.
-Before retiring manual grants, update all workers and verify the handoff with one real gate
-and two waiting workers. Keep the same cache home across worktrees.
-
-- **Storage.** `<cache home>/.beamcraft-test-gate/queue/` is beside `heavy.lock`, using the
-  same `XDG_CACHE_HOME`, `LocalAppData` or home lookup. A shared /tmp directory would mix
-  users that the lock does not serialize and is not portable to Windows. Never change the
-  cache location to run real gates in parallel.
-- **Ownership.** A short `queue.lock` serializes registration, claiming, cancellation and
-  cleanup. One request per worktree; creation timestamps increase under that lock. A live
-  command holds a separate OS lease on its ticket, so another command cannot steal it.
-  Cancel a waiting request with `queue --release`; stop an active check with Ctrl-C.
-  A reservation or a wait for lower load never owns the gate. The oldest eligible command
-  tries `heavy.lock`, then rechecks its ticket, turn and conditions. On contention or a
-  change it yields without losing its original arrival time. Only a running gate holds
-  the lock through its stages. The queue is entirely local; no agent dispatch is needed.
-- **Liveness.** The runner's own control loops refresh the request's modification time
-  about every five seconds. A small parent watches only its own child. After
-  `BEAMCRAFT_GATE_QUEUE_STALE_SECS` of observed silence (default 600, minimum 60), it
-  stops that child's tree. A long observation gap resets this timer, so system sleep
-  alone is not a timeout. Stage watchdogs still bound long-running builds and tests.
-  The next writer clears crashed owners whose leases are unlocked and expired reservations.
-  A PID in the listing is informational, never authority to terminate a process. If the
-  supervisor itself is stopped along with the runner, peers wait for the OS lock rather
-  than starting a competing build.
-- **Quiet window.** Linux and macOS require three consecutive probes 30 seconds apart
-  with one-minute load below 4 and five-minute load below 5. Only the oldest eligible
-  sampler probes; it shares its streak via its ticket. Other work with independent
-  conditions can run meanwhile. A final load check under the lock never sleeps for a probe.
-  Windows has no load average. `--no-quiet-window` is for a direct order of the owner.
-- **Timing.** `queue --list` distinguishes queued reservations, waits for lower load,
-  ready checks and running gates. Wait and run time are separate. `runs.log` records
-  total pre-start wait (`wait_ms`), its load-probing portion (`load_ms`), actual gate
-  occupancy (`held_ms`) and stage duration (`gate_ms`). ETA excludes unpredictable load
-  waits and uses the median occupancy of the last five successful full runs (stage time
-  for old records, 12 minutes without history). Warnings use 1.5 times the per-scope
-  stage median and list tests over 60 seconds.
+- **Order.** One request per worktree in `<cache home>/.beamcraft-test-gate/queue/`,
+  beside the per-user lock, not a system-wide /tmp directory. A short `queue.lock`
+  serializes changes. `queue --wait` lets you sync before `check --wait`; a reservation
+  preserves arrival order but never blocks ready checks. Stop an active check with Ctrl-C.
+- **Admission.** The oldest ready participant wins. Only one waiter samples load on Linux
+  and macOS: three probes 30 s apart with load1 < 4 and load5 < 5. Windows skips probes;
+  `--no-quiet-window` requires the owner's order. A candidate tries `heavy.lock`, rechecks
+  eligibility and ownership, and yields without losing its place if conditions changed.
+  Nonparticipants still take the same lock but do not follow FIFO. Each stage inherits
+  the empty lock file as stdin so runner exit alone does not release a live stage's lock.
+- **Liveness.** An OS lease identifies the live command. Its control loops touch the
+  request about every 5 s. After `BEAMCRAFT_GATE_QUEUE_STALE_SECS` of observed silence
+  (default 600, minimum 60), the supervisor stops only its own child tree. Sleep resets
+  the timer. Peers reclaim abandoned leases and expired reservations, never kill by PID.
+- **Timing.** Read-only `queue --list` shows position, heartbeat, wait reason and separate
+  run time. ETA excludes load wait and uses median occupancy of the last five successful
+  full runs (stage time for old records; 12 min without history). `runs.log` records total
+  wait, load wait, occupancy and stage time. Warnings flag tests over 60 s and stage totals
+  above 1.5 times the recent median for that scope.
