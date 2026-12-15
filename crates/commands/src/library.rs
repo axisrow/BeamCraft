@@ -4391,12 +4391,33 @@ mod tests {
             environment.info.material_libraries,
             ["materials-csa-g4021.usda"]
         );
-        // One profile source beside the material one (the #709 pack), no fastener libraries.
-        assert_eq!(environment.sources.len(), 1);
+        // Two profile sources beside the material one: the #709 ASTM pack first, the
+        // CSA-marked pack second (the environment's libraries array order), no fastener
+        // libraries.
+        assert_eq!(environment.sources.len(), 2);
         assert_eq!(
             environment.sources[0].library.info.id,
             "canada-astm-a6-w-hp-profiles"
         );
+        assert_eq!(
+            environment.sources[1].library.info.id,
+            "canada-csa-g4021-profiles"
+        );
+        // One resolver answers over both profile sources: a CSA-marked designation and an
+        // ASTM metric row each find their own library.
+        let profiles = Lookup::new(environment.sources.clone());
+        let (source, w460x61) = profiles.find("W460x61").unwrap();
+        assert_eq!(source.library.info.id, "canada-csa-g4021-profiles");
+        let DefinitionRecord::SectionProfile { section, .. } = &w460x61.record else {
+            panic!("W460x61 is not a section");
+        };
+        assert_eq!(section.area_mm2, Some(7660.0));
+        let (source, w310x60) = profiles.find("W310x60").unwrap();
+        assert_eq!(source.library.info.id, "canada-astm-a6-w-hp-profiles");
+        let DefinitionRecord::SectionProfile { section, .. } = &w310x60.record else {
+            panic!("W310x60 is not a section");
+        };
+        assert_eq!(section.area_mm2, Some(7610.0));
         assert_eq!(environment.fastener_sources.len(), 0);
         assert_eq!(environment.material_sources.len(), 1);
         let materials = &environment.material_sources[0];
@@ -9418,6 +9439,167 @@ mod tests {
             "W 310 x 60",
             "W12x40",
             "IPE300",
+        ] {
+            assert_eq!(
+                library.entry(absent).unwrap_err().code,
+                ErrorCode::NotFound,
+                "{absent} is not in the shipped series"
+            );
+        }
+    }
+
+    #[test]
+    fn the_shipped_canada_csa_g4021_profile_library_reads_with_every_entry_admitted() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../environments/canada/profiles-csa-g4021.usda"
+        );
+        let library = load(path).unwrap();
+        assert_eq!(library.info.id, "canada-csa-g4021-profiles");
+        assert_eq!(library.info.version.as_deref(), Some("1"));
+        assert!(
+            library
+                .info
+                .licence
+                .as_deref()
+                .is_some_and(|l| !l.is_empty()),
+            "the shipped library declares its licence"
+        );
+        assert!(
+            library
+                .info
+                .source
+                .as_deref()
+                .is_some_and(|s| !s.is_empty()),
+            "the shipped library declares its source"
+        );
+        // No transcription slips: every entry is admitted.
+        assert_eq!(library.rejected, []);
+        // The four W sizes the Nucor-Yamato Structural Shapes catalog marks CSA (its size
+        // list footnotes them, its dimension pages carry CSA in the prime-section-group
+        // cell), each in both of its designation forms: the metric name the catalog's metric
+        // page prints and the EDI inch name the catalog's inch page prints for the same row.
+        assert_eq!(library.entries.len(), 8);
+        let catalog_standard = "Nucor-Yamato Structural Shapes, March 2024";
+        let mut designations = Vec::new();
+        let mut warned = 0;
+        for entry in &library.entries {
+            let DefinitionRecord::SectionProfile {
+                shape: SectionShape::Parametric(parametric),
+                section,
+            } = &entry.record
+            else {
+                panic!("{} is not a parametric section", entry.designation);
+            };
+            // W shapes have parallel flanges: the i_shape family.
+            assert_eq!(parametric.family(), SectionFamily::IShape);
+            // The declared source is the catalog: the openly readable edition of the standard
+            // the assortment follows (A6/A6M-05a) does not carry these four rows (they are
+            // four of the twenty-seven newer-edition shapes the USA pack's note lists), and
+            // CSA G40.21 itself is not an admitted public copy.
+            assert_eq!(
+                section.standard.as_deref(),
+                Some(catalog_standard),
+                "{}",
+                entry.designation
+            );
+            // The catalog rolls all four rows and places its theoretical fillet radius on
+            // each: 15 mm on the W460 pair, 30 mm on the W610 pair. No sharp corner ships
+            // here.
+            let radius = parametric.values()[4];
+            assert!(
+                radius == 15.0 || radius == 30.0,
+                "{}: radius {radius}",
+                entry.designation
+            );
+            // The nominal mass of the designation follows the declared area at 7850 kg/m3
+            // within one and a half percent (worst W460x61, whose nominal 61 kg/m rounds up
+            // from the 60.1 its area gives).
+            let area = section.area_mm2.unwrap();
+            let mass = section.mass_per_meter_kg.unwrap();
+            let mass_from_area = area * 7850.0 / 1.0e6;
+            assert!(
+                (mass - mass_from_area).abs() / mass_from_area <= 0.015,
+                "{}: mass {mass} kg/m vs area-derived {mass_from_area}",
+                entry.designation
+            );
+            // Every row carries the D3 warning (a warning, never a refusal): the catalog's
+            // area column sits below the closed form of its own printed dimensions at its own
+            // printed theoretical radius - the same tension the W610x101 to W610x153 rows of
+            // the ASTM pack carry, widest there on W610x101 at 4.3 percent. The two CSA W610
+            // rows extend the same trend to 5.5 percent, the widest declared-area difference
+            // the shipped packs carry.
+            if let Some(warning) = entry.record.declared_area_warning() {
+                warned += 1;
+                assert_eq!(warning.declared_mm2, area, "{}", entry.designation);
+            }
+            designations.push(entry.designation.clone());
+        }
+        assert_eq!(warned, 8, "entries carrying the declared-area warning");
+        // Spot checks against the catalog's printed SI column: designation, [h, b, tw, tf, r],
+        // area mm2, nominal mass kg/m. Every row is spot checked in both designation forms;
+        // the values are the metric dimension pages' own (stamped March 2024), and the inch
+        // page of the same row agrees on every cell except the two one-tick print divergences
+        // the design note records (tw of W460x67, tf of W460x61), where the metric page wins.
+        let spot = |designation: &str, values: [f64; 5], area: f64, mass: f64| {
+            let entry = library.entry(designation).unwrap();
+            let DefinitionRecord::SectionProfile {
+                shape: SectionShape::Parametric(p),
+                section,
+            } = &entry.record
+            else {
+                panic!("{designation} is not a parametric section");
+            };
+            assert_eq!(p.values(), values, "{designation}");
+            assert_eq!(section.area_mm2, Some(area), "{designation}");
+            assert_eq!(section.mass_per_meter_kg, Some(mass), "{designation}");
+        };
+        spot("W610x91", [598.0, 227.0, 9.7, 12.7, 30.0], 11500.0, 91.0);
+        spot("W24X61", [598.0, 227.0, 9.7, 12.7, 30.0], 11500.0, 91.0);
+        spot("W610x84", [596.0, 226.0, 9.0, 11.7, 30.0], 10600.0, 84.0);
+        spot("W24X56", [596.0, 226.0, 9.0, 11.7, 30.0], 10600.0, 84.0);
+        spot("W460x67", [454.0, 190.0, 8.5, 12.7, 15.0], 8570.0, 67.0);
+        spot("W18X45", [454.0, 190.0, 8.5, 12.7, 15.0], 8570.0, 67.0);
+        spot("W460x61", [450.0, 189.0, 8.1, 10.8, 15.0], 7660.0, 61.0);
+        spot("W18X41", [450.0, 189.0, 8.1, 10.8, 15.0], 7660.0, 61.0);
+        // The declared-area warning on every row, pinned per group: the metric print wins on
+        // the two one-tick divergent cells, and the two W610 rows sit past the five percent
+        // the ASTM pack's rows stay under (W610x84 at 5.48, W610x91 at 4.90).
+        let difference = |designation: &str| {
+            library
+                .entry(designation)
+                .unwrap()
+                .record
+                .declared_area_warning()
+                .map(|w| w.relative_difference)
+        };
+        assert!((difference("W610x91").unwrap() - 0.049).abs() < 0.0005);
+        assert!((difference("W24X61").unwrap() - 0.049).abs() < 0.0005);
+        assert!((difference("W610x84").unwrap() - 0.0548).abs() < 0.0005);
+        assert!((difference("W24X56").unwrap() - 0.0548).abs() < 0.0005);
+        assert!((difference("W460x67").unwrap() - 0.01065).abs() < 0.0005);
+        assert!((difference("W18X45").unwrap() - 0.01065).abs() < 0.0005);
+        assert!((difference("W460x61").unwrap() - 0.01105).abs() < 0.0005);
+        assert!((difference("W18X41").unwrap() - 0.01105).abs() < 0.0005);
+        // The assortment is exactly the four CSA-marked sizes in both designation forms.
+        let mut expected: Vec<&str> = [
+            "W610x91 W610x84 W460x67 W460x61",
+            "W24X61 W24X56 W18X45 W18X41",
+        ]
+        .iter()
+        .flat_map(|g| g.split(' '))
+        .collect();
+        expected.sort();
+        designations.sort();
+        assert_eq!(designations, expected);
+        // Refused, never a near match: the A6M-named siblings of the same sections live in
+        // the ASTM pack and are not duplicated here (W610x92 is W24x62, W460x60 is W18x40);
+        // the CISC-rounded mass spelling no admitted source prints (CISC is not a source);
+        // the newer-edition shapes the catalog does not mark CSA; and every other spelling
+        // of a shipped row - the capital-X form of the metric name, the lower-case form of
+        // the inch alias.
+        for absent in [
+            "W610x92", "W460x60", "W310x39", "W21X223", "W44X408", "HP16X183", "W460X61", "W18x41",
         ] {
             assert_eq!(
                 library.entry(absent).unwrap_err().code,
