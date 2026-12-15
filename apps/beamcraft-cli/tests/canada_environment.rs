@@ -78,8 +78,9 @@ fn num(json: &Json, path: &[&str]) -> f64 {
 #[test]
 fn the_shipped_canada_environment_lists_its_sections_and_provenance() {
     let f = Fixture::new();
-    // The environment lists 569 entries (every row of the pack under its metric designation
-    // and its inch alias), over the 256-entry page cap, so the second and third pages
+    // The environment lists 577 entries (the ASTM pack's 569 - every row under its metric
+    // designation and its inch alias - plus the four CSA-marked sizes of the second pack in
+    // both designation forms), over the 256-entry page cap, so the second and third pages
     // complete the listing before the per-entry assertions.
     let listed = f.ok(&[
         "list-library",
@@ -90,11 +91,12 @@ fn the_shipped_canada_environment_lists_its_sections_and_provenance() {
     ]);
     assert_eq!(text(&listed, "outcome"), "library");
     assert_eq!(text(at(&listed, &["environment"]), "id"), "canada");
-    assert_eq!(num(&listed, &["entry_count"]), 569.0);
+    assert_eq!(num(&listed, &["entry_count"]), 577.0);
     assert_eq!(at(&listed, &["shadowed"]).array().unwrap().len(), 0);
-    // The environment carries one profile library beside its material library.
+    // The environment carries two profile libraries beside its material library: the ASTM
+    // pack and the CSA-marked pack.
     let libraries = at(&listed, &["libraries"]).array().unwrap();
-    assert_eq!(libraries.len(), 1);
+    assert_eq!(libraries.len(), 2);
     let info = at(&libraries[0], &["library"]);
     assert_eq!(text(info, "id"), "canada-astm-a6-w-hp-profiles");
     assert_eq!(
@@ -104,6 +106,18 @@ fn the_shipped_canada_environment_lists_its_sections_and_provenance() {
     assert_eq!(text(info, "version"), "1");
     assert_eq!(text(info, "licence"), "MPL-2.0");
     assert!(!text(info, "source").is_empty(), "the source is declared");
+    let csa_info = at(&libraries[1], &["library"]);
+    assert_eq!(text(csa_info, "id"), "canada-csa-g4021-profiles");
+    assert_eq!(
+        text(csa_info, "title"),
+        "Canada hot-rolled sections (CSA-marked W shapes)"
+    );
+    assert_eq!(text(csa_info, "version"), "1");
+    assert_eq!(text(csa_info, "licence"), "MPL-2.0");
+    assert!(
+        !text(csa_info, "source").is_empty(),
+        "the source is declared"
+    );
     let mut entries = at(&listed, &["entries"]).array().unwrap().to_vec();
     assert_eq!(entries.len(), 256);
     let mut rest = f.ok(&[
@@ -115,7 +129,7 @@ fn the_shipped_canada_environment_lists_its_sections_and_provenance() {
         "--limit",
         "256",
     ]);
-    assert_eq!(num(&rest, &["entry_count"]), 569.0);
+    assert_eq!(num(&rest, &["entry_count"]), 577.0);
     entries.extend(at(&rest, &["entries"]).array().unwrap().iter().cloned());
     rest = f.ok(&[
         "list-library",
@@ -126,9 +140,9 @@ fn the_shipped_canada_environment_lists_its_sections_and_provenance() {
         "--limit",
         "256",
     ]);
-    assert_eq!(num(&rest, &["entry_count"]), 569.0);
+    assert_eq!(num(&rest, &["entry_count"]), 577.0);
     entries.extend(at(&rest, &["entries"]).array().unwrap().iter().cloned());
-    assert_eq!(entries.len(), 569);
+    assert_eq!(entries.len(), 577);
     // Every catalogue figure below is the standard's published SI value; the radius is the
     // Nucor-Yamato catalog's, in millimetres.
     let entry = |designation: &str| {
@@ -179,6 +193,34 @@ fn the_shipped_canada_environment_lists_its_sections_and_provenance() {
     assert_eq!(num(w920, &["area_mm2"]), 152500.0);
     assert_eq!(num(w920, &["mass_per_meter_kg"]), 1191.0);
     assert_eq!(num(w920, &["parameters_mm", "r"]), 0.0);
+    // The CSA-marked pack answers beside the ASTM one: the four sizes the Nucor-Yamato
+    // catalog marks CSA, in both designation forms, with the catalog's own SI values and the
+    // widest declared-area warning the shipped packs carry (its area column sits below the
+    // closed form of its own dimensions at its own theoretical radius).
+    let csa = entry("W460x61");
+    assert_eq!(text(csa, "library_id"), "canada-csa-g4021-profiles");
+    assert_eq!(num(csa, &["parameters_mm", "h"]), 450.0);
+    assert_eq!(num(csa, &["parameters_mm", "b"]), 189.0);
+    assert_eq!(num(csa, &["parameters_mm", "tw"]), 8.1);
+    assert_eq!(num(csa, &["parameters_mm", "tf"]), 10.8);
+    assert_eq!(num(csa, &["parameters_mm", "r"]), 15.0);
+    assert_eq!(num(csa, &["area_mm2"]), 7660.0);
+    assert_eq!(num(csa, &["mass_per_meter_kg"]), 61.0);
+    let csa_warning = at(csa, &["declared_area_warning"]);
+    assert_eq!(num(csa_warning, &["declared_mm2"]), 7660.0);
+    close(num(csa_warning, &["relative_difference"]), 0.01105, 0.0005);
+    let w610x84 = entry("W24X56");
+    assert_eq!(text(w610x84, "library_id"), "canada-csa-g4021-profiles");
+    assert_eq!(num(w610x84, &["area_mm2"]), 10600.0);
+    assert_eq!(num(w610x84, &["mass_per_meter_kg"]), 84.0);
+    close(
+        num(
+            at(w610x84, &["declared_area_warning"]),
+            &["relative_difference"],
+        ),
+        0.0548,
+        0.0005,
+    );
 }
 
 #[test]
@@ -205,6 +247,13 @@ fn a_project_created_with_the_canada_environment_resolves_its_designations() {
             .is_file(),
         "the project copy holds the ASTM A6/A6M W and HP library"
     );
+    assert!(
+        std::path::Path::new(&store)
+            .join("environment")
+            .join("profiles-csa-g4021.usda")
+            .is_file(),
+        "the project copy holds the CSA-marked library"
+    );
 
     // The designation round rides one process: a metric designation of the pack and its inch
     // alias both resolve through the project's own environment copy, with no --library option
@@ -221,7 +270,7 @@ fn a_project_created_with_the_canada_environment_resolves_its_designations() {
         f64,
         f64,
     );
-    let cases: [Designation; 5] = [
+    let cases: [Designation; 7] = [
         (
             "beam", "0,0,0", "6000,0,0", "W310x60", "350W", 7610.0, 358.431,
         ),
@@ -264,14 +313,39 @@ fn a_project_created_with_the_canada_environment_resolves_its_designations() {
             44200.0,
             1040.91,
         ),
+        // The CSA-marked pack answers beside the ASTM one: a metric designation and an inch
+        // alias of the Nucor-Yamato catalog's CSA sizes, the weldable CSA grade of the same
+        // environment as the first member's material.
+        (
+            "beam",
+            "0,6000,0",
+            "6000,6000,0",
+            "W460x61",
+            "350W",
+            7660.0,
+            360.786,
+        ),
+        (
+            "column",
+            "4000,6000,0",
+            "4000,6000,4000",
+            "W24X56",
+            "Steel",
+            10600.0,
+            332.84,
+        ),
     ];
-    // A designation the shipped edition does not publish is refused, not silently
-    // substituted: no jumbo shape of the newer editions of the standard (W44X408, HP16X183),
-    // no other shape family of the same annex (S24X121), not the capital-X spelling of the
-    // metric form and not a lower-case spelling of the alias: the pack names its rows in the
-    // metric form the standard prints (lowercase separator, no spaces) and its EDI inch
-    // aliases exactly as the USA pack spells them.
-    let absent = ["W44X408", "HP16X183", "S24X121", "W310X60", "IPE300"];
+    // A designation the shipped packs do not publish is refused, not silently substituted:
+    // no jumbo shape of the newer editions of the standard (W44X408, HP16X183), no other
+    // shape family of the same annex (S24X121), not the CISC-rounded mass spelling (W310x39:
+    // CISC is not a source, and no admitted source prints it - the catalog's page prints
+    // W310x38.7), not the capital-X spelling of a metric form (W310X60, W460X61) and not a
+    // lower-case spelling of an alias (W12x40): the packs name their rows in the metric form
+    // their sources print (lowercase separator, no spaces) and the EDI inch aliases exactly
+    // as the USA pack spells them.
+    let absent = [
+        "W44X408", "HP16X183", "S24X121", "W310x39", "W310X60", "W460X61", "IPE300",
+    ];
     let member = |profile: &str, kind: &str, start: &str, end: &str, material: &str| {
         Scripted::ok(&[
             "create-member",
@@ -313,7 +387,7 @@ fn a_project_created_with_the_canada_environment_resolves_its_designations() {
         ]));
     }
     let replies = f.script(&store, &lines);
-    // Replies 0..5 carry the members, 5..10 the refusals (the refused lines commit nothing).
+    // Replies 0..7 carry the members, 7..14 the refusals (the refused lines commit nothing).
     for (index, (_, _, _, profile, _, area, mass)) in cases.iter().enumerate() {
         let made = &replies[index];
         assert_eq!(text(made, "outcome"), "member_created", "{profile}");
@@ -324,7 +398,7 @@ fn a_project_created_with_the_canada_environment_resolves_its_designations() {
     }
     for (index, designation) in absent.iter().enumerate() {
         assert_eq!(
-            text(&replies[5 + index], "code"),
+            text(&replies[7 + index], "code"),
             "NOT_FOUND",
             "{designation}"
         );
@@ -334,7 +408,7 @@ fn a_project_created_with_the_canada_environment_resolves_its_designations() {
     // listing is read in its own process: it carries every environment profile.
     let listed = f.ok(&["definitions", "--store", &store]);
     let offered = list(&listed, "environment_profiles");
-    assert_eq!(offered.len(), 583);
+    assert_eq!(offered.len(), 589);
     assert!(
         offered.iter().all(|p| text(p, "designation") != "W310x60"),
         "the spent designation is no longer offered"
@@ -347,12 +421,16 @@ fn a_project_created_with_the_canada_environment_resolves_its_designations() {
         offered.iter().any(|p| text(p, "designation") == "W310x52"),
         "an unspent designation of the pack is offered"
     );
+    assert!(
+        offered.iter().any(|p| text(p, "designation") == "W610x91"),
+        "an unspent CSA-marked designation is offered"
+    );
 
     // The model is self-contained: a fresh process reopens the store and reports the same
     // catalogue figures without the environment being named.
     let inspected = f.ok(&["inspect-elements", "--store", &store]);
     let members = at(&inspected, &["members"]).array().unwrap();
-    assert_eq!(members.len(), 5);
+    assert_eq!(members.len(), 7);
     for member in members {
         let stored = at(member, &["stored_quantities"]);
         assert_eq!(text(at(stored, &["volume"]), "freshness"), "current");
