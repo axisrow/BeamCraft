@@ -4,6 +4,7 @@
 pub mod github;
 pub mod local;
 pub mod process;
+pub mod queue;
 pub mod report;
 
 use std::io::Read;
@@ -61,3 +62,11 @@ pub fn capture(command: &mut Command) -> Result<String> {
 pub fn git(root: &Path, args: &[&str]) -> Result<String> {
     capture(Command::new("git").current_dir(root).args(args))
 }
+
+// Run the real argument parser with the test-only clock and load source.
+#[cfg(test)]
+extern crate self as beamcraft_test_gate;
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "main.rs"]
+mod cli;

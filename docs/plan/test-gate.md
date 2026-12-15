@@ -92,6 +92,19 @@ settings, neither of which changes what a gate verifies or moves a budget:
   run must still meet the budgets in the table above. Choosing a ceiling is described in
   `tools/test-gate/README.md`.
 
+One gate at a time, in queue order ([issue #827](https://github.com/axisrow/BeamCraft/issues/827),
+owner order 2026-12-12). On a shared machine a worker asks the runner for the gate queue and is
+answered with its place, an estimate and the current holder's liveness, so the runner waits for
+the worker instead of every worker probing the load. The supervisor can stop only its own
+unresponsive child; peers discard unlocked, abandoned requests without signalling a PID.
+The oldest ready check wins. A check waiting for load keeps its place but no system lock or
+exclusive turn. One waiter probes; eligible work can pass it. Admission rechecks ownership
+and readiness under the system lock; timing excludes pre-start waits from occupancy.
+Participation is explicit (`check --wait`)
+or automatic for AO workers in a clone opted in with `beamcraft.gateQueue=true`.
+By default a check ignores even an active queue and still takes the system lock.
+The discipline is in `tools/test-gate/README.md`.
+
 Measurement came first, and it moved the blame. The freezes were a leaked system daemon: on
 the shared Mac `fseventsd` held 47 GB with 55 of 56 GB of swap in use, and the machine was
 paging at idle. After its restart the same cold gate took 319 s instead of 574-605 s, its tests
