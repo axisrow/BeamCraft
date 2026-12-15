@@ -3321,10 +3321,11 @@ mod tests {
             environment.info.fastener_libraries,
             ["fasteners-rcsc-2025.usda"]
         );
-        // The profile namespace is unchanged by the fastener listing: the #709 pack keeps
-        // its entries.
-        assert_eq!(environment.sources.len(), 1);
+        // The profile namespace is unchanged by the fastener listing: the #709 ASTM pack
+        // and the CSA-marked pack keep their entries.
+        assert_eq!(environment.sources.len(), 2);
         assert_eq!(environment.sources[0].library.entries.len(), 569);
+        assert_eq!(environment.sources[1].library.entries.len(), 8);
         // The RCSC fastener set rides the same environment, admitted with declared
         // provenance, under its own canada library id.
         assert_eq!(environment.fastener_sources.len(), 1);
