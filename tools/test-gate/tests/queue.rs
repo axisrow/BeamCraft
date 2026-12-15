@@ -1,0 +1,473 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Queue order, holder liveness, stale release, the quiet window and the run log.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
+
+use beamcraft_test_gate::{
+    local,
+    queue::{self, DEFAULT_STALE as TTL, Request, Run, State},
+    report::Scope,
+};
+use std::ffi::OsStr;
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime};
+
+static NEXT: AtomicU64 = AtomicU64::new(0);
+struct Temp(PathBuf);
+impl Temp {
+    fn new() -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "beamcraft-queue-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&root).unwrap();
+        Self(root)
+    }
+}
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn request(root: &str, created_ms: u64) -> Request {
+    Request {
+        root: root.into(),
+        label: root.into(),
+        created_ms,
+        ..Request::default()
+    }
+}
+
+fn place(dir: &Path, request: &Request, age: Duration) -> PathBuf {
+    fs::create_dir_all(dir).unwrap();
+    let path = dir.join(format!("{}.json", request.created_ms));
+    let file = File::create(&path).unwrap();
+    serde_json::to_writer(&file, request).unwrap();
+    file.set_modified(SystemTime::now() - age).unwrap();
+    path
+}
+
+fn json_files(dir: &Path) -> usize {
+    fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().extension() == Some(OsStr::new("json")))
+        .count()
+}
+
+fn git(path: &Path, args: &[&str]) {
+    beamcraft_test_gate::git(path, args).unwrap();
+}
+
+fn repo(root: &Path, label: &str) -> PathBuf {
+    let path = root.join(label);
+    fs::create_dir(&path).unwrap();
+    git(&path, &["init", "-q", "-b", label]);
+    git(&path, &["config", "user.name", "Test"]);
+    git(&path, &["config", "user.email", "test@example.invalid"]);
+    fs::write(path.join(".gitignore"), "/target\n").unwrap();
+    // A real check stops here after admission, without building the workspace.
+    fs::create_dir(path.join(".config")).unwrap();
+    fs::write(path.join(".config/nextest.toml"), "").unwrap();
+    git(&path, &["add", "-f", ".gitignore", ".config/nextest.toml"]);
+    git(&path, &["commit", "-qm", "fixture"]);
+    path
+}
+
+fn command(root: &Path, args: &[&str]) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_beamcraft-test-gate"));
+    cmd.current_dir(root)
+        .args(args)
+        .env("XDG_CACHE_HOME", root.parent().unwrap())
+        .env_remove("AO_SESSION_ID")
+        .env_remove("GITHUB_ACTIONS")
+        .env_remove("BEAMCRAFT_GATE_QUEUE_STALE_SECS")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    cmd
+}
+
+fn queue(root: &Path, action: &str) -> String {
+    let mut cmd = command(root, &["queue"]);
+    if !action.is_empty() {
+        cmd.arg(action);
+    }
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+fn refused(out: std::process::Output, reason: &str) -> String {
+    let log = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(!out.status.success() && log.contains(reason), "{log}");
+    log
+}
+
+fn positioned(child: &mut std::process::Child, n: usize) {
+    use std::io::{BufRead, BufReader};
+    let mut stream = BufReader::new(child.stderr.as_mut().unwrap());
+    let mut log = String::new();
+    while !log.contains(&format!("position {n}, eta")) {
+        assert_ne!(stream.read_line(&mut log).unwrap(), 0, "{log}");
+    }
+}
+
+fn until(mut check: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !check() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn order_and_eta_use_occupancy_only_not_historical_load_wait() {
+    use std::io::Write;
+    let temp = Temp::new();
+    let dir = &temp.0;
+    place(dir, &request("c", 3000), Duration::ZERO);
+    for (name, t) in [("a", 1000), ("b", 2000)] {
+        let mut r = request(name, t);
+        r.state = State::Ready;
+        place(dir, &r, Duration::ZERO);
+    }
+    let list = || queue::listing(dir, Some("c"), TTL).unwrap();
+    assert!(list().contains("position 2, eta ~24m"));
+    assert!(list().contains("#2  b  ready"));
+    let mut log = File::create(dir.join("runs.log")).unwrap();
+    let mut append = |held_ms, wait_ms, scope, ok| {
+        let r = Run {
+            ended_ms: 0,
+            label: "prior".into(),
+            scope,
+            ok,
+            wait_ms,
+            load_ms: 0,
+            held_ms,
+            gate_ms: Some(600_000),
+            slow: vec![],
+        };
+        writeln!(log, "{}", serde_json::to_string(&r).unwrap()).unwrap();
+    };
+    append(14_400_000, None, Scope::Full, true);
+    assert!(list().contains("eta ~20m"));
+    append(660_000, Some(300_000), Scope::Full, true);
+    append(900_000, Some(0), Scope::Full, true);
+    append(60_000, None, Scope::Cli, true);
+    append(60_000, None, Scope::Full, false);
+    assert!(list().contains("eta ~22m"));
+    append(1_200_000, Some(0), Scope::Full, true);
+    assert!(list().contains("eta ~26m"));
+}
+
+#[test]
+fn listing_never_reaps_and_an_active_lease_survives_sleep() {
+    let temp = Temp::new();
+    let dir = temp.0.join("queue");
+    let stale = TTL;
+    let path = place(&dir, &request("holder", 1), Duration::ZERO);
+    let ticket = queue::Ticket::wait(&dir, "holder", &path, stale).unwrap();
+    let old = SystemTime::now() - stale * 2;
+    File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    let expired = place(&dir, &request("expired", 2), stale * 2);
+    let before = fs::metadata(&path).unwrap().modified().unwrap();
+    let view = queue::listing(&dir, None, stale).unwrap();
+    assert!(view.contains("(stale)") && expired.exists());
+    assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), before);
+    queue::release(&dir, "expired", stale).unwrap();
+    assert!(!expired.exists());
+    assert!(path.exists());
+    assert!(queue::Ticket::wait(&dir, "holder", &path, stale).is_err());
+    drop(ticket);
+    assert!(!path.exists());
+}
+
+#[test]
+fn the_first_writer_after_a_crash_releases_the_lost_lease() {
+    let temp = Temp::new();
+    let dir = temp.0.join("queue");
+    let mut dead = request("dead", 1);
+    // Even a recycled pid naming this live test grants no authority over it.
+    dead.pid = Some(std::process::id());
+    let path = place(&dir, &dead, Duration::ZERO);
+    File::create(path.with_extension("lease")).unwrap();
+    let next = place(&dir, &request("next", 2), Duration::ZERO);
+    let ticket = queue::Ticket::wait(&dir, "next", &next, TTL).unwrap();
+    assert!(!path.exists());
+    ticket.reserve().unwrap();
+    queue::release(&dir, "next", TTL).unwrap();
+    assert!(!next.exists());
+    place(&dir, &request("next", 3), Duration::ZERO);
+    assert!(queue::Ticket::wait(&dir, "next", &next, TTL).is_err());
+}
+
+#[test]
+fn the_stale_ceiling_reads_its_setting_and_refuses_a_mistyped_one() {
+    assert_eq!(queue::stale_after(None).unwrap(), Duration::from_secs(600));
+    assert_eq!(
+        queue::stale_after(Some(OsStr::new(""))).unwrap(),
+        Duration::from_secs(600)
+    );
+    assert_eq!(
+        queue::stale_after(Some(OsStr::new("120"))).unwrap(),
+        Duration::from_secs(120)
+    );
+    assert!(queue::stale_after(Some(OsStr::new("59"))).is_err());
+    assert!(queue::stale_after(Some(OsStr::new("soon"))).is_err());
+}
+
+#[test]
+fn unreadable_and_foreign_files_do_not_break_the_queue() {
+    let temp = Temp::new();
+    let dir = temp.0.join("queue");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("notes.txt"), "not a request").unwrap();
+    fs::write(dir.join("1-1.json"), "{not json").unwrap();
+    fs::write(dir.join("2-2.json"), "{\"nonsense\":true}").unwrap();
+    let good = place(&dir, &request("/w/good", 3000), Duration::ZERO);
+    let view = queue::listing(&dir, None, TTL).unwrap();
+    assert!(view.contains("good  queued"));
+    assert!(dir.join("1-1.json").exists());
+    queue::release(&dir, "absent", TTL).unwrap();
+    assert!(good.exists());
+    assert!(dir.join("notes.txt").exists());
+    assert!(!dir.join("1-1.json").exists() && !dir.join("2-2.json").exists());
+    // A queue that was never created is empty rather than an error.
+    let absent = temp.0.join("absent");
+    assert!(
+        queue::listing(&absent, None, TTL)
+            .unwrap()
+            .contains("0 request")
+    );
+    assert!(!absent.exists());
+}
+
+#[test]
+fn load_averages_parse_from_both_platforms_and_refuse_garbage() {
+    assert_eq!(
+        queue::loads("0.52 0.58 0.59 1/1234 56789\n").unwrap(),
+        (0.52, 0.58)
+    );
+    assert_eq!(queue::loads("{ 3.41 4.02 4.50 }").unwrap(), (3.41, 4.02));
+    assert!(queue::loads("").is_err());
+    assert!(queue::loads("{ }").is_err());
+    assert!(queue::loads("high load").is_err());
+}
+
+#[test]
+fn slow_tests_are_listed_slowest_first_and_the_warnings_name_them() {
+    let junit = r#"<testsuites name="nextest" tests="3" failures="0" disabled="0" errors="0" time="200.0"><testsuite name="cli" package="cli" tests="3" time="200.0"><testcase name="alpha::runs" classname="cli" time="118.4"/><testcase name="quick" classname="cli" time="0.5"/><testcase name="beta &amp; co" classname="cli" time="61.0"/></testsuite></testsuites>"#;
+    assert_eq!(
+        local::slow_tests(junit, queue::SLOW_TEST).unwrap(),
+        ["cli::alpha::runs 118s", "cli::beta & co 61s"]
+    );
+    assert!(
+        local::slow_tests(junit, Duration::from_secs(300))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        local::slow_tests("<testsuites></testsuites>", queue::SLOW_TEST)
+            .unwrap()
+            .is_empty()
+    );
+    let mut run = Run {
+        ended_ms: 0,
+        label: "feat/x".into(),
+        scope: Scope::Full,
+        ok: true,
+        wait_ms: Some(0),
+        load_ms: 0,
+        held_ms: 1_500_000,
+        gate_ms: Some(1_500_000),
+        slow: vec!["cli::alpha::runs 118s".into()],
+    };
+    let norm = Some(Duration::from_secs(600));
+    let messages = queue::warnings(&run, norm);
+    assert_eq!(messages.len(), 2);
+    assert!(messages[0].contains("cli::alpha::runs 118s"));
+    assert!(messages[1].contains("25m against a 10m norm"));
+    assert_eq!(queue::warnings(&run, None).len(), 1);
+    run.gate_ms = Some(900_000);
+    run.slow.clear();
+    assert!(queue::warnings(&run, norm).is_empty());
+}
+
+const CHECK: &[&str] = &["check", "--base", "HEAD"];
+const WAIT: &[&str] = &["check", "--wait", "--base", "HEAD", "--no-quiet-window"];
+const REFUSAL: &str = "gate profiles must write JUnit reports";
+const DIR: &str = ".beamcraft-test-gate/queue";
+
+#[test]
+fn reservations_report_position_but_cannot_block_a_ready_check() {
+    let t = Temp::new();
+    let a = repo(&t.0, "alice");
+    let b = repo(&t.0, "bob");
+    let dir = t.0.join(DIR);
+    assert!(queue(&a, "--list").contains("0 request"));
+    assert!(!dir.exists());
+    assert!(queue(&a, "").contains("position 0"));
+    assert!(queue(&b, "--list").contains("alice  queued"));
+    assert_eq!(json_files(&dir), 1);
+    assert!(queue(&b, "").contains("position 1"));
+    let log = refused(command(&b, WAIT).output().unwrap(), REFUSAL);
+    assert!(log.contains("released the slot"));
+    assert!(dir.join("runs.log").is_file());
+    assert_eq!(json_files(&dir), 1);
+    assert!(queue(&a, "--release").contains("left the queue"));
+    assert_eq!(json_files(&dir), 0);
+}
+
+#[test]
+fn early_refusals_do_not_create_a_queue() {
+    let t = Temp::new();
+    let root = repo(&t.0, "plain");
+    fs::write(root.join("dirty"), "x").unwrap();
+    for args in [CHECK, WAIT, &["check", "--staged-merge"]] {
+        refused(
+            command(&root, args).output().unwrap(),
+            "untracked source files",
+        );
+    }
+    assert!(!t.0.join(DIR).exists());
+}
+
+#[test]
+fn automatic_queue_requires_both_an_ao_session_and_a_local_opt_in() {
+    let t = Temp::new();
+    let dir = t.0.join(DIR);
+    let mut other = request("neighbour", 1);
+    other.state = State::Ready;
+    let head = place(&dir, &other, Duration::ZERO);
+    let plain = repo(&t.0, "plain");
+    for value in ["true", "false"] {
+        let config = format!("beamcraft.gateQueue={value}");
+        git(&t.0, &["clone", "-q", "--config", &config, "plain", value]);
+    }
+    let enabled = t.0.join("true");
+    let disabled = t.0.join("false");
+    let invalid = |root: &Path| {
+        let mut c = command(root, CHECK);
+        c.env("BEAMCRAFT_GATE_QUEUE_STALE_SECS", "invalid");
+        c
+    };
+    for root in [&plain, &disabled, &enabled] {
+        refused(invalid(root).output().unwrap(), REFUSAL);
+    }
+    for (root, id, ci) in [
+        (&plain, "a", false),
+        (&disabled, "a", false),
+        (&enabled, "", false),
+        (&enabled, "a", true),
+    ] {
+        let mut cmd = invalid(root);
+        cmd.env("AO_SESSION_ID", id);
+        if ci {
+            cmd.env("GITHUB_ACTIONS", "true");
+        }
+        refused(cmd.output().unwrap(), REFUSAL);
+    }
+    assert!(head.exists() && !dir.join("queue.lock").exists());
+    assert!(!dir.join("runs.log").exists());
+    assert!(t.0.join(".beamcraft-test-gate/heavy.lock").exists());
+    let explicit = invalid(&disabled).arg("--wait").output().unwrap();
+    refused(explicit, "BEAMCRAFT_GATE_QUEUE_STALE_SECS");
+    git(
+        &enabled,
+        &["worktree", "add", "-q", "--detach", "../linked", "HEAD"],
+    );
+    fs::write(enabled.join("dirty"), "x").unwrap();
+    let mut sync = invalid(&enabled);
+    sync.arg("--staged-merge").env("AO_SESSION_ID", "worker");
+    refused(sync.output().unwrap(), "untracked source files");
+    let mut auto = command(&t.0.join("linked"), CHECK);
+    auto.arg("--no-quiet-window").env("AO_SESSION_ID", "worker");
+    let mut child = auto.spawn().unwrap();
+    positioned(&mut child, 1);
+    assert_eq!(json_files(&dir), 2);
+    fs::remove_file(head).unwrap();
+    refused(child.wait_with_output().unwrap(), REFUSAL);
+    assert_eq!(json_files(&dir), 0);
+}
+
+#[test]
+fn parallel_joins_deduplicate_each_worktree_and_cancellation_advances_the_next() {
+    let t = Temp::new();
+    let roots = ["alice", "bob", "carol"].map(|label| repo(&t.0, label));
+    let workers: Vec<_> = roots
+        .iter()
+        .cycle()
+        .take(12)
+        .map(|r| command(r, &["queue"]).spawn().unwrap())
+        .collect();
+    for mut p in workers {
+        assert!(p.wait().unwrap().success());
+    }
+    let view = queue(&roots[0], "--list");
+    assert!(view.contains("no queued gate running"));
+    let ordered: Vec<_> = view
+        .lines()
+        .skip(1)
+        .map(|l| t.0.join(l.split_whitespace().nth(1).unwrap()))
+        .collect();
+    assert_eq!(ordered.len(), 3);
+    let wait = |r: &Path| command(r, &["queue", "--wait"]).spawn().unwrap();
+    let mut b = wait(&ordered[1]);
+    let mut c = wait(&ordered[2]);
+    positioned(&mut b, 1);
+    positioned(&mut c, 2);
+    queue(&ordered[1], "--release");
+    refused(b.wait_with_output().unwrap(), "request is gone");
+    positioned(&mut c, 1);
+    queue(&ordered[0], "--release");
+    assert!(c.wait().unwrap().success());
+    assert!(queue(&ordered[2], "--list").contains("position 0"));
+    assert_eq!(json_files(&t.0.join(DIR)), 1);
+}
+
+#[test]
+fn cancelling_a_ready_ticket_never_evicts_the_runner() {
+    let t = Temp::new();
+    let dir = t.0.join(DIR);
+    let a = repo(&t.0, "alice");
+    fs::create_dir_all(&dir).unwrap();
+    let lock = File::create(dir.parent().unwrap().join("heavy.lock")).unwrap();
+    lock.try_lock().unwrap();
+    let owner = command(&a, WAIT).spawn().unwrap();
+    until(|| {
+        queue::listing(&dir, None, TTL)
+            .unwrap()
+            .contains("ready; wait")
+    });
+    let mut tickets = fs::read_dir(&dir).unwrap().flatten().map(|e| e.path());
+    let ticket = tickets
+        .find(|p| p.extension() == Some(OsStr::new("json")))
+        .unwrap();
+    let stamp = || fs::metadata(&ticket).unwrap().modified().unwrap();
+    let before = stamp();
+    refused(command(&a, WAIT).output().unwrap(), "already owns");
+    until(|| stamp() != before);
+    assert!(!a.join("target").exists());
+    queue(&a, "--release");
+    refused(owner.wait_with_output().unwrap(), "request is gone");
+    assert!(!dir.join("runs.log").exists());
+    assert_eq!(json_files(&dir), 0);
+}
