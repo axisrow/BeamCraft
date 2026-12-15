@@ -167,7 +167,7 @@ fn geometry_json(result: Projection) -> Run<(Json, Json)> {
 }
 
 /// Single-value options plus the repeatable `--drafting`, `--layer`, `--placed-view`,
-/// `--placed-section` and `--placed-detail` values, in caller order.
+/// `--placed-section`, `--placed-detail` and `--subject` values, in caller order.
 struct DocumentOptions<'a> {
     options: BTreeMap<&'a str, &'a str>,
     drafting: Vec<&'a str>,
@@ -175,6 +175,7 @@ struct DocumentOptions<'a> {
     views: Vec<&'a str>,
     sections: Vec<&'a str>,
     details: Vec<&'a str>,
+    subjects: Vec<&'a str>,
 }
 
 fn document_options(args: &[OsString]) -> Run<DocumentOptions<'_>> {
@@ -199,6 +200,7 @@ fn document_options(args: &[OsString]) -> Run<DocumentOptions<'_>> {
     let mut views = Vec::new();
     let mut sections = Vec::new();
     let mut details = Vec::new();
+    let mut subjects = Vec::new();
     for [key, value] in args.as_chunks::<2>().0 {
         match *key {
             "--drafting" => drafting.push(*value),
@@ -206,6 +208,7 @@ fn document_options(args: &[OsString]) -> Run<DocumentOptions<'_>> {
             "--placed-view" => views.push(*value),
             "--placed-section" => sections.push(*value),
             "--placed-detail" => details.push(*value),
+            "--subject" => subjects.push(*value),
             _ if matches!(
                 *key,
                 "--store"
@@ -252,6 +255,7 @@ fn document_options(args: &[OsString]) -> Run<DocumentOptions<'_>> {
         views,
         sections,
         details,
+        subjects,
     })
 }
 
@@ -490,7 +494,27 @@ fn document_sheet(options: &BTreeMap<&str, &str>) -> Run<Option<SheetSpec>> {
     }))
 }
 
-fn document_drawing(options: &BTreeMap<&str, &str>, source: SourceModelPin) -> Run<Drawing> {
+/// Parses repeatable `--subject UUID` values into the document's assembly subjects. A
+/// malformed identity is an `INVALID_ID` refusal at the CLI parse; existence and membership
+/// are the resolution-time contract, and every bound is re-checked by engine admission.
+fn subject_ids(values: &[&str]) -> Run<Vec<ElementId>> {
+    values
+        .iter()
+        .map(|value| {
+            ElementId::parse(value).map_err(|_| Refusal {
+                rule_id: None,
+                code: ErrorCode::InvalidId,
+                message: "subject identities must be full canonical UUIDv7",
+            })
+        })
+        .collect()
+}
+
+fn document_drawing(
+    options: &BTreeMap<&str, &str>,
+    subjects: Vec<ElementId>,
+    source: SourceModelPin,
+) -> Run<Drawing> {
     let required = |key| {
         options
             .get(key)
@@ -532,7 +556,7 @@ fn document_drawing(options: &BTreeMap<&str, &str>, source: SourceModelPin) -> R
             .to_owned(),
         source,
         member,
-        subjects: Vec::new(),
+        subjects,
         view: ViewSpec {
             id: view_id,
             plane: Plane::parse(options.get("--plane").copied().unwrap_or("front"))
@@ -581,6 +605,18 @@ fn document_json(revision: &DocumentRevision) -> Run<Json> {
             Json::text(revision.drawing.spec().id.to_string()),
         ),
         ("name", Json::text(revision.drawing.spec().name.clone())),
+        (
+            "subjects",
+            Json::Array(
+                revision
+                    .drawing
+                    .spec()
+                    .subjects
+                    .iter()
+                    .map(|subject| Json::text(subject.to_string()))
+                    .collect(),
+            ),
+        ),
         (
             "view",
             Json::object([
@@ -808,6 +844,7 @@ fn run_document(args: &[OsString]) -> Run<Json> {
                         .map_err(|_| invalid("expected head must be UUIDv7"))?,
                 )
             };
+            let subjects = subject_ids(&parsed.subjects)?;
             let revised = capture_drawing(
                 std::path::Path::new(document_path),
                 std::path::Path::new(model_path),
@@ -817,7 +854,7 @@ fn run_document(args: &[OsString]) -> Run<Json> {
                     operation: op,
                     actor,
                 },
-                |pin| document_drawing(options, pin),
+                |pin| document_drawing(options, subjects, pin),
             )?;
             document_json(&revised)
         }
