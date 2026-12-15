@@ -16,7 +16,7 @@ pub(super) const DOCUMENTS: &str = concat!(
     "drawing/view/dimension/member/anchor IDs, op/revision/actor IDs, [--name TEXT] ",
     "[--view-title TEXT] and repeatable [--subject MEMBER_UUID] assembly subjects, up to ",
     "sixteen, pairwise distinct and distinct from the member, drawn by every view beside it ",
-    "(D04; a malformed identity is INVALID_ID, existence and membership resolve at export); ",
+    "(D04; a malformed identity is INVALID_ID, existence and membership resolve at publish); ",
     "refresh-drawing ",
     "--store MODEL_ROOT --document-dir DIR --expected-head UUID (same IDs, subjects ",
     "re-specified); edit-drafting ",
