@@ -97,8 +97,10 @@ owner order 2026-12-12). On a shared machine a worker asks the runner for the ga
 answered with its place, an estimate and the current holder's liveness, so the runner waits for
 the worker instead of every worker probing the load. The supervisor can stop only its own
 unresponsive child; peers discard unlocked, abandoned requests without signalling a PID.
-The holder takes the system lock before the quiet window and logs its total occupancy for
-the estimate, separately from the stage times. Participation is explicit (`check --wait`)
+The oldest ready check wins. A check waiting for load keeps its place but no system lock or
+exclusive turn. One waiter probes; eligible work can pass it. Admission rechecks ownership
+and readiness under the system lock; timing excludes pre-start waits from occupancy.
+Participation is explicit (`check --wait`)
 or automatic for AO workers in a clone opted in with `beamcraft.gateQueue=true`.
 By default a check ignores even an active queue and still takes the system lock.
 The discipline is in `tools/test-gate/README.md`.

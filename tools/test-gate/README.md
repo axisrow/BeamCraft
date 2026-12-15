@@ -193,9 +193,9 @@ are also available without AO:
 ```sh
 # One background command: join the queue, wait for the turn, wait for the quiet window, run.
 cargo run --locked -p beamcraft-test-gate -- check --wait --scope full
-# Instant answer instead: "slot is yours" or "position 2, eta ~24m (12m per gate)".
+# Reserve a place, not a lock. Position counts earlier requests.
 cargo run --locked -p beamcraft-test-gate -- queue
-# Keep the place until it is yours; look without joining; give the place up.
+# Wait to prepare the checkout; inspect without joining; cancel a waiting ticket.
 cargo run --locked -p beamcraft-test-gate -- queue --wait
 cargo run --locked -p beamcraft-test-gate -- queue --list
 cargo run --locked -p beamcraft-test-gate -- queue --release
@@ -209,7 +209,7 @@ unless renewed with `queue`. Use `queue --wait` rather than sleeping for the est
 current checkout's place if registered and marks overdue heartbeats as stale.
 
 The owner's no-PR sync (`--staged-merge`) never uses the queue. Checks that can reject the
-checkout run before joining and again under the system lock. FIFO covers only participants;
+checkout run before joining and again under the system lock. FIFO covers ready participants;
 nonparticipants still take the system lock but need not wait for a particular queue position.
 Before retiring manual grants, update all workers and verify the handoff with one real gate
 and two waiting workers. Keep the same cache home across worktrees.
@@ -222,7 +222,10 @@ and two waiting workers. Keep the same cache home across worktrees.
   cleanup. One request per worktree; creation timestamps increase under that lock. A live
   command holds a separate OS lease on its ticket, so another command cannot steal it.
   Cancel a waiting request with `queue --release`; stop an active check with Ctrl-C.
-  Only the first request waits for `heavy.lock`, which covers the probes and all stages.
+  A reservation or a wait for lower load never owns the gate. The oldest eligible command
+  tries `heavy.lock`, then rechecks its ticket, turn and conditions. On contention or a
+  change it yields without losing its original arrival time. Only a running gate holds
+  the lock through its stages. The queue is entirely local; no agent dispatch is needed.
 - **Liveness.** The runner's own control loops refresh the request's modification time
   about every five seconds. A small parent watches only its own child. After
   `BEAMCRAFT_GATE_QUEUE_STALE_SECS` of observed silence (default 600, minimum 60), it
@@ -233,10 +236,14 @@ and two waiting workers. Keep the same cache home across worktrees.
   supervisor itself is stopped along with the runner, peers wait for the OS lock rather
   than starting a competing build.
 - **Quiet window.** Linux and macOS require three consecutive probes 30 seconds apart
-  with one-minute load below 4 and five-minute load below 5. Only the holder probes.
+  with one-minute load below 4 and five-minute load below 5. Only the oldest eligible
+  sampler probes; it shares its streak via its ticket. Other work with independent
+  conditions can run meanwhile. A final load check under the lock never sleeps for a probe.
   Windows has no load average. `--no-quiet-window` is for a direct order of the owner.
-- **Timing.** `runs.log` records completed gates as JSON lines with branch, scope, outcome,
-  slot occupancy, stage duration and slow tests. ETA is places ahead times median slot
-  occupancy (including lock and quiet-window waits) of the last five successful full gates,
-  or 12 minutes without history. The drift warning compares stage time instead, against
-  1.5 times the median for that scope. Tests over 60 seconds are named separately.
+- **Timing.** `queue --list` distinguishes queued reservations, waits for lower load,
+  ready checks and running gates. Wait and run time are separate. `runs.log` records
+  total pre-start wait (`wait_ms`), its load-probing portion (`load_ms`), actual gate
+  occupancy (`held_ms`) and stage duration (`gate_ms`). ETA excludes unpredictable load
+  waits and uses the median occupancy of the last five successful full runs (stage time
+  for old records, 12 minutes without history). Warnings use 1.5 times the per-scope
+  stage median and list tests over 60 seconds.

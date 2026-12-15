@@ -29,7 +29,7 @@ pub struct Options {
     pub staged_merge: bool,
     /// Join the shared gate queue and wait for this worktree's turn before the gate.
     pub wait: bool,
-    /// Wait for a quiet machine once the gate holds its slot; skipped only on the owner's order.
+    /// Require the shared quiet window before attempting to take the gate lock.
     pub quiet_window: bool,
 }
 
@@ -208,7 +208,11 @@ pub fn nextest(
     command
 }
 
-fn stage(
+pub(crate) fn stage(name: &str, command: &mut Command, output: &Path, limit: Duration) -> Stage {
+    supervised(name, command, output, limit, None)
+}
+
+fn supervised(
     name: &str,
     command: &mut Command,
     output: &Path,
@@ -427,6 +431,7 @@ pub fn check(
     ticket_path: Option<PathBuf>,
 ) -> Result<Option<PathBuf>> {
     let jobs = max_jobs(std::env::var_os("BEAMCRAFT_GATE_MAX_JOBS").as_deref())?;
+    let _direct_lock;
     let mut slot = None;
     // The child must finish the same request even if the setting changes after launch.
     if !options.staged_merge && (ticket_path.is_some() || options.wait || queue::automatic(root)?) {
@@ -439,17 +444,15 @@ pub fn check(
             queue::supervise(&path, stale)?;
             return Ok(None);
         };
-        let ticket = queue::Ticket::wait(&dir, &root.to_string_lossy(), &path, stale)?;
-        slot = Some(queue::Holder::start(ticket, options.scope));
-    }
-    let _lock = process::lock_with(slot.as_ref().map(|s| &s.ticket))?;
-    if let Some(holder) = &mut slot {
-        if options.quiet_window {
-            source(root, &options)?;
-            holder.ticket.state("waiting for quiet window")?;
-            queue::quiet_window(&holder.ticket)?;
-        }
-        holder.ticket.state("running")?;
+        let state = if options.quiet_window && cfg!(any(target_os = "linux", target_os = "macos")) {
+            queue::State::WaitingLoad
+        } else {
+            queue::State::Ready
+        };
+        let ticket = queue::Ticket::claim(&dir, &root.to_string_lossy(), &path, stale, state)?;
+        slot = Some(queue::Holder::start(ticket, options.scope)?);
+    } else {
+        _direct_lock = process::lock()?;
     }
     let (path, report) = stages(root, options, jobs, slot.as_ref().map(|s| &s.ticket))?;
     let verdict = report.validate();
@@ -461,7 +464,7 @@ pub fn check(
         let slow = read(&output.join("junit.xml"))
             .and_then(|text| slow_tests(&text, queue::SLOW_TEST))
             .unwrap_or_default();
-        slot.record(Some(gate_ms), slow, verdict.is_ok());
+        slot.record(gate_ms, slow, verdict.is_ok());
     }
     verdict?;
     Ok(Some(path))
@@ -576,14 +579,14 @@ fn stages(
     let (rustc, cargo_version, nextest_version) = tool_versions(root, jobs)?;
     let cfg = config(root, output)?;
     let selection = options.scope.cargo_args();
-    let mut stages = vec![stage(
+    let mut stages = vec![supervised(
         "format",
         cargo(root, jobs).args(["fmt", "--all", "--", "--check"]),
         output,
         BUILD_LIMIT,
         ticket,
     )];
-    stages.push(stage(
+    stages.push(supervised(
         "clippy",
         cargo(root, jobs).arg("clippy").args(selection).args([
             "--all-targets",
@@ -596,7 +599,7 @@ fn stages(
         BUILD_LIMIT,
         ticket,
     ));
-    let prepare = stage(
+    let prepare = supervised(
         "prepare",
         nextest(root, "list", options.scope.profile(), &cfg, jobs)
             .args(selection)
@@ -618,7 +621,7 @@ fn stages(
         0
     };
     let mut tests = if expected > 0 {
-        stage(
+        supervised(
             "tests",
             nextest(root, "run", options.scope.profile(), &cfg, jobs)
                 .args(selection)
@@ -645,7 +648,7 @@ fn stages(
     let executed = finish_tests(&mut tests, output, expected, options.scope.budget_ms());
     stages.push(tests);
     let mut docs = if prepared {
-        stage(
+        supervised(
             "doctests",
             cargo(root, jobs).arg("test").args(selection).args([
                 "--doc",
@@ -674,7 +677,7 @@ fn stages(
         docs.exit_code = 0;
     }
     stages.push(docs);
-    stages.push(stage(
+    stages.push(supervised(
         "docs",
         cargo(root, jobs)
             .arg("doc")
@@ -736,7 +739,6 @@ pub fn ci_archive(root: &Path, output: &Path) -> Result<()> {
             .arg(output.join("nextest-archive.tar.zst")),
         output,
         BUILD_LIMIT,
-        None,
     );
     let docs = if build.exit_code == 0 {
         stage(
@@ -744,7 +746,6 @@ pub fn ci_archive(root: &Path, output: &Path) -> Result<()> {
             cargo(root, None).args(["test", "--workspace", "--doc", "--locked", "--no-fail-fast"]),
             output,
             DOC_LIMIT,
-            None,
         )
     } else {
         Stage {
@@ -805,7 +806,6 @@ pub fn ci_test(root: &Path, output: &Path, archive: &Path, partition: &str) -> R
             .arg(extract),
         output,
         BUILD_LIMIT,
-        None,
     );
     let expected = if prepare.exit_code == 0 {
         inventory(&read(&output.join("prepare.stdout.log"))?)?
@@ -832,7 +832,6 @@ pub fn ci_test(root: &Path, output: &Path, archive: &Path, partition: &str) -> R
                 .arg(extract),
             output,
             BUILD_LIMIT,
-            None,
         )
     } else {
         Stage {

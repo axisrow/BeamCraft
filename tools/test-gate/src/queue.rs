@@ -30,17 +30,47 @@ const NORM_RUNS: usize = 5;
 const LISTED: usize = 10;
 /// Request files read at once, bounding a directory anyone can fill.
 const MAX_REQUESTS: usize = 4096;
-/// Calm load probes, 30 seconds apart, before a slot holder launches.
-const PROBES: usize = 3;
+/// Only the oldest load-sensitive command takes these samples.
+const PROBES: u8 = 3;
 const APART: Duration = Duration::from_secs(30);
 const LOAD1: f64 = 4.0;
 const LOAD5: f64 = 5.0;
 /// The run log inside the queue directory.
 const RUNS: &str = "runs.log";
 
+/// A reservation is never permission to start a build.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    /// Place only; no gate command is trying to run.
+    #[default]
+    #[serde(alias = "", alias = "waiting")]
+    Queued,
+    /// Waiting for three calm samples, without the heavy lock.
+    #[serde(alias = "waiting for quiet window")]
+    WaitingLoad,
+    /// Eligible, but another eligible command may be older.
+    #[serde(alias = "waiting for lock")]
+    Ready,
+    /// Holds the cross-worktree heavy lock.
+    Running,
+}
+use State::*;
+
+impl State {
+    fn name(self) -> &'static str {
+        match self {
+            Queued => "queued",
+            WaitingLoad => "waiting for lower load",
+            Ready => "ready",
+            Running => "running",
+        }
+    }
+}
+
 /// One worktree's place in the queue. A worktree holds at most one request, and the
 /// modification time of its file is the heartbeat that keeps the place.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Request {
     /// Worktree the gate runs in.
     pub root: String,
@@ -51,9 +81,15 @@ pub struct Request {
     /// For display only. The OS lease, not this pid, proves ownership.
     #[serde(default)]
     pub pid: Option<u32>,
-    /// Current activity of the command, empty for an unattended reservation.
+    /// Current activity; not inferred from queue position.
     #[serde(default)]
-    pub state: String,
+    pub state: State,
+    /// Last streak published by the elected sampler.
+    #[serde(default)]
+    pub calm: u8,
+    /// Wall time of admission, present only for a running gate.
+    #[serde(default)]
+    pub started_ms: Option<u64>,
 }
 
 /// One finished gate through the queue, a line of the run log.
@@ -67,7 +103,12 @@ pub struct Run {
     pub scope: Scope,
     /// Whether the report validated.
     pub ok: bool,
-    /// How long the slot was held, the quiet-window and lock waits included.
+    /// Total wait before admission. Older logs included this in held_ms.
+    pub wait_ms: Option<u64>,
+    /// Part of the wait spent probing for lower load.
+    #[serde(default)]
+    pub load_ms: u64,
+    /// Actual time occupying the gate, not time waiting to start.
     pub held_ms: u64,
     /// Sum of the recorded stage durations; absent when the gate wrote no report.
     pub gate_ms: Option<u64>,
@@ -75,15 +116,10 @@ pub struct Run {
     pub slow: Vec<String>,
 }
 
-/// A live request, in queue order.
-#[derive(Debug, Clone)]
-pub struct Entry {
-    /// The request's file.
-    pub path: PathBuf,
-    /// Its content.
-    pub request: Request,
-    /// Time since its last heartbeat.
-    pub age: Duration,
+struct Entry {
+    path: PathBuf,
+    request: Request,
+    age: Duration,
 }
 
 /// The queue every worktree of this user shares, beside the heavy-gate lock it orders.
@@ -262,7 +298,10 @@ fn norm(dir: &Path, scope: Scope, metric: impl Fn(Run) -> Option<u64>) -> Option
 }
 
 fn per_gate(dir: &Path) -> Duration {
-    norm(dir, Scope::Full, |run| Some(run.held_ms)).unwrap_or(DEFAULT_GATE)
+    norm(dir, Scope::Full, |r| {
+        r.wait_ms.map(|_| r.held_ms).or(r.gate_ms)
+    })
+    .unwrap_or(DEFAULT_GATE)
 }
 
 /// What a finished gate leaves in the log: the tests to speed up, and a run far above the norm.
@@ -306,31 +345,32 @@ fn log(dir: &Path, run: &Run) -> Result<()> {
 }
 
 fn headline(entries: &[Entry], mine: Option<usize>, per_gate: Duration) -> String {
-    let holder = entries.first();
-    match mine {
-        Some(0) => "gate queue: slot is yours".to_owned(),
-        Some(index) => {
-            let eta = per_gate.saturating_mul(u32::try_from(index).unwrap_or(u32::MAX));
-            format!(
-                "gate queue: position {index}, eta ~{} ({} per gate); holding: {}, heartbeat {}{}",
-                ago(eta),
-                ago(per_gate),
-                holder
-                    .map(|entry| entry.request.label.as_str())
-                    .unwrap_or("nobody"),
-                holder.map(|entry| ago(entry.age)).unwrap_or_default(),
-                holder
-                    .filter(|e| !e.request.state.is_empty())
-                    .map(|e| format!(", {}", e.request.state))
-                    .unwrap_or_default()
-            )
+    let owner = entries.iter().find(|e| e.request.state == Running);
+    let status = match owner {
+        Some(e) => format!("running: {}, heartbeat {}", e.request.label, ago(e.age)),
+        None => "no queued gate running".into(),
+    };
+    let position = match mine {
+        Some(i) => {
+            let state = entries.get(i).map(|e| e.request.state);
+            let earlier = entries
+                .iter()
+                .take(i)
+                .filter(|e| {
+                    e.request.state == Ready
+                        || (state != Some(Ready) && e.request.state == WaitingLoad)
+                })
+                .count();
+            let ahead = earlier + usize::from(owner.is_some() && state != Some(Running));
+            let eta = per_gate.saturating_mul(u32::try_from(ahead).unwrap_or(u32::MAX));
+            format!("position {i}, eta ~{} excluding load wait", ago(eta))
         }
-        None => format!(
-            "gate queue: {} request(s), {} per gate",
-            entries.len(),
-            ago(per_gate)
-        ),
-    }
+        None => format!("{} request(s)", entries.len()),
+    };
+    format!(
+        "gate queue: {position} ({} per gate); {status}",
+        ago(per_gate)
+    )
 }
 
 /// The queue as a waiter sees it: its own place first, then every request in order. `root` is
@@ -349,16 +389,25 @@ pub fn listing(dir: &Path, root: Option<&str>, stale: Duration) -> Result<String
     drop(_guard);
     let mine = root.and_then(|root| place(&entries, root).map(|(index, _)| index));
     let mut lines = vec![headline(&entries, mine, per_gate(dir))];
+    let now = now_ms()?;
+    let duration = |ms| ago(Duration::from_millis(ms));
+    let calm = entries
+        .iter()
+        .find(|e| e.request.state == WaitingLoad)
+        .map_or(0, |e| e.request.calm);
     for (index, entry) in entries.iter().enumerate() {
-        let state = if index == 0 { "holding" } else { "waiting" };
-        let touched = match entry.request.pid {
-            Some(pid) => format!(
-                "{} pid {pid}, heartbeat {}",
-                entry.request.state,
-                ago(entry.age)
-            ),
-            None => format!("touched {}", ago(entry.age)),
-        };
+        let r = &entry.request;
+        let wait = r.started_ms.unwrap_or(now).saturating_sub(r.created_ms);
+        let mut detail = format!("{}; wait {}", r.state.name(), duration(wait));
+        if let Some(started) = r.started_ms {
+            let elapsed = duration(now.saturating_sub(started));
+            detail.push_str(&format!(", run {elapsed}"));
+        } else if r.state == WaitingLoad {
+            detail.push_str(&format!(", {calm}/{PROBES} calm"));
+        }
+        if let Some(pid) = r.pid {
+            detail.push_str(&format!(", pid {pid}, heartbeat {}", ago(entry.age)));
+        }
         let stale_note = if entry.age > stale { " (stale)" } else { "" };
         let yours = if Some(index) == mine {
             "  <- yours"
@@ -366,8 +415,9 @@ pub fn listing(dir: &Path, root: Option<&str>, stale: Duration) -> Result<String
             ""
         };
         lines.push(format!(
-            "  {state}  {}  {touched}{stale_note}{yours}",
-            entry.request.label
+            "  #{}  {}  {detail}{stale_note}{yours}",
+            index + 1,
+            r.label
         ));
     }
     Ok(lines.join("\n"))
@@ -426,8 +476,7 @@ pub fn reserve(dir: &Path, root: &Path, stale: Duration) -> Result<PathBuf> {
             root,
             label,
             created_ms,
-            pid: None,
-            state: String::new(),
+            ..Request::default()
         },
     )?;
     Ok(path)
@@ -438,8 +487,8 @@ pub fn release(dir: &Path, root: &str, stale: Duration) -> Result<()> {
     if dir.try_exists()? {
         let _guard = transaction(dir)?;
         let entries = scan(dir, Some(stale))?;
-        if let Some((index, mine)) = place(&entries, root) {
-            if index == 0 && mine.request.pid.is_some() {
+        if let Some((_, mine)) = place(&entries, root) {
+            if mine.request.state == Running {
                 return fail("a gate owns this slot; stop that command before leaving the queue");
             }
             remove(&mine.path)?;
@@ -455,80 +504,165 @@ pub struct Ticket {
     request: Request,
     lease: File,
     last: Cell<Instant>,
+    stale: Duration,
 }
 
 impl Ticket {
     /// Claim exactly the reservation observed before launch. Never adopt its replacement.
+    pub(crate) fn claim(
+        dir: &Path,
+        root: &str,
+        path: &Path,
+        stale: Duration,
+        state: State,
+    ) -> Result<Self> {
+        let _guard = transaction(dir)?;
+        let entries = scan(dir, Some(stale))?;
+        let (_, entry) = place(&entries, root)
+            .filter(|(_, e)| e.path == path)
+            .ok_or("the gate queue request is gone")?;
+        if entry.request.pid.is_some() {
+            return fail("a command already owns this gate request");
+        }
+        let lease = process::lock_file(&path.with_extension("lease"))?;
+        lease.try_lock()?;
+        let mut request = entry.request.clone();
+        request.pid = Some(std::process::id());
+        request.state = state;
+        write(path, &request)?;
+        Ok(Self {
+            dir: dir.to_owned(),
+            path: path.to_owned(),
+            request,
+            lease,
+            last: Cell::new(Instant::now()),
+            stale,
+        })
+    }
+
+    fn position(&self, entries: &[Entry]) -> Result<usize> {
+        entries
+            .iter()
+            .position(|e| e.path == self.path && e.request == self.request)
+            .ok_or_else(|| "the gate queue request is gone".into())
+    }
+
+    fn observe(&self, said: &mut Option<usize>) -> Result<(usize, Vec<Entry>)> {
+        if process::CANCELLED.load(Ordering::Relaxed) {
+            return fail("cancelled while waiting in the gate queue");
+        }
+        let guard = transaction(&self.dir)?;
+        let entries = scan(&self.dir, Some(self.stale))?;
+        let index = self.position(&entries)?;
+        self.tick()?;
+        drop(guard);
+        if *said != Some(index) {
+            eprintln!("{}", headline(&entries, Some(index), per_gate(&self.dir)));
+            *said = Some(index);
+        }
+        Ok((index, entries))
+    }
+
+    /// Wait for a place to prepare the checkout, never for exclusive use of the gate.
     pub fn wait(dir: &Path, root: &str, path: &Path, stale: Duration) -> Result<Self> {
-        let mut ticket = {
-            let _guard = transaction(dir)?;
-            let entries = scan(dir, Some(stale))?;
-            let (_, entry) = place(&entries, root)
-                .filter(|(_, e)| e.path == path)
-                .ok_or("the gate queue request is gone")?;
-            if entry.request.pid.is_some() {
-                return fail("a command already owns this gate request");
-            }
-            let lease = process::lock_file(&path.with_extension("lease"))?;
-            lease.try_lock()?;
-            let mut request = entry.request.clone();
-            request.pid = Some(std::process::id());
-            request.state = "waiting".into();
-            write(path, &request)?;
-            Self {
-                dir: dir.to_owned(),
-                path: path.to_owned(),
-                request,
-                lease,
-                last: Cell::new(Instant::now()),
-            }
-        };
+        let ticket = Self::claim(dir, root, path, stale, Queued)?;
         let mut said = None;
         loop {
-            let (index, entries) = {
-                let _guard = transaction(dir)?;
-                let entries = scan(dir, Some(stale))?;
-                let (index, _) = place(&entries, root)
-                    .filter(|(_, e)| e.path == path)
-                    .ok_or("the gate queue request is gone")?;
-                ticket.tick()?;
-                (index, entries)
-            };
-            if said != Some(index) {
-                eprintln!("{}", headline(&entries, Some(index), per_gate(dir)));
-                said = Some(index);
-            }
-            if index == 0 {
-                ticket.state("waiting for lock")?;
+            let (index, entries) = ticket.observe(&mut said)?;
+            if !entries.iter().enumerate().any(|(i, e)| {
+                e.request.state == Running || (i < index && e.request.state != WaitingLoad)
+            }) {
                 return Ok(ticket);
             }
-            if !delay(POLL) {
-                return fail("cancelled while waiting in the gate queue");
-            }
+            pause()?;
         }
     }
 
-    /// Hand the slot to a subsequent check from this checkout.
+    /// Leave a non-exclusive reservation for a subsequent check.
     pub fn reserve(mut self) -> Result<()> {
         let _guard = transaction(&self.dir)?;
-        let mut reservation = self.request.clone();
-        reservation.pid = None;
-        reservation.state.clear();
-        write(&self.path, &reservation)?;
-        self.request = reservation;
+        self.position(&scan(&self.dir, Some(self.stale))?)?;
+        self.request.pid = None;
+        write(&self.path, &self.request)?;
         self.lease.unlock()?;
         let _ = std::fs::remove_file(self.path.with_extension("lease"));
         Ok(())
     }
 
-    pub(crate) fn state(&mut self, state: &str) -> Result<()> {
-        let _guard = transaction(&self.dir)?;
-        let current: Request = serde_json::from_str(&read(&self.path)?)?;
-        if current != self.request {
-            return fail("gate queue ownership changed");
+    // Only the oldest load-sensitive ticket samples. An unrelated ready ticket
+    // skips those waiting for load, but never a running or older ready command.
+    fn turn(&self, entries: &[Entry], index: usize, quiet: bool) -> bool {
+        !entries.iter().enumerate().any(|(i, e)| {
+            e.request.state == Running
+                || (i < index
+                    && e.age <= self.stale
+                    && (e.request.state == Ready || (quiet && e.request.state == WaitingLoad)))
+        })
+    }
+
+    fn publish(&mut self, state: State, calm: u8) -> Result<()> {
+        if self.request.state != state || self.request.calm != calm {
+            let _guard = transaction(&self.dir)?;
+            self.position(&scan(&self.dir, Some(self.stale))?)?;
+            self.request.state = state;
+            self.request.calm = calm;
+            write(&self.path, &self.request)?;
         }
-        self.request.state = state.into();
-        write(&self.path, &self.request)
+        Ok(())
+    }
+
+    fn admit(&mut self, quiet: bool) -> Result<(File, u64)> {
+        let lock = process::heavy_file()?;
+        let mut window = Window::default();
+        let mut said = None;
+        let mut load_ms = 0u64;
+        loop {
+            let (index, entries) = self.observe(&mut said)?;
+            let turn = self.turn(&entries, index, quiet);
+            if turn && (!quiet || window.sample(clock(), load_average)?) {
+                self.publish(Ready, window.calm)?;
+                if process::try_take(&lock)? {
+                    if self.confirm(quiet, &window)? {
+                        return Ok((lock, load_ms));
+                    }
+                    lock.unlock()?;
+                }
+                window = Window::default();
+            } else if !turn {
+                window = Window::default();
+            }
+            if quiet {
+                self.publish(WaitingLoad, window.calm)?;
+            }
+            let start = Instant::now();
+            pause()?;
+            if turn && quiet {
+                load_ms = load_ms.saturating_add(millis(start.elapsed()));
+            }
+        }
+    }
+
+    // Called with heavy.lock, never sleeping or probing under queue.lock.
+    fn confirm(&mut self, quiet: bool, window: &Window) -> Result<bool> {
+        if quiet && !calm(load_average()?) {
+            return Ok(false);
+        }
+        let guard = process::lock_file(&self.dir.join("queue.lock"))?;
+        if !process::try_take(&guard)? {
+            return Ok(false);
+        }
+        let entries = scan(&self.dir, Some(self.stale))?;
+        let index = self.position(&entries)?;
+        if (quiet && window.age(clock()) >= APART)
+            || process::CANCELLED.load(Ordering::Relaxed)
+            || !self.turn(&entries, index, quiet)
+        {
+            return Ok(false);
+        }
+        self.request.state = Running;
+        self.request.started_ms = Some(now_ms()?);
+        write(&self.path, &self.request)?;
+        Ok(true)
     }
 
     // Called by the foreground control loops only, never by a timer thread.
@@ -614,136 +748,147 @@ fn watch(child: &mut std::process::Child, path: &Path, stale: Duration) -> Resul
 
 pub(crate) struct Holder {
     pub(crate) ticket: Ticket,
-    scope: Scope,
-    norm: Option<Duration>,
+    _lock: File,
     held: Instant,
-    logged: bool,
+    run: Run,
 }
 
 impl Holder {
-    pub(crate) fn start(ticket: Ticket, scope: Scope) -> Self {
-        Self {
-            norm: norm(&ticket.dir, scope, |run| run.gate_ms),
-            ticket,
+    pub(crate) fn start(mut ticket: Ticket, scope: Scope) -> Result<Self> {
+        let quiet = ticket.request.state == WaitingLoad;
+        let (lock, load_ms) = ticket.admit(quiet)?;
+        let r = &ticket.request;
+        let run = Run {
+            label: r.label.clone(),
             scope,
+            ok: false,
+            ended_ms: 0,
+            held_ms: 0,
+            load_ms,
+            wait_ms: r.started_ms.map(|t| t.saturating_sub(r.created_ms)),
+            gate_ms: None,
+            slow: vec![],
+        };
+        eprintln!("gate queue: slot is yours");
+        #[cfg(test)]
+        tests::step("running")?;
+        Ok(Self {
+            ticket,
+            _lock: lock,
             held: Instant::now(),
-            logged: false,
-        }
+            run,
+        })
     }
 
-    fn held_ms(&self) -> u64 {
-        u64::try_from(self.held.elapsed().as_millis()).unwrap_or(u64::MAX)
-    }
-
-    fn run(&self, ok: bool, gate_ms: Option<u64>, slow: Vec<String>) -> Run {
-        Run {
-            ended_ms: now_ms().unwrap_or(0),
-            label: self.ticket.request.label.clone(),
-            scope: self.scope,
-            ok,
-            held_ms: self.held_ms(),
-            gate_ms,
-            slow,
-        }
-    }
-
-    /// Adds the finished gate to the run log and prints its warnings.
-    pub fn record(&mut self, gate_ms: Option<u64>, slow: Vec<String>, ok: bool) {
-        let run = self.run(ok, gate_ms, slow);
-        for warning in warnings(&run, self.norm) {
+    pub(crate) fn record(&mut self, gate_ms: u64, slow: Vec<String>, ok: bool) {
+        self.run.ok = ok;
+        self.run.gate_ms = Some(gate_ms);
+        self.run.slow = slow;
+        let baseline = norm(&self.ticket.dir, self.run.scope, |r| r.gate_ms);
+        for warning in warnings(&self.run, baseline) {
             eprintln!("gate: warning: {warning}");
-        }
-        match log(&self.ticket.dir, &run) {
-            Ok(()) => self.logged = true,
-            Err(error) => eprintln!("gate queue: cannot write the run log: {error}"),
         }
     }
 }
 
 impl Drop for Holder {
     fn drop(&mut self) {
-        if !self.logged {
-            let run = self.run(false, None, Vec::new());
-            if let Err(error) = log(&self.ticket.dir, &run) {
-                eprintln!("gate queue: cannot write the run log: {error}");
-            }
+        self.run.ended_ms = now_ms().unwrap_or(0);
+        self.run.held_ms = millis(self.held.elapsed());
+        if let Err(error) = log(&self.ticket.dir, &self.run) {
+            eprintln!("gate queue: cannot write the run log: {error}");
         }
         eprintln!(
             "gate queue: released the slot after {}",
-            ago(Duration::from_millis(self.held_ms()))
+            ago(self.held.elapsed())
         );
     }
 }
 
-/// Sleeps in short slices; `false` when Ctrl-C ended the wait.
-fn delay(total: Duration) -> bool {
-    let woke = Instant::now();
-    while woke.elapsed() < total {
-        if process::CANCELLED.load(Ordering::Relaxed) {
-            return false;
-        }
-        std::thread::sleep(SLICE.min(total.saturating_sub(woke.elapsed())));
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+fn pause() -> Result<()> {
+    #[cfg(test)]
+    if tests::scripted() {
+        return tests::step("waiting");
     }
-    !process::CANCELLED.load(Ordering::Relaxed)
-}
-
-/// Waits for a quiet machine before a slot holder launches.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) fn quiet_window(ticket: &Ticket) -> Result<()> {
-    quiet_after(load_average, |pause| {
-        let start = Instant::now();
-        while start.elapsed() < pause {
-            ticket.tick()?;
-            if !delay(HEARTBEAT.min(pause.saturating_sub(start.elapsed()))) {
-                return fail("cancelled while waiting for a quiet machine");
-            }
+    for _ in 0..POLL.as_millis() / SLICE.as_millis() {
+        if process::CANCELLED.load(Ordering::Relaxed) {
+            return fail("cancelled while waiting in the gate queue");
         }
-        Ok(())
-    })
-}
-
-/// Starts at once: this platform reports no load average to wait for.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub(crate) fn quiet_window(_ticket: &Ticket) -> Result<()> {
-    eprintln!("gate: this platform reports no load average; the quiet window is not checked");
+        std::thread::sleep(SLICE);
+    }
     Ok(())
 }
 
-/// Waits until `PROBES` consecutive probes 30 seconds apart all sit below the ceilings; a probe
-/// at or above them starts the count again. `load` and `pause` are supplied by the caller, so the
-/// rule is tested without a loaded machine or a real minute.
-pub fn quiet_after(
-    mut load: impl FnMut() -> Result<(f64, f64)>,
-    mut pause: impl FnMut(Duration) -> Result<()>,
-) -> Result<()> {
-    eprintln!(
-        "gate: waiting for a quiet machine: {PROBES} probes {}s apart with load1 < {LOAD1} and load5 < {LOAD5}",
-        APART.as_secs()
-    );
-    let mut calm = 0;
-    let mut previous = SystemTime::now();
-    loop {
-        let (one, five) = load()?;
-        // Don't carry calm probes across sleep or a clock reset.
-        if !previous.elapsed().is_ok_and(|elapsed| elapsed < APART * 2) {
-            calm = 0;
+#[derive(Default)]
+struct Window {
+    last: Option<SystemTime>,
+    calm: u8,
+}
+
+fn calm((one, five): (f64, f64)) -> bool {
+    one < LOAD1 && five < LOAD5
+}
+
+impl Window {
+    fn age(&self, now: SystemTime) -> Duration {
+        self.last
+            .and_then(|t| now.duration_since(t).ok())
+            .unwrap_or(Duration::MAX)
+    }
+
+    fn sample(
+        &mut self,
+        now: SystemTime,
+        load: impl FnOnce() -> Result<(f64, f64)>,
+    ) -> Result<bool> {
+        if self.age(now) < APART {
+            return Ok(false);
         }
-        previous = SystemTime::now();
-        calm = if one < LOAD1 && five < LOAD5 {
-            calm + 1
+        if self.age(now) >= APART * 2 {
+            self.calm = 0;
+        }
+        let (one, five) = load()?;
+        self.last = Some(now);
+        self.calm = if calm((one, five)) {
+            self.calm.saturating_add(1)
         } else {
             0
         };
-        if calm >= PROBES {
-            return Ok(());
-        }
-        eprintln!("gate: load {one:.2}/{five:.2}, {calm} of {PROBES} calm probes");
-        pause(APART)?;
+        eprintln!(
+            "gate: load {one:.2}/{five:.2}, {} of {PROBES} calm probes",
+            self.calm
+        );
+        Ok(self.calm >= PROBES)
     }
+}
+
+fn clock() -> SystemTime {
+    #[cfg(test)]
+    if tests::scripted() {
+        return UNIX_EPOCH + Duration::from_secs(tests::seconds());
+    }
+    SystemTime::now()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn load_average() -> Result<(f64, f64)> {
+    fail("load average unavailable")
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn load_average() -> Result<(f64, f64)> {
+    #[cfg(test)]
+    if tests::scripted() {
+        return Ok(if tests::seconds() < 4 * 3600 {
+            (12.0, 11.0)
+        } else {
+            (1.0, 2.0)
+        });
+    }
     #[cfg(target_os = "linux")]
     let text = read(Path::new("/proc/loadavg"))?;
     #[cfg(target_os = "macos")]
@@ -754,20 +899,182 @@ fn load_average() -> Result<(f64, f64)> {
 /// Parses the one- and five-minute load averages of `/proc/loadavg` or `sysctl -n vm.loadavg`.
 pub fn loads(text: &str) -> Result<(f64, f64)> {
     let mut fields = text.trim().trim_matches(['{', '}']).split_whitespace();
-    let one = fields
-        .next()
-        .ok_or("missing one-minute load average")?
-        .parse::<f64>()?;
-    let five = fields
-        .next()
-        .ok_or("missing five-minute load average")?
-        .parse::<f64>()?;
-    Ok((one, five))
+    let mut next = || -> Result<f64> {
+        let value = fields
+            .next()
+            .ok_or("missing load average")?
+            .parse::<f64>()?;
+        if !value.is_finite() || value < 0.0 {
+            return fail("invalid load average");
+        }
+        Ok(value)
+    };
+    Ok((next()?, next()?))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicU64;
+    static TIME: AtomicU64 = AtomicU64::new(0);
+    pub(super) fn seconds() -> u64 {
+        TIME.load(Ordering::Relaxed)
+    }
+    pub(super) fn scripted() -> bool {
+        std::env::var_os("GATE_TEST_CLOCK").is_some()
+    }
+
+    // Only the libtest subprocess has a controlled clock. Production has no test flags.
+    pub(super) fn step(name: &str) -> Result<()> {
+        if !scripted() {
+            return Ok(());
+        }
+        println!("tick:{name}");
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        TIME.store(line.trim().parse()?, Ordering::Relaxed);
+        if seconds() >= 6 * 3600 && std::env::var("GATE_TEST_CLOCK")? != "worker" {
+            // The scheduled Mac monitor uses this same cancellation signal.
+            process::CANCELLED.store(true, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn scheduled_cli() -> Result<()> {
+        use std::{
+            io::{BufRead, BufReader, Write},
+            process::{Child, ChildStdout, Command, Stdio},
+        };
+        if let Ok(role) = std::env::var("GATE_TEST_CLOCK") {
+            let path = crate::git(Path::new("."), &["rev-parse", "--show-toplevel"])?;
+            let ticket = reserve(&directory()?, Path::new(&path), DEFAULT_STALE)?;
+            let mut args = vec![
+                "check",
+                "--wait",
+                "--base",
+                "HEAD",
+                "--queue-ticket",
+                ticket.to_str().unwrap(),
+            ];
+            step("joined")?;
+            // Model a scheduled check with its own admission policy, independent of load.
+            if role == "eligible" {
+                args.push("--no-quiet-window");
+            }
+            return crate::cli::run(args.into_iter().map(str::to_string));
+        }
+        let tmp = std::env::temp_dir().join(format!("gate-cli-{}", std::process::id()));
+        std::fs::create_dir(&tmp)?;
+        let dir = tmp.join(".beamcraft-test-gate/queue");
+        struct Actor(Child, BufReader<ChildStdout>);
+        impl Actor {
+            fn advance(&mut self, sec: u64, event: &str) {
+                if sec != 0 {
+                    writeln!(self.0.stdin.as_mut().unwrap(), "{sec}").unwrap();
+                }
+                if event == "exit" {
+                    assert!(!self.0.wait().unwrap().success());
+                    return;
+                }
+                let mut line = String::new();
+                while !line.contains("tick:") {
+                    assert_ne!(self.1.read_line(&mut line).unwrap(), 0);
+                }
+                assert!(line.contains(event), "{line}");
+            }
+        }
+        for policy in ["eligible", "blocked"] {
+            let actor = |role: &str| -> Result<Actor> {
+                let root = tmp.join(format!("{role}-{policy}"));
+                std::fs::create_dir(&root)?;
+                crate::git(&root, &["init", "-q", "-b", role])?;
+                let user = [
+                    "-c",
+                    "user.name=test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                ];
+                crate::git(
+                    &root,
+                    &[&user[..], &["commit", "-qm", "init", "--allow-empty"]].concat(),
+                )?;
+                let mut cmd = Command::new(std::env::current_exe()?);
+                cmd.args(["--exact", "queue::tests::scheduled_cli", "--nocapture"])
+                    .env("XDG_CACHE_HOME", &tmp)
+                    .env("GATE_TEST_CLOCK", role)
+                    .current_dir(root);
+                let mut child = cmd
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()?;
+                let output = BufReader::new(child.stdout.take().unwrap());
+                Ok(Actor(child, output))
+            };
+            let mut a = actor("worker")?;
+            a.advance(0, "joined");
+            a.advance(8700, "waiting"); // 02:25
+            let snapshot = || scan(&dir, None).unwrap();
+            let ticket = snapshot().remove(0);
+            let heavy = process::lock_file(&tmp.join(".beamcraft-test-gate/heavy.lock"))?;
+            heavy.try_lock()?;
+            heavy.unlock()?;
+            let mut b = actor(policy)?;
+            b.advance(0, "joined");
+            if policy == "eligible" {
+                b.advance(13500, "running"); // 03:45
+                assert_eq!(snapshot()[1].request.state, Running);
+                assert!(matches!(
+                    heavy.try_lock(),
+                    Err(std::fs::TryLockError::WouldBlock)
+                ));
+                assert!(release(&dir, &snapshot()[1].request.root, DEFAULT_STALE).is_err());
+                for at in [14400, 14430, 14460] {
+                    a.advance(at, "waiting");
+                }
+                b.advance(14461, "exit");
+            } else {
+                b.advance(13500, "waiting");
+                b.advance(21599, "waiting");
+                b.advance(21600, "exit"); // 06:00
+                assert!(!tmp.join("blocked-blocked/target").exists());
+                assert!(!dir.join(RUNS).exists());
+            }
+            assert_eq!(snapshot()[0].path, ticket.path);
+            assert_eq!(snapshot()[0].request.created_ms, ticket.request.created_ms);
+            a.advance(21601, "waiting");
+            a.advance(21631, "waiting");
+            a.advance(21661, "running");
+            a.advance(21662, "exit");
+            assert!(snapshot().is_empty());
+            std::fs::remove_file(dir.join(RUNS))?;
+        }
+        Ok(std::fs::remove_dir_all(tmp)?)
+    }
+
+    #[test]
+    fn three_spaced_samples_reset_on_load_or_sleep() -> Result<()> {
+        let mut window = Window::default();
+        for (sec, one, five, n) in [
+            (0, 3., 4., 1),
+            (20, 3., 4., 1),
+            (30, 4., 1., 0),
+            (60, 3., 4., 1),
+            (90, 1., 5., 0),
+            (120, 3., 4., 1),
+            (180, 3., 4., 1),
+            (210, 3., 4., 2),
+            (240, 3.99, 4.99, 3),
+        ] {
+            let ready = window.sample(UNIX_EPOCH + Duration::from_secs(sec), || Ok((one, five)))?;
+            assert_eq!((window.calm, ready), (n, n == 3));
+        }
+        Ok(())
+    }
+
     #[test]
     fn sleep_is_not_evidence_of_a_stall() {
         let almost = DEFAULT_STALE - HEARTBEAT;

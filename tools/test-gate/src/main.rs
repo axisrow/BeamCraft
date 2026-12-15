@@ -26,8 +26,7 @@ fn absolute(root: &Path, path: &str) -> PathBuf {
     }
 }
 
-fn run() -> Result<()> {
-    let mut args = std::env::args().skip(1);
+pub(crate) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     let action = args.next().ok_or("missing gate command")?;
     if action == "--help" || action == "help" {
         usage();
@@ -222,7 +221,7 @@ fn main() {
         eprintln!("gate: cannot install cancellation handler: {error}");
         std::process::exit(1);
     }
-    if let Err(error) = run() {
+    if let Err(error) = run(std::env::args().skip(1)) {
         eprintln!("gate: {error}");
         std::process::exit(if process::CANCELLED.load(Ordering::Relaxed) {
             130

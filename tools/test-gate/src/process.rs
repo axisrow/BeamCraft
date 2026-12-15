@@ -30,36 +30,41 @@ pub(crate) fn lock_file(path: &Path) -> Result<File> {
         .open(path)?)
 }
 
-/// Acquires the cross-worktree lock; exit releases it.
-pub fn lock() -> Result<File> {
-    lock_with(None)
-}
-
-pub(crate) fn lock_with(ticket: Option<&crate::queue::Ticket>) -> Result<File> {
+pub(crate) fn heavy_file() -> Result<File> {
     let path = home()?;
     std::fs::create_dir_all(&path)?;
-    let file = lock_file(&path.join("heavy.lock"))?;
+    lock_file(&path.join("heavy.lock"))
+}
+
+pub(crate) fn try_take(file: &File) -> Result<bool> {
+    match file.try_lock() {
+        Ok(()) => Ok(true),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Acquires the cross-worktree lock; exit releases it.
+pub fn lock() -> Result<File> {
+    let file = heavy_file()?;
     let mut announced = false;
     loop {
         if CANCELLED.load(Ordering::Relaxed) {
             return fail("cancelled while waiting for the gate lock");
         }
-        if let Some(ticket) = ticket {
-            ticket.tick()?;
-        }
-        match file.try_lock() {
-            Ok(()) => return Ok(file),
-            Err(std::fs::TryLockError::WouldBlock) => {
-                if !announced {
-                    eprintln!(
-                        "Another heavy gate is running; waiting before starting any build or test timer."
-                    );
-                    announced = true;
-                }
-                std::thread::sleep(Duration::from_millis(100));
+        if try_take(&file)? {
+            if CANCELLED.load(Ordering::Relaxed) {
+                return fail("cancelled while waiting for the gate lock");
             }
-            Err(error) => return Err(error.into()),
+            return Ok(file);
         }
+        if !announced {
+            eprintln!(
+                "Another heavy gate is running; waiting before starting any build or test timer."
+            );
+            announced = true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
