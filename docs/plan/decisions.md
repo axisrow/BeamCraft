@@ -24,6 +24,23 @@ Open questions are at the end.
   parallel-flange closed form stays within one percent of every declared area. See
   [usa-astm-a6-mc-profiles.md](../design/usa-astm-a6-mc-profiles.md).
 
+## 2026-12-13
+
+- **The Canada CSA-marked W sizes enter from the Nucor-Yamato catalog's CSA marking.**
+  Maintainer decision of 2026-12-13 on the regional policy question
+  ([#882](https://github.com/Apibim-com/BeamCraft/issues/882)), applied by this slice:
+  BeamCraft builds its own regional environments, the kernel stores and computes
+  millimetres with exact inch-to-millimetre conversion at the input and display edges, and
+  the USA and Canada catalogs stay separate, entered by hand from verified standards whose
+  distribution is verifiable. For Canada the verified, distribution-permitted source of the
+  Canadian-market W rows is the Nucor-Yamato Structural Shapes catalog — already admitted
+  with attribution and already the packs' radius source — whose size list and dimension
+  pages mark exactly four W sizes for CSA G40.21 (W610x91, W610x84, W460x67, W460x61, each
+  beside its EDI inch name). The rows' values are the catalog's own metric pages, because
+  the openly readable edition of the standard the assortment follows (A6/A6M-05a) does not
+  carry them and CSA G40.21 itself is a paid standard that was not read; CISC stays barred.
+  See [canada-csa-g4021-profiles.md](../design/canada-csa-g4021-profiles.md).
+
 ## 2026-12-11
 
 - **The South Africa pack adds the locally stocked UB and UC series beside its IPE series.**
