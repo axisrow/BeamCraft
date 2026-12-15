@@ -6,7 +6,7 @@ third-party licence text or notice it carries, with author, source, licence and 
 
 Not listed here: BeamCraft's own code and documents (`MPL-2.0`, authorship in git) and unmodified
 crates.io dependencies (versions in `Cargo.lock`, licences checked by `cargo deny` against
-`deny.toml`).
+`deny.toml`). Scoped dependency exceptions are documented here.
 
 | Asset | Author | Source (with version) | SPDX licence | Use |
 |-------|--------|-----------------------|--------------|-----|
@@ -59,6 +59,22 @@ crates.io dependencies (versions in `Cargo.lock`, licences checked by `cargo den
 | `licenses/TOST-1.0-openusd.txt` | The OpenUSD authors (Pixar and contributors) | Unmodified copy of `third-party/LICENSE` in the `openusd` crate 0.8.0 (crates.io), the Tomorrow Open Source Technology License 1.0 as used by OpenUSD; SHA-256 `ce5cb334bff4a1c576be24069eec3e49ff6eeba1ccccc45c33607655d347ae75` | `LicenseRef-TOST-1.0` | Upstream licence text kept for compliance; not a BeamCraft asset or code |
 | `NOTICE` section "OpenUSD-derived material" | The OpenUSD authors (Pixar) | Upstream notice copied from `third-party/NOTICE.txt` in the `openusd` crate 0.8.0 (trailing spaces removed); surrounding BeamCraft text is contributor-original | `LicenseRef-TOST-1.0` for the quoted upstream notice; `MPL-2.0` for BeamCraft's own text | Required upstream notice for the OpenUSD-derived material below |
 | OpenUSD-derived schema definitions in `src/usd/core_schemas.rs` of the `openusd` crate 0.8.x (crates.io, not copied into this repository) | The OpenUSD authors (and the `openusd` crate authors for the Rust packaging) | `openusd` 0.8.0, file `src/usd/core_schemas.rs`, generated from OpenUSD's own schema definitions; the rest of the crate is declared MIT | `LicenseRef-TOST-1.0` | Schema definitions compiled into `beamcraft-cli` through `beamcraft-layer-engine`, under the upstream licence; no BeamCraft rights claimed (`AGENTS.md` §1.2) |
+
+## IFClite licence exception
+
+The official IFClite Rust packages below are published by LTplus AG and contributors under
+`MPL-2.0`. Their archives identify [upstream commit
+`ad49ff8642c1193f70b7fe87448de6afe6ded2a3`](https://github.com/LTplus-AG/ifc-lite/commit/ad49ff8642c1193f70b7fe87448de6afe6ded2a3)
+and include a `LICENSE` file. Archive checksums were verified against the crates.io index.
+The exception is for conversion from IFC4 to read-only USD references in E04/X05. Integration
+starts with `beamcraft ifc-convert` (E04 slice 1); redistribution follows the installers.
+
+| Package and version | Use |
+|---------------------|-----|
+| [`ifc-lite-core` 33.0.0](https://crates.io/crates/ifc-lite-core/33.0.0) | IFC/STEP parsing |
+| [`ifc-lite-export` 33.0.0](https://crates.io/crates/ifc-lite-export/33.0.0) | USD export through the Rust `export_usd` API |
+| [`ifc-lite-geometry` 33.0.0](https://crates.io/crates/ifc-lite-geometry/33.0.0) | IFC geometry tessellation for conversion |
+| [`ifc-lite-processing` 33.0.0](https://crates.io/crates/ifc-lite-processing/33.0.0) | Shared IFC processing used by the exporter |
 
 ## P15 class colour preset
 

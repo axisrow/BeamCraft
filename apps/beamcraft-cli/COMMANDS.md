@@ -1148,6 +1148,14 @@ read.
 ifc-shapes --source FILE
 ```
 
+### ifc-convert
+
+write.
+
+```text
+ifc-convert --source FILE --output FILE [--overwrite]
+```
+
 ## numbering
 
 ### preview-numbering

@@ -179,12 +179,19 @@ struct Scan {
 /// the constants above. The bytes must already fit [`MAX_INPUT_BYTES`]; the check is
 /// repeated here so a caller cannot bypass it.
 pub fn inspect(bytes: &[u8]) -> Result<Inspection, ReadError> {
+    inspect_within(bytes, MAX_INPUT_BYTES)
+}
+
+/// The same bounded scan under a caller-named byte ceiling. The reference conversion pass
+/// (`convert`) uses it with the workflow's own 500 MiB input cap and needs the same
+/// inventory the default ceiling refuses; nothing else differs.
+pub fn inspect_within(bytes: &[u8], cap: u64) -> Result<Inspection, ReadError> {
     let bytes_u64 = bytes
         .len()
         .try_into()
         .map_err(|_| ReadError::TooLarge)
         .and_then(|n| {
-            if n > MAX_INPUT_BYTES {
+            if n > cap {
                 Err(ReadError::TooLarge)
             } else {
                 Ok(n)

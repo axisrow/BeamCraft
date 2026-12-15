@@ -13,13 +13,18 @@
 use crate::plate_cmd::{invalid, num};
 use crate::report::report;
 use beamcraft_commands::source_file::read_file;
+use beamcraft_host::output::{OutputError, publish_file};
+use beamcraft_ifc::convert::{self, Conversion, ConversionOutput, ConvertError};
 use beamcraft_ifc::read::{self, Inspection, ReadError, UnitsReading};
 use beamcraft_ifc::shapes::{self, Bounds, ShapeBody, Shapes};
 use beamcraft_json::Json;
 use beamcraft_model::error::ErrorCode;
 use beamcraft_model::reference::check_source_path;
 use session::Refusal;
+use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::io::Write;
+use std::path::Path;
 
 type Run<T> = Result<T, Refusal>;
 
@@ -67,8 +72,138 @@ fn run(args: &[OsString]) -> Run<Json> {
                 message: "the file is larger than the 32 MiB input cap",
             }),
         }),
+        "ifc-convert" => run_convert(tail),
         _ => Err(invalid("unknown command")),
     }
+}
+
+/// Parses `--source FILE --output FILE [--overwrite true|false]` and converts: the received
+/// IFC4 bytes become one read-only USD layer written to the output path and one report of
+/// the loaded and skipped content. The store is not touched; the output must not be a
+/// network path.
+fn run_convert(tail: &[&str]) -> Run<Json> {
+    let mut source: Option<&str> = None;
+    let mut output: Option<&str> = None;
+    let mut overwrite = false;
+    let mut rest = tail.iter();
+    while let Some(&key) = rest.next() {
+        match key {
+            "--source" | "--output" => {
+                let value = rest
+                    .next()
+                    .copied()
+                    .ok_or_else(|| invalid("an option needs a value"))?;
+                let slot = if key == "--source" {
+                    &mut source
+                } else {
+                    &mut output
+                };
+                if slot.replace(value).is_some() {
+                    return Err(invalid("repeated option"));
+                }
+            }
+            "--overwrite" => {
+                let value = match rest.clone().next() {
+                    Some(&v) if v == "true" || v == "false" => {
+                        rest.next();
+                        v
+                    }
+                    _ => "true",
+                };
+                overwrite = value == "true";
+            }
+            _ => return Err(invalid("unknown option")),
+        }
+    }
+    let source = source.ok_or_else(|| invalid("--source is required"))?;
+    let output = output.ok_or_else(|| invalid("--output is required"))?;
+    // Both paths are refused on their text before the file system is touched.
+    check_source_path(source).map_err(Refusal::from)?;
+    check_source_path(output).map_err(Refusal::from)?;
+    let cap = usize::try_from(convert::MAX_CONVERSION_BYTES).map_err(|_| invalid("input cap"))?;
+    let bytes = read_file(source, cap).map_err(|code| Refusal {
+        rule_id: None,
+        code,
+        message: "the source file is not readable",
+    })?;
+    let conversion = convert::convert(&bytes).map_err(|err| Refusal {
+        rule_id: None,
+        code: match &err {
+            ConvertError::TooLarge | ConvertError::OutputTooLarge => ErrorCode::LimitExceeded,
+            _ => ErrorCode::InvalidArgument,
+        },
+        message: err.message(),
+    })?;
+    let target = Path::new(output);
+    let layer_bytes = conversion.layer.as_bytes();
+    publish_file(target, overwrite, |file| {
+        file.write_all(layer_bytes).map_err(|_| OutputError {
+            code: ErrorCode::BackendUnavailable,
+            message: "the output could not be written",
+        })
+    })
+    .map_err(|e| Refusal {
+        rule_id: None,
+        code: e.code,
+        message: e.message,
+    })?;
+    conversion_json(&conversion)
+}
+
+/// The conversion report: the input facts, the loaded counts, the skipped content and the
+/// units the converted layer declares. The same bytes answer with the same JSON.
+fn conversion_json(out: &Conversion) -> Run<Json> {
+    let skipped = out
+        .skipped_classes
+        .iter()
+        .map(|(name, count)| Json::Array(vec![Json::text(name.clone()), Json::uint(*count)]))
+        .collect();
+    Ok(Json::object([
+        ("outcome", Json::text("ifc_converted")),
+        (
+            "source",
+            Json::object([
+                ("bytes", Json::uint(out.source_bytes)),
+                ("sha256", Json::text(out.digest.to_string())),
+                ("schema", string_or_null(out.input.schema_token.as_deref())),
+            ]),
+        ),
+        ("input", inspection_facts(&out.input)?),
+        ("layer", layer_json(&out.output)),
+        (
+            "skipped",
+            Json::object([
+                ("classes", Json::Array(skipped)),
+                ("truncated", Json::Bool(out.skipped_truncated)),
+            ]),
+        ),
+        (
+            "declared_units",
+            Json::object([
+                ("meters_per_unit", num(convert::DECLARED_METERS_PER_UNIT)?),
+                ("up_axis", Json::text(convert::DECLARED_UP_AXIS)),
+            ]),
+        ),
+    ]))
+}
+
+/// The loaded side of the report, scanned from the converted layer.
+fn layer_json(out: &ConversionOutput) -> Json {
+    let classes: BTreeMap<String, Json> = out
+        .classes
+        .iter()
+        .map(|(name, count)| (name.clone(), Json::uint(*count)))
+        .collect();
+    Json::object([
+        ("bytes", Json::uint(out.bytes)),
+        ("prims", Json::uint(out.prim_count)),
+        ("meshes", Json::uint(out.mesh_count)),
+        ("materials", Json::uint(out.material_count)),
+        ("xforms", Json::uint(out.xform_count)),
+        ("global_ids", Json::uint(out.global_id_count)),
+        ("classes", Json::Object(classes)),
+        ("classes_beyond_cap", Json::uint(out.classes_beyond_cap)),
+    ])
 }
 
 /// Reads `--source FILE` from the command tail, applies the bounded reader and hands the
@@ -92,6 +227,16 @@ fn with_source(tail: &[&str], read_bytes: impl FnOnce(Vec<u8>) -> Run<Json>) -> 
 }
 
 fn inspection_json(out: &Inspection) -> Run<Json> {
+    let Json::Object(mut entries) = inspection_facts(out)? else {
+        return Err(invalid("the inspection reply is not an object"));
+    };
+    entries.insert("outcome".to_owned(), Json::text("ifc_inspected"));
+    Ok(Json::Object(entries))
+}
+
+/// The inspection facts without the command outcome: the same object the `ifc-inspect`
+/// reply carries, reused verbatim as the `input` section of a conversion report.
+fn inspection_facts(out: &Inspection) -> Run<Json> {
     let header = match &out.header {
         None => Json::Null,
         Some(facts) => Json::object([
@@ -143,7 +288,6 @@ fn inspection_json(out: &Inspection) -> Run<Json> {
         })
         .collect();
     Ok(Json::object([
-        ("outcome", Json::text("ifc_inspected")),
         (
             "source",
             Json::object([

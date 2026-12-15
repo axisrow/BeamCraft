@@ -1,9 +1,11 @@
 # E04: IFC reference conversion study — the minimum input contract
 
-Date: 2026-11-05. Status: **input-side slice delivered; the shapes reader (2026-11-12) reads
-the placed geometry; the conversion into a stored reference is not implemented and is blocked
-on owner decisions recorded in
-[Apibim-com/BeamCraft#527](https://github.com/Apibim-com/BeamCraft/issues/527)**.
+Date: 2026-11-05. Status: **input-side slice delivered (2026-11-05), the shapes reader
+(2026-11-12) reads the placed geometry, and the first conversion slice (2026-12-15) converts
+one IFC4 delivery into one read-only USD reference layer with its loaded/skipped report**
+(`beamcraft ifc-convert`); the stored-reference workflow beyond the current admission profile,
+refresh and assignments are not implemented and remain owner-tracked in
+[Apibim-com/BeamCraft#527](https://github.com/Apibim-com/BeamCraft/issues/527).
 
 The owner requires a read-only IFC reference workflow in the MVP (decision of 2026-10-27) and
 separately a native editable steel IFC import. This slice serves only the first: it never makes
@@ -39,6 +41,67 @@ attribute shape resolving to an `IfcProductDefinitionShape`, not by a name list)
 into a stored USD reference, no native elements, no identity matching across deliveries, and no
 claim about which entity families a converter must admit — those remain the owner decisions the
 study records upstream.
+
+## The first conversion slice (2026-12-15)
+
+The owner decisions of 2026-12-12 (recorded upstream through PR #956) answer the open
+questions: the MVP reference workflow supports **IFC4**, the admitted converter is the Rust
+**IFClite** exporter (`ifc-lite-export` 33.0.0 with its three required packages
+`ifc-lite-core`, `ifc-lite-geometry`, `ifc-lite-processing`, each exactly 33.0.0) under the
+approved **MPL-2.0 exception**, the input IFC and the converted USD reference are each capped
+at **500 MiB** (524,288,000 bytes, measured separately), and the workflow keeps **one
+read-only reference and a report of the loaded and skipped content**. The licence text,
+provenance (upstream commit `ad49ff8642c1193f70b7fe87448de6afe6ded2a3`, verified archive
+checksums) and the exact `deny.toml` exceptions are in `ATTRIBUTION.md` and `AGENTS.md` §5;
+every other new package the graph pulls in is MIT/Apache-2.0/BSD/ISC/Zlib/0BSD/CC0-class and
+passes the unchanged global allowlist.
+
+```text
+beamcraft ifc-convert --source FILE --output FILE [--overwrite true|false]
+```
+
+| Piece | Where | What |
+|---|---|---|
+| Conversion | `beamcraft_ifc::convert` | `convert(bytes) -> Conversion`: the bounded scanner re-reads the input under the 500 MiB cap (framing, schema, inventory, losses), refuses a declared schema outside IFC4, hands the bytes to `ifc_lite_export::export_usd`, caps the emitted layer, scans it with bounded budgets and computes the skipped classes |
+| Command | `ifc-convert` (family `ifc`, route `Ifc`, access `write`) | writes the layer to `--output` (staged, `--overwrite` to replace) and prints one JSON report; refusals are exit 2 |
+| Report | `output.conversion_json` | the input facts (the whole `ifc-inspect` reply minus its outcome), the loaded side (layer bytes, prim/mesh/material/xform counts, prim counts per `ifc:class`, `ifc:GlobalId` count) and the skipped side (input entity classes with no prim of that class, capped, with a truncation flag) |
+
+Facts the layer and report pin:
+
+- **The gate runs before the converter.** The exporter answers a bare "no render geometry"
+  even for bytes that are not a STEP file, so our own framing and schema reading refuses
+  first: not-a-STEP-file and non-IFC4 declarations never reach it, and a readable file with
+  no renderable geometry is an explicit refusal (`NO_RENDER_GEOMETRY` diagnosis).
+- **The converted layer is self-contained USDA**: `#usda 1.0`, `defaultPrim = "World"`,
+  `metersPerUnit = 1`, `upAxis = "Z"` — metres in IFC's own Z-up frame, no basis conversion.
+  A wrapper reads it at millimetre scale through the explicit units correction of the
+  reference workflow (`correct-reference-units --meters-per-unit 1 --up-axis Z`), never
+  through an edit of the layer. The declared values are module constants pinned by tests
+  against the emitted text.
+- **The plain baked path.** The conversion runs the exporter without prototypes and without
+  material-layer slicing (`instancing = false`, `layer_slicing = false`): every geometry
+  occurrence is baked, so the layer composes without intra-file references. Instancing is a
+  possible later size win for large models, an owner decision.
+- **The report joins the two sides case-insensitively**: the input names entities in STEP's
+  upper case, the layer renders the same schema names in mixed case (`IfcPlate`). Helper
+  entities (units, placements, point lists, property sets) legitimately never yield a prim
+  and are reported as skipped at class granularity; the report says what the layer emitted,
+  not what the source meant.
+- **Refusals carry fixed safe messages** (no paths, no converter-internal text), like every
+  typed failure; the exact declared token of a refused schema is visible through
+  `ifc-inspect`.
+
+What this slice deliberately is not:
+
+- **No stored-reference workflow beyond the current admission profile.** The converted layer
+  attaches through the existing R01 wrapper like any foreign source (the end-to-end test
+  attaches the fixture's layer and reads it back in millimetres after the correction), but
+  the store's foreign-source and project budgets still bind at their current ceilings;
+  raising them to admit a 500 MiB stored reference is the next slice, not this one.
+- **No refresh, no attachments locator, no custom attributes UI, no cross-delivery
+  matching** (XR-IDENTITY-001 stays out of the MVP workflow), and **no native editable
+  import** (XR-READ-001): the layer is a reference, never an element.
+- **No IFC2X3.** A declared schema outside IFC4 is refused; widening is an owner decision.
 
 ## What is implemented
 
