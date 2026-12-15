@@ -7,20 +7,44 @@ requires an authenticated `gh` CLI. No Python or native GUI dependency is used b
 
 ## Local command
 
-Commit the source first. From any worktree:
+Commit the source and fetch the base first. From any worktree:
 
 ```sh
+cargo run --locked -p beamcraft-test-gate -- check
+# Always run the entire workspace:
 cargo run --locked -p beamcraft-test-gate -- check --scope full
-# Only independent CLI source/tests, with optional ordinary Markdown changes:
+# An independent CLI implementation needs an explicit contract assertion:
 cargo run --locked -p beamcraft-test-gate -- check --scope cli --ui-independent-reason "The independent console command does not change UI-consumed options or JSON"
 ```
 
-Use `--base REF` for a stacked PR; the default is `origin/master`. Fetch the base beforehand.
-The branch must include its integration base. The gate refuses dirty/untracked source and
-checks the snapshot again at completion. It never formats or commits source on your behalf.
-Shared crates, UI, Cargo manifests/lockfile, workflow/build configuration and shared contracts
-require `full`. The explanation is the developer's assertion about CLI/UI protocol semantics;
-file paths alone cannot prove that a changed command is not used by the UI.
+Use `--base REF` for a stacked PR; the default is `origin/master`. The branch must include
+that base. The gate refuses dirty/untracked source and checks the snapshot again at completion.
+It never formats or commits source on your behalf.
+
+### Automatic scope
+
+`check` (or `check --scope auto`) chooses under the lock, including after a queue wait.
+The runner prints the selection and reason before building. It checks every path from the
+verified base to HEAD, including deletions and both sides of renames. Ordinary accompanying
+Markdown is fine; contracts and agent instructions are not.
+
+| Changes | Selected work |
+| --- | --- |
+| CLI tests or help alone | `cli`: CLI and USD worker, no UI build or tests |
+| UI tests, panels or recognised UI presentation modules alone | `ui`: all UI tests and doctests, no CLI or worker tests |
+| Both apps, shared code, command/reply bridges, manifests, build/CI settings, the gate, or uncertain paths | `full`: entire workspace |
+
+For CLI implementation changes, paths alone cannot prove UI independence. Supply
+`--ui-independent-reason "…"` only when UI-consumed commands, options and JSON are
+unchanged. Without that assertion the automatic choice is full. An assertion cannot
+override a shared path, dispatch entry point or screenshot bridge. Explicit `--scope cli`
+always requires the reason. `--scope ui` checks UI eligibility too; an unsafe forced scope
+fails before a build. Use `--scope full` when in doubt. Staged sync always requires full.
+
+UI acceptance invokes the matching `beamcraft` and `beamcraft-usd-worker` executables.
+The UI gate builds both binaries from this checkout, not their test targets, and records
+a mandatory `ui-binaries` stage. A failed build cannot reuse an old sibling. Leave
+`BEAMCRAFT_THEME` unset for any gate that runs UI tests.
 
 The gate runs format validation, Clippy, a compiled nextest inventory, all selected ordinary
 tests with `--no-fail-fast`, mandatory doctests, and documentation with warnings denied. CLI-only
@@ -60,15 +84,17 @@ cargo run --locked -p beamcraft-test-gate -- publish --report target/test-gate/R
 delimited machine block in the description; it preserves human text and rechecks the current
 PR head/base and local clean snapshot. No publication happens during `check`. A new commit or
 base requires another local gate and publication. A PR edit no longer retriggers CI selection:
-`ci.yml` does not trigger on the `edited` event.
+`ci.yml` does not trigger on the `edited` event. Both publication and CI repeat the scope
+check; `scope_reason`, `cli_tested` and `ui_tested` distinguish testing a suite from merely
+building a binary. The verdict also checks that the live PR still selects the same scope.
 
 CI selects exactly the two operating systems other than the one recorded locally for the
 quality lanes of `ci.yml`: format, Clippy, fixtures, boundaries, docs on the first selected
-lane, plus WASM, licences and the cold release gate. The complete workspace runs on all three
-operating systems in the separate platform-track workflow (`ci-platform.yml`) on every
-integration push, nightly and manual dispatch, with the same fixed budgets and evidence; it
-does not wait inside the CI wall. A local CLI-only receipt deliberately omits UI on that
-native OS; the report and CI plan say so explicitly. Missing/stale/incomplete reports fail
+lane, plus WASM, licences and the cold release gate. Clippy and docs use the selected packages.
+The parallel platform workflow (`ci-platform.yml`) uses the same validated selection on
+integration pushes, including the complete push range for narrow receipts. All three OSes
+and all partitions remain required. UI archives carry both companion executables. Nightly
+and manual platform runs are always full. Missing/stale/incomplete reports fail
 the plan and the aggregate `CI verdict`, instead of silently choosing a default matrix.
 Manual CI can name a source PR with the `pr_number` workflow input.
 
@@ -115,7 +141,7 @@ watchdog, including compilation of examples after dependencies are prepared. Com
 downloads and archive extraction are outside nextest's runner-only JUnit time/global timeout;
 build commands have a separate 45-minute watchdog. No automatic retries or timeout-as-pass.
 
-Full UI acceptance requires both the matching CLI executable and a native/software adapter.
+UI acceptance requires both the matching CLI executable and a native/software adapter.
 On headless Linux, install Mesa software Vulkan. Missing prerequisites fail instead of returning
 an apparently successful `SKIP`. Run fixtures under their own isolated cache/target directories;
 the tool's conformance tests verify real failures, doctests, timeouts, descendant cleanup,
@@ -162,12 +188,12 @@ threads and the clamp then measured 386 s for the stage. Leave roughly a third o
 cores free, for example `BEAMCRAFT_GATE_MAX_JOBS=6` on ten.
 
 ```sh
-BEAMCRAFT_GATE_MAX_JOBS=6 cargo run --locked -p beamcraft-test-gate -- check --scope full
+BEAMCRAFT_GATE_MAX_JOBS=6 cargo run --locked -p beamcraft-test-gate -- check
 ```
 
 These settings cover the runner's children. `cargo run` builds the runner first, a short build
 outside them; to lower that build as well, start the runner under the same policy, for example
-`taskpolicy -c utility cargo run --locked -p beamcraft-test-gate -- check --scope full`.
+`taskpolicy -c utility cargo run --locked -p beamcraft-test-gate -- check`.
 
 ## Gate queue
 
@@ -185,7 +211,7 @@ cache home across workers. No agent dispatch or per-worker monitor is required.
 
 ```sh
 # One run with scheduling, independent of the setting:
-cargo run --locked -p beamcraft-test-gate -- check --wait --scope full
+cargo run --locked -p beamcraft-test-gate -- check --wait
 # Reserve a place, wait to prepare a checkout, inspect without joining, cancel:
 cargo run --locked -p beamcraft-test-gate -- queue
 cargo run --locked -p beamcraft-test-gate -- queue --wait

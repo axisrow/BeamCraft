@@ -9,20 +9,29 @@ This specification becomes operational with the implementation PR, not this docs
 The platform-independent Rust tool `beamcraft-test-gate` provides:
 
 ```sh
+cargo run --locked -p beamcraft-test-gate -- check
 cargo run --locked -p beamcraft-test-gate -- check --scope full
 cargo run --locked -p beamcraft-test-gate -- check --scope cli --ui-independent-reason "..."
 ```
 
-`full` is the default: non-mutating format validation, Clippy with warnings denied, all
-workspace nextest targets, doctests, and documentation with `RUSTDOCFLAGS="-D warnings"`.
-`cli` selects the whole CLI package for Clippy, ordinary tests and documentation; the CLI
-package has no library target, so its doctest step holds no doctests and passes vacuously.
-It does not build the UI. Never use a test-name filter or the `fast` profile for a gate.
+`check` defaults to automatic scope, also when queued. Select against the entire verified
+base-to-head diff including deleted paths and both sides of renames, again under the gate
+lock. Print the scope and reason before building. An explicit `full` always runs the workspace;
+a forced narrow scope fails if ineligible. A staged sync never narrows.
 
-CLI-only is allowed when runtime changes are confined to CLI source/tests and the developer
-explains why commands, options and responses consumed by the UI are unaffected. Shared crates,
-UI, dependency manifests/lockfiles, build settings and shared contracts require `full`.
-Accompanying ordinary Markdown documentation is allowed; uncertain changes require `full`.
+`full` runs non-mutating format validation, Clippy with warnings denied, all
+workspace nextest targets, doctests, and documentation with `RUSTDOCFLAGS="-D warnings"`.
+All scopes retain format validation and run every test and doctest of the selected packages.
+Never use a test-name filter or the `fast` profile for a gate.
+
+- `cli` covers the CLI and USD worker, without building the UI. Tests and CLI help can
+  qualify automatically. Other CLI implementations require an explicit explanation of
+  unchanged UI-consumed commands, options and JSON. Forced CLI always needs that assertion.
+- `ui` covers UI tests and presentation changes, not command bridges. Build both matching
+  companion binaries before running UI acceptance. This does not select their test suites.
+- Mixed changes, entry points and protocol boundaries, shared crates, manifests/lockfiles,
+  build settings, contracts and uncertain inputs require `full`. Ordinary accompanying
+  Markdown is allowed. See the [launcher guide](../../tools/test-gate/README.md).
 
 Use cargo-nextest 0.9.149 with `--no-fail-fast`, followed by mandatory doctests with
 `--no-fail-fast`. A failed ordinary test does not suppress doctests when compilation succeeded.
@@ -37,8 +46,8 @@ Do not kill other developers' builds; developers use the common runner for heavy
 An eligible report requires the exact clean source snapshot to remain unchanged throughout
 the gate. Store logs and a versioned JSON report under ignored build output. Record commit,
 tree, base commit, OS, architecture, scope, UI-independence explanation, tool versions, selected
-test count, stage exit statuses and durations. The report must explicitly say when local UI
-tests were omitted. Publishing is a separate explicit operation.
+test count, selection reason, stage exit statuses and durations. The report must explicitly
+distinguish CLI and UI test coverage from prerequisite builds. Publishing is separate.
 
 ## Runtime budgets
 
@@ -47,7 +56,7 @@ tests were omitted. Publishing is a separate explicit operation.
 | Individual nextest test | 120 seconds |
 | CI test partition | 180 seconds |
 | Local CLI nextest run | 300 seconds |
-| Local workspace nextest run | 600 seconds |
+| Local UI or workspace nextest run | 600 seconds |
 | Doctest command after dependency preparation | 120 seconds |
 
 Slow tier (#738 P6, owner decision 2026-11-17 on the P1 stopgap): the only exceptions to
@@ -134,7 +143,7 @@ still-waiting first run picks the receipt up through its own grace-window poll a
 itself; a receipt published later than that window needs a new commit or a dispatch, like any
 missed receipt.
 
-| Local report OS | CI quality lanes (ci.yml) | Complete workspace tests (platform track) |
+| Local report OS | CI quality lanes (ci.yml) | Selected tests (platform track) |
 | --- | --- | --- |
 | Linux | macOS, Windows | Linux, macOS, Windows |
 | macOS | Linux, Windows | Linux, macOS, Windows |
@@ -146,18 +155,16 @@ the CI wall no longer waits for cross-platform test execution; two workflows spl
 validates a current local receipt exactly as before and selects the two operating systems other
 than the recorded local one for the compile-and-lint quality lanes (format, Clippy, fixtures,
 boundaries, docs on the primary lane), plus WASM, licences and the cold release gate; a single
-`CI verdict` remains the required check. `ci-platform.yml` runs the complete workspace on all
-three operating systems — nextest archives, existing per-platform partitions with the same fixed
-budgets, and full evidence uploads — on every integration push, on a nightly schedule and on
-manual dispatch, as a parallel track that does not wait inside the CI wall. A release is cut
-from an integration commit whose push has already passed the full track; dispatch remains
-available before a release. Per-PR cross-OS test execution is intentionally moved from the CI
-wall to that track: the PR's test evidence is the local receipt on its recorded OS, the quality
-lanes re-verify compilation and lint on the other two, and every integration push plus the
-nightly cadence executes the complete workspace everywhere. This selection is an OS-selection
-policy, not an expansion of the release target matrix; a local CLI-only receipt intentionally
-omits UI verification on the local OS for independent CLI changes and must not be described as
-full UI coverage on all three OSes. Every partition of a platform's canonical shard count must
+`CI verdict` remains the required check.
+
+For [#840](https://github.com/axisrow/BeamCraft/issues/840), the same verified scope selects
+Clippy and docs packages and, on integration pushes, `ci-platform.yml` test archives and
+doctests. Narrow evidence must cover the whole push from its previous tip. A planning
+failure stays red and falls back to full platform tests. UI archives include the matching CLI
+and worker binaries. The nightly and manual platform runs always cover the entire workspace.
+The platform track remains outside the PR wall on all three OSes, with the same fixed budgets
+and evidence uploads. Never advertise a narrow receipt as full coverage. Use a full platform
+run before release. Every partition of a platform's canonical shard count must
 run: dropping a partition for runner-capacity convenience is a coverage regression, not a
 scheduling choice.
 

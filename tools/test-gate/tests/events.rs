@@ -2,7 +2,7 @@
 //! Real Git events through the executable: no GitHub API or writes outside isolated fixtures.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use beamcraft_test_gate::{
-    git, github, process,
+    git, github, local, process,
     report::{self, Os, Report, STEPS, Scope, Stage},
 };
 use std::path::PathBuf;
@@ -24,6 +24,7 @@ impl Repo {
         ));
         let root = temp.join("repo");
         std::fs::create_dir_all(root.join("apps/beamcraft-cli/src")).unwrap();
+        std::fs::write(temp.join("outputs"), "").unwrap();
         let repo = Self { temp, root };
         repo.git(&["init", "-b", "master"]);
         repo.git(&["config", "user.name", "Gate test"]);
@@ -54,6 +55,8 @@ impl Repo {
             os: Os::Linux,
             arch: "x86_64".into(),
             scope: Scope::Full,
+            scope_reason: None,
+            cli_tested: true,
             ui_tested: true,
             ui_independent_reason: None,
             rustc: "rustc 1.99.1".into(),
@@ -96,11 +99,69 @@ fn plan(repo: &Repo, event: &str, payload: serde_json::Value) -> (Stage, String,
         .env("GITHUB_RUN_ATTEMPT", "1")
         .env("GITHUB_SHA", repo.git(&["rev-parse", "HEAD"]))
         .env("GITHUB_REPOSITORY", "test/repo")
-        .env_remove("GITHUB_OUTPUT");
+        .env("GITHUB_OUTPUT", repo.temp.join("outputs"));
     let result = process::run("plan", &mut cmd, &output, Duration::from_secs(10)).unwrap();
     let out = std::fs::read_to_string(output.join("plan.stdout.log")).unwrap();
     let err = std::fs::read_to_string(output.join("plan.stderr.log")).unwrap();
     (result, out, err)
+}
+
+#[test]
+fn planning_rechecks_both_sides_of_moves_and_the_entire_push() {
+    let r = Repo::new();
+    let base = r.git(&["rev-parse", "HEAD"]);
+    let ui = "apps/beamcraft-ui/src/app.rs";
+    std::fs::create_dir_all(r.root.join("apps/beamcraft-ui/src")).unwrap();
+    std::fs::write(r.root.join(ui), "// window\n").unwrap();
+    r.commit("window");
+    let mut receipt = r.report(&base);
+    receipt.scope = Scope::Ui;
+    receipt.cli_tested = false;
+    receipt.scope_reason = Some(report::selection([ui], None).1.into());
+    receipt.stages.push(Stage {
+        name: "ui-binaries".into(),
+        exit_code: 0,
+        elapsed_ms: 10,
+        timed_out: false,
+    });
+    let event = |report: &Report| {
+        serde_json::json!({"pull_request":{
+            "head":{"sha":report.commit},"base":{"sha":report.base},"body":report::with_report("",report).unwrap()
+        }})
+    };
+    let (status, _, err) = plan(&r, "pull_request", event(&receipt));
+    assert_eq!(status.exit_code, 0, "{err}");
+    let outputs = std::fs::read_to_string(r.temp.join("outputs")).unwrap();
+    assert!(
+        outputs.contains("scope=ui\npackages=-p beamcraft-ui\n"),
+        "{outputs}"
+    );
+
+    let window = receipt.commit.clone();
+    std::fs::create_dir_all(r.root.join("apps/beamcraft-cli/tests")).unwrap();
+    let cli = "apps/beamcraft-cli/tests/moved.rs";
+    r.git(&["mv", ui, cli]);
+    r.commit("cross-app rename");
+    let head = r.git(&["rev-parse", "HEAD"]);
+    let paths = local::changed_paths(&r.root, &window, &head).unwrap();
+    assert!(paths.iter().any(|p| p == ui) && paths.iter().any(|p| p == cli));
+    receipt.base = window;
+    receipt.commit = head.clone();
+    receipt.tree = r.git(&["rev-parse", "HEAD^{tree}"]);
+    assert_ne!(plan(&r, "pull_request", event(&receipt)).0.exit_code, 0);
+
+    r.git(&["rm", cli]);
+    r.commit("remove console test");
+    let mut deleted = r.report(&head);
+    deleted.scope = Scope::Cli;
+    deleted.ui_tested = false;
+    deleted.scope_reason = Some(report::selection([cli], None).1.into());
+    assert_eq!(plan(&r, "pull_request", event(&deleted)).0.exit_code, 0);
+    let outputs = std::fs::read_to_string(r.temp.join("outputs")).unwrap();
+    assert!(outputs.contains("scope=cli\npackages=-p beamcraft-cli -p beamcraft-usd-worker\n"));
+    // The last commit is CLI-only, but the complete range includes a UI deletion.
+    deleted.base = receipt.base;
+    assert_ne!(plan(&r, "pull_request", event(&deleted)).0.exit_code, 0);
 }
 
 #[test]
