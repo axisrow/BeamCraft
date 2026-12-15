@@ -81,17 +81,7 @@ fn publish(f: &Fixture, document_dir: &str, expected_head: &str) -> (i32, Json) 
     )
 }
 
-/// A fresh empty configuration directory under the fixture root: a choiceless export must
-/// resolve its drawing font from defaults, never from the real user settings, so the byte
-/// assertions below stay machine-independent.
-fn clean_config_dir(f: &Fixture) -> String {
-    let dir = f.shared.root.join("config-empty");
-    std::fs::create_dir_all(&dir).unwrap();
-    dir.to_str().unwrap().to_owned()
-}
-
 fn export(f: &Fixture, document_dir: &str, version: &str, out: &std::path::Path) -> (i32, Json) {
-    let config_dir = clean_config_dir(f);
     f.run(
         "export-drawing",
         &argv(&[
@@ -99,8 +89,6 @@ fn export(f: &Fixture, document_dir: &str, version: &str, out: &std::path::Path)
             document_dir.to_owned(),
             "--version-id".to_owned(),
             version.to_owned(),
-            "--config-dir".to_owned(),
-            config_dir,
             "--out".to_owned(),
             out.to_str().unwrap_or_default().to_owned(),
         ]),
@@ -239,8 +227,6 @@ fn export_pdf_prints_one_published_version_onto_a_deterministic_sheet() {
             "pdf".to_owned(),
             "--sheet".to_owned(),
             "a4".to_owned(),
-            "--config-dir".to_owned(),
-            clean_config_dir(&f),
             "--out".to_owned(),
             out.to_str().unwrap().to_owned(),
         ]),
@@ -270,8 +256,6 @@ fn export_pdf_prints_one_published_version_onto_a_deterministic_sheet() {
             "pdf".to_owned(),
             "--sheet".to_owned(),
             "a4".to_owned(),
-            "--config-dir".to_owned(),
-            clean_config_dir(&f),
             "--out".to_owned(),
             again.to_str().unwrap().to_owned(),
         ]),
