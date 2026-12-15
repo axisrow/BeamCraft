@@ -13,7 +13,7 @@
 use super::Drawing;
 use super::font::DrawingFont;
 use super::projection::{ALGORITHM, Projection};
-use super::svg::{MARGIN_MM, MAX_EXPORT_BYTES, TextFills, bounds, drafting_layers, stroke_groups};
+use super::svg::{MARGIN_MM, TextFills, bounds, drafting_layers, stroke_groups};
 use beamcraft_model::command::CommandError;
 use beamcraft_model::error::ErrorCode;
 use beamcraft_model::id::DocumentVersionId;
@@ -130,9 +130,16 @@ fn content_stream(paths: &[PagePath], fills: &[PageFill], origin_mm: [f64; 2]) -
     )
 }
 
+/// Largest exported PDF, per file, on every PDF surface (the sheet page and the loose
+/// drawing export). The drawing font setting raised only the SVG limit (upstream issue
+/// 954), so this cap keeps its own constant at the 256 KiB the fill-path pricing chose:
+/// bumping the SVG cap cannot move the PDF cap again.
+pub const MAX_PDF_BYTES: usize = 262_144;
+
 /// Writes one deterministic single-page PDF whose page box is `width_mm` by `height_mm`
 /// and whose painted paths are mapped from paper millimetres through `origin_mm`. The
-/// document carries no `/ID`, clock or random field; the byte cap matches the SVG export.
+/// document carries no `/ID`, clock or random field; the byte cap is this surface's own
+/// [`MAX_PDF_BYTES`], independent of the SVG export's.
 pub(super) fn write_page(
     width_mm: f64,
     height_mm: f64,
@@ -177,7 +184,7 @@ pub(super) fn write_page(
     pdf.push_str(&format!(
         "trailer\n<< /Size 6 /Root 1 0 R /Info 5 0 R >>\nstartxref\n{start_xref}\n%%EOF\n"
     ));
-    if pdf.len() > MAX_EXPORT_BYTES {
+    if pdf.len() > MAX_PDF_BYTES {
         return Err(CommandError::new(
             ErrorCode::LimitExceeded,
             "drawing_pdf",
@@ -357,13 +364,21 @@ mod tests {
     }
 
     #[test]
+    fn the_pdf_cap_stays_at_its_own_256_kib() {
+        // The drawing font setting raised the SVG limit to 50 MiB (upstream issue 954),
+        // and the decided record enforces the SVG file limit separately from the PDF one:
+        // bumping the SVG cap must never move this PDF cap again.
+        assert_eq!(MAX_PDF_BYTES, 262_144);
+    }
+
+    #[test]
     fn bytes_are_deterministic_structured_and_font_free() {
         let drawing = drawing("Member projection");
         let version = DocumentVersionId::parse(C).unwrap();
         let first = export(&drawing, version, &projection("1000")).unwrap();
         let second = export(&drawing, version, &projection("1000")).unwrap();
         assert_eq!(first, second);
-        assert!(first.len() <= MAX_EXPORT_BYTES);
+        assert!(first.len() <= MAX_PDF_BYTES);
         let text = std::str::from_utf8(&first).unwrap();
         assert!(text.starts_with("%PDF-1.4\n"));
         assert!(text.ends_with("%%EOF\n"));
