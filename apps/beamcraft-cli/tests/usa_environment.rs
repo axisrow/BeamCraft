@@ -135,7 +135,10 @@ fn the_shipped_usa_environment_lists_its_sections_and_provenance() {
     );
     assert_eq!(text(mc_info, "version"), "1");
     assert_eq!(text(mc_info, "licence"), "MPL-2.0");
-    assert!(!text(mc_info, "source").is_empty(), "the source is declared");
+    assert!(
+        !text(mc_info, "source").is_empty(),
+        "the source is declared"
+    );
     let mut entries = at(&listed, &["entries"]).array().unwrap().to_vec();
     assert_eq!(entries.len(), 256);
     let rest = f.ok(&[
