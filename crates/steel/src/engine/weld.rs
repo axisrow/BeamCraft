@@ -187,14 +187,28 @@ impl Parts {
             }
             Some(AssemblyWork::Join { assembly_id }) => {
                 // The secondary part attaches to the main part's assembly: the attach engine
-                // decides and declares the reads of the chain above the assembly, so a
-                // concurrent membership change anywhere on it conflicts.
+                // decides and declares the reads of the chain above the assembly, and the main
+                // part's own membership is read, so a concurrent detach of the main part
+                // cannot leave the secondary part in an assembly the main part has left.
                 let attach = self.membership.attach(&AttachToAssembly {
                     part_id: command.secondary_id,
                     assembly_id: *assembly_id,
                 })?;
                 footprint = footprint.union(attach.footprint)?;
+                footprint = footprint.union(Footprint::for_membership_read(&[command.main_id])?)?;
             }
+        }
+        if assembly.is_none()
+            && command.weld.location == WeldLocation::Workshop
+            && command.assemble == WeldAssemble::Auto
+        {
+            // Both parts already in one assembly: the weld only. The decision read the parts'
+            // membership, so a concurrent attach or detach of either part conflicts instead of
+            // welding a stale assembly state (the amendment's negative case 3).
+            footprint = footprint.union(Footprint::for_membership_read(&[
+                command.main_id,
+                command.secondary_id,
+            ])?)?;
         }
         Ok(WeldPlan {
             footprint,
@@ -569,6 +583,10 @@ mod tests {
                     .reads()
                     .contains(&entry(part, Group::Relationship))
             );
+            assert!(
+                plan.footprint
+                    .conflicts_with(&Footprint::for_part_of(part, &[]).unwrap())
+            );
         }
     }
 
@@ -593,12 +611,21 @@ mod tests {
                 .writes()
                 .contains(&entry(id(3), Group::Relationship))
         );
-        // A concurrent membership change of the third part or of the assembly conflicts.
-        for target in [id(6), id(3)] {
+        // A concurrent membership change of the third part, of the assembly, or of the main
+        // part conflicts: the join decides from the main part's membership too.
+        for target in [id(6), id(3), id(1)] {
             assert!(
                 plan.footprint
                     .reads()
                     .contains(&entry(target, Group::Relationship))
+            );
+        }
+        // The amendment's negative case 3: a concurrent membership write of either named part
+        // conflicts with the whole command.
+        for part in [id(1), id(6)] {
+            assert!(
+                plan.footprint
+                    .conflicts_with(&Footprint::for_part_of(part, &[]).unwrap())
             );
         }
     }
@@ -608,6 +635,33 @@ mod tests {
         let parts = assembled_parts();
         let plan = parts.plan(&workshop(1, 2), id(8)).unwrap();
         assert_eq!(plan.assembly, None);
+        // Only the weld's own groups are written.
+        assert_eq!(plan.footprint.writes().len(), 7);
+        assert!(
+            plan.footprint
+                .writes()
+                .iter()
+                .all(|e| e.target == Target::Element(id(9)))
+        );
+        // The decision read the parts' membership: a concurrent attach or detach of either
+        // part conflicts instead of welding a stale assembly state.
+        for part in [id(1), id(2)] {
+            assert!(
+                plan.footprint
+                    .reads()
+                    .contains(&entry(part, Group::Relationship))
+            );
+            assert!(
+                plan.footprint
+                    .conflicts_with(&Footprint::for_part_of(part, &[]).unwrap())
+            );
+        }
+        // Off and site keep the bare weld footprint: no membership reads there.
+        let off = CreateWeld {
+            assemble: WeldAssemble::Off,
+            ..workshop(1, 2)
+        };
+        let plan = parts.plan(&off, id(8)).unwrap();
         assert_eq!(
             plan.footprint,
             Footprint::for_weld(id(9), [id(1), id(2)]).unwrap()

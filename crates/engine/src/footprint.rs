@@ -458,6 +458,30 @@ impl Footprint {
         Ok(footprint)
     }
 
+    /// The membership reads of the weld assembly amendment: the lifecycle and relationships of
+    /// each named part, nothing written. A workshop weld decides from the parts' current
+    /// assemblies even when it writes no membership itself (both parts already in one
+    /// assembly, the weld only) or writes one part's membership while deciding from the
+    /// other's (the second part joins the main part's assembly), so a concurrent attach or
+    /// detach of either part must conflict (the amendment's negative case 3).
+    pub fn for_membership_read(parts: &[ElementId]) -> Result<Self, CommandError> {
+        let mut reads = BTreeSet::new();
+        for id in parts {
+            for group in [Group::Lifecycle, Group::Relationship] {
+                reads.insert(Entry {
+                    target: Target::Element(*id),
+                    group,
+                });
+            }
+        }
+        let footprint = Self {
+            reads,
+            writes: BTreeSet::new(),
+        };
+        footprint.check_bound()?;
+        Ok(footprint)
+    }
+
     /// The footprint of `ExplodeAssembly` (A16): the assembly element is deleted, so its whole
     /// authored state is written ([`Self::for_delete`]), and every direct part's `part-of` record
     /// is removed, so each part's relationship group is written and its lifecycle and
