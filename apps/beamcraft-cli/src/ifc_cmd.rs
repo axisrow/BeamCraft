@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: MPL-2.0
 // SPDX-FileCopyrightText: 2026 Apibim
 
-//! The IFC input commands: `ifc-inspect` and `ifc-shapes`, both read-only over one
-//! received IFC file. `ifc-inspect` prints one JSON object pinning what the bytes declare
-//! (XR-SOURCE-002): the original-byte SHA-256 and size, the declared schema, the descriptive
-//! header, the entity and GlobalId inventories, the declared length unit and the explicit
-//! loss list. `ifc-shapes` reads the placed triangle bodies: products, placement chains,
-//! tessellations and per-body counts and bounds in millimetres. Neither opens a store,
-//! writes anything or converts anything into BeamCraft's own model; the same bytes answer
-//! with the same JSON.
+//! The IFC input commands: `ifc-inspect`, `ifc-shapes` and `ifc-convert`. The first two are
+//! read-only over one received IFC file. `ifc-inspect` prints one JSON object pinning what
+//! the bytes declare (XR-SOURCE-002): the original-byte SHA-256 and size, the declared
+//! schema, the descriptive header, the entity and GlobalId inventories, the declared length
+//! unit and the explicit loss list. `ifc-shapes` reads the placed triangle bodies: products,
+//! placement chains, tessellations and per-body counts and bounds in millimetres.
+//! `ifc-convert` (E04/X05 slice 1) converts one IFC4 delivery into one read-only USD
+//! reference layer written to `--output` plus the loaded/skipped report JSON; it touches no
+//! store and builds no native element. All three answer with the same JSON for the same
+//! bytes; `ifc-inspect` and `ifc-shapes` write nothing.
 
 use crate::plate_cmd::{invalid, num};
 use crate::report::report;

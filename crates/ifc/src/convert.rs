@@ -10,8 +10,13 @@
 //! in `AGENTS.md` §5 and `ATTRIBUTION.md`), and scans the emitted layer with bounded budgets so
 //! the report can say what was loaded and what of the input never appeared in it.
 //!
-//! Budgets: the input and the converted layer are each capped at [`MAX_CONVERSION_BYTES`]
-//! (500 MiB, owner decision of 2026-12-12, measured separately). The converted layer authors
+//! Budgets: the input is capped at [`MAX_CONVERSION_BYTES`] (500 MiB, owner decision of
+//! 2026-12-12) before any read; the converted layer is capped at the same value, checked
+//! after the exporter has emitted it — the 33.0.0 exporter builds the complete layer as
+//! one string, so peak memory scales with the emitted layer, and a layer over the ceiling
+//! is refused and dropped only after that. The workflow's ceilings are met; the tighter
+//! resource bound (emission that stops at the ceiling) is follow-up work for the
+//! stored-reference slice, recorded in the study note. The converted layer authors
 //! `metersPerUnit = 1` and `upAxis = "Z"` — metres in BeamCraft's own Z-up frame; a wrapper
 //! that reads it at millimetre scale applies the explicit units correction of the reference
 //! workflow (R01), never an edit of the layer.
@@ -33,9 +38,12 @@ pub const MAX_CONVERSION_BYTES: u64 = 500 * 1024 * 1024;
 /// classes are counted into [`ConversionOutput::classes_beyond_cap`] without naming them.
 pub const MAX_CLASSES: usize = read::MAX_DISTINCT_NAMES;
 
-/// Largest number of skipped input classes listed; further classes collapse into the
-/// truncation flag.
-pub const MAX_SKIPPED_LISTED: usize = read::MAX_LISTED;
+/// Largest number of skipped input classes listed. The list is a subset of the input
+/// inventory, so it shares the inventory's own distinct-name budget and cannot exceed it:
+/// the inventory caps its named classes at the same value and counts the rest as unnamed
+/// instances. The truncation flag stays as the divergence guard for the day the two
+/// budgets drift apart.
+pub const MAX_SKIPPED_LISTED: usize = read::MAX_DISTINCT_NAMES;
 
 /// The metres-per-unit value the admitted converter version authors on every layer
 /// (metres; pinned by the unit test on the emitted text).
@@ -147,7 +155,12 @@ pub struct Conversion {
 
 /// Converts one received IFC4 file into a read-only USD reference layer and its report.
 /// The same bytes answer with the same layer and the same report. Linear in the input and
-/// output sizes; every allocation is bounded by the module constants.
+/// output sizes. The input side is capped before any read; the output side is checked
+/// *after* the exporter has built the whole layer, so peak memory scales with the emitted
+/// layer, not only with [`MAX_CONVERSION_BYTES`] — the exporter of 33.0.0 meshes the model
+/// and serializes the complete layer before returning it. The stored-reference slice owes
+/// a tighter bound (a pre-flight size projection or an upstream writer that stops at the
+/// ceiling); recorded in the study note.
 pub fn convert(bytes: &[u8]) -> Result<Conversion, ConvertError> {
     convert_within(bytes, MAX_CONVERSION_BYTES, MAX_CONVERSION_BYTES)
 }
@@ -171,6 +184,10 @@ pub fn convert_within(
     let digest = input.digest;
     let source_bytes = input.bytes;
     let layer = export(bytes)?;
+    // The output ceiling is enforced after emission: the exporter of 33.0.0 returns the
+    // complete layer as one string, so an oversized delivery is fully meshed and
+    // serialized here before it is refused and dropped (peak memory scales with the
+    // emitted layer; the study note records the follow-up that closes this gap).
     let layer_bytes = u64::try_from(layer.len()).unwrap_or(u64::MAX);
     if layer_bytes > output_cap {
         return Err(ConvertError::OutputTooLarge);
@@ -238,7 +255,6 @@ fn scan_layer(layer: &str) -> ConversionOutput {
         global_id_count: 0,
     };
     const CLASS_MARKER: &str = r#"ifc:class = ""#;
-    const GLOBAL_ID_MARKER: &str = r#"ifc:GlobalId = ""#;
     for line in layer.split('\n') {
         let line = line.trim_start();
         let mut rest = line;
@@ -268,7 +284,16 @@ fn scan_layer(layer: &str) -> ConversionOutput {
                 out.classes_beyond_cap += 1;
             }
         }
-        if rest.contains(GLOBAL_ID_MARKER) {
+        // An attribute line is `custom string <name> = "<escaped value>"; the identity
+        // count reads the attribute's own name, so a value that merely embeds the marker
+        // text (a crafted `ifc:Name`) can never raise the count, and a value that holds an
+        // empty or quoted string does not count as an identity either.
+        if let Some(after) = rest.strip_prefix("custom string ")
+            && let Some((name, value)) = after.split_once(" = \"")
+            && name == "ifc:GlobalId"
+            && !value.is_empty()
+            && !value.starts_with('"')
+        {
             out.global_id_count += 1;
         }
     }
@@ -395,6 +420,60 @@ mod tests {
             convert(units_only_ifc().as_bytes()).err(),
             Some(ConvertError::NoRenderGeometry)
         );
+    }
+
+    #[test]
+    fn the_skipped_list_shares_the_inventory_budget() {
+        // A real delivery carries more helper classes than a diagnostic-sample budget:
+        // 2049 distinct fake classes beside the plate's own entities. The input inventory
+        // caps its named classes at the same budget the list rides, so the list carries
+        // every named class the layer never emitted and the truncation flag stays false;
+        // the named-input overflow is the inventory's `unclassified_instances`.
+        let mut extra = String::new();
+        for n in 0..2049 {
+            extra.push_str(&format!("#{0}=IFCFAKECLASS{0}(*);\n", 100 + n));
+        }
+        let file = plate_ifc().replace(
+            "ENDSEC;\nEND-ISO-10303-21;\n",
+            &format!("{extra}ENDSEC;\nEND-ISO-10303-21;\n"),
+        );
+        let out = convert(file.as_bytes()).ok().unwrap();
+        assert!(out.input.unclassified_instances > 0, "{:?}", out.input);
+        assert!(out.input.entity_names.len() <= MAX_SKIPPED_LISTED);
+        let loaded: std::collections::BTreeSet<String> = out
+            .output
+            .classes
+            .keys()
+            .map(|name| name.to_uppercase())
+            .collect();
+        let expected: Vec<(String, u64)> = out
+            .input
+            .entity_names
+            .iter()
+            .filter(|(name, _)| !loaded.contains(&name.to_uppercase()))
+            .map(|(name, count)| (name.clone(), *count))
+            .collect();
+        assert!(!expected.is_empty());
+        assert_eq!(out.skipped_classes, expected);
+        assert!(!out.skipped_truncated);
+    }
+
+    #[test]
+    fn the_layer_scan_caps_classes_and_counts_global_ids_by_attribute_name() {
+        let mut layer = String::from("#usda 1.0\n");
+        for n in 0..(MAX_CLASSES + 2) {
+            layer.push_str(&format!("custom string ifc:class = \"IfcFake{n}\"\n"));
+        }
+        // One real identity; the crafted values that embed the marker text, the empty
+        // value and the quoted-empty value must never raise the count.
+        layer.push_str("custom string ifc:GlobalId = \"1Anr5VMOX0PO8jvHqZabcd\"\n");
+        layer.push_str("custom string ifc:Name = \"ifc:GlobalId = \"\n");
+        layer.push_str("custom string ifc:Name = \"ifc:GlobalId = 1\"\n");
+        layer.push_str("custom string ifc:GlobalId = \"\"\n");
+        let out = scan_layer(&layer);
+        assert_eq!(out.classes.len(), MAX_CLASSES);
+        assert_eq!(out.classes_beyond_cap, 2);
+        assert_eq!(out.global_id_count, 1);
     }
 
     #[test]

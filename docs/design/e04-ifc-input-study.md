@@ -78,6 +78,15 @@ Facts the layer and report pin:
   reference workflow (`correct-reference-units --meters-per-unit 1 --up-axis Z`), never
   through an edit of the layer. The declared values are module constants pinned by tests
   against the emitted text.
+- **Budgets and their present shape.** The input is capped at 500 MiB before any read.
+  The converted layer is capped at the same 500 MiB, checked after the exporter has
+  emitted it: the 33.0.0 exporter builds the complete layer as one string, so peak memory
+  scales with the emitted layer and an oversized delivery is fully meshed and serialized
+  before it is refused and dropped. The ceilings of the owner decision are enforced; the
+  tighter resource bound — an emission that stops at the ceiling, by a pre-flight size
+  projection or an upstream writer API — is follow-up work recorded for the
+  stored-reference slice, whose budgets must "support both ceilings with bounded resource
+  use" (2026-12-12 decision).
 - **The plain baked path.** The conversion runs the exporter without prototypes and without
   material-layer slicing (`instancing = false`, `layer_slicing = false`): every geometry
   occurrence is baked, so the layer composes without intra-file references. Instancing is a
