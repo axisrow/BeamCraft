@@ -2,7 +2,7 @@
 //! Real Cargo/nextest stages, fresh inventories and exact-source verification.
 
 use crate::{
-    Result, capture, fail, git, process, read,
+    Result, capture, fail, git, process, queue, read,
     report::{NEXTEST_VERSION, Os, Report, Scope, Stage, cli_paths, oid},
 };
 use quick_xml::{Reader, events::Event};
@@ -27,6 +27,10 @@ pub struct Options {
     pub report: Option<PathBuf>,
     /// The existing sync's staged, uncommitted merge rather than an ordinary clean HEAD.
     pub staged_merge: bool,
+    /// Join the shared gate queue and wait for this worktree's turn before the gate.
+    pub wait: bool,
+    /// Require the shared quiet window before attempting to take the gate lock.
+    pub quiet_window: bool,
 }
 
 /// Source identity before and after a gate.
@@ -204,8 +208,18 @@ pub fn nextest(
     command
 }
 
-fn stage(name: &str, command: &mut Command, output: &Path, limit: Duration) -> Stage {
-    match process::run(name, command, output, limit) {
+pub(crate) fn stage(name: &str, command: &mut Command, output: &Path, limit: Duration) -> Stage {
+    supervised(name, command, output, limit, None)
+}
+
+fn supervised(
+    name: &str,
+    command: &mut Command,
+    output: &Path,
+    limit: Duration,
+    guard: Option<&process::Gate<'_>>,
+) -> Stage {
+    match process::run_with(name, command, output, limit, guard) {
         Ok(result) => result,
         Err(error) => {
             eprintln!("gate: {name}: {error}");
@@ -345,6 +359,44 @@ pub fn junit(text: &str) -> Result<TestResult> {
     })
 }
 
+/// Tests slower than `limit` in a JUnit report, slowest first, each as `name 118s`.
+pub fn slow_tests(text: &str, limit: Duration) -> Result<Vec<String>> {
+    let mut reader = Reader::from_str(text);
+    let mut slow = Vec::new();
+    loop {
+        match reader.read_event()? {
+            Event::Start(e) | Event::Empty(e) if e.name().as_ref() == b"testcase" => {
+                let (mut name, mut class, mut time) = (None, None, 0.0);
+                let normalize = |attr: quick_xml::events::attributes::Attribute<'_>| {
+                    attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                        .map(|value| value.into_owned())
+                };
+                for attr in e.attributes() {
+                    let attr = attr?;
+                    match attr.key.as_ref() {
+                        b"name" => name = Some(normalize(attr)?),
+                        b"classname" => class = Some(normalize(attr)?),
+                        b"time" => time = normalize(attr)?.parse::<f64>()?,
+                        _ => {}
+                    }
+                }
+                let elapsed = Duration::try_from_secs_f64(time)?;
+                if elapsed > limit {
+                    let name = match class {
+                        Some(class) => format!("{class}::{}", name.unwrap_or_default()),
+                        None => name.unwrap_or_default(),
+                    };
+                    slow.push((elapsed, format!("{name} {}s", elapsed.as_secs())));
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    slow.sort_by_key(|(elapsed, _)| std::cmp::Reverse(*elapsed));
+    Ok(slow.into_iter().map(|(_, name)| name).collect())
+}
+
 fn finish_tests(step: &mut Stage, output: &Path, expected: u64, budget_ms: u64) -> u64 {
     match read(&output.join("junit.xml")).and_then(|text| junit(&text)) {
         Ok(result) => {
@@ -369,10 +421,76 @@ fn finish_tests(step: &mut Stage, output: &Path, expected: u64, budget_ms: u64) 
     }
 }
 
-/// Executes and records the full local gate, retaining failed reports for diagnosis.
-pub fn check(root: &Path, options: Options) -> Result<PathBuf> {
+/// Executes and records the full local gate, retaining failed reports for diagnosis. A gate in
+/// the shared queue holds its slot for the run and leaves a line in the queue's run log; without
+/// a queue, and for the owner's no-PR sync, the gate is exactly what it always was.
+/// The child inherits its supervisor's stdout; only the runner returns a path.
+pub fn check(
+    root: &Path,
+    options: Options,
+    ticket_path: Option<PathBuf>,
+) -> Result<Option<PathBuf>> {
     let jobs = max_jobs(std::env::var_os("BEAMCRAFT_GATE_MAX_JOBS").as_deref())?;
-    let _lock = process::lock()?;
+    let mut slot = None;
+    // The child must finish the same request even if the setting changes after launch.
+    if !options.staged_merge && (ticket_path.is_some() || options.wait || queue::automatic(root)?) {
+        let dir = queue::directory()?;
+        let stale =
+            queue::stale_after(std::env::var_os("BEAMCRAFT_GATE_QUEUE_STALE_SECS").as_deref())?;
+        let Some(path) = ticket_path else {
+            preflight(root, &options, jobs)?;
+            let path = queue::reserve(&dir, root, stale)?;
+            queue::supervise(&path, stale)?;
+            return Ok(None);
+        };
+        let state = if options.quiet_window && cfg!(any(target_os = "linux", target_os = "macos")) {
+            queue::State::WaitingLoad
+        } else {
+            queue::State::Ready
+        };
+        let ticket = queue::Ticket::claim(&dir, &root.to_string_lossy(), &path, stale, state)?;
+        slot = Some(queue::Holder::start(ticket, options.scope)?);
+    }
+    let direct;
+    let guard = match &slot {
+        Some(s) => process::Gate {
+            lock: &s.lock,
+            ticket: Some(&s.ticket),
+        },
+        None => {
+            direct = process::lock()?;
+            process::Gate {
+                lock: &direct,
+                ticket: None,
+            }
+        }
+    };
+    let (path, report) = stages(root, options, jobs, &guard)?;
+    let verdict = report.validate();
+    if let (Some(slot), Some(output)) = (&mut slot, path.parent()) {
+        let gate_ms = report
+            .stages
+            .iter()
+            .fold(0_u64, |sum, stage| sum.saturating_add(stage.elapsed_ms));
+        let slow = read(&output.join("junit.xml"))
+            .and_then(|text| slow_tests(&text, queue::SLOW_TEST))
+            .unwrap_or_default();
+        slot.record(gate_ms, slow, verdict.is_ok());
+    }
+    verdict?;
+    Ok(Some(path))
+}
+
+/// Everything a gate needs before its first stage, asked without taking the lock.
+fn preflight(root: &Path, options: &Options, jobs: Option<u32>) -> Result<()> {
+    source(root, options)?;
+    report_file(root, options)?;
+    tool_versions(root, jobs)?;
+    Ok(())
+}
+
+/// The clean source and its integration base, or the reason this worktree cannot run a gate.
+fn source(root: &Path, options: &Options) -> Result<(Snapshot, String)> {
     if options.scope == Scope::Full && std::env::var_os("BEAMCRAFT_THEME").is_some() {
         return fail("unset BEAMCRAFT_THEME for a full gate: it suppresses theme acceptance tests");
     }
@@ -418,8 +536,13 @@ pub fn check(root: &Path, options: Options) -> Result<PathBuf> {
             );
         }
     }
+    Ok((before, base))
+}
+
+/// The fresh report file of this gate; an existing report directory is refused.
+fn report_file(root: &Path, options: &Options) -> Result<PathBuf> {
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
-    let report_path = options.report.unwrap_or_else(|| {
+    let report_path = options.report.clone().unwrap_or_else(|| {
         root.join(format!(
             "target/test-gate/{stamp}-{}/report.json",
             std::process::id()
@@ -436,22 +559,45 @@ pub fn check(root: &Path, options: Options) -> Result<PathBuf> {
     if output.exists() {
         return fail("report directory already exists; each gate needs fresh evidence");
     }
-    std::fs::create_dir_all(output)?;
+    Ok(report_path)
+}
+
+/// The tool versions a report records; the nextest release is pinned.
+fn tool_versions(root: &Path, jobs: Option<u32>) -> Result<(String, String, String)> {
     let rustc = capture(Command::new("rustc").arg("--version"))?;
     let cargo_version = capture(cargo(root, jobs).arg("--version"))?;
     let nextest_version = capture(cargo(root, jobs).args(["nextest", "--version"]))?;
     if nextest_version.split_whitespace().nth(1) != Some(NEXTEST_VERSION) {
         return fail("install cargo-nextest 0.9.149 before running the gate");
     }
+    Ok((rustc, cargo_version, nextest_version))
+}
+
+/// Runs the stages of a committed-source check and writes its report, valid or not. The checks
+/// of `preflight` run again here, under the lock.
+fn stages(
+    root: &Path,
+    options: Options,
+    jobs: Option<u32>,
+    guard: &process::Gate<'_>,
+) -> Result<(PathBuf, Report)> {
+    let (before, base) = source(root, &options)?;
+    let report_path = report_file(root, &options)?;
+    let output = report_path
+        .parent()
+        .ok_or("report needs a parent directory")?;
+    std::fs::create_dir_all(output)?;
+    let (rustc, cargo_version, nextest_version) = tool_versions(root, jobs)?;
     let cfg = config(root, output)?;
     let selection = options.scope.cargo_args();
-    let mut stages = vec![stage(
+    let run =
+        |name, command: &mut Command, limit| supervised(name, command, output, limit, Some(guard));
+    let mut stages = vec![run(
         "format",
         cargo(root, jobs).args(["fmt", "--all", "--", "--check"]),
-        output,
         BUILD_LIMIT,
     )];
-    stages.push(stage(
+    stages.push(run(
         "clippy",
         cargo(root, jobs).arg("clippy").args(selection).args([
             "--all-targets",
@@ -460,15 +606,13 @@ pub fn check(root: &Path, options: Options) -> Result<PathBuf> {
             "-D",
             "warnings",
         ]),
-        output,
         BUILD_LIMIT,
     ));
-    let prepare = stage(
+    let prepare = run(
         "prepare",
         nextest(root, "list", options.scope.profile(), &cfg, jobs)
             .args(selection)
             .args(["--locked", "--message-format", "json"]),
-        output,
         BUILD_LIMIT,
     );
     let prepared = prepare.exit_code == 0;
@@ -484,7 +628,7 @@ pub fn check(root: &Path, options: Options) -> Result<PathBuf> {
         0
     };
     let mut tests = if expected > 0 {
-        stage(
+        run(
             "tests",
             nextest(root, "run", options.scope.profile(), &cfg, jobs)
                 .args(selection)
@@ -496,7 +640,6 @@ pub fn check(root: &Path, options: Options) -> Result<PathBuf> {
                     "--no-tests",
                     "fail",
                 ]),
-            output,
             BUILD_LIMIT,
         )
     } else {
@@ -510,14 +653,13 @@ pub fn check(root: &Path, options: Options) -> Result<PathBuf> {
     let executed = finish_tests(&mut tests, output, expected, options.scope.budget_ms());
     stages.push(tests);
     let mut docs = if prepared {
-        stage(
+        run(
             "doctests",
             cargo(root, jobs).arg("test").args(selection).args([
                 "--doc",
                 "--locked",
                 "--no-fail-fast",
             ]),
-            output,
             DOC_LIMIT,
         )
     } else {
@@ -538,14 +680,13 @@ pub fn check(root: &Path, options: Options) -> Result<PathBuf> {
         docs.exit_code = 0;
     }
     stages.push(docs);
-    stages.push(stage(
+    stages.push(run(
         "docs",
         cargo(root, jobs)
             .arg("doc")
             .args(selection)
             .args(["--no-deps", "--locked"])
             .env("RUSTDOCFLAGS", "-D warnings"),
-        output,
         BUILD_LIMIT,
     ));
     let ignored_tests = if prepared {
@@ -580,8 +721,7 @@ pub fn check(root: &Path, options: Options) -> Result<PathBuf> {
     };
     std::fs::write(&report_path, serde_json::to_vec_pretty(&report)?)?;
     eprintln!("gate: report {}", report_path.display());
-    report.validate()?;
-    Ok(report_path)
+    Ok((report_path, report))
 }
 
 /// Builds a CI archive and checks doctests, preserving both failure statuses.
