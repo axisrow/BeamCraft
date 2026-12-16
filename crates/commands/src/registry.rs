@@ -1951,6 +1951,18 @@ pub const COMMANDS: &[Command] = &[
         &[req("--source", "FILE")],
     ),
     entry(
+        Route::Ifc,
+        "ifc",
+        "ifc-convert",
+        Access::Write,
+        Ids::None,
+        &[
+            req("--source", "FILE"),
+            req("--output", "FILE"),
+            opt("--overwrite", ""),
+        ],
+    ),
+    entry(
         Route::Numbering,
         "numbering",
         "preview-numbering",

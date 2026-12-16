@@ -1,7 +1,7 @@
-# cargo-deny policy. Third-party dependencies use permissive licences only.
-# MPL-2.0 is allowed only for the explicitly listed BeamCraft workspace packages.
+# cargo-deny policy. Third-party dependencies use permissive licences by default.
+# MPL-2.0 is scoped to listed BeamCraft workspace packages and the IFClite exception.
 # Third-party copyleft (GPL, AGPL, LGPL) is never linked.
-# Copyleft tools may run only as external oracle processes. See AGENTS.md.
+# Tools under those licences may run only as external oracle processes. See AGENTS.md.
 # Official OpenUSD TOST use has a scoped exception in AGENTS.md section 1.2.
 # U01 adds exactly openusd 0.8.0 to this Cargo graph. TOST is not allowed globally;
 # its exact package exception and file-level provenance are recorded below and in ATTRIBUTION.md.
@@ -113,6 +113,27 @@ allow = ["MIT", "LicenseRef-TOST-1.0"]
 [[licenses.exceptions]]
 name = "beamcraft-test-gate"
 version = "0.0.1"
+allow = ["MPL-2.0"]
+
+# E04/X05: IFClite Rust USD export and its three required IFClite crates.
+[[licenses.exceptions]]
+name = "ifc-lite-core"
+version = "=33.0.0"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+name = "ifc-lite-export"
+version = "=33.0.0"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+name = "ifc-lite-geometry"
+version = "=33.0.0"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+name = "ifc-lite-processing"
+version = "=33.0.0"
 allow = ["MPL-2.0"]
 
 [bans]

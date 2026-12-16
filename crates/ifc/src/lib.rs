@@ -17,9 +17,14 @@
 //! * [`shapes`]: a bounded reader of the placed triangle bodies of a received file: products,
 //!   placement chains, tessellations, units — in millimetres, with explicit losses. It also
 //!   builds no elements; what a converter admits stays an owner decision.
+//! * [`convert`]: the read-only IFC4 reference conversion (E04/X05 slice 1): the admitted
+//!   IFClite exporter turns one IFC4 delivery into one read-only USD layer and a report of
+//!   the loaded and skipped content, under the workflow's 500 MiB caps. Nothing becomes a
+//!   native element and nothing is editable.
 //! * [`verify`]: a structural reader used by tests to check a written file. It is a test
 //!   harness (E01 section 1.3), not an importer: nothing in BeamCraft builds elements from it.
 
+pub mod convert;
 mod emit;
 pub mod guid;
 pub mod model;
