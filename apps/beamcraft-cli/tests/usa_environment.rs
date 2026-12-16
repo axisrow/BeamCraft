@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 // SPDX-FileCopyrightText: 2026 Apibim
-// The shipped USA environment holds the real ASTM A6/A6M-05a W, HP, S, C and L nominal
+// The shipped USA environment holds the real ASTM A6/A6M-05a W, HP, S, C, MC and L nominal
 // dimensions (the standard's own SI column), re-entered by hand as our own data, with the
-// Nucor-Yamato catalog as the radius source and the row cross-check (for the L shapes also
-// the designation form and the availability filter, the owner decision of 2026-12-11);
-// provenance and licence are in `ATTRIBUTION.md` and in the libraries' own metadata. The
-// expected areas and masses in this file are the standard's published values.
+// Nucor-Yamato catalog as the radius source and the row cross-check (for the L and MC shapes
+// also the designation form and the availability filter, the owner decisions of 2026-12-11
+// and 2026-12-15); provenance and licence are in `ATTRIBUTION.md` and in the libraries' own
+// metadata. The expected areas and masses in this file are the standard's published values.
 
 //! The `usa` environment end to end through the real `beamcraft` binary (#708, profiles
 //! slice): it is listed with its provenance beside its material library, a project created
@@ -78,7 +78,7 @@ fn num(json: &Json, path: &[&str]) -> f64 {
 #[test]
 fn the_shipped_usa_environment_lists_its_sections_and_provenance() {
     let f = Fixture::new();
-    // The environment lists 363 entries, over the 256-entry page cap, so the second page
+    // The environment lists 376 entries, over the 256-entry page cap, so the second page
     // completes the listing before the per-entry assertions.
     let listed = f.ok(&[
         "list-library",
@@ -89,13 +89,14 @@ fn the_shipped_usa_environment_lists_its_sections_and_provenance() {
     ]);
     assert_eq!(text(&listed, "outcome"), "library");
     assert_eq!(text(at(&listed, &["environment"]), "id"), "usa");
-    assert_eq!(num(&listed, &["entry_count"]), 363.0);
+    assert_eq!(num(&listed, &["entry_count"]), 376.0);
     assert_eq!(at(&listed, &["shadowed"]).array().unwrap().len(), 0);
-    // The environment carries three profile libraries beside its material library, in the
+    // The environment carries four profile libraries beside its material library, in the
     // order its file lists them: the S and C shapes first, the W and HP shapes second, the
-    // L shapes the Nucor-Yamato catalog rolls third.
+    // L shapes the Nucor-Yamato catalog rolls third, the MC shapes the same catalog rolls
+    // fourth.
     let libraries = at(&listed, &["libraries"]).array().unwrap();
-    assert_eq!(libraries.len(), 3);
+    assert_eq!(libraries.len(), 4);
     let sc_info = at(&libraries[0], &["library"]);
     assert_eq!(text(sc_info, "id"), "usa-astm-a6-s-c-profiles");
     assert_eq!(
@@ -126,6 +127,18 @@ fn the_shipped_usa_environment_lists_its_sections_and_provenance() {
     assert_eq!(text(l_info, "version"), "1");
     assert_eq!(text(l_info, "licence"), "MPL-2.0");
     assert!(!text(l_info, "source").is_empty(), "the source is declared");
+    let mc_info = at(&libraries[3], &["library"]);
+    assert_eq!(text(mc_info, "id"), "usa-astm-a6-mc-profiles");
+    assert_eq!(
+        text(mc_info, "title"),
+        "USA hot-rolled sections (ASTM A6/A6M: MC)"
+    );
+    assert_eq!(text(mc_info, "version"), "1");
+    assert_eq!(text(mc_info, "licence"), "MPL-2.0");
+    assert!(
+        !text(mc_info, "source").is_empty(),
+        "the source is declared"
+    );
     let mut entries = at(&listed, &["entries"]).array().unwrap().to_vec();
     assert_eq!(entries.len(), 256);
     let rest = f.ok(&[
@@ -137,9 +150,9 @@ fn the_shipped_usa_environment_lists_its_sections_and_provenance() {
         "--limit",
         "256",
     ]);
-    assert_eq!(num(&rest, &["entry_count"]), 363.0);
+    assert_eq!(num(&rest, &["entry_count"]), 376.0);
     entries.extend(at(&rest, &["entries"]).array().unwrap().iter().cloned());
-    assert_eq!(entries.len(), 363);
+    assert_eq!(entries.len(), 376);
     // Every catalogue figure below is the standard's published SI value; the radius is the
     // Nucor-Yamato catalog's, in millimetres.
     let entry = |designation: &str| {
@@ -245,6 +258,31 @@ fn the_shipped_usa_environment_lists_its_sections_and_provenance() {
     close(num(warning, &["relative_difference"]), 0.0103, 0.001);
     assert_eq!(num(warning, &["threshold"]), 0.01);
     assert_eq!(num(warning, &["threshold_percent"]), 1.0);
+    // The MC shapes ride the fourth library as parallel-flange channel rows, named the way
+    // the Nucor-Yamato catalog's metric pages spell them, with the catalog's fillet radius
+    // and no slope (the catalog's notes state the MC slope varies and no admitted source
+    // prints it per row); the closed form stays inside the one-percent declared-area bound
+    // on every row, so the warning is null.
+    let mc86 = entry("MC460x86");
+    assert_eq!(text(mc86, "library_id"), "usa-astm-a6-mc-profiles");
+    assert_eq!(num(mc86, &["parameters_mm", "h"]), 457.0);
+    assert_eq!(num(mc86, &["parameters_mm", "b"]), 107.0);
+    assert_eq!(num(mc86, &["parameters_mm", "tw"]), 17.8);
+    assert_eq!(num(mc86, &["parameters_mm", "tf"]), 15.9);
+    assert_eq!(num(mc86, &["parameters_mm", "r"]), 16.0);
+    assert_eq!(num(mc86, &["area_mm2"]), 11000.0);
+    assert_eq!(num(mc86, &["mass_per_meter_kg"]), 86.0);
+    assert_eq!(mc86.get("declared_area_warning").unwrap(), &Json::Null);
+    let mc46 = entry("MC310x46");
+    assert_eq!(text(mc46, "library_id"), "usa-astm-a6-mc-profiles");
+    assert_eq!(num(mc46, &["parameters_mm", "h"]), 305.0);
+    assert_eq!(num(mc46, &["parameters_mm", "b"]), 93.0);
+    assert_eq!(num(mc46, &["parameters_mm", "tw"]), 9.4);
+    assert_eq!(num(mc46, &["parameters_mm", "tf"]), 17.8);
+    assert_eq!(num(mc46, &["parameters_mm", "r"]), 13.0);
+    assert_eq!(num(mc46, &["area_mm2"]), 5890.0);
+    assert_eq!(num(mc46, &["mass_per_meter_kg"]), 46.0);
+    assert_eq!(mc46.get("declared_area_warning").unwrap(), &Json::Null);
 }
 
 #[test]
@@ -285,6 +323,13 @@ fn a_project_created_with_the_usa_environment_resolves_its_designations() {
             .is_file(),
         "the project copy holds the ASTM A6/A6M L library"
     );
+    assert!(
+        std::path::Path::new(&store)
+            .join("environment")
+            .join("profiles-astm-a6-mc.usda")
+            .is_file(),
+        "the project copy holds the ASTM A6/A6M MC library"
+    );
 
     // The designation round rides one process: a designation of the pack resolves through
     // the project's own environment copy, with no --library option naming any file, and
@@ -301,7 +346,7 @@ fn a_project_created_with_the_usa_environment_resolves_its_designations() {
         f64,
         f64,
     );
-    let cases: [Designation; 9] = [
+    let cases: [Designation; 10] = [
         (
             "beam", "0,0,0", "6000,0,0", "W12X40", "A992", 7610.0, 358.431,
         ),
@@ -383,18 +428,31 @@ fn a_project_created_with_the_usa_environment_resolves_its_designations() {
             3710.0,
             87.3705,
         ),
+        // The fourth library: the heaviest MC column of the catalog's metric names, with
+        // the declared area driving the quantities as everywhere else.
+        (
+            "column",
+            "44000,0,0",
+            "44000,0,3000",
+            "MC460x86",
+            "Steel",
+            11000.0,
+            259.05,
+        ),
     ];
     // A designation the environment does not ship is refused, not silently substituted: no
-    // jumbo shape of the newer editions of the standard (W44X408, HP16X183), no M or MC
-    // shape of the same annex (their slope stays open), no inch or other non-catalog
-    // spelling of an L shape (the pack names its rows in the catalog's metric form only)
-    // and no size or thickness the catalog does not roll (availability is the catalog's),
-    // and not the metric designation of a shipped W row either (W1100X499).
+    // jumbo shape of the newer editions of the standard (W44X408, HP16X183), no M shape of
+    // the same annex (the catalog rolls none, so the pack ships no M row), no inch or other
+    // non-catalog spelling of an MC or L shape (the packs name their rows in the catalog's
+    // metric form only), no MC size the catalog does not roll (availability is the
+    // catalog's), no non-catalog L size or thickness, and not the metric designation of a
+    // shipped W row either (W1100X499).
     let absent = [
         "W44X408",
         "HP16X183",
         "M12X11.6",
         "MC18X58",
+        "MC250x61.2",
         "L8X8X1",
         "L203X203X28.6",
         "L152x152x12.7",
@@ -442,7 +500,7 @@ fn a_project_created_with_the_usa_environment_resolves_its_designations() {
         ]));
     }
     let replies = f.script(&store, &lines);
-    // Replies 0..9 carry the members, 9..18 the refusals (the refused lines commit nothing).
+    // Replies 0..10 carry the members, 10..20 the refusals (the refused lines commit nothing).
     for (index, (_, _, _, profile, _, area, mass)) in cases.iter().enumerate() {
         let made = &replies[index];
         assert_eq!(text(made, "outcome"), "member_created", "{profile}");
@@ -453,17 +511,17 @@ fn a_project_created_with_the_usa_environment_resolves_its_designations() {
     }
     for (index, designation) in absent.iter().enumerate() {
         assert_eq!(
-            text(&replies[9 + index], "code"),
+            text(&replies[10 + index], "code"),
             "NOT_FOUND",
             "{designation}"
         );
     }
-    // The spent designations leave the picker list; the other 354 stay offered, beside the
+    // The spent designations leave the picker list; the other 366 stay offered, beside the
     // nineteen generic profiles of the `blank` fallback layer every chain reaches. The listing
     // is read in its own process: it carries every environment profile.
     let listed = f.ok(&["definitions", "--store", &store]);
     let offered = list(&listed, "environment_profiles");
-    assert_eq!(offered.len(), 373);
+    assert_eq!(offered.len(), 385);
     assert!(
         offered.iter().all(|p| text(p, "designation") != "W12X40"),
         "the spent designation is no longer offered"
@@ -492,12 +550,18 @@ fn a_project_created_with_the_usa_environment_resolves_its_designations() {
             .any(|p| text(p, "designation") == "L203x102x25.4"),
         "another unspent L designation of the L pack is offered"
     );
+    assert!(
+        offered
+            .iter()
+            .any(|p| text(p, "designation") == "MC460x77.2"),
+        "an unspent MC designation of the MC pack is offered"
+    );
 
     // The model is self-contained: a fresh process reopens the store and reports the same
     // catalogue figures without the environment being named.
     let inspected = f.ok(&["inspect-elements", "--store", &store]);
     let members = at(&inspected, &["members"]).array().unwrap();
-    assert_eq!(members.len(), 9);
+    assert_eq!(members.len(), 10);
     for member in members {
         let stored = at(member, &["stored_quantities"]);
         assert_eq!(text(at(stored, &["volume"]), "freshness"), "current");

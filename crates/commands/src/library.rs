@@ -3387,12 +3387,13 @@ mod tests {
             environment.info.fastener_libraries,
             ["fasteners-rcsc-2025.usda"]
         );
-        // The profile namespace is unchanged by the fastener listing: all three A6 packs keep
+        // The profile namespace is unchanged by the fastener listing: all four A6 packs keep
         // their entries.
-        assert_eq!(environment.sources.len(), 3);
+        assert_eq!(environment.sources.len(), 4);
         assert_eq!(environment.sources[0].library.entries.len(), 59);
         assert_eq!(environment.sources[1].library.entries.len(), 285);
         assert_eq!(environment.sources[2].library.entries.len(), 19);
+        assert_eq!(environment.sources[3].library.entries.len(), 13);
         // The RCSC fastener set rides the same environment, admitted with declared provenance.
         assert_eq!(environment.fastener_sources.len(), 1);
         let bolts = &environment.fastener_sources[0];
@@ -4388,13 +4389,14 @@ mod tests {
             [
                 "profiles-astm-a6-s-c.usda",
                 "profiles-astm-a6-w-hp.usda",
-                "profiles-astm-a6-l.usda"
+                "profiles-astm-a6-l.usda",
+                "profiles-astm-a6-mc.usda"
             ]
         );
         assert_eq!(environment.info.material_libraries, ["materials-astm.usda"]);
-        // The environment carries its three profile libraries beside its material library and
+        // The environment carries its four profile libraries beside its material library and
         // its RCSC fastener set (the fastener slice of #708).
-        assert_eq!(environment.sources.len(), 3);
+        assert_eq!(environment.sources.len(), 4);
         assert_eq!(
             environment.sources[0].library.info.id,
             "usa-astm-a6-s-c-profiles"
@@ -4406,6 +4408,10 @@ mod tests {
         assert_eq!(
             environment.sources[2].library.info.id,
             "usa-astm-a6-l-profiles"
+        );
+        assert_eq!(
+            environment.sources[3].library.info.id,
+            "usa-astm-a6-mc-profiles"
         );
         assert_eq!(environment.fastener_sources.len(), 1);
         assert_eq!(
@@ -10401,6 +10407,193 @@ mod tests {
             "L203x152x11.1",
             "L178x102x19.0",
             "L203x152",
+        ] {
+            assert_eq!(
+                library.entry(absent).unwrap_err().code,
+                ErrorCode::NotFound,
+                "{absent} is not in the shipped series"
+            );
+        }
+    }
+
+    #[test]
+    fn the_shipped_usa_mc_library_reads_with_every_entry_admitted() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../environments/usa/profiles-astm-a6-mc.usda"
+        );
+        let library = load(path).unwrap();
+        assert_eq!(library.info.id, "usa-astm-a6-mc-profiles");
+        assert_eq!(library.info.version.as_deref(), Some("1"));
+        assert!(
+            library
+                .info
+                .licence
+                .as_deref()
+                .is_some_and(|l| !l.is_empty()),
+            "the shipped library declares its licence"
+        );
+        assert!(
+            library
+                .info
+                .source
+                .as_deref()
+                .is_some_and(|s| !s.is_empty()),
+            "the shipped library declares its source"
+        );
+        // No transcription slips: every entry is admitted.
+        assert_eq!(library.rejected, []);
+        assert_eq!(library.entries.len(), 13);
+        // Every row rides the parallel-flange channel family: the catalog's general notes
+        // state that the slope of the inside flange surfaces of MC shapes varies and no
+        // admitted source prints it per row, so the row carries no slope and no toe radius
+        // (the family draws the toe sharp). Every designation is the Nucor-Yamato catalog's
+        // metric name with the spaces dropped, byte for byte, and its mass token is the
+        // row's nominal SI mass. The depth token is the nominal depth the metric name
+        // prints (460, 330, 310); the stored depth is the SI column's printed depth
+        // (457, 330, 305), which the designation does not carry.
+        let heavy_group = ["MC460x86", "MC460x77.2", "MC460x68.2", "MC460x63.5"];
+        let mut designations = Vec::new();
+        let mut warned: Vec<(String, f64)> = Vec::new();
+        for entry in &library.entries {
+            let DefinitionRecord::SectionProfile {
+                shape: SectionShape::Parametric(parametric),
+                section,
+            } = &entry.record
+            else {
+                panic!("{} is not a parametric section", entry.designation);
+            };
+            assert_eq!(
+                parametric.family(),
+                SectionFamily::Channel,
+                "{}",
+                entry.designation
+            );
+            let values = parametric.values();
+            assert_eq!(values.len(), 5, "{}", entry.designation);
+            // The family carries no slope parameter at all: the pack states that directly.
+            assert!(
+                !parametric.family().parameters().contains(&"k"),
+                "{}",
+                entry.designation
+            );
+            let numbers: Vec<f64> = entry
+                .designation
+                .trim_start_matches("MC")
+                .split('x')
+                .map(|token| token.parse().unwrap())
+                .collect();
+            assert_eq!(numbers.len(), 2, "{}", entry.designation);
+            assert_eq!(
+                section.mass_per_meter_kg.unwrap(),
+                numbers[1],
+                "{}",
+                entry.designation
+            );
+            let radius = if heavy_group.contains(&entry.designation.as_str()) {
+                16.0
+            } else {
+                13.0
+            };
+            assert_eq!(values[4], radius, "{}", entry.designation);
+            assert_eq!(
+                section.standard.as_deref(),
+                Some("ASTM A6/A6M-05a"),
+                "{}",
+                entry.designation
+            );
+            // The declared area and the nominal mass are the standard's SI values, which the
+            // catalog's metric page equals row for row. The nominal SI mass follows the area
+            // at 7850 kg/m3 within six tenths of a percent on every row (the widest,
+            // MC310x74, sits 0.57 percent off).
+            let area = section.area_mm2.unwrap();
+            let mass = section.mass_per_meter_kg.unwrap();
+            let mass_from_area = area * 7850.0 / 1.0e6;
+            assert!(
+                (mass - mass_from_area).abs() / mass_from_area <= 0.006,
+                "{}: mass {mass} kg/m vs area-derived {mass_from_area}",
+                entry.designation
+            );
+            // The declared area and the parallel-flange closed form agree within the
+            // one-percent bound on every row: the mean flange thickness the SI column
+            // prints makes the missing slope area-neutral to first order. The widest
+            // differences sit under eight tenths of a percent - MC330x47.3 and MC310x52,
+            // with MC460x86 third - and no warnings fire at all.
+            if let Some(warning) = entry.record.declared_area_warning() {
+                warned.push((entry.designation.clone(), warning.relative_difference));
+                assert_eq!(warning.declared_mm2, area, "{}", entry.designation);
+                assert!(
+                    warning.relative_difference < 0.05,
+                    "{}: declared area {area} mm2 is {} off the outline",
+                    entry.designation,
+                    warning.relative_difference
+                );
+            }
+            designations.push(entry.designation.clone());
+        }
+        assert!(warned.is_empty(), "no row warns: {warned:?}");
+        // Spot checks against the standard's printed SI column and the catalog's radius:
+        // designation, [h, b, tw, tf, r], area mm2, nominal mass kg/m.
+        let spot = |designation: &str, values: [f64; 5], area: f64, mass: f64| {
+            let entry = library.entry(designation).unwrap();
+            let DefinitionRecord::SectionProfile {
+                shape: SectionShape::Parametric(p),
+                section,
+            } = &entry.record
+            else {
+                panic!("{designation} is not a parametric section");
+            };
+            assert_eq!(p.values(), values, "{designation}");
+            assert_eq!(section.area_mm2, Some(area), "{designation}");
+            assert_eq!(section.mass_per_meter_kg, Some(mass), "{designation}");
+        };
+        // Every shipped row pinned: the value-for-value claim is test-backed. Every area is
+        // the printed SI value byte for byte - MC310x67 carries the printed 8 502 exactly
+        // as all three sources print it (the inch row 13.20 in2 would convert to 8 516; the
+        // standard's SI column wins, as in the W and HP slice).
+        spot("MC460x86", [457.0, 107.0, 17.8, 15.9, 16.0], 11000.0, 86.0);
+        spot("MC460x77.2", [457.0, 104.0, 15.2, 15.9, 16.0], 9870.0, 77.2);
+        spot("MC460x68.2", [457.0, 102.0, 12.7, 15.9, 16.0], 8710.0, 68.2);
+        spot("MC460x63.5", [457.0, 100.0, 11.4, 15.9, 16.0], 8130.0, 63.5);
+        spot("MC330x74", [330.0, 112.0, 20.0, 15.5, 13.0], 9480.0, 74.0);
+        spot("MC330x60", [330.0, 106.0, 14.2, 15.5, 13.0], 7610.0, 60.0);
+        spot("MC330x52", [330.0, 103.0, 11.4, 15.5, 13.0], 6640.0, 52.0);
+        spot("MC330x47.3", [330.0, 102.0, 9.5, 15.5, 13.0], 6030.0, 47.3);
+        spot("MC310x74", [305.0, 105.0, 21.2, 17.8, 13.0], 9480.0, 74.0);
+        spot("MC310x67", [305.0, 102.0, 18.0, 17.8, 13.0], 8502.0, 67.0);
+        spot("MC310x60", [305.0, 98.0, 15.0, 17.8, 13.0], 7610.0, 60.0);
+        spot("MC310x52", [305.0, 96.0, 11.8, 17.8, 13.0], 6620.0, 52.0);
+        spot("MC310x46", [305.0, 93.0, 9.4, 17.8, 13.0], 5890.0, 46.0);
+        // The three groups exactly as the catalog's size list prints them, 4 + 4 + 5.
+        let assortment = [
+            "MC460x86 MC460x77.2 MC460x68.2 MC460x63.5",
+            "MC330x74 MC330x60 MC330x52 MC330x47.3",
+            "MC310x74 MC310x67 MC310x60 MC310x52 MC310x46",
+        ];
+        let mut expected: Vec<&str> = assortment.iter().flat_map(|g| g.split(' ')).collect();
+        assert_eq!(expected.len(), 13, "the assortment");
+        expected.sort();
+        designations.sort();
+        assert_eq!(designations, expected);
+        // Refused, never a near match: the inch form and any other spelling of a shipped
+        // row (the pack names its rows in the catalog's metric form only), sizes and
+        // thicknesses of the annex's table the catalog does not roll (availability is the
+        // catalog's), a spelling of any M shape (the catalog rolls no M shape, so the
+        // annex's M table ships nothing), and the bare one-token form.
+        for absent in [
+            "MC18X58",
+            "MC18x58",
+            "MC460X86",
+            "MC460x86.0",
+            "MC250x61.2",
+            "MC200x29.8",
+            "MC150x24.3",
+            "MC100x20.5",
+            "MC75x10.6",
+            "MC310x15.8",
+            "M12X11.8",
+            "M310x17.6",
+            "MC460",
         ] {
             assert_eq!(
                 library.entry(absent).unwrap_err().code,
