@@ -52,7 +52,10 @@ d+5/16, short slotted = (d+1/8) × (d+3/8), long slotted = (d+1/8) × 2.5d) repr
 bandings of the enumerated rows exactly; the text layer's surviving integer parts agree with
 the render on every cell it does not garble; and the C-2.1 columns match the dimension series
 their footnoted ASME standards are known by (head across flats 7/8 to 2-3/8, head heights
-5/16 to 15/16, nut heights 31/64 to 1-15/32), value for value.
+5/16 to 15/16, nut heights 31/64 to 1-15/32), value for value. One C-2.1 cell misprints:
+the H1 of the 1-1/2 row prints `1 5/16`, and the pack ships the 15/16 the head-height
+series, the five-eighths-of-diameter pattern and ASME B18.2.6 carry (the Canada fastener
+slice's note names the same cell again).
 
 **The 2025 Table 3.1 differs from the 2020 one**, which matters for anyone comparing packs:
 the standard hole is d+1/16 only up to 7/8 in and d+1/8 from 1 in up; oversized holes grew to
