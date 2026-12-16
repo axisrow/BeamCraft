@@ -121,7 +121,8 @@ its own pack under the standing pack discipline and never edits these rows in pl
 - `beamcraft-commands`
   `library::tests::the_shipped_usa_mc_library_reads_with_every_entry_admitted`: every entry
   admitted; the family and its five parameters with no slope token; the mass-token
-  identity; the radii split (16 on MC460, 13 on the other groups); spot values; the empty
+  identity; the radii split (16 on MC460, 13 on the other groups); the values of every row
+  pinned against the printed SI column; the empty
   warning list; the nominal mass against the area; the refused designations (inch form,
   other spellings, non-catalog sizes, M shapes, the bare token).
 - `beamcraft-cli` `tests/usa_environment.rs`: the listing of four profile libraries (376
