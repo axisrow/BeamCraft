@@ -331,6 +331,53 @@ fn the_drawing_font_choice_names_itself_refuses_unknown_and_beats_the_settings()
     assert_eq!(text(&exported, "font"), "liberation");
     assert_eq!(fs::read(&named).unwrap(), fs::read(&plain).unwrap());
 
+    // The Arial branch merges the machine's outcomes the way the print suite merges a
+    // missing print service: on a stock macOS or Windows the licensed installation is
+    // present and the real Arial path runs end to end, anywhere else the missing file
+    // refuses typed and leaves no file behind.
+    let arial = f.shared.root.join("font-arial.svg");
+    let (code, exported) = f.run(
+        "export-drawing",
+        &argv(&[
+            "--document-dir".to_owned(),
+            document_dir.clone(),
+            "--version-id".to_owned(),
+            VERSION.to_owned(),
+            "--font".to_owned(),
+            "arial".to_owned(),
+            "--out".to_owned(),
+            arial.to_str().unwrap().to_owned(),
+        ]),
+    );
+    if code == 0 {
+        assert_eq!(text(&exported, "font"), "arial");
+        // A different font draws different outlines than the bundled choice.
+        let bundled = f.shared.root.join("font-arial-bundled.svg");
+        let (code, named) = f.run(
+            "export-drawing",
+            &argv(&[
+                "--document-dir".to_owned(),
+                document_dir.clone(),
+                "--version-id".to_owned(),
+                VERSION.to_owned(),
+                "--font".to_owned(),
+                "liberation".to_owned(),
+                "--out".to_owned(),
+                bundled.to_str().unwrap().to_owned(),
+            ]),
+        );
+        assert_eq!(code, 0, "{named:?}");
+        assert_ne!(
+            fs::read(&arial).unwrap(),
+            fs::read(&bundled).unwrap(),
+            "the chosen Arial must draw different outlines than the bundled Liberation"
+        );
+    } else {
+        assert_eq!(code, 2, "{exported:?}");
+        assert_eq!(text(&exported, "code"), "NOT_FOUND");
+        assert!(!arial.exists(), "a refused export creates no file");
+    }
+
     // An unknown choice refuses typed before any file is created.
     let bogus = f.shared.root.join("font-bogus.svg");
     let (code, refusal) = f.run(
