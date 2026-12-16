@@ -15,8 +15,8 @@ use beamcraft_engine::drawing::projection::{
 };
 use beamcraft_engine::drawing::{
     CutSide, DEFAULT_SCALE_DENOMINATOR, DetailSpec, DimensionSpec, DraftingGeometry, DraftingSpec,
-    Drawing, DrawingSpec, LayerSpec, LineType, Plane, SectionSpec, SheetFrame, SheetSpec,
-    SourceModelPin, TitleBlock, ViewSpec, print,
+    Drawing, DrawingFont, DrawingSpec, LayerSpec, LineType, Plane, SectionSpec, SheetFrame,
+    SheetSpec, SourceModelPin, TitleBlock, ViewSpec, print,
 };
 use beamcraft_engine::query::feature::FeatureId;
 use beamcraft_host::revision::{ExpectedBase, RevisionStore};
@@ -29,6 +29,7 @@ use beamcraft_model::id::{
 };
 use beamcraft_model::sheet::{DEFAULT_FRAME_INSET_MM, Sheet};
 use session::Refusal;
+use session::settings::{Settings, default_dir};
 use std::io::Write;
 use std::{collections::BTreeMap, ffi::OsString};
 
@@ -39,6 +40,34 @@ fn invalid(message: &'static str) -> Refusal {
         rule_id: None,
         code: ErrorCode::InvalidArgument,
         message,
+    }
+}
+
+/// Resolves the drawing font of an export or a print: an explicit `--font` wins; otherwise
+/// the settings' choice (the bundled Liberation Sans by default) is read from
+/// `--config-dir` or the user's configuration directory, exactly as `create-project` reads
+/// its settings. An export that names its font never reads the settings, so a damaged
+/// settings file cannot block it.
+fn drawing_font(options: &BTreeMap<&str, &str>) -> Run<DrawingFont> {
+    match options.get("--font").copied() {
+        Some(text) => {
+            DrawingFont::parse(text).map_err(|_| invalid("--font must be liberation or arial"))
+        }
+        None => {
+            let dir = options
+                .get("--config-dir")
+                .map(|dir| std::path::PathBuf::from(*dir))
+                .or_else(default_dir);
+            let path = dir.as_deref().ok_or_else(|| {
+                Refusal::new(
+                    ErrorCode::NotFound,
+                    "no configuration directory is known; name one with --config-dir",
+                )
+            })?;
+            let settings =
+                Settings::load(path).map_err(|error| Refusal::new(error.code, error.message))?;
+            Ok(settings.drawing_font)
+        }
     }
 }
 
@@ -213,6 +242,8 @@ fn document_options(args: &[OsString]) -> Run<DocumentOptions<'_>> {
                     | "--sheet"
                     | "--printer"
                     | "--dry-run"
+                    | "--font"
+                    | "--config-dir"
             ) && options.insert(*key, *value).is_none() => {}
             _ => return Err(invalid("unknown or repeated drawing document option")),
         }
@@ -885,10 +916,12 @@ fn run_document(args: &[OsString]) -> Run<Json> {
                 "pdf" => (Format::Pdf, requested_sheet(options)?),
                 _ => return Err(invalid("format must be svg or pdf")),
             };
-            let bytes = published.export(format, sheet, std::path::Path::new(destination))?;
+            let font = drawing_font(options)?;
+            let bytes = published.export(format, sheet, std::path::Path::new(destination), font)?;
             Ok(Json::object([
                 ("outcome", Json::text("drawing_export")),
                 ("format", Json::text(format.as_str())),
+                ("font", Json::text(font.as_str())),
                 (
                     "drawing_id",
                     Json::text(published.revision.drawing.spec().id.to_string()),
@@ -916,7 +949,8 @@ fn run_document(args: &[OsString]) -> Run<Json> {
                 Some(_) => return Err(invalid("--dry-run must be true or false")),
             };
             let published = resolve_published(&documents, version)?;
-            let pdf = published.pdf(requested_sheet(options)?)?;
+            let font = drawing_font(options)?;
+            let pdf = published.pdf(requested_sheet(options)?, font)?;
             let spec = published.revision.drawing.spec();
             let job = print::PrintJob {
                 pdf,
@@ -934,6 +968,7 @@ fn run_document(args: &[OsString]) -> Run<Json> {
                 ("outcome", Json::text("drawing_print")),
                 ("dry_run", Json::Bool(dry_run)),
                 ("printer", printer_json),
+                ("font", Json::text(font.as_str())),
                 ("drawing_id", Json::text(spec.id.to_string())),
                 ("version_id", Json::text(version.to_string())),
                 (

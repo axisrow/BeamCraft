@@ -28,6 +28,19 @@ pub(crate) fn boot_nonce() -> u64 {
     *NONCE.get_or_init(|| RandomState::new().hash_one(0u64))
 }
 
+/// One fresh empty configuration directory per test process, for spawns that hold no
+/// fixture to name one: no test spawn ever reads the user's real application data, whose
+/// settings would make font-dependent exports machine-dependent (issue 954 review).
+pub(crate) fn process_config_dir() -> PathBuf {
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("beamcraft-test-config-{}", boot_nonce()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    })
+    .clone()
+}
+
 pub(crate) struct StoreFixture {
     pub(crate) root: PathBuf,
 }
@@ -60,11 +73,16 @@ impl StoreFixture {
         Self::run_in(self.root.join("store").to_str().unwrap(), command, extra)
     }
 
+    /// Spawns one real CLI process over the store `store`, pinning `BEAMCRAFT_CONFIG_DIR`
+    /// to the process's fresh empty configuration directory: no spawn ever reads the
+    /// user's real application data, whose settings would make font-dependent exports
+    /// machine-dependent (issue 954 review; the firm_layer pattern).
     pub(crate) fn run_in(store: &str, command: &str, extra: &[&str]) -> (i32, Json) {
         let mut args = vec![command, "--store", store];
         args.extend_from_slice(extra);
         let output = Command::new(env!("CARGO_BIN_EXE_beamcraft"))
             .args(&args)
+            .env("BEAMCRAFT_CONFIG_DIR", process_config_dir())
             .output()
             .unwrap();
         let body = beamcraft_json::decode(&output.stdout, &Limits::DEFAULT).unwrap();

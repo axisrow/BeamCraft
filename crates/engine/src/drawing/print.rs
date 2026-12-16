@@ -15,6 +15,7 @@
 //! Any other platform refuses `BackendUnavailable` until a submission backend exists there.
 
 use super::Drawing;
+use super::font::DrawingFont;
 use super::pdf::{self, PagePath};
 use super::projection::{ALGORITHM, Projection};
 use super::svg::{bounds, dash_array, drafting_layers, stroke_groups};
@@ -32,19 +33,21 @@ pub const SHEET_MARGIN_MM: f64 = 10.0;
 
 /// Lays the exact resolved published geometry out 1:1, centred on `sheet`, with every
 /// drawn object on a visible layer, and renders the print-ready page through the PDF
-/// writer. The output stays bound to `version`; the caller's model and document are never
-/// touched. Content beyond the sheet margin refuses.
+/// writer. Text draws as filled glyph paths from `font`. The output stays bound to
+/// `version`; the caller's model and document are never touched. Content beyond the sheet
+/// margin refuses.
 pub fn export(
     drawing: &Drawing,
     version: DocumentVersionId,
     projection: &Projection,
     sheet: Sheet,
+    font: DrawingFont,
 ) -> Result<Vec<u8>, CommandError> {
     // A stored revision with a now-undrawable name or title exports as blanks; refuse the
     // drawn surface honestly instead (visual audit finding 11).
     drawing.ensure_drawable_text()?;
-    let (groups, label_fills, _) = stroke_groups(projection)?;
-    let drafting = drafting_layers(drawing)?;
+    let (groups, label_fills, _) = stroke_groups(projection, font)?;
+    let drafting = drafting_layers(drawing, font)?;
     let mut page_fills: Vec<super::svg::TextFills> = vec![label_fills];
     page_fills.extend(drafting.iter().map(|layer| layer.fills.clone()));
     let fills: Vec<pdf::PageFill> = page_fills
@@ -345,6 +348,17 @@ mod tests {
                 label_mm: "1000".to_owned(),
             }),
         }
+    }
+
+    // These tests pin the default drawing font's bytes; a choice test lives in the font
+    // module, where the choice is made.
+    fn export(
+        drawing: &Drawing,
+        version: DocumentVersionId,
+        projection: &Projection,
+        sheet: Sheet,
+    ) -> Result<Vec<u8>, CommandError> {
+        super::export(drawing, version, projection, sheet, DrawingFont::Liberation)
     }
 
     #[test]

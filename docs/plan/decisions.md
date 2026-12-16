@@ -24,6 +24,19 @@ Open questions are at the end.
   parallel-flange closed form stays within one percent of every declared area. See
   [usa-astm-a6-mc-profiles.md](../design/usa-astm-a6-mc-profiles.md).
 
+- **Canada ships its own fastener set from the admitted RCSC 2025 source, and nothing new
+  from the paid Canadian standards.** Decision on the Canada fastener slice
+  ([#709](https://github.com/axisrow/BeamCraft/issues/709)), scoping the maintainer verdict
+  of 2026-12-13 on upstream [#882](https://github.com/Apibim-com/BeamCraft/issues/882)
+  ("build separate catalogs by manually entering nominal dimensions from verified
+  standards"): the `canada` environment gains the eighteen F3125 A325/A490 heavy hex rows
+  of the public RCSC 2025 specification — the USA pack's admitted source, re-entered value
+  for value, the Canadian framing being that CISC notes new bolts comply with F3125. The
+  metric A325M/A490M series (dimensions per the paid ASME B18.2.6), the CSA S16 hole table
+  and the non-weldable G40.21 grade categories stay `NOT_FOUND`: their standards are paid
+  with no admitted public copy, and the standing rule holds — licence doubt ships nothing
+  and the design note records the gap. See [canada-rcsc-fasteners.md](../design/canada-rcsc-fasteners.md).
+
 ## 2026-12-13
 
 - **The Canada CSA-marked W sizes enter from the Nucor-Yamato catalog's CSA marking.**
