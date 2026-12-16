@@ -516,7 +516,7 @@ fn a_project_created_with_the_usa_environment_resolves_its_designations() {
             "{designation}"
         );
     }
-    // The spent designations leave the picker list; the other 375 stay offered, beside the
+    // The spent designations leave the picker list; the other 366 stay offered, beside the
     // nineteen generic profiles of the `blank` fallback layer every chain reaches. The listing
     // is read in its own process: it carries every environment profile.
     let listed = f.ok(&["definitions", "--store", &store]);

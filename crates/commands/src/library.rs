@@ -10386,8 +10386,9 @@ mod tests {
             );
             // The declared area and the parallel-flange closed form agree within the
             // one-percent bound on every row: the mean flange thickness the SI column
-            // prints makes the missing slope area-neutral to first order, and the widest
-            // row, MC460x86, sits under eight tenths of a percent. No warnings at all.
+            // prints makes the missing slope area-neutral to first order. The widest
+            // differences sit under eight tenths of a percent - MC330x47.3 and MC310x52,
+            // with MC460x86 third - and no warnings fire at all.
             if let Some(warning) = entry.record.declared_area_warning() {
                 warned.push((entry.designation.clone(), warning.relative_difference));
                 assert_eq!(warning.declared_mm2, area, "{}", entry.designation);
@@ -10416,9 +10417,22 @@ mod tests {
             assert_eq!(section.area_mm2, Some(area), "{designation}");
             assert_eq!(section.mass_per_meter_kg, Some(mass), "{designation}");
         };
+        // Every shipped row pinned: the value-for-value claim is test-backed. Every area is
+        // the printed SI value byte for byte - MC310x67 carries the printed 8 502 exactly
+        // as all three sources print it (the inch row 13.20 in2 would convert to 8 516; the
+        // standard's SI column wins, as in the W and HP slice).
         spot("MC460x86", [457.0, 107.0, 17.8, 15.9, 16.0], 11000.0, 86.0);
+        spot("MC460x77.2", [457.0, 104.0, 15.2, 15.9, 16.0], 9870.0, 77.2);
+        spot("MC460x68.2", [457.0, 102.0, 12.7, 15.9, 16.0], 8710.0, 68.2);
+        spot("MC460x63.5", [457.0, 100.0, 11.4, 15.9, 16.0], 8130.0, 63.5);
+        spot("MC330x74", [330.0, 112.0, 20.0, 15.5, 13.0], 9480.0, 74.0);
+        spot("MC330x60", [330.0, 106.0, 14.2, 15.5, 13.0], 7610.0, 60.0);
+        spot("MC330x52", [330.0, 103.0, 11.4, 15.5, 13.0], 6640.0, 52.0);
         spot("MC330x47.3", [330.0, 102.0, 9.5, 15.5, 13.0], 6030.0, 47.3);
         spot("MC310x74", [305.0, 105.0, 21.2, 17.8, 13.0], 9480.0, 74.0);
+        spot("MC310x67", [305.0, 102.0, 18.0, 17.8, 13.0], 8502.0, 67.0);
+        spot("MC310x60", [305.0, 98.0, 15.0, 17.8, 13.0], 7610.0, 60.0);
+        spot("MC310x52", [305.0, 96.0, 11.8, 17.8, 13.0], 6620.0, 52.0);
         spot("MC310x46", [305.0, 93.0, 9.4, 17.8, 13.0], 5890.0, 46.0);
         // The three groups exactly as the catalog's size list prints them, 4 + 4 + 5.
         let assortment = [

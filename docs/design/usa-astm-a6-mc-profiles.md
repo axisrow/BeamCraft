@@ -86,10 +86,11 @@ row carrying `steel:profile:standard = "ASTM A6/A6M-05a"`:
 ## The declared-area warning fires on none of the rows
 
 The parallel-flange closed form with the catalog radius agrees with every declared area
-inside the one-percent bound: the widest difference is MC460x86 at under eight tenths of a
-percent (the mean-thickness neutrality above), and the tests pin the count (0) and the
-widest non-warning row. The owner decision of 2026-10-18 stands: a difference above one
-percent would warn, never refuse; none does here.
+inside the one-percent bound: the widest differences are MC330x47.3 and MC310x52 at about
+seven tenths of a percent, with MC460x86 third (the mean-thickness neutrality above), and
+the tests pin the empty warning list and every row's values. The owner decision of
+2026-10-18 stands: a difference above one percent would warn, never refuse; none does
+here.
 
 ## What stays NOT_FOUND, and why
 
