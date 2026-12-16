@@ -92,6 +92,9 @@ impl Story {
         fs::create_dir(root.join("instances-published")).unwrap();
         fs::create_dir(root.join("placement-published")).unwrap();
         fs::create_dir(root.join("empty-store")).unwrap();
+        // The fixture-owned empty configuration directory every spawn pins
+        // `BEAMCRAFT_CONFIG_DIR` to (the firm_layer pattern).
+        fs::create_dir(root.join("config")).unwrap();
         Self(root)
     }
 
@@ -103,6 +106,7 @@ impl Story {
     fn execute(&self, args: &[&str]) -> (i32, Json) {
         let output = Command::new(env!("CARGO_BIN_EXE_beamcraft"))
             .args(args)
+            .env("BEAMCRAFT_CONFIG_DIR", self.path("config"))
             .output()
             .unwrap();
         (

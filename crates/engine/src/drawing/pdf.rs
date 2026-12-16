@@ -11,8 +11,9 @@
 //! are never touched.
 
 use super::Drawing;
+use super::font::DrawingFont;
 use super::projection::{ALGORITHM, Projection};
-use super::svg::{MARGIN_MM, MAX_EXPORT_BYTES, TextFills, bounds, drafting_layers, stroke_groups};
+use super::svg::{MARGIN_MM, TextFills, bounds, drafting_layers, stroke_groups};
 use beamcraft_model::command::CommandError;
 use beamcraft_model::error::ErrorCode;
 use beamcraft_model::id::DocumentVersionId;
@@ -129,9 +130,16 @@ fn content_stream(paths: &[PagePath], fills: &[PageFill], origin_mm: [f64; 2]) -
     )
 }
 
+/// Largest exported PDF, per file, on every PDF surface (the sheet page and the loose
+/// drawing export). The drawing font setting raised only the SVG limit (upstream issue
+/// 954), so this cap keeps its own constant at the 256 KiB the fill-path pricing chose:
+/// bumping the SVG cap cannot move the PDF cap again.
+pub const MAX_PDF_BYTES: usize = 262_144;
+
 /// Writes one deterministic single-page PDF whose page box is `width_mm` by `height_mm`
 /// and whose painted paths are mapped from paper millimetres through `origin_mm`. The
-/// document carries no `/ID`, clock or random field; the byte cap matches the SVG export.
+/// document carries no `/ID`, clock or random field; the byte cap is this surface's own
+/// [`MAX_PDF_BYTES`], independent of the SVG export's.
 pub(super) fn write_page(
     width_mm: f64,
     height_mm: f64,
@@ -176,7 +184,7 @@ pub(super) fn write_page(
     pdf.push_str(&format!(
         "trailer\n<< /Size 6 /Root 1 0 R /Info 5 0 R >>\nstartxref\n{start_xref}\n%%EOF\n"
     ));
-    if pdf.len() > MAX_EXPORT_BYTES {
+    if pdf.len() > MAX_PDF_BYTES {
         return Err(CommandError::new(
             ErrorCode::LimitExceeded,
             "drawing_pdf",
@@ -188,17 +196,19 @@ pub(super) fn write_page(
 
 /// Renders the exact resolved published geometry as a deterministic vector PDF bound to
 /// `version`, on a tight page with the SVG export's margin, with every drawn object on a
-/// visible layer. Unresolved geometry, unbounded coordinates and an over-cap result refuse.
+/// visible layer. Text draws as filled glyph paths from `font`. Unresolved geometry,
+/// unbounded coordinates and an over-cap result refuse.
 pub fn export(
     drawing: &Drawing,
     version: DocumentVersionId,
     projection: &Projection,
+    font: DrawingFont,
 ) -> Result<Vec<u8>, CommandError> {
     // A stored revision with a now-undrawable name or title exports as blanks; refuse the
     // drawn surface honestly instead (visual audit finding 11).
     drawing.ensure_drawable_text()?;
-    let (groups, label_fills, _) = stroke_groups(projection)?;
-    let drafting = drafting_layers(drawing)?;
+    let (groups, label_fills, _) = stroke_groups(projection, font)?;
+    let drafting = drafting_layers(drawing, font)?;
     let mut page_fills: Vec<TextFills> = vec![label_fills];
     page_fills.extend(drafting.iter().map(|layer| layer.fills.clone()));
     let fills: Vec<PageFill> = page_fills
@@ -328,6 +338,16 @@ mod tests {
         .unwrap()
     }
 
+    // These tests pin the default drawing font's bytes; a choice test lives in the font
+    // module, where the choice is made.
+    fn export(
+        drawing: &Drawing,
+        version: DocumentVersionId,
+        projection: &Projection,
+    ) -> Result<Vec<u8>, CommandError> {
+        super::export(drawing, version, projection, DrawingFont::Liberation)
+    }
+
     fn projection(label: &str) -> Projection {
         Projection {
             body: BodyProjection::Resolved(vec![ProjectedEdge {
@@ -344,13 +364,21 @@ mod tests {
     }
 
     #[test]
+    fn the_pdf_cap_stays_at_its_own_256_kib() {
+        // The drawing font setting raised the SVG limit to 50 MiB (upstream issue 954),
+        // and the decided record enforces the SVG file limit separately from the PDF one:
+        // bumping the SVG cap must never move this PDF cap again.
+        assert_eq!(MAX_PDF_BYTES, 262_144);
+    }
+
+    #[test]
     fn bytes_are_deterministic_structured_and_font_free() {
         let drawing = drawing("Member projection");
         let version = DocumentVersionId::parse(C).unwrap();
         let first = export(&drawing, version, &projection("1000")).unwrap();
         let second = export(&drawing, version, &projection("1000")).unwrap();
         assert_eq!(first, second);
-        assert!(first.len() <= MAX_EXPORT_BYTES);
+        assert!(first.len() <= MAX_PDF_BYTES);
         let text = std::str::from_utf8(&first).unwrap();
         assert!(text.starts_with("%PDF-1.4\n"));
         assert!(text.ends_with("%%EOF\n"));

@@ -2864,6 +2864,8 @@ pub const COMMANDS: &[Command] = &[
             req("--out", "FILE"),
             opt("--format", "svg|pdf"),
             opt("--sheet", "a4|a3|a2|a1|a0"),
+            opt("--font", "liberation|arial"),
+            opt("--config-dir", "DIR"),
         ],
     ),
     entry(
@@ -2878,6 +2880,8 @@ pub const COMMANDS: &[Command] = &[
             opt("--sheet", "a4|a3|a2|a1|a0"),
             opt("--printer", "NAME"),
             opt("--dry-run", "true|false"),
+            opt("--font", "liberation|arial"),
+            opt("--config-dir", "DIR"),
         ],
     ),
     entry(

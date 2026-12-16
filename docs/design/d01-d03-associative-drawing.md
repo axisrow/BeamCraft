@@ -116,10 +116,12 @@ reasons. Required operation/document identities and expected heads are bounded, 
 
 SVG export uses the exact published version, f64 projection, model-unit dimension values and
 paper-unit geometry. Its strokes and arrowheads are contributor-original vector geometry; the
-text glyphs are the filled outlines of the bundled Liberation Sans (SIL OFL-1.1, recorded in
-`ATTRIBUTION.md`), with no embedded external font, image, script, URL or commercial drawing
-asset. Escape
-all textual metadata. Output is deterministic for identical version bytes, created without
+text glyphs are filled outlines drawn from the chosen drawing font (the D05 setting,
+`d05-drawing-sheets.md`): the bundled Liberation Sans (SIL OFL-1.1, recorded in
+`ATTRIBUTION.md`) by default, with no embedded external font, image, script, URL or commercial
+drawing asset. Escape
+all textual metadata. Output is deterministic for identical version bytes under the chosen
+drawing font, created without
 overwriting an existing file, and never mutates the model/document during export. PDF and native
 print are D08, not simulated by naming SVG as PDF.
 
@@ -128,7 +130,8 @@ versions/history, copied layer bytes, output size and numerical ranges before al
 Reject nonfinite values, invalid scales and unsafe paths; no unsafe, unchecked input indexing or
 production panic. Reuse existing model/stage caps instead of raising them for a drawing. All
 fixtures and symbols are original MPL-2.0 with existing fixture attribution; the sheet-text
-glyph outlines come from the bundled Liberation Sans under SIL OFL-1.1 (`ATTRIBUTION.md`).
+glyph outlines come from the chosen drawing font (D05), the bundled Liberation Sans under
+SIL OFL-1.1 by default (`ATTRIBUTION.md`).
 
 ## Executable acceptance before completion
 

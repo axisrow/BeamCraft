@@ -294,6 +294,153 @@ fn export_pdf_prints_one_published_version_onto_a_deterministic_sheet() {
 }
 
 #[test]
+fn the_drawing_font_choice_names_itself_refuses_unknown_and_beats_the_settings() {
+    let f = Fixture::new();
+    f.model();
+    let document_dir = f
+        .shared
+        .root
+        .join("drawing-doc")
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let head = create(&f, &document_dir);
+    let (code, published) = publish(&f, &document_dir, &head);
+    assert_eq!(code, 0, "{published:?}");
+
+    // The reply names the font it drew with, and the named bundled choice draws the same
+    // bytes as the choiceless default.
+    let plain = f.shared.root.join("font-default.svg");
+    let (code, exported) = export(&f, &document_dir, VERSION, &plain);
+    assert_eq!(code, 0, "{exported:?}");
+    let named = f.shared.root.join("font-liberation.svg");
+    let (code, exported) = f.run(
+        "export-drawing",
+        &argv(&[
+            "--document-dir".to_owned(),
+            document_dir.clone(),
+            "--version-id".to_owned(),
+            VERSION.to_owned(),
+            "--font".to_owned(),
+            "liberation".to_owned(),
+            "--out".to_owned(),
+            named.to_str().unwrap().to_owned(),
+        ]),
+    );
+    assert_eq!(code, 0, "{exported:?}");
+    assert_eq!(text(&exported, "font"), "liberation");
+    assert_eq!(fs::read(&named).unwrap(), fs::read(&plain).unwrap());
+
+    // The Arial branch merges the machine's outcomes the way the print suite merges a
+    // missing print service: on a stock macOS or Windows the licensed installation is
+    // present and the real Arial path runs end to end, anywhere else the missing file
+    // refuses typed and leaves no file behind.
+    let arial = f.shared.root.join("font-arial.svg");
+    let (code, exported) = f.run(
+        "export-drawing",
+        &argv(&[
+            "--document-dir".to_owned(),
+            document_dir.clone(),
+            "--version-id".to_owned(),
+            VERSION.to_owned(),
+            "--font".to_owned(),
+            "arial".to_owned(),
+            "--out".to_owned(),
+            arial.to_str().unwrap().to_owned(),
+        ]),
+    );
+    if code == 0 {
+        assert_eq!(text(&exported, "font"), "arial");
+        // A different font draws different outlines than the bundled choice.
+        let bundled = f.shared.root.join("font-arial-bundled.svg");
+        let (code, named) = f.run(
+            "export-drawing",
+            &argv(&[
+                "--document-dir".to_owned(),
+                document_dir.clone(),
+                "--version-id".to_owned(),
+                VERSION.to_owned(),
+                "--font".to_owned(),
+                "liberation".to_owned(),
+                "--out".to_owned(),
+                bundled.to_str().unwrap().to_owned(),
+            ]),
+        );
+        assert_eq!(code, 0, "{named:?}");
+        assert_ne!(
+            fs::read(&arial).unwrap(),
+            fs::read(&bundled).unwrap(),
+            "the chosen Arial must draw different outlines than the bundled Liberation"
+        );
+    } else {
+        assert_eq!(code, 2, "{exported:?}");
+        assert_eq!(text(&exported, "code"), "NOT_FOUND");
+        assert!(!arial.exists(), "a refused export creates no file");
+    }
+
+    // An unknown choice refuses typed before any file is created.
+    let bogus = f.shared.root.join("font-bogus.svg");
+    let (code, refusal) = f.run(
+        "export-drawing",
+        &argv(&[
+            "--document-dir".to_owned(),
+            document_dir.clone(),
+            "--version-id".to_owned(),
+            VERSION.to_owned(),
+            "--font".to_owned(),
+            "helvetica".to_owned(),
+            "--out".to_owned(),
+            bogus.to_str().unwrap().to_owned(),
+        ]),
+    );
+    assert_eq!(code, 2, "{refusal:?}");
+    assert_eq!(text(&refusal, "code"), "INVALID_ARGUMENT");
+    assert!(!bogus.exists());
+
+    // An export that names its font never reads the settings: a damaged settings file in
+    // the named configuration directory blocks the choiceless export, not the explicit one.
+    let config_dir = f.shared.root.join("config");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::write(config_dir.join("settings.json"), b"{not json").unwrap();
+    let config = config_dir.to_str().unwrap().to_owned();
+    let blocked = f.shared.root.join("font-blocked.svg");
+    let (code, refusal) = f.run(
+        "export-drawing",
+        &argv(&[
+            "--document-dir".to_owned(),
+            document_dir.clone(),
+            "--version-id".to_owned(),
+            VERSION.to_owned(),
+            "--config-dir".to_owned(),
+            config.clone(),
+            "--out".to_owned(),
+            blocked.to_str().unwrap().to_owned(),
+        ]),
+    );
+    assert_eq!(code, 2, "{refusal:?}");
+    assert_eq!(text(&refusal, "code"), "INTEGRITY_ERROR");
+    assert!(!blocked.exists());
+    let explicit = f.shared.root.join("font-explicit.svg");
+    let (code, exported) = f.run(
+        "export-drawing",
+        &argv(&[
+            "--document-dir".to_owned(),
+            document_dir.clone(),
+            "--version-id".to_owned(),
+            VERSION.to_owned(),
+            "--font".to_owned(),
+            "liberation".to_owned(),
+            "--config-dir".to_owned(),
+            config,
+            "--out".to_owned(),
+            explicit.to_str().unwrap().to_owned(),
+        ]),
+    );
+    assert_eq!(code, 0, "{exported:?}");
+    assert_eq!(text(&exported, "font"), "liberation");
+}
+
+#[test]
 fn publication_refuses_an_unresolved_draft_and_keeps_the_document_head() {
     let f = Fixture::new();
     f.model();
