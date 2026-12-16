@@ -7,11 +7,11 @@ use std::sync::atomic::Ordering;
 
 fn usage() {
     eprintln!(
-        "beamcraft-test-gate check [--scope full|cli] [--base REF] [--ui-independent-reason TEXT] [--report PATH] [--wait] [--no-quiet-window]\n\
+        "beamcraft-test-gate check [--scope auto|full|cli|ui] [--base REF] [--ui-independent-reason TEXT] [--report PATH] [--wait] [--no-quiet-window]\n\
 beamcraft-test-gate queue [--wait|--list|--release]\n\
 beamcraft-test-gate publish --report PATH --pr NUMBER [--repo OWNER/NAME]\n\
 beamcraft-test-gate ci-plan\n\
-beamcraft-test-gate ci-archive --output DIR\n\
+beamcraft-test-gate ci-archive --output DIR [--scope full|cli|ui]\n\
 beamcraft-test-gate ci-test --archive PATH --partition I/N --output DIR\n\
 beamcraft-test-gate sync-trailer|verify-sync --report PATH"
     );
@@ -34,7 +34,7 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     }
     let cwd = std::env::current_dir()?;
     let root = PathBuf::from(git(&cwd, &["rev-parse", "--show-toplevel"])?);
-    let mut scope = Scope::Full;
+    let mut scope = None;
     let mut base = "origin/master".to_owned();
     let mut reason = None;
     let mut report = None;
@@ -76,11 +76,13 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         }
         let value = args.next().ok_or("option requires a value")?;
         match (action.as_str(), key.as_str()) {
-            ("check", "--scope") => {
+            ("check" | "ci-archive", "--scope") => {
                 scope = match value.as_str() {
-                    "full" => Scope::Full,
-                    "cli" => Scope::Cli,
-                    _ => return fail("scope must be full or cli"),
+                    "auto" if action == "check" => None,
+                    "full" => Some(Scope::Full),
+                    "cli" => Some(Scope::Cli),
+                    "ui" => Some(Scope::Ui),
+                    _ => return fail("invalid gate scope"),
                 }
             }
             ("check" | "queue", "--queue-ticket") => ticket_path = Some(PathBuf::from(value)),
@@ -176,6 +178,12 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
                 use std::io::Write;
                 let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
                 writeln!(file, "oses={serialized}\nprimary={}", plan.primary)?;
+                writeln!(
+                    file,
+                    "scope={}\npackages={}",
+                    plan.scope.name(),
+                    plan.scope.cargo_args().join(" ")
+                )?;
             }
             println!("{}", serde_json::to_string_pretty(&plan)?);
         }
@@ -191,12 +199,22 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             if std::env::var("GITHUB_EVENT_NAME")? == "pull_request" {
                 let payload =
                     serde_json::from_str(&read(Path::new(&std::env::var("GITHUB_EVENT_PATH")?))?)?;
-                github::refresh_pr(&root, &payload, &std::env::var("GITHUB_REPOSITORY")?, &oses)?;
+                github::refresh_pr(
+                    &root,
+                    &payload,
+                    &std::env::var("GITHUB_REPOSITORY")?,
+                    &oses,
+                    &std::env::var("GATE_SCOPE")?,
+                )?;
             }
             github::verdict(&needs, &oses, &std::env::var("GITHUB_EVENT_NAME")?)?;
             println!("CI verdict: required checks passed on the selected quality lanes");
         }
-        "ci-archive" => local::ci_archive(&root, &output.ok_or("--output is required")?)?,
+        "ci-archive" => local::ci_archive(
+            &root,
+            &output.ok_or("--output is required")?,
+            scope.unwrap_or(Scope::Full),
+        )?,
         "ci-test" => local::ci_test(
             &root,
             &output.ok_or("--output is required")?,

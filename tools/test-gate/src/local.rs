@@ -3,7 +3,7 @@
 
 use crate::{
     Result, capture, fail, git, process, queue, read,
-    report::{NEXTEST_VERSION, Os, Report, Scope, Stage, cli_paths, oid},
+    report::{self, NEXTEST_VERSION, Os, Report, Scope, Stage, oid},
 };
 use quick_xml::{Reader, events::Event};
 use serde_json::Value;
@@ -17,8 +17,8 @@ const DOC_LIMIT: Duration = Duration::from_secs(120);
 
 /// Options for a final local gate. No arbitrary test filters or platform overrides are accepted.
 pub struct Options {
-    /// Full workspace or whole CLI package.
-    pub scope: Scope,
+    /// Explicit selection, or automatic from the final source snapshot.
+    pub scope: Option<Scope>,
     /// Integration base ref.
     pub base: String,
     /// Explicit CLI/UI contract assertion.
@@ -72,7 +72,8 @@ pub fn snapshot(root: &Path, staged: bool) -> Result<Snapshot> {
     })
 }
 
-/// Returns both old and new paths of changes; NUL delimiting handles spaces and renames safely.
+/// Returns both old and new paths of changes; a leading status protects initial
+/// whitespace in the first filename from the command reader's trim.
 pub fn changed_paths(root: &Path, base: &str, head: &str) -> Result<Vec<String>> {
     if !oid(base) || !oid(head) {
         return fail("scope comparison requires object IDs");
@@ -81,7 +82,9 @@ pub fn changed_paths(root: &Path, base: &str, head: &str) -> Result<Vec<String>>
         root,
         &[
             "diff",
-            "--name-only",
+            "--name-status",
+            "--no-ext-diff",
+            "--ignore-submodules=none",
             "--no-renames",
             "-z",
             base,
@@ -89,11 +92,30 @@ pub fn changed_paths(root: &Path, base: &str, head: &str) -> Result<Vec<String>>
             "--",
         ],
     )?;
-    Ok(text
-        .split('\0')
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .collect())
+    let mut fields = text.split_terminator('\0');
+    let mut paths = Vec::new();
+    while let Some(status) = fields.next() {
+        if !matches!(status, "A" | "M" | "D") {
+            return fail("ambiguous change type");
+        }
+        paths.push(fields.next().ok_or("missing change path")?.to_owned());
+    }
+    Ok(paths)
+}
+
+pub(crate) fn scope_for(
+    root: &Path,
+    base: &str,
+    head: &str,
+    assertion: Option<&str>,
+) -> (Scope, &'static str) {
+    match changed_paths(root, base, head) {
+        Ok(paths) => report::selection(paths.iter().map(String::as_str), assertion),
+        Err(_) => (
+            Scope::Full,
+            "cannot establish the complete application diff",
+        ),
+    }
 }
 
 fn build_target(root: &Path) -> PathBuf {
@@ -237,6 +259,63 @@ fn supervised(
 /// such a selection holds no doctests at all, so the doctest step passes vacuously.
 pub fn no_library_targets(stderr: &str) -> bool {
     stderr.contains("no library targets found in package")
+}
+
+fn not_run(name: &str) -> Stage {
+    Stage {
+        name: name.into(),
+        exit_code: 1,
+        elapsed_ms: 0,
+        timed_out: false,
+    }
+}
+
+const UI_BINARIES: [&str; 2] = ["beamcraft", "beamcraft-usd-worker"];
+
+// UI acceptance executes both siblings. Build them, not their test targets.
+fn ui_binaries(
+    root: &Path,
+    output: &Path,
+    jobs: Option<u32>,
+    guard: Option<&process::Gate<'_>>,
+) -> Stage {
+    let mut build = cargo(root, jobs);
+    build
+        .args(["build", "--locked", "--profile", "test"])
+        .args(Scope::Cli.cargo_args());
+    for binary in UI_BINARIES {
+        build.args(["--bin", binary]);
+    }
+    supervised("ui-binaries", &mut build, output, BUILD_LIMIT, guard)
+}
+
+fn doctests(
+    root: &Path,
+    output: &Path,
+    scope: Scope,
+    jobs: Option<u32>,
+    guard: Option<&process::Gate<'_>>,
+) -> Stage {
+    let mut docs = supervised(
+        "doctests",
+        cargo(root, jobs)
+            .arg("test")
+            .args(scope.cargo_args())
+            .args(["--doc", "--locked", "--no-fail-fast"]),
+        output,
+        DOC_LIMIT,
+        guard,
+    );
+    // The bin-only CLI and worker have no doctests. Keep Cargo's refusal in the log.
+    if scope == Scope::Cli
+        && docs.exit_code != 0
+        && !docs.timed_out
+        && read(&output.join("doctests.stderr.log")).is_ok_and(|text| no_library_targets(&text))
+    {
+        eprintln!("gate: doctests: the selection has no library targets; no doctests to run");
+        docs.exit_code = 0;
+    }
+    docs
 }
 
 /// Counts the exact runnable tests selected by the nextest list JSON, not a log-line heuristic.
@@ -449,7 +528,7 @@ pub fn check(
             queue::State::Ready
         };
         let ticket = queue::Ticket::claim(&dir, &root.to_string_lossy(), &path, stale, state)?;
-        slot = Some(queue::Holder::start(ticket, options.scope)?);
+        slot = Some(queue::Holder::start(ticket)?);
     }
     let direct;
     let guard = match &slot {
@@ -475,7 +554,7 @@ pub fn check(
         let slow = read(&output.join("junit.xml"))
             .and_then(|text| slow_tests(&text, queue::SLOW_TEST))
             .unwrap_or_default();
-        slot.record(gate_ms, slow, verdict.is_ok());
+        slot.record(report.scope, gate_ms, slow, verdict.is_ok());
     }
     verdict?;
     Ok(Some(path))
@@ -490,10 +569,7 @@ fn preflight(root: &Path, options: &Options, jobs: Option<u32>) -> Result<()> {
 }
 
 /// The clean source and its integration base, or the reason this worktree cannot run a gate.
-fn source(root: &Path, options: &Options) -> Result<(Snapshot, String)> {
-    if options.scope == Scope::Full && std::env::var_os("BEAMCRAFT_THEME").is_some() {
-        return fail("unset BEAMCRAFT_THEME for a full gate: it suppresses theme acceptance tests");
-    }
+fn source(root: &Path, options: &Options) -> Result<(Snapshot, String, Scope, &'static str)> {
     let before = snapshot(root, options.staged_merge)?;
     if options.base.starts_with('-') {
         return fail("base cannot be an option");
@@ -514,29 +590,27 @@ fn source(root: &Path, options: &Options) -> Result<(Snapshot, String)> {
         root,
         &["merge-base", "--is-ancestor", &base, &before.commit],
     )?;
-    if options.scope == Scope::Cli {
-        if options.staged_merge
-            || !cli_paths(
-                changed_paths(root, &base, &before.commit)?
-                    .iter()
-                    .map(String::as_str),
-            )
-        {
-            return fail(
-                "CLI-only requires CLI source/test changes without shared components, manifests or contracts",
-            );
-        }
-        if !options
-            .reason
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty() && s.len() <= 2048)
-        {
-            return fail(
-                "provide --ui-independent-reason explaining unchanged UI-consumed commands/options/JSON",
-            );
-        }
+    if (options.scope == Some(Scope::Cli) || options.reason.is_some())
+        && !options.reason.as_deref().is_some_and(report::valid_reason)
+    {
+        return fail(
+            "provide --ui-independent-reason explaining unchanged UI-consumed commands/options/JSON",
+        );
     }
-    Ok((before, base))
+    let (scope, why) = if options.staged_merge {
+        (Scope::Full, "staged merge")
+    } else if options.scope == Some(Scope::Full) {
+        (Scope::Full, "explicit full check")
+    } else {
+        scope_for(root, &base, &before.commit, options.reason.as_deref())
+    };
+    if options.scope.is_some_and(|requested| requested != scope) {
+        return fail(format!("requested scope is ineligible: {why}"));
+    }
+    if scope != Scope::Cli && std::env::var_os("BEAMCRAFT_THEME").is_some() {
+        return fail("unset BEAMCRAFT_THEME: it suppresses theme acceptance tests");
+    }
+    Ok((before, base, scope, why))
 }
 
 /// The fresh report file of this gate; an existing report directory is refused.
@@ -581,7 +655,8 @@ fn stages(
     jobs: Option<u32>,
     guard: &process::Gate<'_>,
 ) -> Result<(PathBuf, Report)> {
-    let (before, base) = source(root, &options)?;
+    let (before, base, scope, why) = source(root, &options)?;
+    eprintln!("gate: scope {}: {why}", scope.name());
     let report_path = report_file(root, &options)?;
     let output = report_path
         .parent()
@@ -589,7 +664,7 @@ fn stages(
     std::fs::create_dir_all(output)?;
     let (rustc, cargo_version, nextest_version) = tool_versions(root, jobs)?;
     let cfg = config(root, output)?;
-    let selection = options.scope.cargo_args();
+    let selection = scope.cargo_args();
     let run =
         |name, command: &mut Command, limit| supervised(name, command, output, limit, Some(guard));
     let mut stages = vec![run(
@@ -608,13 +683,25 @@ fn stages(
         ]),
         BUILD_LIMIT,
     ));
-    let prepare = run(
-        "prepare",
-        nextest(root, "list", options.scope.profile(), &cfg, jobs)
-            .args(selection)
-            .args(["--locked", "--message-format", "json"]),
-        BUILD_LIMIT,
-    );
+    let prerequisites = if scope == Scope::Ui {
+        let binaries = ui_binaries(root, output, jobs, Some(guard));
+        let ok = binaries.exit_code == 0;
+        stages.push(binaries);
+        ok
+    } else {
+        true
+    };
+    let prepare = if prerequisites {
+        run(
+            "prepare",
+            nextest(root, "list", scope.profile(), &cfg, jobs)
+                .args(selection)
+                .args(["--locked", "--message-format", "json"]),
+            BUILD_LIMIT,
+        )
+    } else {
+        not_run("prepare")
+    };
     let prepared = prepare.exit_code == 0;
     stages.push(prepare);
     let expected = if prepared {
@@ -630,7 +717,7 @@ fn stages(
     let mut tests = if expected > 0 {
         run(
             "tests",
-            nextest(root, "run", options.scope.profile(), &cfg, jobs)
+            nextest(root, "run", scope.profile(), &cfg, jobs)
                 .args(selection)
                 .args([
                     "--locked",
@@ -643,43 +730,15 @@ fn stages(
             BUILD_LIMIT,
         )
     } else {
-        Stage {
-            name: "tests".into(),
-            exit_code: 1,
-            elapsed_ms: 0,
-            timed_out: false,
-        }
+        not_run("tests")
     };
-    let executed = finish_tests(&mut tests, output, expected, options.scope.budget_ms());
+    let executed = finish_tests(&mut tests, output, expected, scope.budget_ms());
     stages.push(tests);
-    let mut docs = if prepared {
-        run(
-            "doctests",
-            cargo(root, jobs).arg("test").args(selection).args([
-                "--doc",
-                "--locked",
-                "--no-fail-fast",
-            ]),
-            DOC_LIMIT,
-        )
+    stages.push(if prepared {
+        doctests(root, output, scope, jobs, Some(guard))
     } else {
-        Stage {
-            name: "doctests".into(),
-            exit_code: 1,
-            elapsed_ms: 0,
-            timed_out: false,
-        }
-    };
-    // A bin-only selection (the CLI package ships no library target) gives cargo no
-    // doctests to run; the refusal stays in the stage's stderr log for auditing.
-    if docs.exit_code != 0
-        && !docs.timed_out
-        && read(&output.join("doctests.stderr.log")).is_ok_and(|text| no_library_targets(&text))
-    {
-        eprintln!("gate: doctests: the selection has no library targets; no doctests to run");
-        docs.exit_code = 0;
-    }
-    stages.push(docs);
+        not_run("doctests")
+    });
     stages.push(run(
         "docs",
         cargo(root, jobs)
@@ -706,9 +765,11 @@ fn stages(
         merge_parent: before.merge_parent.clone(),
         os: Os::current()?,
         arch: std::env::consts::ARCH.into(),
-        scope: options.scope,
-        ui_tested: options.scope == Scope::Full,
-        ui_independent_reason: options.reason,
+        scope,
+        scope_reason: Some(why.into()),
+        cli_tested: scope != Scope::Ui,
+        ui_tested: scope != Scope::Cli,
+        ui_independent_reason: options.reason.filter(|_| scope == Scope::Cli),
         rustc,
         cargo: cargo_version,
         nextest: nextest_version,
@@ -725,42 +786,48 @@ fn stages(
 }
 
 /// Builds a CI archive and checks doctests, preserving both failure statuses.
-pub fn ci_archive(root: &Path, output: &Path) -> Result<()> {
+pub fn ci_archive(root: &Path, output: &Path, scope: Scope) -> Result<()> {
     std::fs::create_dir_all(output)?;
-    let build = stage(
-        "archive",
-        cargo(root, None)
-            .args([
-                "nextest",
-                "archive",
-                "--workspace",
-                "--locked",
-                "--archive-file",
-            ])
-            .arg(output.join("nextest-archive.tar.zst")),
-        output,
-        BUILD_LIMIT,
-    );
-    let docs = if build.exit_code == 0 {
-        stage(
-            "doctests",
-            cargo(root, None).args(["test", "--workspace", "--doc", "--locked", "--no-fail-fast"]),
-            output,
-            DOC_LIMIT,
-        )
-    } else {
-        Stage {
-            name: "doctests".into(),
-            exit_code: 1,
-            elapsed_ms: 0,
-            timed_out: false,
+    eprintln!("gate: archiving {} tests", scope.name());
+    let mut stages = Vec::new();
+    let mut archive = cargo(root, None);
+    archive
+        .args(["nextest", "archive", "--locked"])
+        .args(scope.cargo_args())
+        .arg("--archive-file")
+        .arg(output.join("nextest-archive.tar.zst"));
+    if scope == Scope::Ui {
+        stages.push(ui_binaries(root, output, None, None));
+        // nextest only discovers binaries belonging to the selected packages.
+        let mut cfg = read(&root.join(".config/nextest.toml"))?;
+        for binary in UI_BINARIES {
+            cfg.push_str(&format!(
+                "\n[[profile.default.archive.include]]\npath = \"debug/{binary}{}\"\nrelative-to = \"target\"\non-missing = \"error\"\n",
+                std::env::consts::EXE_SUFFIX,
+            ));
         }
+        let path = output.join("archive.toml");
+        std::fs::write(&path, cfg)?;
+        archive
+            .args(["--profile", "default", "--config-file"])
+            .arg(path);
+    }
+    let build = if stages.iter().all(|s| s.exit_code == 0) {
+        stage("archive", &mut archive, output, BUILD_LIMIT)
+    } else {
+        not_run("archive")
     };
+    let docs = if build.exit_code == 0 {
+        doctests(root, output, scope, None, None)
+    } else {
+        not_run("doctests")
+    };
+    stages.extend([build, docs]);
     std::fs::write(
         output.join("archive-report.json"),
-        serde_json::to_vec_pretty(&[build.clone(), docs.clone()])?,
+        serde_json::to_vec_pretty(&stages)?,
     )?;
-    if build.exit_code != 0 || docs.exit_code != 0 {
+    if stages.iter().any(|s| s.exit_code != 0 || s.timed_out) {
         return fail("archive/doctest gate failed; see archive-report.json");
     }
     std::fs::copy(
@@ -835,12 +902,7 @@ pub fn ci_test(root: &Path, output: &Path, archive: &Path, partition: &str) -> R
             BUILD_LIMIT,
         )
     } else {
-        Stage {
-            name: "tests".into(),
-            exit_code: 1,
-            elapsed_ms: 0,
-            timed_out: false,
-        }
+        not_run("tests")
     };
     let executed = finish_tests(&mut tests, output, expected, 180_000);
     std::fs::write(

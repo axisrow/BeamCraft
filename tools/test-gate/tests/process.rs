@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Real subprocess failures, descendant cleanup and an isolated CLI-only workspace.
+//! Real subprocess failures, descendant cleanup and isolated application workspaces.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -7,7 +7,10 @@
     clippy::panic
 )]
 
-use beamcraft_test_gate::{capture, local, process, report::Report};
+use beamcraft_test_gate::{
+    capture, local, process,
+    report::{Report, Scope},
+};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -428,9 +431,7 @@ fn write_worker_fixture(root: &Path) {
     );
 }
 
-#[test]
-fn cli_gate_runs_real_tests_and_doctests_without_building_the_ui() {
-    let temp = Temp::new();
+fn applications(temp: &Temp) -> PathBuf {
     let root = temp.0.join("repo");
     std::fs::create_dir(&root).unwrap();
     write(
@@ -441,6 +442,211 @@ fn cli_gate_runs_real_tests_and_doctests_without_building_the_ui() {
     write_worker_fixture(&root);
     write(&root, ".gitignore", "/target\n");
     write(&root, "README.md", "source snapshot fixture\n");
+    write(
+        &root,
+        "apps/beamcraft-ui/Cargo.toml",
+        "[package]\nname=\"beamcraft-ui\"\nversion=\"0.1.0\"\nedition=\"2024\"\n",
+    );
+    let config = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.config/nextest.toml"),
+    )
+    .unwrap();
+    write(
+        &root,
+        ".config/nextest.toml",
+        config.split("[profile.fast]").next().unwrap(),
+    );
+    root
+}
+
+fn initial_commit(root: &Path) -> String {
+    capture(
+        Command::new("cargo")
+            .current_dir(root)
+            .args(["generate-lockfile", "--offline"]),
+    )
+    .unwrap();
+    git(root, &["init", "-b", "master"]);
+    git(root, &["config", "user.name", "Gate test"]);
+    git(root, &["config", "user.email", "gate@example.invalid"]);
+    git(root, &["add", "."]);
+    git(root, &["commit", "-m", "initial fixture"]);
+    git(root, &["rev-parse", "HEAD"])
+}
+
+fn gate(root: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_beamcraft-test-gate"));
+    cmd.current_dir(root)
+        .env_remove("AO_SESSION_ID")
+        .env_remove("BEAMCRAFT_GATE_QUEUE_STALE_SECS")
+        .env_remove("BEAMCRAFT_THEME")
+        .env("CARGO_TARGET_DIR", root.join("target"))
+        .env("XDG_CACHE_HOME", root.join("target/cache"));
+    cmd
+}
+
+fn archive_and_run(root: &Path, scope: &str) {
+    let output = root.join("target/archive");
+    let result = gate(root)
+        .args(["ci-archive", "--scope", scope, "--output"])
+        .arg(&output)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}: {:?}",
+        String::from_utf8_lossy(&result.stderr),
+        std::fs::read_to_string(output.join("archive.stderr.log"))
+    );
+    // Nothing built locally may stand in for a missing archive entry.
+    let target = root.join("target/test-gate");
+    std::fs::rename(target.join("target"), target.join("original")).unwrap();
+    let result = local::nextest(
+        root,
+        "run",
+        "gate-ci",
+        &root.join(".config/nextest.toml"),
+        Some(1),
+    )
+    .env("CARGO_TARGET_DIR", target.join("target"))
+    .arg("--archive-file")
+    .arg(output.join("nextest-archive.tar.zst"))
+    .args(["--extract-overwrite", "--extract-to"])
+    .arg(&target)
+    .args(["--no-tests", "fail"])
+    .output()
+    .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+#[test]
+fn automatic_ui_gate_and_archive_build_the_two_siblings_but_not_cli_tests() {
+    let temp = Temp::new();
+    let root = applications(&temp);
+    write(
+        &root,
+        "apps/beamcraft-cli/Cargo.toml",
+        "[package]\nname=\"beamcraft-cli\"\nversion=\"0.1.0\"\nedition=\"2024\"\n[[bin]]\nname=\"beamcraft\"\npath=\"src/main.rs\"\n",
+    );
+    let main = "apps/beamcraft-cli/src/main.rs";
+    write(&root, main, "fn main() {}\n");
+    write(
+        &root,
+        "apps/beamcraft-cli/tests/never.rs",
+        "compile_error!(\"UI gate built CLI tests\");\n",
+    );
+    write(&root, "apps/beamcraft-ui/src/main.rs", "fn main() {}\n");
+    write(
+        &root,
+        "apps/beamcraft-ui/src/lib.rs",
+        "pub fn window() {}\n",
+    );
+    let base = initial_commit(&root);
+    write(
+        &root,
+        "apps/beamcraft-ui/tests/ui.rs",
+        r#"#[test]
+fn real_clients() {
+    let ui = std::path::Path::new(env!("CARGO_BIN_EXE_beamcraft-ui"));
+    for name in ["beamcraft", "beamcraft-usd-worker"] {
+        let exe = ui.with_file_name(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+        assert!(std::process::Command::new(exe).status().unwrap().success());
+    }
+}
+"#,
+    );
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-m", "UI only"]);
+    let args = ["check", "--wait", "--no-quiet-window", "--base", &base];
+    let themed = gate(&root)
+        .args(args)
+        .env("BEAMCRAFT_THEME", "dark")
+        .output()
+        .unwrap();
+    assert!(!themed.status.success());
+    assert!(String::from_utf8_lossy(&themed.stderr).contains("unset BEAMCRAFT_THEME"));
+    let out = gate(&root)
+        .args(args)
+        .args(["--report", "target/ui/report.json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: Report =
+        serde_json::from_slice(&std::fs::read(root.join("target/ui/report.json")).unwrap())
+            .unwrap();
+    report.validate().unwrap();
+    assert_eq!(report.scope, Scope::Ui);
+    assert!(report.ui_tested && !report.cli_tested);
+    assert_eq!(report.executed_tests, 1);
+    let log =
+        std::fs::read_to_string(root.join("target/cache/.beamcraft-test-gate/queue/runs.log"))
+            .unwrap();
+    assert!(log.contains("\"scope\":\"ui\""));
+    archive_and_run(&root, "ui");
+
+    let invalid = gate(&root)
+        .args(args)
+        .args(["--scope", "cli", "--ui-independent-reason", "wrong app"])
+        .output()
+        .unwrap();
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("ineligible"));
+    let full = gate(&root)
+        .args(["check", "--base", &base, "--scope", "full"])
+        .output()
+        .unwrap();
+    assert!(!full.status.success());
+    assert!(String::from_utf8_lossy(&full.stderr).contains("scope full"));
+
+    // An old binary remains on disk; a failed prerequisite must still stop acceptance.
+    write(
+        &root,
+        main,
+        "compile_error!(\"CLI unavailable\");\nfn main() {}\n",
+    );
+    git(&root, &["commit", "-am", "broken prerequisite"]);
+    let broken = git(&root, &["rev-parse", "HEAD"]);
+    write(&root, "apps/beamcraft-ui/src/app.rs", "// presentation\n");
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-m", "presentation only"]);
+    let out = gate(&root)
+        .args([
+            "check",
+            "--base",
+            &broken,
+            "--scope",
+            "ui",
+            "--report",
+            "target/broken/report.json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let report: Report =
+        serde_json::from_slice(&std::fs::read(root.join("target/broken/report.json")).unwrap())
+            .unwrap();
+    assert!(report.validate().is_err());
+    assert!(
+        report
+            .stages
+            .iter()
+            .any(|s| s.name == "ui-binaries" && s.exit_code != 0)
+    );
+    assert_eq!(report.executed_tests, 0);
+}
+
+#[test]
+fn cli_gate_runs_real_tests_and_doctests_without_building_the_ui() {
+    let temp = Temp::new();
+    let root = applications(&temp);
     write(
         &root,
         "apps/beamcraft-cli/Cargo.toml",
@@ -459,11 +665,6 @@ fn cli_gate_runs_real_tests_and_doctests_without_building_the_ui() {
     );
     write(
         &root,
-        "apps/beamcraft-ui/Cargo.toml",
-        "[package]\nname=\"beamcraft-ui\"\nversion=\"0.1.0\"\nedition=\"2024\"\n",
-    );
-    write(
-        &root,
         "apps/beamcraft-ui/src/lib.rs",
         "pub fn ui_marker() {}\n",
     );
@@ -472,27 +673,7 @@ fn cli_gate_runs_real_tests_and_doctests_without_building_the_ui() {
         "apps/beamcraft-ui/build.rs",
         "fn main() {\n    panic!(\"CLI gate must never build the UI\");\n}\n",
     );
-    let config = std::fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.config/nextest.toml"),
-    )
-    .unwrap();
-    write(
-        &root,
-        ".config/nextest.toml",
-        config.split("[profile.fast]").next().unwrap(),
-    );
-    capture(
-        Command::new("cargo")
-            .current_dir(&root)
-            .args(["generate-lockfile", "--offline"]),
-    )
-    .unwrap();
-    git(&root, &["init", "-b", "master"]);
-    git(&root, &["config", "user.name", "Gate test"]);
-    git(&root, &["config", "user.email", "gate@example.invalid"]);
-    git(&root, &["add", "."]);
-    git(&root, &["commit", "-m", "initial fixture"]);
-    let base = git(&root, &["rev-parse", "HEAD"]);
+    let base = initial_commit(&root);
     write(
         &root,
         "apps/beamcraft-cli/tests/additional.rs",
@@ -511,12 +692,8 @@ fn cli_gate_runs_real_tests_and_doctests_without_building_the_ui() {
     cmd.current_dir(&root)
         .args([
             "check",
-            "--scope",
-            "cli",
             "--base",
             &base,
-            "--ui-independent-reason",
-            "Only a CLI case was added; the UI contract is unchanged.",
             "--report",
             "target/run/report.json",
         ])
@@ -537,7 +714,9 @@ fn cli_gate_runs_real_tests_and_doctests_without_building_the_ui() {
     .unwrap();
     report.validate().unwrap();
     assert_eq!(report.max_jobs, None);
-    assert!(!report.ui_tested);
+    assert_eq!(report.scope, Scope::Cli);
+    assert!(!report.ui_tested && report.cli_tested);
+    assert!(report.ui_independent_reason.is_none());
     assert_eq!(report.executed_tests, 2);
     assert!(
         std::fs::read_to_string(root.join("target/run/doctests.stdout.log"))
@@ -552,6 +731,7 @@ fn cli_gate_runs_real_tests_and_doctests_without_building_the_ui() {
         "the fixture gate's isolated target must hold no beamcraft_ui artifacts"
     );
     assert!(local::snapshot(&root, false).is_ok());
+    archive_and_run(&root, "cli");
     // A green test process must not certify source changed by one of its tests.
     write(
         &root,

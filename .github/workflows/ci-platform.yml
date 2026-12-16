@@ -1,10 +1,9 @@
 name: Platform tests
 
-# Complete-workspace test execution on all three operating systems (owner decision of
-# 2026-11-05): nextest archives, the canonical per-platform partitions with their fixed
-# budgets, and full evidence uploads. This track runs beside ci.yml on every integration
-# push, nightly and on manual dispatch before a release, so the CI wall stays
-# receipt-gated and fast while every integration commit still gets three-OS coverage.
+# All three operating systems and every canonical partition, with fixed budgets.
+# A push uses the same validated selection as ci.yml. Nightly and manual runs
+# always test the whole workspace. A failed plan stays red but cannot suppress
+# the full test run; only cancellation stops the archives.
 #
 # Every job pins Rust 1.99.1 instead of stable. Cargo 1.100 moved test executables from
 # <target>/debug/deps to <target>/debug/build/<package>/<hash>/out, and the UI tests that
@@ -40,7 +39,32 @@ permissions:
   contents: read
 
 jobs:
+  plan:
+    name: select integration test scope
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      scope: ${{ steps.plan.outputs.scope }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249
+        with:
+          toolchain: 1.99.1
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+      - id: plan
+        run: cargo run --locked -p beamcraft-test-gate -- ci-plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+
   test-archive-ubuntu:
+    needs: plan
+    if: ${{ !cancelled() }}
     name: build test archive (ubuntu-latest)
     runs-on: ubuntu-latest
     env:
@@ -58,8 +82,10 @@ jobs:
       - uses: taiki-e/install-action@a4d3f3f761dcd95cce1b72cb61cb6d1963438177
         with:
           tool: cargo-nextest@0.9.149
-      - name: Prepare all workspace tests and supervise doctests
-        run: cargo run --locked -p beamcraft-test-gate -- ci-archive --output target/test-gate/archive
+      - name: Prepare selected tests and supervise doctests
+        env:
+          SCOPE: ${{ needs.plan.result == 'success' && needs.plan.outputs.scope || 'full' }}
+        run: cargo run --locked -p beamcraft-test-gate -- ci-archive --scope "$SCOPE" --output target/test-gate/archive
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
@@ -70,7 +96,8 @@ jobs:
 
   test-ubuntu:
     name: test (ubuntu-latest, shard ${{ matrix.shard }}/4)
-    needs: test-archive-ubuntu
+    needs: [plan, test-archive-ubuntu]
+    if: ${{ !cancelled() && needs.test-archive-ubuntu.result == 'success' }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -93,6 +120,7 @@ jobs:
           name: nextest-archive-ubuntu-latest
           path: nextest-archive
       - name: Install software Vulkan for native UI tests
+        if: needs.plan.result != 'success' || needs.plan.outputs.scope != 'cli'
         run: |
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends mesa-vulkan-drivers
@@ -108,6 +136,8 @@ jobs:
           if-no-files-found: error
 
   test-archive-windows:
+    needs: plan
+    if: ${{ !cancelled() }}
     name: build test archive (windows-2022)
     runs-on: windows-2022
     env:
@@ -125,8 +155,10 @@ jobs:
       - uses: taiki-e/install-action@a4d3f3f761dcd95cce1b72cb61cb6d1963438177
         with:
           tool: cargo-nextest@0.9.149
-      - name: Prepare all workspace tests and supervise doctests
-        run: cargo run --locked -p beamcraft-test-gate -- ci-archive --output target/test-gate/archive
+      - name: Prepare selected tests and supervise doctests
+        env:
+          SCOPE: ${{ needs.plan.result == 'success' && needs.plan.outputs.scope || 'full' }}
+        run: cargo run --locked -p beamcraft-test-gate -- ci-archive --scope "$SCOPE" --output target/test-gate/archive
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
@@ -138,6 +170,7 @@ jobs:
   test-windows:
     name: test (windows-2022, shard ${{ matrix.shard }}/12)
     needs: test-archive-windows
+    if: ${{ !cancelled() && needs.test-archive-windows.result == 'success' }}
     runs-on: windows-2022
     strategy:
       fail-fast: false
@@ -171,6 +204,8 @@ jobs:
           if-no-files-found: error
 
   test-archive-macos:
+    needs: plan
+    if: ${{ !cancelled() }}
     name: build test archive (macos-15)
     runs-on: macos-15
     env:
@@ -188,8 +223,10 @@ jobs:
       - uses: taiki-e/install-action@a4d3f3f761dcd95cce1b72cb61cb6d1963438177
         with:
           tool: cargo-nextest@0.9.149
-      - name: Prepare all workspace tests and supervise doctests
-        run: cargo run --locked -p beamcraft-test-gate -- ci-archive --output target/test-gate/archive
+      - name: Prepare selected tests and supervise doctests
+        env:
+          SCOPE: ${{ needs.plan.result == 'success' && needs.plan.outputs.scope || 'full' }}
+        run: cargo run --locked -p beamcraft-test-gate -- ci-archive --scope "$SCOPE" --output target/test-gate/archive
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
@@ -201,6 +238,7 @@ jobs:
   test-macos:
     name: test (macos-15, shard ${{ matrix.shard }}/6)
     needs: test-archive-macos
+    if: ${{ !cancelled() && needs.test-archive-macos.result == 'success' }}
     runs-on: macos-15
     strategy:
       fail-fast: false

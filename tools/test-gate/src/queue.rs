@@ -740,13 +740,13 @@ pub(crate) struct Holder {
 }
 
 impl Holder {
-    pub(crate) fn start(mut ticket: Ticket, scope: Scope) -> Result<Self> {
+    pub(crate) fn start(mut ticket: Ticket) -> Result<Self> {
         let quiet = ticket.request.state == WaitingLoad;
         let (lock, load_ms) = ticket.admit(quiet)?;
         let r = &ticket.request;
         let run = Run {
             label: r.label.clone(),
-            scope,
+            scope: Scope::Full, // replaced by the scope verified under the lock
             ok: false,
             ended_ms: 0,
             held_ms: 0,
@@ -766,7 +766,8 @@ impl Holder {
         })
     }
 
-    pub(crate) fn record(&mut self, gate_ms: u64, slow: Vec<String>, ok: bool) {
+    pub(crate) fn record(&mut self, scope: Scope, gate_ms: u64, slow: Vec<String>, ok: bool) {
+        self.run.scope = scope;
         self.run.ok = ok;
         self.run.gate_ms = Some(gate_ms);
         self.run.slow = slow;

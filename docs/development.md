@@ -11,21 +11,22 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo run -p beamcraft-cli -- --version
 ```
 
-### The full gate
+### The recorded gate
 
 The [recorded gate policy](plan/test-gate.md) supersedes the literal-Cargo rule from #346.
 Commit the source, fetch the integration base, and run:
 
 ```sh
-cargo run --locked -p beamcraft-test-gate -- check --scope full
+cargo run --locked -p beamcraft-test-gate -- check
 # Independent CLI-only changes, with unchanged UI-consumed commands/options/JSON:
 cargo run --locked -p beamcraft-test-gate -- check --scope cli --ui-independent-reason "..."
 ```
 
 The runner performs non-mutating format validation, Clippy, an unfiltered nextest 0.9.149 run,
-mandatory doctests and documentation with `RUSTDOCFLAGS="-D warnings"`. CLI-only checks select
-all CLI targets without compiling the UI. Shared crates, UI, dependency manifests/lockfiles,
-build settings and shared contracts require `full`; uncertain changes use `full` as well.
+mandatory doctests and documentation with `RUSTDOCFLAGS="-D warnings"`. Automatic selection
+uses the whole diff: CLI tests/help omit UI; independent UI changes test only UI, with the
+matching CLI and worker binaries. Other CLI implementations require an independence reason
+to narrow. Shared, mixed or uncertain changes run the workspace. Force it with `--scope full`.
 
 The source must be committed and unchanged throughout verification. One native file lock
 serializes heavy local gates across worktrees; do not launch other manual heavy builds beside
@@ -52,9 +53,8 @@ cargo run --locked -p beamcraft-test-gate -- publish --report target/test-gate/R
 ```
 
 CI validates the current head/base/tree and runs the quality lanes on the two other OSes;
-the complete workspace runs in the separate platform track on integration pushes, nightly
-and dispatch.
-A CLI-only receipt explicitly means UI was omitted locally. Missing/stale reports fail the
+the platform track runs the same selection on integration pushes and the whole workspace
+nightly and on dispatch. Missing/stale reports fail the
 aggregate `CI verdict`. Integration reuses a PR result only for the identical source tree; a
 sync merge binds its full native gate to the merge tree and lands as a direct push to `master`
 (`AGENTS.md` §7). Release packaging is unchanged.
