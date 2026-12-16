@@ -1049,7 +1049,7 @@ fn a_member_net_signature_binds_its_record_content_not_just_its_values() {
     // Fresh stored records carry the generation-2 cut label and read current.
     assert_eq!(
         first.3,
-        "kernel-a03-plane-cut-volume/2;ops-signed;tolerance-policy-3"
+        "kernel-a03-plane-cut-volume/2;ops-signed;tolerance-policy-4"
     );
     assert_eq!(first.4, "current");
     assert_eq!(first.2, first.0, "the stored signature is the expected one");
