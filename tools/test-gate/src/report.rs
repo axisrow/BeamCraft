@@ -62,7 +62,7 @@ impl Os {
     }
 }
 
-/// Whole-workspace or explicitly UI-independent CLI verification.
+/// The concrete test selection. Automatic selection never appears as coverage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Scope {
@@ -70,26 +70,38 @@ pub enum Scope {
     Full,
     /// All targets of the CLI and its model worker, without building UI.
     Cli,
+    /// All UI targets, with the matching CLI and worker as runtime prerequisites.
+    Ui,
 }
 impl Scope {
+    /// Stable scope name for the launcher and Actions outputs.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Cli => "cli",
+            Self::Ui => "ui",
+        }
+    }
+
     /// Cargo package-selection arguments; never a test-name filter.
     pub const fn cargo_args(self) -> &'static [&'static str] {
         match self {
             Self::Full => &["--workspace"],
             Self::Cli => &["-p", "beamcraft-cli", "-p", "beamcraft-usd-worker"],
+            Self::Ui => &["-p", "beamcraft-ui"],
         }
     }
     /// The mandatory unfiltered local profile.
     pub const fn profile(self) -> &'static str {
         match self {
-            Self::Full => "gate-full",
+            Self::Full | Self::Ui => "gate-full",
             Self::Cli => "gate-cli",
         }
     }
     /// Local execution limit in milliseconds, excluding preparation.
     pub const fn budget_ms(self) -> u64 {
         match self {
-            Self::Full => 600_000,
+            Self::Full | Self::Ui => 600_000,
             Self::Cli => 300_000,
         }
     }
@@ -129,10 +141,16 @@ pub struct Report {
     pub arch: String,
     /// Verification scope.
     pub scope: Scope,
-    /// Required explanation for CLI-only verification.
+    /// Why the scope was chosen. Older full and CLI reports predate automatic selection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_reason: Option<String>,
+    /// Developer's assertion for CLI implementation changes, never synthesized.
     pub ui_independent_reason: Option<String>,
     /// Explicit statement of local UI coverage.
     pub ui_tested: bool,
+    /// Whether CLI tests ran (every scope before UI-only included them).
+    #[serde(default = "legacy_cli_tested")]
+    pub cli_tested: bool,
     /// Rust compiler version.
     pub rustc: String,
     /// Cargo version.
@@ -153,6 +171,10 @@ pub struct Report {
     pub source_unchanged: bool,
     /// Required command outcomes.
     pub stages: Vec<Stage>,
+}
+
+fn legacy_cli_tested() -> bool {
+    true
 }
 
 /// Whether a string is a Git SHA-1/SHA-256 object ID, not an option or ref expression.
@@ -193,23 +215,33 @@ impl Report {
         if self.ignored_tests.len() > 4096 || self.ignored_tests.iter().any(|s| s.len() > 1024) {
             return fail("oversized ignored-test inventory");
         }
-        if self.ui_tested != (self.scope == Scope::Full)
+        if self.ui_tested != (self.scope != Scope::Cli)
+            || self.cli_tested != (self.scope != Scope::Ui)
             || (self.merge_parent.is_some() && self.scope != Scope::Full)
         {
-            return fail("inconsistent UI scope or non-full sync report");
+            return fail("inconsistent application coverage or non-full sync report");
+        }
+        if self.scope == Scope::Ui && self.scope_reason.is_none()
+            || self
+                .scope_reason
+                .as_deref()
+                .is_some_and(|s| !valid_reason(s))
+        {
+            return fail("invalid scope reason");
         }
         if self.scope == Scope::Cli
-            && !self
-                .ui_independent_reason
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty() && s.len() <= 2048)
+            && !self.ui_independent_reason.as_deref().map_or_else(
+                || self.scope_reason.as_deref() == Some(CLI_LOCAL),
+                valid_reason,
+            )
         {
             return fail("CLI-only verification needs a UI-independence explanation");
         }
-        if self.stages.len() != STEPS.len() {
+        let prerequisites = (self.scope == Scope::Ui).then_some("ui-binaries");
+        if self.stages.len() != STEPS.len() + usize::from(prerequisites.is_some()) {
             return fail("missing or duplicate gate steps");
         }
-        for name in STEPS {
+        for name in STEPS.into_iter().chain(prerequisites) {
             let mut steps = self.stages.iter().filter(|s| s.name == name);
             let Some(step) = steps.next() else {
                 return fail(format!("missing gate step: {name}"));
@@ -242,22 +274,125 @@ impl Report {
     }
 }
 
-/// Conservative CLI-only eligibility, including both sides of renames/deletions.
-pub fn cli_paths<'a>(paths: impl IntoIterator<Item = &'a str>) -> bool {
-    let mut any_code = false;
+pub(crate) fn valid_reason(s: &str) -> bool {
+    !s.trim().is_empty() && s.len() <= 2048
+}
+
+/// This evidence applies only to tests and help, never to command implementations.
+pub(crate) const CLI_LOCAL: &str = "Only CLI tests or help text changed; UI protocol unchanged";
+
+/// Classify the complete base-to-head path set, not just the last commit.
+/// A console implementation needs a separate assertion about UI consumers.
+pub fn selection<'a>(
+    paths: impl IntoIterator<Item = &'a str>,
+    assertion: Option<&str>,
+) -> (Scope, &'static str) {
+    let mut app = None;
+    let mut runtime = false;
     for path in paths {
-        if path.starts_with("apps/beamcraft-cli/src/")
-            || path.starts_with("apps/beamcraft-cli/tests/")
+        if path.ends_with(".md")
+            && (path.starts_with("docs/") || !path.contains('/') || path.ends_with("/README.md"))
+            && !path.starts_with("docs/contracts/")
+            && !matches!(path, "AGENTS.md" | "CLAUDE.md")
         {
-            any_code = true;
-        } else if !path.ends_with(".md")
-            || path.starts_with("docs/contracts/")
-            || matches!(path, "AGENTS.md" | "CLAUDE.md")
-        {
-            return false;
+            continue;
+        }
+        let next = if let Some(file) = path.strip_prefix("apps/beamcraft-cli/") {
+            if !file.ends_with(".rs") {
+                return (Scope::Full, "CLI build settings or unknown input");
+            }
+            if !file.starts_with("tests/") && !file.starts_with("src/help/") {
+                // Dispatch, reply encoding and the screenshot bridge are shared even
+                // though they live in the CLI package.
+                if !file.starts_with("src/")
+                    || matches!(
+                        file,
+                        "src/main.rs"
+                            | "src/report.rs"
+                            | "src/command_context.rs"
+                            | "src/session_cmd.rs"
+                            | "src/script_cmd.rs"
+                            | "src/view.rs"
+                            | "src/view_export.rs"
+                            | "src/view_screenshot.rs"
+                    )
+                {
+                    return (Scope::Full, "CLI entry point or shared protocol");
+                }
+                runtime = true;
+            }
+            Scope::Cli
+        } else if let Some(file) = path.strip_prefix("apps/beamcraft-ui/") {
+            if !ui_local(file) {
+                return (Scope::Full, "UI entry point, protocol or unknown input");
+            }
+            Scope::Ui
+        } else {
+            return (
+                Scope::Full,
+                "shared code, contracts, configuration or unknown input",
+            );
+        };
+        if app.replace(next).is_some_and(|prior| prior != next) {
+            return (Scope::Full, "both applications changed");
         }
     }
-    any_code
+    match app {
+        Some(Scope::Ui) => (Scope::Ui, "Only UI presentation or tests changed"),
+        Some(Scope::Cli) if !runtime => (Scope::Cli, CLI_LOCAL),
+        Some(Scope::Cli) if assertion.is_some_and(|s| valid_reason(s) && s != CLI_LOCAL) => (
+            Scope::Cli,
+            "CLI implementation with explicit UI independence",
+        ),
+        Some(Scope::Cli) => (
+            Scope::Full,
+            "UI independence of CLI implementation not established",
+        ),
+        _ => (Scope::Full, "no application changes identified"),
+    }
+}
+
+// Keep new top-level modules conservative: the CLI also drives the window.
+fn ui_local(file: &str) -> bool {
+    if file.starts_with("tests/") || file.starts_with("src/app/") {
+        return file.ends_with(".rs");
+    }
+    matches!(
+        file,
+        "src/app.rs"
+            | "src/appearance.rs"
+            | "src/camera.rs"
+            | "src/colour_sets.rs"
+            | "src/creation.rs"
+            | "src/cut_plane.rs"
+            | "src/dialog.rs"
+            | "src/dock.rs"
+            | "src/drawing.rs"
+            | "src/edit.rs"
+            | "src/grid.rs"
+            | "src/kit.rs"
+            | "src/levels.rs"
+            | "src/library.rs"
+            | "src/panes.rs"
+            | "src/preview.rs"
+            | "src/props.rs"
+            | "src/publish.rs"
+            | "src/render.rs"
+            | "src/scene.rs"
+            | "src/selection.rs"
+            | "src/sheet.rs"
+            | "src/shell.rs"
+            | "src/shortcuts.rs"
+            | "src/start.rs"
+            | "src/stats.rs"
+            | "src/theme.rs"
+            | "src/thumbnail.rs"
+            | "src/tools.rs"
+            | "src/view_overlay.rs"
+            | "src/viewport.wgsl"
+            | "src/views.rs"
+            | "src/work_plane.rs"
+    )
 }
 
 /// Extracts exactly one bounded machine block, rejecting partial or repeated blocks.
