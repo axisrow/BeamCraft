@@ -3517,7 +3517,10 @@ mod tests {
         assert_eq!(library.entries.len(), 18);
         // The Canadian pack re-enters the same RCSC 2025 tables the USA pack reads, value
         // for value: one row per size and grade, the C-2.1 inch fractions converted exactly
-        // (x 25.4), the Table 3.1 standard hole as the clearance, and no washer anywhere.
+        // (x 25.4) - save the misprint the table carries: its H1 cell of the 1-1/2 row
+        // prints 1 5/16, and the row ships the 15/16 (0.9375 in) the column pattern, which
+        // tracks five eighths of the nominal within a sixty-fourth, and ASME B18.2.6 both
+        // carry - the Table 3.1 standard hole as the clearance, and no washer anywhere.
         let sizes = [
             ("1/2", 12.7, 22.225, 7.9375, 12.303125, 1.5875, 4.0),
             ("5/8", 15.875, 26.9875, 9.921875, 15.478125, 1.5875, 5.0),

@@ -33,6 +33,17 @@ The RCSC copy is all-rights-reserved; the pack answers as the USA pack answers �
 only, re-entered by hand as our own data, no text or table copied (the fork admission of
 2026-11-23).
 
+## The one misprint the table carries
+
+Table C-2.1's H1 cell of the 1-1/2 row prints `1 5/16` — a head far off the column's own
+progression, which tracks five eighths of the nominal diameter within a sixty-fourth, and
+off the 15/16 ASME B18.2.6 (the table's own footnote) prints for the same size; the
+1-1/8 row beside it typesets its 11/16 plainly, so the column's reading is not in
+question. The pack ships 15/16 in (23.8125 mm) — the reading the column pattern, B18.2.6
+and the shipped inch series all support — and the misprint is named here, in the
+`ATTRIBUTION.md` row and in the library test, the same read-around the L slice made for
+its corrupted R cell.
+
 ## What stays NOT_FOUND, and why
 
 - **The metric A325M / A490M series** (F3125 Grade A325M and A490M): their head and nut
@@ -43,8 +54,9 @@ only, re-entered by hand as our own data, no text or table copied (the fork admi
   licence doubt, so the pack carries the RCSC 2025 holes only and every row declares its
   own source.
 - **Washers (ASTM F436)**: paywalled, deferred — as the USA pack records.
-- **F3125 Grade 144/150 rows beyond the shipped grades, oversize and slotted holes**: no
-  model representation yet, as in the USA pack.
+- **The F3125 Grade 144 rows** (A325's twin grade, the same dimensions) **beyond the
+  shipped grades; oversize and slotted holes**: no model representation yet, as in the USA
+  pack.
 
 The impact of the S16 gap is one of bookkeeping, not geometry: for the imperial series the
 RCSC 2025 standard hole is the hole Canadian practice drills with these bolts; the metric
