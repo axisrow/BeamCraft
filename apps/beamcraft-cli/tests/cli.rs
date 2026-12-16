@@ -76,6 +76,7 @@ mod hole_removals;
 mod hole_updates;
 mod holes;
 mod hostile_usd;
+mod ifc_convert;
 mod ifc_inspect;
 mod ifc_shapes;
 mod independent_reader;

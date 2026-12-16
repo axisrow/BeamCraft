@@ -25,6 +25,7 @@
 use beamcraft_engine::assembly::{Membership, PartKind as MemberKind};
 use beamcraft_engine::footprint::Footprint;
 use beamcraft_engine::solid::SolidMesh;
+use beamcraft_geom::tolerance::{COORDINATE_CAP_MM, DIMENSION_CAP_MM};
 use beamcraft_geom::{Frame3, Point3, RigidTransform, Vec3};
 use beamcraft_kernel::profile::{Point2, extrude};
 use beamcraft_kernel::trimesh::TriMesh;
@@ -32,6 +33,7 @@ use beamcraft_model::command::{AttachToAssembly, CommandError};
 use beamcraft_model::digest::{ContentDigest, Sha256};
 use beamcraft_model::error::ErrorCode;
 use beamcraft_model::id::ElementId;
+use beamcraft_model::limits::{MAX_WELD_LENGTH_MM, MAX_WELD_PATH_POINTS, MIN_WELD_SEGMENT_MM};
 use std::collections::BTreeMap;
 
 use crate::model::command::{CreateWeld, WeldAssemble, WeldGeometry, WeldLocation};
@@ -303,6 +305,127 @@ pub fn path_length(path: &[[f64; 3]]) -> f64 {
             _ => 0.0,
         })
         .sum()
+}
+
+/// The reference segment count of a circular weld path (the maintainer decision of 2026-12-13
+/// on upstream #769): 32 segments, adapted to the diameter, with at most
+/// [`CIRCULAR_WELD_MAX_DEVIATION_MM`] deviation from the circle.
+pub const CIRCULAR_WELD_REFERENCE_SEGMENTS: usize = 32;
+
+/// The largest deviation a circular weld path may keep from its true circle, in millimetres
+/// (the same decision).
+pub const CIRCULAR_WELD_MAX_DEVIATION_MM: f64 = 1.0;
+
+/// The world points of one closed circular weld path (A15) in millimetres: the ring of
+/// `diameter_mm` about `centre_mm` in the plane of the two axes, `N + 1` points with the first
+/// point repeated last, so the polyline admits as one closed weld path.
+///
+/// The segment count carries the recorded circular-weld policy: the reference
+/// [`CIRCULAR_WELD_REFERENCE_SEGMENTS`] is also the floor, and the diameter grows it to the
+/// least count whose inscribed-chord deviation `radius × (1 − cos(π / N))` stays within
+/// [`CIRCULAR_WELD_MAX_DEVIATION_MM`]. A ring outside the A15 path admission — a segment below
+/// [`MIN_WELD_SEGMENT_MM`], more than [`MAX_WELD_PATH_POINTS`] points, a total length above
+/// [`MAX_WELD_LENGTH_MM`] or a point past the coordinate cap — and non-finite or
+/// non-orthogonal axes are refused.
+pub fn circular_weld_path(
+    centre_mm: [f64; 3],
+    plane_u_mm: [f64; 3],
+    plane_v_mm: [f64; 3],
+    diameter_mm: f64,
+) -> Result<Vec<[f64; 3]>, CommandError> {
+    let invalid = |field: &'static str, message: &'static str| {
+        CommandError::new(ErrorCode::InvalidArgument, field, message)
+    };
+    let capped = |field: &'static str, message: &'static str| {
+        CommandError::new(ErrorCode::LimitExceeded, field, message)
+    };
+    if !diameter_mm.is_finite() || diameter_mm <= 0.0 {
+        return Err(invalid(
+            "diameter_mm",
+            "the weld diameter must be finite and positive",
+        ));
+    }
+    if diameter_mm > DIMENSION_CAP_MM {
+        return Err(capped(
+            "diameter_mm",
+            "the weld diameter is above the dimension cap",
+        ));
+    }
+    let unit = |axis: [f64; 3], field: &'static str| -> Result<[f64; 3], CommandError> {
+        if !axis.iter().all(|value| value.is_finite()) {
+            return Err(invalid(field, "the weld plane axis must be finite"));
+        }
+        let squared = axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2];
+        if !(squared.is_finite() && squared > 0.0) {
+            return Err(invalid(field, "the weld plane axis must be nonzero"));
+        }
+        let scale = squared.sqrt();
+        Ok([axis[0] / scale, axis[1] / scale, axis[2] / scale])
+    };
+    let u = unit(plane_u_mm, "plane_u_mm")?;
+    let v = unit(plane_v_mm, "plane_v_mm")?;
+    let dot = u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
+    if !dot.is_finite() || dot.abs() > 1e-12 {
+        return Err(invalid(
+            "plane_v_mm",
+            "the weld plane axes must be orthogonal",
+        ));
+    }
+    let radius = diameter_mm / 2.0;
+    // Below a radius of 0.5 the closed form leaves the `acos` domain; such a ring wants no
+    // more segments than the reference floor anyway.
+    let needed = if radius < 0.5 {
+        0.0
+    } else {
+        core::f64::consts::PI / (1.0 - 1.0 / radius).acos()
+    };
+    let mut count = needed.ceil().max(1.0) as usize;
+    // The quotient is a rounded one: step up while the bound itself is not met.
+    while radius * (1.0 - (core::f64::consts::PI / count as f64).cos())
+        > CIRCULAR_WELD_MAX_DEVIATION_MM
+    {
+        count += 1;
+    }
+    let count = count.max(CIRCULAR_WELD_REFERENCE_SEGMENTS);
+    if count + 1 > MAX_WELD_PATH_POINTS {
+        return Err(capped(
+            "diameter_mm",
+            "the circular weld ring exceeds the weld path point cap",
+        ));
+    }
+    let chord = 2.0 * radius * (core::f64::consts::PI / count as f64).sin();
+    if chord < MIN_WELD_SEGMENT_MM {
+        return Err(invalid(
+            "diameter_mm",
+            "the circular weld segments fall below the weld path segment floor",
+        ));
+    }
+    let step = core::f64::consts::TAU / count as f64;
+    let mut path = Vec::with_capacity(count + 1);
+    for i in 0..=count {
+        let (sine, cosine) = (step * i as f64).sin_cos();
+        let point = [
+            centre_mm[0] + radius * (u[0] * cosine + v[0] * sine),
+            centre_mm[1] + radius * (u[1] * cosine + v[1] * sine),
+            centre_mm[2] + radius * (u[2] * cosine + v[2] * sine),
+        ];
+        if !point.iter().all(|value| value.is_finite())
+            || point.iter().any(|value| value.abs() > COORDINATE_CAP_MM)
+        {
+            return Err(capped(
+                "centre_mm",
+                "the circular weld ring leaves the coordinate cap",
+            ));
+        }
+        path.push(point);
+    }
+    if path_length(&path) > MAX_WELD_LENGTH_MM {
+        return Err(capped(
+            "diameter_mm",
+            "the circular weld ring is longer than the weld path cap",
+        ));
+    }
+    Ok(path)
 }
 
 /// Builds the solid of a fillet weld (A15) along `geometry.path_mm`.
@@ -760,5 +883,127 @@ mod tests {
         assert_ne!(base.shape_signature(), bigger.shape_signature());
         assert_ne!(base.shape_signature(), moved.shape_signature());
         assert_eq!(path_length(&[[0.0; 3], [3.0, 4.0, 0.0]]), 5.0);
+    }
+
+    /// The exact deviation of an `N`-segment inscribed ring from its circle.
+    fn ring_deviation(radius: f64, segments: usize) -> f64 {
+        radius * (1.0 - (std::f64::consts::PI / segments as f64).cos())
+    }
+
+    #[test]
+    fn a_circular_weld_keeps_the_reference_segments_and_the_1_mm_bound() {
+        // The reference count is the floor: a typical CHS diameter and a small one both keep
+        // 32 segments, and the 32-gon deviation stays far inside the 1 mm bound.
+        for diameter in [219.0, 50.0] {
+            let ring =
+                circular_weld_path([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], diameter).unwrap();
+            assert_eq!(
+                ring.len(),
+                CIRCULAR_WELD_REFERENCE_SEGMENTS + 1,
+                "{diameter}"
+            );
+            let first = &ring[0];
+            let last = &ring[ring.len() - 1];
+            assert!(
+                first
+                    .iter()
+                    .zip(last.iter())
+                    .all(|(a, b)| (a - b).abs() <= 1e-9),
+                "{diameter}: {first:?} vs {last:?}"
+            );
+            assert!(
+                ring_deviation(diameter / 2.0, CIRCULAR_WELD_REFERENCE_SEGMENTS)
+                    <= CIRCULAR_WELD_MAX_DEVIATION_MM,
+                "{diameter}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_large_diameter_grows_the_ring_to_the_least_count_the_bound_holds() {
+        // R 1500: the reference 32-gon deviates 7.2 mm, so the diameter grows the ring to the
+        // least count whose inscribed deviation stays within 1 mm.
+        let diameter = 3000.0;
+        let radius = diameter / 2.0;
+        let small = ring_deviation(radius, CIRCULAR_WELD_REFERENCE_SEGMENTS);
+        assert!(small > CIRCULAR_WELD_MAX_DEVIATION_MM, "{small}");
+        let ring =
+            circular_weld_path([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], diameter).unwrap();
+        let count = ring.len() - 1;
+        assert!(count > CIRCULAR_WELD_REFERENCE_SEGMENTS, "{count}");
+        assert!(
+            ring_deviation(radius, count) <= CIRCULAR_WELD_MAX_DEVIATION_MM,
+            "{count}"
+        );
+        assert!(
+            ring_deviation(radius, count - 1) > CIRCULAR_WELD_MAX_DEVIATION_MM,
+            "{count}"
+        );
+        // The points sit on the circle and the ring closes on the first point.
+        for point in &ring {
+            let distance = (point[0] * point[0] + point[1] * point[1]).sqrt();
+            assert!((distance - radius).abs() <= 1e-9, "{point:?}");
+        }
+    }
+
+    #[test]
+    fn the_circular_ring_admits_as_a_weld_path_and_builds_the_certified_solid() {
+        // Weld placement runs on the faceted ring: the generated polyline passes the A15
+        // segment floor and the solid along it keeps the analytic area-length volume.
+        let ring = circular_weld_path([10.0, 20.0, 30.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], 219.0)
+            .unwrap();
+        for pair in ring.windows(2) {
+            let [from, to] = pair else {
+                continue;
+            };
+            let (dx, dy, dz) = (to[0] - from[0], to[1] - from[1], to[2] - from[2]);
+            let length = (dx * dx + dy * dy + dz * dz).sqrt();
+            assert!(length >= MIN_WELD_SEGMENT_MM, "{length}");
+        }
+        let placed = solid(8.0, &geometry(&ring)).unwrap();
+        let expected = 0.5 * 64.0 * path_length(&ring);
+        assert!(
+            (placed.volume_mm3() - expected).abs() <= expected.abs() * 1e-12,
+            "{} vs {expected}",
+            placed.volume_mm3()
+        );
+        // One 6-vertex prism per segment; a closed ring of N segments does not share rings.
+        assert_eq!(placed.mesh().vertices().len(), 6 * (ring.len() - 1));
+    }
+
+    #[test]
+    fn a_circular_weld_refuses_bad_inputs_and_cap_breaches() {
+        assert_eq!(
+            circular_weld_path([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], 0.0)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            circular_weld_path([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], f64::NAN)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            circular_weld_path([0.0; 3], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0], 219.0)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidArgument
+        );
+        // R 250 m: the 1 mm bound needs more segments than the path point cap holds.
+        assert_eq!(
+            circular_weld_path([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], 500_000.0)
+                .unwrap_err()
+                .code,
+            ErrorCode::LimitExceeded
+        );
+        // R 200 m fits the point cap but the ring is longer than the path length cap.
+        assert_eq!(
+            circular_weld_path([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], 400_000.0)
+                .unwrap_err()
+                .code,
+            ErrorCode::LimitExceeded
+        );
     }
 }

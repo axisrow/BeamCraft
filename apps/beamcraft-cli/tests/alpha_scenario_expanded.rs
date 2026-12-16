@@ -92,6 +92,9 @@ impl Story {
         fs::create_dir(root.join("instances-published")).unwrap();
         fs::create_dir(root.join("placement-published")).unwrap();
         fs::create_dir(root.join("empty-store")).unwrap();
+        // The fixture-owned empty configuration directory every spawn pins
+        // `BEAMCRAFT_CONFIG_DIR` to (the firm_layer pattern).
+        fs::create_dir(root.join("config")).unwrap();
         Self(root)
     }
 
@@ -103,6 +106,7 @@ impl Story {
     fn execute(&self, args: &[&str]) -> (i32, Json) {
         let output = Command::new(env!("CARGO_BIN_EXE_beamcraft"))
             .args(args)
+            .env("BEAMCRAFT_CONFIG_DIR", self.path("config"))
             .output()
             .unwrap();
         (
@@ -2479,7 +2483,7 @@ fn curved_and_poly_members_run_their_own_published_store() {
         at(arc_member, &["axis_length_mm"]).float().unwrap(),
         arc_length,
     );
-    assert!(at(arc_member, &["arc_deviation_mm"]).float().unwrap() <= 0.05);
+    assert!(at(arc_member, &["arc_deviation_mm"]).float().unwrap() <= 0.1);
     let arc_volume = at(arc_member, &["quantities", "volume", "mm3"])
         .float()
         .unwrap();

@@ -1148,6 +1148,14 @@ read.
 ifc-shapes --source FILE
 ```
 
+### ifc-convert
+
+write.
+
+```text
+ifc-convert --source FILE --output FILE [--overwrite]
+```
+
 ## numbering
 
 ### preview-numbering
@@ -1703,7 +1711,7 @@ write.
 
 ```text
 export-drawing --document-dir DIR --version-id UUID --out FILE [--format svg|pdf]
-    [--sheet a4|a3|a2|a1|a0]
+    [--sheet a4|a3|a2|a1|a0] [--font liberation|arial] [--config-dir DIR]
 ```
 
 ### print-drawing
@@ -1712,7 +1720,7 @@ write.
 
 ```text
 print-drawing --document-dir DIR --version-id UUID [--sheet a4|a3|a2|a1|a0] [--printer NAME]
-    [--dry-run true|false]
+    [--dry-run true|false] [--font liberation|arial] [--config-dir DIR]
 ```
 
 ## start

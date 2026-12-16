@@ -8,7 +8,7 @@
 //! must enter through [`Drawing::admit`] before it can authorize any of them.
 
 pub mod drafting;
-mod font;
+pub mod font;
 pub mod pdf;
 pub mod print;
 pub mod projection;
@@ -20,6 +20,7 @@ pub use drafting::{
     DraftingGeometry, DraftingSpec, HatchPattern, LayerSpec, LineType, MAX_DRAFTING_ENTITIES,
     MAX_LAYERS, PaperSymbol,
 };
+pub use font::DrawingFont;
 
 use crate::query::feature::{BodyKind, FeatureId, FeatureKind};
 use beamcraft_geom::tolerance::COORDINATE_CAP_MM;

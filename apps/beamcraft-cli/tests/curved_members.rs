@@ -162,7 +162,7 @@ fn curved_member_reopens_copies_and_replays_after_update_and_delete() {
     assert_eq!(text(m, "path_type"), "arc");
     let length = std::f64::consts::PI * 1000.;
     assert!((num(m, &["axis_length_mm"]) - length).abs() < 1e-8);
-    assert!(num(m, &["arc_deviation_mm"]) <= 0.05);
+    assert!(num(m, &["arc_deviation_mm"]) <= 0.1);
     assert!((num(m, &["quantities", "volume", "mm3"]) - 600. * length).abs() < 200.);
     let authored = f.authored_text(&created);
     assert!(authored.contains("steel:member:pathType = \"arc\""));
@@ -369,8 +369,9 @@ fn a_large_radius_arc_is_built_and_an_over_budget_arc_names_its_limit() {
         ),
         "digest",
     );
-    // A 30 m radius needs more edges per full turn than the profile-curve cap at 0.05 mm; the
-    // 5 m arc itself needs far fewer facets. It used to be refused as LIMIT_EXCEEDED.
+    // A 30 m radius needs more edges per full turn than the profile-curve cap at the 0.1 mm
+    // default; the 5 m arc itself needs far fewer facets. It used to be refused as
+    // LIMIT_EXCEEDED.
     let created = f.ok(
         "create-curved-beam",
         &[
@@ -388,14 +389,40 @@ fn a_large_radius_arc_is_built_and_an_over_budget_arc_names_its_limit() {
     );
     let member = at(&created, &["member"]);
     let deviation = num(member, &["arc_deviation_mm"]);
-    assert!(deviation > 0.0 && deviation <= 0.05, "{deviation}");
+    assert!(deviation > 0.0 && deviation <= 0.1, "{deviation}");
     // Arc length of the minor arc over a 5000 mm chord at R = 30000: 2 R asin(c / 2R).
     let length = 2.0 * 30000.0 * (5000.0_f64 / 60000.0).asin();
     assert!((num(member, &["axis_length_mm"]) - length).abs() < 1e-6);
 
-    // A long arc of the same section needs more rings than one member's mesh budget: still
-    // refused, now with the budget and the way out named. The head read brackets the refusal
-    // in the same process (#738 P7).
+    // The acceptance case of the maintainer decision of 2026-12-13 (upstream #769): the
+    // reported 10 m chord on a 12 m radius of this section, which the 0.05 mm default used
+    // to refuse, builds at the 0.1 mm default, and the reported `arc_deviation_mm` stays
+    // within that bound.
+    let accepted = f.ok(
+        "create-curved-beam",
+        &[
+            "--start",
+            "0,0,0",
+            "--end",
+            "10000,0,0",
+            "--radius",
+            "12000",
+            "--normal",
+            "0,0,1",
+            "--profile-digest",
+            &i_section,
+        ],
+    );
+    let accepted_member = at(&accepted, &["member"]);
+    let deviation = num(accepted_member, &["arc_deviation_mm"]);
+    assert!(deviation > 0.0 && deviation <= 0.1, "{deviation}");
+    // Arc length of the minor arc over a 10000 mm chord at R = 12000: 2 R asin(c / 2R).
+    let length = 2.0 * 12000.0 * (10000.0_f64 / 24000.0).asin();
+    assert!((num(accepted_member, &["axis_length_mm"]) - length).abs() < 1e-6);
+
+    // A longer arc of the same section still needs more rings than one member's mesh budget:
+    // refused with the budget and the way out named. The head read brackets the refusal in
+    // the same process (#738 P7) on the post-acceptance head.
     let head = f.ok("open-revision", &[]);
     let reads = f.script(&[
         Scripted::refused(&[
@@ -405,7 +432,7 @@ fn a_large_radius_arc_is_built_and_an_over_budget_arc_names_its_limit() {
             "--start",
             "0,0,0",
             "--end",
-            "10000,0,0",
+            "20000,0,0",
             "--radius",
             "12000",
             "--normal",
@@ -421,11 +448,11 @@ fn a_large_radius_arc_is_built_and_an_over_budget_arc_names_its_limit() {
     assert_eq!(reads[1], head);
 
     // The way out the refusal names (P13): split the arc into members of the same circle.
-    // The split point is the refused arc's own mid-arc point (x = 5000, the sagitta top of
-    // the R 12 m circle over the 10 m chord), so both pieces are minor arcs of that circle.
-    let theta_half = (10000.0_f64 / 24000.0).asin();
+    // The split point is the refused arc's own mid-arc point (x = 10000, the sagitta top of
+    // the R 12 m circle over the 20 m chord), so both pieces are minor arcs of that circle.
+    let theta_half = (20000.0_f64 / 24000.0).asin();
     let mid_y = 12000.0 * (1.0 - theta_half.cos());
-    let mid = format!("5000,{mid_y},0");
+    let mid = format!("10000,{mid_y},0");
     let split_created = f.script(&[
         Scripted::ok(&[
             "create-curved-beam",
@@ -449,7 +476,7 @@ fn a_large_radius_arc_is_built_and_an_over_budget_arc_names_its_limit() {
             "--start",
             mid.as_str(),
             "--end",
-            "10000,0,0",
+            "20000,0,0",
             "--radius",
             "12000",
             "--normal",
@@ -462,10 +489,91 @@ fn a_large_radius_arc_is_built_and_an_over_budget_arc_names_its_limit() {
     let second = at(&split_created[1], &["member"]);
     for part in [first, second] {
         let deviation = num(part, &["arc_deviation_mm"]);
-        assert!(deviation > 0.0 && deviation <= 0.05, "{deviation}");
+        assert!(deviation > 0.0 && deviation <= 0.1, "{deviation}");
     }
     // The piece lengths add up to the refused arc's true length (R * angle, both halves).
     let full = 2.0 * 12000.0 * theta_half;
     let split = num(first, &["axis_length_mm"]) + num(second, &["axis_length_mm"]);
     assert!((split - full).abs() < 1e-6, "{split} != {full}");
+}
+
+#[test]
+fn the_reference_snaps_serve_a_curved_members_axis_points() {
+    // Triangulated surfaces are sufficient for snapping and weld placement in the MVP
+    // (maintainer decision of 2026-12-13 on upstream #769): the member snap surface reads
+    // the curved member's three transported axis points, and mesh-surface snaps stay the
+    // plate bodies' delivered surface (see the construction-snaps suite). No exact-surface
+    // machinery is built.
+    let f = Fixture::new();
+    let p = f.profile("100", "100");
+    f.ok(
+        "create-curved-beam",
+        &[
+            "--start",
+            "1000,0,0",
+            "--end",
+            "0,1000,0",
+            "--radius",
+            "1000",
+            "--normal",
+            "0,0,1",
+            "--profile-digest",
+            &p,
+        ],
+    );
+    let snap = |point: &str, kinds: &str| {
+        f.ok(
+            "snap",
+            &["--point", point, "--radius", "2", "--kinds", kinds],
+        )
+    };
+    // The arc ends.
+    let snapped = snap("1000.4,0,0", "axis_end");
+    let hits = at(&snapped, &["candidates"]).array().unwrap();
+    assert_eq!(hits.len(), 1, "{snapped:?}");
+    assert_eq!(text(&hits[0], "kind"), "axis_end");
+    let point = at(&hits[0], &["point_world_mm"]).array().unwrap();
+    let coords: Vec<f64> = point.iter().map(|v| v.float().unwrap()).collect();
+    assert!(
+        coords
+            .iter()
+            .zip([1000.0, 0.0, 0.0])
+            .all(|(a, b)| (a - b).abs() < 1e-6),
+        "{coords:?}"
+    );
+    // The on-arc point is the kink of the two axis chords (R 1000: 1000 − 500√2); a query
+    // beside the first chord resolves to its nearest interior point, on the chord itself.
+    let kink = 1000.0 - 500.0 * std::f64::consts::SQRT_2;
+    let start = [1000.0, 0.0, 0.0];
+    let on_arc = [kink, kink, 0.0];
+    let snapped = snap("646.4,146.4,0.4", "axis");
+    let hits = at(&snapped, &["candidates"]).array().unwrap();
+    assert_eq!(hits.len(), 1, "{snapped:?}");
+    assert_eq!(text(&hits[0], "kind"), "axis");
+    let point = at(&hits[0], &["point_world_mm"]).array().unwrap();
+    let coords: Vec<f64> = point.iter().map(|v| v.float().unwrap()).collect();
+    let chord = [
+        on_arc[0] - start[0],
+        on_arc[1] - start[1],
+        on_arc[2] - start[2],
+    ];
+    let length = (chord[0] * chord[0] + chord[1] * chord[1] + chord[2] * chord[2]).sqrt();
+    let unit = [chord[0] / length, chord[1] / length, chord[2] / length];
+    let query = [646.4, 146.4, 0.4];
+    let along = (query[0] - start[0]) * unit[0]
+        + (query[1] - start[1]) * unit[1]
+        + (query[2] - start[2]) * unit[2];
+    assert!(along > 0.0 && along < length, "{along}");
+    let foot = [
+        start[0] + along * unit[0],
+        start[1] + along * unit[1],
+        start[2] + along * unit[2],
+    ];
+    assert!(
+        coords
+            .iter()
+            .zip(foot.iter())
+            .all(|(a, b)| (a - b).abs() < 1e-6),
+        "{coords:?} vs {foot:?}"
+    );
 }
