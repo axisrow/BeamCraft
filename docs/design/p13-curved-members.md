@@ -31,7 +31,8 @@ The [owner decision of 2026-12-12](../plan/decisions.md#2026-12-12) sets a 0.1 m
 tolerance. For P13, use a 0.1 mm chord deviation by default, including on long arcs.
 Use the [10 m chord, 12 m radius reproduction](https://github.com/Apibim-com/BeamCraft/issues/769#issuecomment-7584168835)
 as an acceptance case and check the reported `arc_deviation_mm` against that bound. The
-implementation described below uses 0.05 mm today.
+implementation described below already builds at that default in this fork (#837); upstream
+still builds at 0.05 mm.
 
 G12 returns the true circular path length from its existing circle solve (`R × angle`),
 independently of its chord tessellation. Uncut engineering quantities retain P-Mass:

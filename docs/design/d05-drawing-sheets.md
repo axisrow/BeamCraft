@@ -42,7 +42,10 @@ Liberation Sans and Arial. Additional font families can be added after the MVP.
 - Cap the rendered SVG at 50 MiB (52,428,800 bytes) per file for both sheet and loose-paper
   exports. Enforce the SVG file limit separately from the PDF file limit.
 
-This is planned work. The current renderer is described below.
+This fork shipped the setting in #842, and the renderer as built is described below. It
+departs from the third bullet: the family is the drawing setting (`drawing_font`) or an
+export option of the CLI, not a field of the drawing, so a drawing stores neither family nor
+font version and an export cannot check the version against the drawing.
 
 ## Whole-sheet output
 
