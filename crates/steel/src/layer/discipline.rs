@@ -109,6 +109,7 @@ impl Discipline for Steel {
             | "steel:bolt:spacingMode"
             | "steel:bolt:spacingValueMm"
             | "steel:bolt:spacingsMm"
+            | "steel:bolt:rowSpacingsMm"
             | "steel:bolt:lengthMode"
             | "steel:bolt:lengthMm"
             | "steel:bolt:washerUnderHead"
@@ -270,6 +271,7 @@ impl Discipline for Steel {
             ("steel:bolt:washerUnderNut", "bool"),
             ("steel:bolt:holeMode", "token"),
             ("steel:bolt:holeClearanceMm", "double"),
+            ("steel:bolt:rowSpacingsMm", "double[]"),
         ]
     }
 

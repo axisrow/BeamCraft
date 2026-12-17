@@ -89,6 +89,8 @@ negative zero are equivalent for signatures; only their sign is normalized for t
 | Plate contour count / roll angle | 3–1024 points; `abs(roll_rad) <= 6.283185307179586` rad (2*pi) |
 | Coordinates and translation components | Absolute value at most 1,000,000,000 mm |
 | Material density, when authored | At least zero and at most 1,000,000 kg/m3; absence is unknown (amended 2026-10-30, see [the density amendment](f04-material-density-amendment-v0.1.md): zero was "greater than zero") |
+| Mesh asset (item) | At most 250,000 triangles, 750,000 vertices and 128 MiB; limits and admission in the [I01 item contract](i01-item-contract-v0.1.md) |
+| User mass / volume | `bim:userMassKg` 0 to 1e9 kg; `bim:userVolumeMm3` 0 to 1e18 mm3; finite |
 | Element relationship targets | At most 1024; valid pinned targets, no forbidden cycles |
 | Derived command footprint entries | At most 4096; fail before publishing if the footprint cannot be bounded |
 
@@ -212,7 +214,7 @@ These examples are cases `F04-POS-14` to `F04-POS-16`.
 |---------------------|-----------|
 | `bim:id` | Immutable owned element identity |
 | `bim:name` | Explicit caller label; no environment-dependent hidden name |
-| `bim:elementKind` | `plate`, `beam`, `column`, `assembly`, `connection`, `level`, `reference`; independent of USD model kind |
+| `bim:elementKind` | `plate`, `beam`, `column`, `assembly`, `connection`, `level`, `reference`, `item`; independent of USD model kind |
 | `bim:geometryMode` | `parametric` for create and update; other loaded modes are preserved and their edits reported unsupported |
 | `bim:schemaVersion` | Explicit `0.1.0` on owned elements |
 | `bim:createdBy` | Creation actor from trusted context; does not authorize future edits |
@@ -222,6 +224,8 @@ These examples are cases `F04-POS-14` to `F04-POS-16`.
 | Profile / material | `bim:profile` / `bim:material` relationships to pinned immutable definitions |
 | Placement | Standard USD Xform operations on the element root, in authored layers |
 | Engineering operations | Owned operation records (below). A create command carries no operations |
+| Item mesh | `bim:mesh` relationship to an immutable `MSH_<sha256>` asset; an item has no profile, material or operation records ([I01 item contract](i01-item-contract-v0.1.md)) |
+| User quantities | Optional `bim:userMassKg` and `bim:userVolumeMm3` on any element: values the user entered, never computed, never replacing a computed quantity |
 
 Profile and material definitions are immutable and content-addressed: they carry their full digest
 and explicit units and schema version. A profile is a rectangle, one of the parametric section
@@ -307,6 +311,8 @@ change alone invalidates mass only. Key preimages and their numeric encoding are
 geometry contract. A blob digest identifies saved bytes; it is not the signature of normalized
 engineering inputs. No dimension rounding is used to manufacture shared hashes.
 
+**User quantities.** `bim:userMassKg` and `bim:userVolumeMm3` are authored fields, not derived records. They have no status or signature, change no computed signature and are never merged with, summed with or substituted for a computed mass or volume. A mesh of an item gives no volume or mass: both are `unsupported` (see the [I01 item contract](i01-item-contract-v0.1.md)).
+
 Example: a 1000 x 500 x 10 mm plate has volume 0.005 m3; with density 1000 kg/m3 its mass is 5 kg.
 
 ## 6. Logical mutation envelope
@@ -340,8 +346,10 @@ metadata.
 |---------------------|------------------|
 | `CreatePlate`: new_id, name, contour_points_mm, thickness_mm, placement, optional material_digest, optional on_invalid_shape | Validate contour, thickness and an unused ID; author one parametric plate |
 | `CreateStraightMember`: new_id, element_kind, name, axis_points_mm, profile_digest, placement, optional roll_rad, optional material_digest, optional on_invalid_shape | Validate a nonzero axis and a pinned profile; beam or column is an explicit kind |
-| `UpdateElement`: target_id, changes | Typed patch of name, contour_points_mm, thickness_mm, axis_points_mm, roll_rad, profile_digest, material_digest, placement; no raw USD attribute or path setter |
+| `UpdateElement`: target_id, changes | Typed patch of user_mass_kg, user_volume_mm3 (any element), name, contour_points_mm, thickness_mm, axis_points_mm, roll_rad, profile_digest, material_digest, placement; no raw USD attribute or path setter |
 | `CopyElement`: source_id, new_id, name | An independent element with a fresh ID; immutable definitions and shape shared until an edit |
+| `StoreMeshAsset`: mesh (canonical bytes, [I01 item contract](i01-item-contract-v0.1.md)) | Admit a triangle mesh within the caps, store the immutable asset by SHA-256, return the digest; an existing digest is a no-op; writes no element |
+| `CreateItem`: new_id, name, mesh_digest, placement | Validate an unused ID, a stored asset and a rigid placement; author one item |
 | `DeleteElement`: target_id | Refused while incoming dependencies remain; no implicit cascade, no foreign-source mutation |
 | `AddHole`: target_id, operation_id, hole (`polygon_points_mm`, or a `round` or `rectangle` generator) | On a valid plate: validate a clockwise simple polygon and an unused operation_id, assign the next ordinal, check capacity, replay the base shape and all records; on success append the record and update derived data in one transaction |
 | `UpdateHole`: target_id, operation_id, changes | Replace the parameters of one hole record, keeping its ordinal and operation_id; the whole replay succeeds or nothing changes |
@@ -450,6 +458,7 @@ order; tests never depend on which untrusted collection entry is visited first.
   density; an unknown density stays unknown.
 - Edits of foreign data: annotations on a foreign source are separate owned objects.
 - Numbering and part equivalence.
+- Reading GLB or IFC geometry into an item: I02 and I03 over the [I01 item contract](i01-item-contract-v0.1.md).
 
 ## 10. Acceptance cases
 

@@ -3574,6 +3574,10 @@ pub struct BoltGroupInputs {
     pub offset_start_mm: f64,
     /// The spacings or the generator that expands to them.
     pub spacing: BoltSpacing,
+    /// The distances between neighbouring rows across the row line (the group's `y`), in
+    /// millimetres: empty is one row on the line; `n` values give `n + 1` rows centred on it.
+    /// Every row repeats the fasteners along `x`.
+    pub row_spacings_mm: Vec<f64>,
     /// Washer under the head; `None` takes the definition's preference.
     pub washer_under_head: Option<bool>,
     /// Washer under the nut; `None` takes the definition's preference.
@@ -3727,6 +3731,42 @@ impl BoltGroupInputs {
                 ErrorCode::InvalidArgument,
                 "offset_start_mm",
                 "the offset start is a distance from point1",
+            ));
+        }
+        if self.row_spacings_mm.len() >= MAX_BOLT_GROUP_SIZE {
+            return Err(CommandError::new(
+                ErrorCode::InvalidArgument,
+                "row_spacings_mm",
+                "the row spacings give 1 to 512 rows",
+            ));
+        }
+        for spacing in &self.row_spacings_mm {
+            if !spacing.is_finite() {
+                return Err(CommandError::new(
+                    ErrorCode::NonFiniteNumber,
+                    "row_spacings_mm",
+                    "a row spacing is not finite",
+                )
+                .with_rule("DV-ATTR-003"));
+            }
+            if *spacing <= 0.0 || *spacing > DIMENSION_CAP_MM {
+                return Err(CommandError::new(
+                    ErrorCode::InvalidArgument,
+                    "row_spacings_mm",
+                    "a row spacing is positive and within the dimension cap",
+                ));
+            }
+        }
+        let along = match &self.spacing {
+            BoltSpacing::Spacings(spacings) => spacings.len().saturating_add(1),
+            BoltSpacing::Pitch { count, .. } | BoltSpacing::OffsetEnd { count, .. } => *count,
+        };
+        if along.saturating_mul(self.row_spacings_mm.len().saturating_add(1)) > MAX_BOLT_GROUP_SIZE
+        {
+            return Err(CommandError::new(
+                ErrorCode::LimitExceeded,
+                "row_spacings_mm",
+                "the rows times the fasteners per row exceed 512 fasteners",
             ));
         }
         match &self.spacing {
@@ -3921,6 +3961,14 @@ impl BoltGroupInputs {
             Some(clearance) => {
                 bytes.extend_from_slice(&[1]);
                 bytes.extend_from_slice(&canonical_f64_bytes(clearance).map_err(|_| bad())?);
+            }
+        }
+        // A single row adds nothing, so the fingerprint of every one-row group is unchanged.
+        if !self.row_spacings_mm.is_empty() {
+            bytes.extend_from_slice(&[3]);
+            bytes.extend_from_slice(&(self.row_spacings_mm.len() as u64).to_le_bytes());
+            for spacing in &self.row_spacings_mm {
+                bytes.extend_from_slice(&canonical_f64_bytes(*spacing).map_err(|_| bad())?);
             }
         }
         Sha256::digest(&bytes).map_err(|_| {
@@ -6604,6 +6652,7 @@ mod tests {
         };
         fastener.validate().unwrap();
         BoltGroupInputs {
+            row_spacings_mm: Vec::new(),
             parts: vec![id(2), id(3)],
             fastener_digest: ContentDigest::from_bytes([7u8; 32]),
             fastener,

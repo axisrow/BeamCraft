@@ -61,7 +61,8 @@ const PARALLEL_FLOOR: f64 = 1e-6;
 const SLAB_PARALLEL: f64 = 1e-12;
 
 /// The orthonormal frame of one group: the row `x`, the plane axis `y` and the shank axis `z`.
-type Frame = ([f64; 3], [f64; 3], [f64; 3]);
+/// A group's unit axes `(x, y, z)`: along the row, across it, along the shank.
+pub type Frame = ([f64; 3], [f64; 3], [f64; 3]);
 
 impl crate::engine::weld::Parts {
     /// Decides a bolt group creation and returns its footprint. Errors leave nothing applied.
@@ -236,12 +237,26 @@ pub struct StoredPlacement {
     pub offset_start_mm: f64,
     /// The authoritative distances between neighbouring fasteners.
     pub spacings_mm: Vec<f64>,
+    /// The distances between neighbouring rows across the row line; empty is one row.
+    pub row_spacings_mm: Vec<f64>,
     /// The resolved shank length in millimetres.
     pub length_mm: f64,
     /// Whether a washer sits under the head.
     pub washer_under_head: bool,
     /// Whether a washer sits under the nut.
     pub washer_under_nut: bool,
+}
+
+/// The unit frame `(x, y, z)` a group of these points, plane normal and rotation places along:
+/// `x` along the row, `z` the shank axis from the head towards the nut, `y = z × x`. The same
+/// decision [`place_bolt_group`] makes; a tool reads it to seat the head on the parts.
+pub fn group_frame(
+    point1: [f64; 3],
+    point2: [f64; 3],
+    normal: [f64; 3],
+    rotation_rad: f64,
+) -> Result<Frame, CommandError> {
+    frame_of(point1, point2, normal, rotation_rad)
 }
 
 /// Unit frame of the group (bolt amendment section 4): `x` along the row, `z` the plane
@@ -531,25 +546,38 @@ fn frame_and_bearings(
     depth_mm: f64,
     offset_start_mm: f64,
     spacings_mm: &[f64],
+    row_spacings_mm: &[f64],
 ) -> Result<(Frame, Vec<[f64; 3]>), CommandError> {
     let (x, y, z) = frame_of(point1_mm, point2_mm, plane_normal_mm, rotation_rad)?;
-    let first = [
-        point1_mm[0] + on_plane_mm * y[0] + depth_mm * z[0],
-        point1_mm[1] + on_plane_mm * y[1] + depth_mm * z[1],
-        point1_mm[2] + on_plane_mm * y[2] + depth_mm * z[2],
-    ];
-    let mut bearings = Vec::with_capacity(spacings_mm.len() + 1);
-    let mut along = offset_start_mm;
-    for _ in 0..=spacings_mm.len() {
-        bearings.push([
-            first[0] + along * x[0],
-            first[1] + along * x[1],
-            first[2] + along * x[2],
-        ]);
-        let Some(next) = spacings_mm.get(bearings.len() - 1) else {
-            break;
-        };
-        along += *next;
+    // The rows sit across the line at the running sum of their spacings, centred on it.
+    let width: f64 = row_spacings_mm.iter().sum();
+    let mut across = Vec::with_capacity(row_spacings_mm.len() + 1);
+    let mut offset = -width / 2.0;
+    across.push(offset);
+    for spacing in row_spacings_mm {
+        offset += *spacing;
+        across.push(offset);
+    }
+    let mut bearings = Vec::with_capacity((spacings_mm.len() + 1) * across.len());
+    for row in across {
+        let side = on_plane_mm + row;
+        let first = [
+            point1_mm[0] + side * y[0] + depth_mm * z[0],
+            point1_mm[1] + side * y[1] + depth_mm * z[1],
+            point1_mm[2] + side * y[2] + depth_mm * z[2],
+        ];
+        let mut along = offset_start_mm;
+        for index in 0..=spacings_mm.len() {
+            bearings.push([
+                first[0] + along * x[0],
+                first[1] + along * x[1],
+                first[2] + along * x[2],
+            ]);
+            let Some(next) = spacings_mm.get(index) else {
+                break;
+            };
+            along += *next;
+        }
     }
     Ok(((x, y, z), bearings))
 }
@@ -612,6 +640,7 @@ pub fn place_bolt_group(
         inputs.depth_mm,
         inputs.offset_start_mm,
         &spacings,
+        &inputs.row_spacings_mm,
     )?;
     // The grip decides the one length of the group; the crossing stays the box admission, the
     // length itself follows the faces on the bearing ring.
@@ -807,6 +836,7 @@ impl BoltGroupPlaced {
             stored.depth_mm,
             stored.offset_start_mm,
             &stored.spacings_mm,
+            &stored.row_spacings_mm,
         )?;
         Ok(Self {
             x,
@@ -846,6 +876,7 @@ pub fn preview_row(inputs: &BoltGroupInputs) -> Result<BoltRow, CommandError> {
         inputs.depth_mm,
         inputs.offset_start_mm,
         &spacings,
+        &inputs.row_spacings_mm,
     )?;
     Ok(BoltRow {
         x,
@@ -1448,6 +1479,7 @@ mod tests {
         };
         fastener.validate().unwrap();
         BoltGroupInputs {
+            row_spacings_mm: Vec::new(),
             parts: vec![id(1), id(2)],
             fastener_digest: beamcraft_model::digest::ContentDigest::from_bytes([3u8; 32]),
             fastener,
@@ -1523,6 +1555,48 @@ mod tests {
             placed.bearings_mm,
             vec![[50.0, 0.0, 0.0], [130.0, 0.0, 0.0], [220.0, 0.0, 0.0]]
         );
+    }
+
+    #[test]
+    fn row_spacings_repeat_the_row_across_the_line_centred_on_it() {
+        let grid = place(
+            &BoltGroupInputs {
+                row_spacings_mm: vec![100.0],
+                ..group_inputs()
+            },
+            &group_bounds(1000.0),
+        )
+        .unwrap();
+        // Two rows 100 apart, centred on the line; each repeats the spacings along x.
+        assert_eq!(
+            grid.bearings_mm,
+            vec![
+                [50.0, -50.0, 0.0],
+                [130.0, -50.0, 0.0],
+                [220.0, -50.0, 0.0],
+                [50.0, 50.0, 0.0],
+                [130.0, 50.0, 0.0],
+                [220.0, 50.0, 0.0],
+            ]
+        );
+        // The preview decides the same bearings.
+        let row = preview_row(&BoltGroupInputs {
+            row_spacings_mm: vec![100.0],
+            ..group_inputs()
+        })
+        .unwrap();
+        assert_eq!(row.bearings_mm, grid.bearings_mm);
+        // A grid past 512 fasteners and a non-positive row spacing are refused.
+        for rows in [vec![1.0; 200], vec![0.0], vec![-10.0], vec![f64::NAN]] {
+            assert!(
+                preview_row(&BoltGroupInputs {
+                    row_spacings_mm: rows.clone(),
+                    ..group_inputs()
+                })
+                .is_err(),
+                "{rows:?}"
+            );
+        }
     }
 
     #[test]
@@ -2327,6 +2401,7 @@ mod tests {
         };
         fastener.validate().unwrap();
         BoltGroupInputs {
+            row_spacings_mm: Vec::new(),
             parts: vec![id(1), id(2)],
             fastener_digest: beamcraft_model::digest::ContentDigest::from_bytes([4u8; 32]),
             fastener,
@@ -2699,6 +2774,7 @@ mod tests {
         let inputs = group_inputs();
         let placed = place(&inputs, &group_bounds(1000.0)).unwrap();
         let stored = crate::engine::bolt::StoredPlacement {
+            row_spacings_mm: Vec::new(),
             point1_mm: inputs.point1_mm,
             point2_mm: inputs.point2_mm,
             plane_normal_mm: inputs.plane_normal_mm,
@@ -2730,6 +2806,7 @@ mod tests {
         )
         .unwrap();
         let stored = crate::engine::bolt::StoredPlacement {
+            row_spacings_mm: Vec::new(),
             point1_mm: inputs.point1_mm,
             point2_mm: inputs.point2_mm,
             plane_normal_mm: inputs.plane_normal_mm,

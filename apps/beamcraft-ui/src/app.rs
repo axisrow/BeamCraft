@@ -192,6 +192,9 @@ pub struct App {
     distance_aim: Option<[f64; 3]>,
     /// Temporary Tekla-style Ctrl+Click reference origin for relative offset placement.
     pub(crate) ctrl_reference: Option<[f64; 3]>,
+    /// Which of the snap candidates under the cursor applies: Tab steps to the next one, a
+    /// pointer move returns to the first (the strongest).
+    pub(crate) snap_cycle: usize,
     plate_input: [String; 2],
     plane_form: crate::work_plane::Form,
     plane_pick: bool,
@@ -1339,6 +1342,7 @@ impl App {
             distance_input: String::new(),
             distance_aim: None,
             ctrl_reference: None,
+            snap_cycle: 0,
             plate_input: ["0".into(), "0".into()],
             plane_form: crate::work_plane::Form::default(),
             plane_pick: false,
@@ -2660,7 +2664,6 @@ impl App {
             || self.fit.commit_job.is_some()
             || self.pass.commit_job.is_some()
             || self.bolt.commit_job.is_some()
-            || self.bolt.entries_job.is_some()
             || self.bolt.groups_job.is_some()
             || self.bolt.spec_job.is_some()
             || self.assembly.commit_job.is_some()
@@ -3083,6 +3086,14 @@ impl App {
             return;
         };
         let state = self.props.state();
+        if let Some(id) = self.props.selected().map(str::to_owned)
+            && self
+                .unreadable_kind(&id)
+                .is_some_and(|(kind, _)| kind == "bolt group")
+        {
+            self.bolt_group_properties(ui, &id);
+            return;
+        }
         if let (Some(State::Unknown { .. }), Some(note)) = (&state, self.unsupported_kind_note()) {
             let palette = crate::theme::Palette::current(ui);
             ui.add_space(crate::kit::SPACE_S);
@@ -7952,6 +7963,33 @@ pub(crate) mod tests {
             app.bolt.groups_job.is_none(),
             "the groups listing timed out"
         );
+        // The project's catalogue lists the built-in default bolts, and the form starts on the
+        // first size of the first standard: no library file is named anywhere.
+        frame(&mut app, vec![]);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while app.bolt.catalogue_job.is_some() && std::time::Instant::now() < deadline {
+            app.poll_bolt();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.bolt.library.is_empty());
+        assert_eq!(app.bolt.standard, "ISO 4014");
+        assert_eq!(app.bolt.designation, "ISO-M12");
+        assert_eq!(app.bolt.sizes().len(), 4);
+        // The definition resolves through the project's catalogue with no library file.
+        let pinned = {
+            let worker = crate::command::model_worker().unwrap();
+            let control = crate::command::control_for(Default::default()).unwrap();
+            beamcraft_commands::worker::fastener_at(
+                &worker,
+                beamcraft_commands::worker::LibraryFastener {
+                    library: String::new(),
+                    designation: "ISO-M16".into(),
+                    store: Some(app.source.store.clone()),
+                },
+                &control,
+            )
+        };
+        assert!(pinned.is_ok(), "{:?}", pinned.err());
         // The picks resolve on the snapshot on screen. The low plate is picked through its side
         // face (the upper plate hides it from above), the high one through its top.
         let ray = |x, y| crate::edit::Ray {
@@ -7966,6 +8004,7 @@ pub(crate) mod tests {
         assert_eq!(app.bolt.parts.first().map(String::as_str), Some(a.as_str()));
         app.bolt_click(ray(500.0, 250.0));
         assert_eq!(app.bolt.parts.last().map(String::as_str), Some(b.as_str()));
+        assert!(app.finish_bolt_parts());
         // The two points lie on the active work plane, as a placement click resolves them.
         for kind in beamcraft_engine::query::pick::SnapKind::ALL {
             app.selection.set_snap(kind, false);
@@ -7985,24 +8024,10 @@ pub(crate) mod tests {
         // The preview: the listing loads, the form's designation fetches its definition by the
         // read-only `show-library`, and the draft carries the row the engine decides — the
         // same bearings the commit below stores.
-        let load = frame(&mut app, vec![])
-            .iter()
-            .find(|(text, _)| text == "Load entries")
-            .map(|(_, pos)| *pos)
-            .expect("the Bolt bench shows Load entries");
-        frame(&mut app, click(load));
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while (app.bolt.entries_job.is_some() || app.bolt.spec_job.is_some())
-            && std::time::Instant::now() < deadline
-        {
-            app.poll_bolt();
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert!(app.bolt.entries_job.is_none(), "the listing timed out");
-        assert!(
-            !app.bolt.entries.is_empty(),
-            "the shipped synthetic library lists entries"
-        );
+        // A named library file overrides the project's catalogue; its designation is listed
+        // by hand here, as the catalogue would list it.
+        app.bolt.entries = vec!["SYN-BOLT-12x50".into()];
+        frame(&mut app, vec![]);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while app.bolt.spec.is_none() && std::time::Instant::now() < deadline {
             app.poll_bolt();
@@ -8013,7 +8038,9 @@ pub(crate) mod tests {
             .expect("the filled form previews its row over the loaded snapshot");
         assert_eq!(
             draft.bearings_mm,
-            vec![[200.0, 250.0, 0.0], [350.0, 250.0, 0.0]],
+            // The head seats on the top face of the stack (the work plane's side), whatever
+            // height the points were picked at; the shank runs down through both plates.
+            vec![[200.0, 250.0, 20.0], [350.0, 250.0, 20.0]],
             "the preview carries the bearings the commit stores"
         );
         // One generated hole per bearing on every plate, at the plates' mid-planes; the
@@ -8071,7 +8098,7 @@ pub(crate) mod tests {
             ("count", "2"),
             ("rotation_rad", "0"),
             ("on_plane_mm", "0"),
-            ("depth_mm", "0"),
+            ("depth_mm", "-20"),
             ("offset_start_mm", "50"),
             ("spacing_mode", "spacings"),
             ("spacing_value_mm", "0"),
@@ -8097,7 +8124,7 @@ pub(crate) mod tests {
         assert_eq!(strings(&made, "parts"), [a.as_str(), b.as_str()]);
         assert_eq!(strings(&made, "point1_mm"), ["150", "250", "0"]);
         assert_eq!(strings(&made, "point2_mm"), ["400", "250", "0"]);
-        assert_eq!(strings(&made, "plane_normal_mm"), ["0", "0", "1"]);
+        assert_eq!(strings(&made, "plane_normal_mm"), ["0", "0", "-1"]);
         assert_eq!(strings(&made, "spacings_mm"), ["150"]);
         // The same command by hand saves the same group: every user-visible field agrees.
         let _ = run(
@@ -8117,13 +8144,13 @@ pub(crate) mod tests {
                 "--point2",
                 "400,250,0",
                 "--plane-normal",
-                "0,0,1",
+                "0,0,-1",
                 "--rotation-deg",
                 "0",
                 "--on-plane",
                 "0",
                 "--depth",
-                "0",
+                "-20",
                 "--offset-start",
                 "50",
                 "--spacings",
@@ -8171,6 +8198,7 @@ pub(crate) mod tests {
         );
         app.bolt_click(side);
         app.bolt_click(ray(500.0, 250.0));
+        assert!(app.finish_bolt_parts());
         app.bolt_click(ray(150.0, 250.0));
         app.bolt_click(ray(400.0, 250.0));
         app.bolt.spacings = "0".into();
@@ -8575,6 +8603,9 @@ pub(crate) mod tests {
         app.bolt.load_group(&listed);
         assert_eq!(app.bolt.edit_target.as_deref(), Some(target.as_str()));
         app.bolt.repin = true;
+        // A repin takes the catalogue's entry: with no fastener chosen the form refuses.
+        app.bolt.catalogue_job = None;
+        app.bolt.designation.clear();
         let update_now = frame(&mut app, vec![])
             .iter()
             .find(|(text, _)| text == "Update group")
@@ -8584,9 +8615,9 @@ pub(crate) mod tests {
         assert!(app.bolt.commit_job.is_none(), "the form refused the repin");
         let refused = match &app.bolt.note {
             Some(Err(message)) => message.clone(),
-            other => panic!("a repin without a library must refuse, got {other:?}"),
+            other => panic!("a repin without a fastener must refuse, got {other:?}"),
         };
-        assert!(refused.contains("Library"), "{refused}");
+        assert!(refused.contains("Fastener"), "{refused}");
         // New group returns the bench to the create flow.
         app.bolt.repin = false;
         let new_group = frame(&mut app, vec![])

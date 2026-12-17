@@ -9105,8 +9105,12 @@ mod tests {
         let mut materials: Vec<Source> = Vec::new();
         append_neutral(&mut sources, &mut fasteners, &mut materials).unwrap();
         assert!(
-            fasteners.is_empty() && materials.is_empty(),
-            "the neutral environment ships no fastener or material libraries"
+            materials.is_empty(),
+            "the neutral environment ships no material library"
+        );
+        assert!(
+            fasteners.iter().all(|s| s.layer == LAYER_NEUTRAL) && !fasteners.is_empty(),
+            "the neutral environment ships the default fastener library"
         );
         assert!(sources.iter().all(|s| s.layer == LAYER_NEUTRAL));
         let count = sources.len();
@@ -9191,9 +9195,11 @@ mod tests {
         assert!(bare.environment.is_none());
         let layers: Vec<&str> = bare.lookup.sources().iter().map(|s| s.layer).collect();
         assert_eq!(layers, [LAYER_FIRM, LAYER_NEUTRAL]);
-        assert!(
-            bare.fastener_lookup.is_none(),
-            "no fastener layer of this chain declares bolts"
+        let default_bolts = bare.fastener_lookup.unwrap();
+        assert_eq!(
+            default_bolts.find("ISO-M12").unwrap().0.layer,
+            LAYER_NEUTRAL,
+            "a project without a copy still resolves the default bolts"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -78,6 +78,7 @@ unknown kind in loaded content is `DV-KIND-002`.
 | `connection` | steel | implemented | connection (weld, bolt group) |
 | `level` | any | implemented | project structure |
 | `reference` | any | implemented | foreign model wrapper |
+| `item` | any | specified (I01) | element with its own read-only mesh |
 | `wall` | arch | reserved | - |
 | `slab` | arch | reserved | - |
 | `opening` | arch | reserved | - |
@@ -136,6 +137,11 @@ names its attribute group:
 (finite, absolute value at most 1,000,000,000). It has no body and moves nothing. Parts point to it
 with `level` (section 5.1); a level in use cannot be deleted.
 
+**`item`** (owner `any`, path `/World/Items/ITM_<uuid>`). An element whose geometry is an immutable
+mesh asset `/World/Definitions/Meshes/MSH_<sha256>`, referenced by `bim:mesh`. Required: the common
+base, `bim:mesh` and a rigid placement. No profile, material, operation records, assembly or
+numbering. The full rules are the [I01 item contract](i01-item-contract-v0.1.md).
+
 **`reference`** (owner `any`, path `/World/References/REF_<uuid>`). The owned wrapper of a foreign
 read-only model: its placement, an explicit units and up-axis correction, and the pinned source
 (digest, size, format, default prim). The foreign content is composed below it and is never
@@ -179,6 +185,7 @@ ones. "Undefined" lists what this contract deliberately does not say.
 | `bim:elementKind` | Kind token of section 2.1, immutable | owning module, at creation |
 | `bim:discipline` | Owner token, immutable (new) | engine, from the authoring module |
 | `bim:isDeactivated` | Boolean, `false` when absent | owning module |
+| `bim:userMassKg`, `bim:userVolumeMm3` | Optional user-entered mass (kg) and volume (mm3), finite, at least 0; never computed (F04 section 4) | owning module |
 | `bim:schemaVersion` | Vocabulary version that wrote the element, `0.1.0` here | engine |
 | `bim:geometryMode` | As F04 section 4 | owning module |
 | `bim:createdBy` | As F04 section 4, from trusted context | engine |

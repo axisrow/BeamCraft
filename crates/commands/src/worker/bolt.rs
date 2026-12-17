@@ -7,7 +7,7 @@ use crate::bolt::{
     normalize_group_plane, pinned_fastener, update_bolt_group,
 };
 use crate::definition::DefinitionRecord;
-use crate::library::open_fastener_lookup;
+use crate::library::{open_fastener_lookup, project_library_chain};
 use crate::project::creation::fresh_id;
 use beamcraft_host::{control::Control, revision::NoFault};
 use beamcraft_model::{ErrorCode, id::ElementId};
@@ -22,10 +22,29 @@ const LIST_LIMIT: usize = 200;
 /// One fastener library entry by its exact designation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LibraryFastener {
-    /// Local library file.
+    /// Local library file; empty resolves the designation through the project's catalogue
+    /// (its environment's fastener libraries, the firm's and the built-in default bolts).
     pub library: String,
     /// Designation as written in the library.
     pub designation: String,
+    /// The project that owns the catalogue an empty `library` resolves through.
+    #[serde(default)]
+    pub store: Option<PathBuf>,
+}
+
+/// One bolt of the project's catalogue, as the bench's standard and size choices list it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CatalogueFastener {
+    /// The designation the group is created with.
+    pub designation: String,
+    /// The standard the entry follows, when it names one.
+    pub standard: Option<String>,
+    /// The strength grade, when the entry names one.
+    pub grade: Option<String>,
+    /// The nominal thread diameter in millimetres.
+    pub nominal_diameter_mm: f64,
+    /// The content digest of the definition the entry pins, so a placed group finds its entry.
+    pub digest: Option<String>,
 }
 
 /// Whether to place a group or edit a placed group.
@@ -66,6 +85,19 @@ pub fn list_fasteners_at(
 ) -> Result<Vec<String>, Failure> {
     match exchange(worker, Request::ListFasteners { library }, Some(control))? {
         (Reply::FastenerNames(names), bundle) if bundle.is_empty() => Ok(names),
+        _ => Err(malformed()),
+    }
+}
+
+/// Lists the bolts of a project's catalogue: its environment's fastener libraries, the firm's
+/// and the built-in default bolts, one entry per designation.
+pub fn fastener_catalogue_at(
+    worker: &Path,
+    store: PathBuf,
+    control: &Control,
+) -> Result<Vec<CatalogueFastener>, Failure> {
+    match exchange(worker, Request::FastenerCatalogue { store }, Some(control))? {
+        (Reply::FastenerCatalogue(entries), bundle) if bundle.is_empty() => Ok(entries),
         _ => Err(malformed()),
     }
 }
@@ -139,7 +171,47 @@ pub(super) fn list_fasteners(library: &str) -> Result<(Reply, Vec<u8>), Refusal>
     Ok((Reply::FastenerNames(names), Vec::new()))
 }
 
-fn library_definition(query: &LibraryFastener) -> Result<DefinitionRecord, Refusal> {
+pub(super) fn fastener_catalogue(store: &Path) -> Result<(Reply, Vec<u8>), Refusal> {
+    steel::layer::install();
+    let chain = project_library_chain(store, None)?;
+    let entries = chain
+        .fastener_lookup
+        .iter()
+        .flat_map(|lookup| lookup.effective())
+        .filter_map(|(_, entry)| match &entry.record {
+            DefinitionRecord::Fastener { spec } => Some(CatalogueFastener {
+                designation: entry.designation.clone(),
+                standard: spec.standard.clone(),
+                grade: spec.grade.clone(),
+                nominal_diameter_mm: spec.nominal_diameter_mm,
+                digest: entry
+                    .record
+                    .resource()
+                    .ok()
+                    .map(|resource| resource.digest.to_string()),
+            }),
+            _ => None,
+        })
+        .take(LIST_LIMIT)
+        .collect();
+    Ok((Reply::FastenerCatalogue(entries), Vec::new()))
+}
+
+fn library_definition(
+    query: &LibraryFastener,
+    store: Option<&Path>,
+) -> Result<DefinitionRecord, Refusal> {
+    if query.library.trim().is_empty() {
+        let store = query.store.as_deref().or(store).ok_or_else(|| {
+            Refusal::new(ErrorCode::InvalidArgument, "name a library or a project")
+        })?;
+        let chain = project_library_chain(store, None)?;
+        let lookup = chain.fastener_lookup.ok_or_else(|| {
+            Refusal::new(ErrorCode::NotFound, "the project catalogue lists no bolts")
+        })?;
+        let (_, entry) = lookup.find(&query.designation)?;
+        return Ok(entry.record.clone());
+    }
     let lookup = open_fastener_lookup(&query.library)?;
     let (_, entry) = lookup.find(&query.designation)?;
     Ok(entry.record.clone())
@@ -147,7 +219,7 @@ fn library_definition(query: &LibraryFastener) -> Result<DefinitionRecord, Refus
 
 pub(super) fn read_fastener(query: &LibraryFastener) -> Result<(Reply, Vec<u8>), Refusal> {
     steel::layer::install();
-    let fastener = PinnedFastener::from_record(&library_definition(query)?)?;
+    let fastener = PinnedFastener::from_record(&library_definition(query, None)?)?;
     Ok((Reply::PinnedFastener(Box::new(fastener)), Vec::new()))
 }
 
@@ -191,7 +263,7 @@ pub(super) fn commit(mut request: EditBoltGroup) -> Result<(Reply, Vec<u8>), Ref
     request.input.plane_normal_mm = normalize_group_plane(request.input.plane_normal_mm)?;
     let (id, change) = match request.edit {
         BoltEdit::Create(query) => {
-            let definition = library_definition(&query)?;
+            let definition = library_definition(&query, Some(&request.store))?;
             let fastener = PinnedFastener::from_record(&definition)?;
             let id = ElementId::from_uuid(fresh_id()?);
             let command = CreateBoltGroup {
@@ -212,7 +284,7 @@ pub(super) fn commit(mut request: EditBoltGroup) -> Result<(Reply, Vec<u8>), Ref
                     Refusal::new(ErrorCode::NotFound, "no bolt group has this identity")
                 })?;
             let definition = match repin {
-                Some(query) => library_definition(&query)?,
+                Some(query) => library_definition(&query, Some(&request.store))?,
                 None => pinned_fastener(&store, &group.spec)?,
             };
             let fastener = PinnedFastener::from_record(&definition)?;

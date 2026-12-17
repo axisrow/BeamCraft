@@ -40,8 +40,8 @@ pub use annotation::{annotations_at, create_annotation_at};
 pub use array::{ArrayParts, array_parts_at};
 pub use assembly::{EditAssembly, assemblies_at, edit_assembly_at};
 pub use bolt::{
-    BoltEdit, BoltGroupListing, EditBoltGroup, LibraryFastener, bolt_groups_at, edit_bolt_group_at,
-    fastener_at, list_fasteners_at,
+    BoltEdit, BoltGroupListing, CatalogueFastener, EditBoltGroup, LibraryFastener, bolt_groups_at,
+    edit_bolt_group_at, fastener_at, fastener_catalogue_at, list_fasteners_at,
 };
 pub use contour::{EditContour, edit_contour_at};
 pub use definition::{NewProfile, define_profile_at};
@@ -140,6 +140,9 @@ enum Request {
         library: String,
     },
     LibraryFastener(LibraryFastener),
+    FastenerCatalogue {
+        store: PathBuf,
+    },
     ListBoltGroups {
         store: PathBuf,
     },
@@ -218,6 +221,7 @@ enum Reply {
     NumberingApproved(ApprovalCounts),
     DefinedProfile(#[serde(with = "crate::digest_wire")] beamcraft_model::digest::ContentDigest),
     FastenerNames(Vec<String>),
+    FastenerCatalogue(Vec<CatalogueFastener>),
     PinnedFastener(Box<crate::bolt::PinnedFastener>),
     BoltGroups(bolt::BoltGroupListing),
     BoltGroupChanged(ChangedElement),
@@ -945,6 +949,7 @@ pub fn serve(input: impl Read, mut output: impl Write) -> io::Result<()> {
         Request::DefineProfile(request) => definition::commit(request),
         Request::ListFasteners { library } => bolt::list_fasteners(&library),
         Request::LibraryFastener(query) => bolt::read_fastener(&query),
+        Request::FastenerCatalogue { store } => bolt::fastener_catalogue(&store),
         Request::ListBoltGroups { store } => bolt::list_groups(&store),
         Request::EditBoltGroup(request) => bolt::commit(*request),
         Request::CutByPass(request) => pass::commit(*request),

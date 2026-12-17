@@ -405,7 +405,7 @@ Planned:
 ├─ options/<option>.usda           design options as delta layers over the base (O01–O04)
 ├─ derived/<element or group>.usda derived data in parts, so one edit does not rewrite all (U15),
 │                                  heavy geometry as payloads loaded on demand (U10)
-├─ assets/<sha256>.usda            shared geometry of instances, stored once (U11)
+├─ assets/<sha256>.usda            shared geometry of instances, stored once (U11); authored item meshes (I01)
 ├─ views.usda, review.usda         saved views and review notes (W01, W02)
 ├─ lighting.usda                   optional lighting for USD viewers (U13)
 └─ external/<sha256>.usda          foreign models, read-only
@@ -570,8 +570,10 @@ implemented by this documentation change.
     /Materials/MAT_<sha256>              material
     /Profiles/PRF_<sha256>               profile
     /Geometry/GEO_<sha256>               immutable mesh asset (derived.usda, U11)
+    /Meshes/MSH_<sha256>                 immutable authored mesh of an item (assets/, I01)
   /Levels/LVL_<uuid>                     level, shared by every discipline
   /References/REF_<uuid>                 foreign model, read-only
+  /Items/ITM_<uuid>                      item: element with a read-only mesh (I01), kind = component
   /Steel                                 steel discipline, kind = group
     /Parts/PRT_<uuid>                    plate, beam or column, kind = component
       /Geometry                          instanceable reference to one GEO_ asset
@@ -584,7 +586,7 @@ The rule:
 1. **A path never changes.** It holds only what never changes for an element: its category and
    its identity. Name, assembly, level and mark change, so they are attributes and relationships.
    Moving a part to another assembly never touches its path or anything that points to it.
-2. **The folder is the category, the prefix is its three-letter code.** `MAT`, `PRF`, `LVL`, `REF`,
+2. **The folder is the category, the prefix is its three-letter code.** `MAT`, `PRF`, `MSH`, `LVL`, `REF`, `ITM`,
    `PRT`, `ASM`, `CON`. The kind inside a category is an attribute: `bim:elementKind` is `plate`,
    `beam` or `column` (a beam may become a column), a connection is a weld or a bolt group.
 3. **The identity is complete.** `<uuid>` is all 32 hex digits of the UUIDv7, `<sha256>` all 64 hex

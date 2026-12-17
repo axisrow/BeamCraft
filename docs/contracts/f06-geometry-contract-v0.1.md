@@ -409,9 +409,12 @@ small bodies, and the relative term grows only with the body's own size inside e
    about `Z`. In exact arithmetic, let `r = sqrt(Z_x^2 + Z_y^2)` and `n = sqrt(1 - Z_y^2)`. Then
    `cos(theta) = -Z_y*Z_z/(r*n)` and `sin(theta) = Z_x/(r*n)`. For tilts from local +Z:
 
-   | Tilt toward | Exact branch rotation | |-------------|-----------------------| | +Y | 180
-   degrees (half turn) | | -Y | 0 degrees (no roll jump on this meridian) | | +X | +90 degrees
-   (quarter turn) | | -X | -90 degrees (quarter turn) |
+   | Tilt toward | Exact branch rotation |
+   |-------------|-----------------------|
+   | +Y | 180 degrees (half turn) |
+   | -Y | 0 degrees |
+   | +X | +90 degrees (quarter turn) |
+   | -X | -90 degrees (quarter turn) |
 
    These angles hold on either side of the threshold and give the one-sided limiting roll
    differences there. Frames on distinct finite axes also differ in axis direction, so their
@@ -421,6 +424,12 @@ small bodies, and the relative term grows only with the body's own size inside e
    orientation. Optional `roll_rad` is the
    explicit section rotation about that default frame's +Z. Other orientation belongs to the element
    placement. No up-vector or hidden roll preset exists.
+
+   For a column from `(0, 0, 0)` to `(1, 0, 3000)` mm, the default section X axis points along
+   global +Y. To align the section in plan as for a plumb column, use
+   `create-member --start 0,0,0 --end 1,0,3000 --kind column --roll -1.5707963267948966` with
+   the store and section options. The roll is −π/2 radians about the inclined member axis.
+   See the [reproduction in #864](https://github.com/Apibim-com/BeamCraft/issues/864#issuecomment-7628764780).
 4. The kernel never snaps, welds or merges vertices, and never heals geometry. Vertices are distinct
    by construction, not by a tolerance test, and every box edge is at least `eps_dim` long after the
    range checks.

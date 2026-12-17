@@ -147,9 +147,8 @@ flowchart LR
 
 ## 4. When a task is ready, and when it is done
 
-Use the [implementation-task template](../../.github/ISSUE_TEMPLATE/task.md) for an owner-authorized
-new task. Keep its ID stable and record dependencies, result, acceptance, status, delivery evidence
-and remaining limits in the issue. Split large work into numbered slices and link implementing PRs.
+Open an owner-authorized new task as a plain GitHub issue. Keep its ID stable and record
+dependencies, result, acceptance, status, delivery evidence and remaining limits in the issue. Split large work into numbered slices and link implementing PRs.
 
 Delivery terms are independent of GitHub's open/closed state:
 

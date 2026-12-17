@@ -48,7 +48,8 @@ A template is a JSON document, so a schedule is reproducible from two plain inpu
 * `columns` (1..64) selects one `{"column": TOKEN}` standard field or one
   `{"attribute": NAME}` user definition per column, with an optional `"total": true`.
   Standard tokens are the E03 CSV header tokens: `mark`, `element_id`, `kind`, `name`,
-  `profile`, `material`, `length_mm`, `area_mm2`, `volume_mm3`, `volume_m3`, `mass_kg`.
+  `profile`, `material`, `length_mm`, `area_mm2`, `volume_mm3`, `volume_m3`, `mass_kg`, plus `user_mass_kg` and `user_volume_mm3`: the values the user
+  entered (F04 section 4), never merged with the computed columns, empty and counted as unknown when absent.
 * `filter` compares the template's own columns by key. Closed operators: `eq`, `ne`, `lt`,
   `le`, `gt`, `ge`, `contains`, `starts-with`; text admits equality, substring and prefix,
   numbers and integers admit equality and order, booleans admit only equality, and a literal

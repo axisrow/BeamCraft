@@ -100,7 +100,10 @@ pub(super) fn box_edges(
 /// The selection outline of `text` over the snapshot: the body's semantic edges when it has
 /// them, otherwise its display bounds' twelve edges — a body without semantic features, such
 /// as a bolt group's merged mesh, must still show what is selected (issue 584 item 9).
-fn selection_edges(snapshot: &beamcraft_engine::ViewSnapshot, text: &str) -> Vec<[[f64; 3]; 2]> {
+pub(super) fn selection_edges(
+    snapshot: &beamcraft_engine::ViewSnapshot,
+    text: &str,
+) -> Vec<[[f64; 3]; 2]> {
     let id = beamcraft_engine::ElementId::parse(text).ok();
     id.and_then(|id| beamcraft_engine::query::feature::element_edges(snapshot, &id).ok())
         .or_else(|| {
@@ -1508,6 +1511,17 @@ impl App {
             || (!swallow
                 && (self.member_grip_input(ui, response, view)
                     | self.contour_input(ui, response, view)));
+        // Tab steps through the snap candidates under a resting pointer while a point is being
+        // placed; moving the pointer returns to the strongest one.
+        if response.hovered() {
+            let placing = self.plate_mode || self.beam_mode || self.picking_point();
+            if ui.input(|i| i.pointer.delta().length() > 2.0) {
+                self.snap_cycle = 0;
+            }
+            if placing && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab)) {
+                self.snap_cycle = self.snap_cycle.wrapping_add(1);
+            }
+        }
         let finished_creation = !grip_hold && self.finish_creation_gesture(response, view);
         // A closure gesture consumes the click before it can append another point.
         if !swallow
@@ -1678,6 +1692,9 @@ impl App {
                 }
             }
         }
+        if self.bench == workbench::Bench::Bolt && !self.bolt.parts.is_empty() {
+            self.paint_bolt_parts(ui, response.rect, view);
+        }
         // The Bolt bench previews the row and the holes the form would commit: the engine
         // decides over the snapshot, the paint projects (V19 slice 3). Display only.
         if self.bench == workbench::Bench::Bolt
@@ -1715,7 +1732,14 @@ impl App {
                 self.member_cursor = None;
             }
             self.paint_ctrl_reference(ui, response.rect, view, hover_hit.map(|(p, _)| p));
-            if let Some(from) = self.two_point.as_ref().and_then(|t| t.from)
+            // The rubber band runs from the first point of a two-point pick: a copy or move,
+            // or the row line of a bolt group.
+            let band_from = self.two_point.as_ref().and_then(|t| t.from).or_else(|| {
+                (self.bench == workbench::Bench::Bolt && self.bolt.point2.is_none())
+                    .then_some(self.bolt.point1)
+                    .flatten()
+            });
+            if let Some(from) = band_from
                 && let Some(start) = crate::grid::project(from, response.rect, view, origin_mm)
             {
                 let target_px = hover_hit

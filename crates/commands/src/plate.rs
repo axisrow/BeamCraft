@@ -1152,6 +1152,7 @@ pub(crate) fn bolt_placement(spec: crate::bolt::GroupSpec) -> steel::engine::bol
         depth_mm: spec.depth_mm,
         offset_start_mm: spec.offset_start_mm,
         spacings_mm: spec.spacings_mm,
+        row_spacings_mm: spec.row_spacings_mm,
         length_mm: spec.length_mm,
         washer_under_head: spec.washer_under_head,
         washer_under_nut: spec.washer_under_nut,

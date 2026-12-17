@@ -178,6 +178,26 @@ pub(super) fn author_bolt_group(
     ] {
         attr(data, p, name, ty, v)?;
     }
+    // The rows across the line travel only with a group of more than one row; a single row
+    // removes the attribute, so an edit back to one row leaves no stale value behind.
+    if b.row_spacings_mm.is_empty() {
+        attribute(
+            data,
+            p,
+            "steel:bolt:rowSpacingsMm",
+            "double[]",
+            Opinion::Remove,
+            true,
+        )?;
+    } else {
+        attr(
+            data,
+            p,
+            "steel:bolt:rowSpacingsMm",
+            "double[]",
+            sdf::Value::DoubleVec(b.row_spacings_mm.clone()),
+        )?;
+    }
     // The group's own clearance travels only with a generating group; a quiet group removes
     // the attribute, so an edit from generate to none never leaves a stale value behind.
     match b.hole_clearance_mm {

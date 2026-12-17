@@ -23,6 +23,27 @@ now binds documents whose sheet, views and drawn objects together exceed it). `D
 with_sheet` / `without_sheet` are whole-document intent operations, exactly like
 `with_views`.
 
+## MVP drawing font setting
+
+The [owner decision of 2026-12-12](../plan/decisions.md#2026-12-12) approves a font setting for
+drawing text in [#954](https://github.com/Apibim-com/BeamCraft/issues/954). The MVP offers
+Liberation Sans and Arial. Additional font families can be added after the MVP.
+
+- Default to unmodified [Liberation Sans 2.1.5](https://github.com/liberationfonts/liberation-fonts/releases/tag/2.1.5),
+  bundled with its OFL-1.1 licence, copyright notices and attribution. Render its Latin and
+  Cyrillic text as vector outlines.
+- Offer Arial from a licensed local installation. Omit the Arial font files from installers,
+  project files, fixtures and exports. Verify that each output format uses the local font
+  within the terms of its licence. See the [Microsoft font redistribution FAQ](https://learn.microsoft.com/en-us/typography/fonts/font-faq).
+- Persist the selected family and exact font version in the drawing. Export requires that
+  version and reports a missing or mismatched font so the user can choose a replacement.
+  The engine, CLI and drawing settings expose the same selection. Exercise both the selection
+  and missing-font behavior in end-to-end tests.
+- Cap the rendered SVG at 50 MiB (52,428,800 bytes) per file for both sheet and loose-paper
+  exports. Enforce the SVG file limit separately from the PDF file limit.
+
+This is planned work. The current renderer is described below.
+
 ## Whole-sheet output
 
 `drawing::sheet::export_svg` renders one exact published version as vector SVG bound to its
