@@ -104,6 +104,10 @@ pub struct GroupInput {
     /// Spacing pattern kept for editing.
     #[serde(with = "SpacingWire")]
     pub spacing: BoltSpacing,
+    /// Distances between the rows across the row line; `None` keeps the stored rows on an edit
+    /// (one row on a creation), an empty list is one row.
+    #[serde(default)]
+    pub row_spacings_mm: Option<Vec<f64>>,
     /// Washer under the head when explicitly set.
     pub washer_under_head: Option<bool>,
     /// Washer under the nut when explicitly set.
@@ -147,6 +151,10 @@ impl GroupInput {
             depth_mm: self.depth_mm,
             offset_start_mm: self.offset_start_mm,
             spacing: self.spacing,
+            row_spacings_mm: self
+                .row_spacings_mm
+                .or_else(|| stored.map(|s| s.row_spacings_mm.clone()))
+                .unwrap_or_default(),
             washer_under_head: self
                 .washer_under_head
                 .or_else(|| stored.map(|s| s.washer_under_head)),

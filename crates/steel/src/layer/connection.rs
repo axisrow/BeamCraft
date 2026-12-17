@@ -108,6 +108,9 @@ pub struct BoltGroup {
     pub spacing_value_mm: f64,
     /// The authoritative distances between neighbouring fasteners, one to 511 values.
     pub spacings_mm: Vec<f64>,
+    /// The distances between neighbouring rows across the row line; empty is one row, and the
+    /// attribute is then absent.
+    pub row_spacings_mm: Vec<f64>,
     /// `auto` or `fixed`.
     pub length_mode: String,
     /// The resolved shank length in millimetres, one for the whole group.
@@ -160,6 +163,7 @@ pub(super) const BOLT_GROUP: &[(&str, &str)] = &[
     ("steel:bolt:washerUnderNut", "bool"),
     ("steel:bolt:holeMode", "token"),
     ("steel:bolt:holeClearanceMm", "double"),
+    ("steel:bolt:rowSpacingsMm", "double[]"),
 ];
 
 /// A connection takes no material and sits at the identity pose.
@@ -499,7 +503,8 @@ impl ShapeHook for BoltGroup {
                     self.spacing_value_mm,
                     self.length_mm,
                 ])
-                .chain(self.spacings_mm.iter().copied()),
+                .chain(self.spacings_mm.iter().copied())
+                .chain(self.row_spacings_mm.iter().copied()),
         )
     }
 }

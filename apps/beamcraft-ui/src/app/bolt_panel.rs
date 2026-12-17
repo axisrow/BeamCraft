@@ -10,7 +10,9 @@ use crate::command;
 use crate::edit::{Ray, pick_in};
 use crate::tools::{MAX_TEXT, ToolError};
 use beamcraft_commands::bolt::{BoltGroupView, GroupInput, PinnedFastener};
-use beamcraft_commands::worker::{self, BoltEdit, EditBoltGroup, LibraryFastener};
+use beamcraft_commands::worker::{
+    self, BoltEdit, CatalogueFastener, EditBoltGroup, LibraryFastener,
+};
 use beamcraft_engine::ViewSnapshot;
 use beamcraft_host::control::Cancellation;
 use beamcraft_model::command::Placement as PartPlacement;
@@ -24,6 +26,8 @@ use steel::model::command::BoltSpacing;
 use steel::model::fastener::HoleMode;
 
 /// The longest library path the form accepts.
+/// The most parts one group can pick from the bench (the engine admits up to 1024).
+const MAX_PICKED_PARTS: usize = 64;
 const MAX_PATH: usize = 4096;
 
 /// The most candidate holes the preview decides: past this many fasteners times parts the
@@ -66,7 +70,7 @@ impl Spacing {
     /// The form label.
     pub(crate) const fn label(self) -> &'static str {
         match self {
-            Self::List => "Spacings list",
+            Self::List => "Bolt dist X",
             Self::Pitch => "Pitch",
             Self::OffsetEnd => "Offset end",
         }
@@ -77,6 +81,27 @@ impl Spacing {
 pub(crate) struct Panel {
     /// The picked parts, main first (`--parts`); create needs two, edit keeps the stored ones.
     pub(crate) parts: Vec<String>,
+    /// Part picking is finished (middle click, or a loaded group): the next clicks pick points.
+    pub(crate) parts_done: bool,
+    /// The project's bolt catalogue: its environment's fastener libraries, the firm's and the
+    /// built-in default bolts.
+    pub(crate) catalogue: Vec<CatalogueFastener>,
+    /// The catalogue listing in flight.
+    pub(super) catalogue_job: Option<Receiver<Result<Vec<CatalogueFastener>, ToolError>>>,
+    /// The project the catalogue was listed for.
+    pub(crate) catalogue_for: Option<PathBuf>,
+    /// The standard whose sizes the diameter choice lists.
+    pub(crate) standard: String,
+    /// The definition digest the loaded group pins.
+    pub(crate) pinned_digest: Option<String>,
+    /// The catalogue designation of the pinned definition, once the catalogue names it.
+    pub(crate) pinned_designation: Option<String>,
+    /// The user changed the standard or the diameter of a loaded group: the edit repins.
+    pub(crate) fastener_touched: bool,
+    /// The group and the listing revision the properties form was filled from.
+    pub(crate) form_for: Option<(String, Option<crate::props::RevisionStamp>)>,
+    /// The outline of the picked parts, cached by the parts and the snapshot token.
+    pub(crate) highlight: (String, Vec<[[f64; 3]; 2]>),
     /// The first point on the work plane: the first fastener's spot.
     pub(crate) point1: Option<[f64; 3]>,
     /// The second point on the work plane: the row runs from point 1 towards it.
@@ -89,7 +114,6 @@ pub(crate) struct Panel {
     pub(crate) designation: String,
     /// The designations the last listing reported.
     pub(crate) entries: Vec<String>,
-    pub(super) entries_job: Option<Receiver<Result<Vec<String>, ToolError>>>,
     /// The placed groups the last `bolts` listing reported.
     pub(crate) groups: Vec<BoltGroupView>,
     pub(super) groups_job: Option<Receiver<Result<GroupListing, ToolError>>>,
@@ -128,8 +152,10 @@ pub(crate) struct Panel {
     pub(crate) offset_start: String,
     /// Which spacing pattern the form sends.
     pub(crate) spacing: Spacing,
-    /// The `--spacings` list as typed.
+    /// The `--spacings` list as typed (Bolt dist X).
     pub(crate) spacings: String,
+    /// The `--row-spacings` list as typed (Bolt dist Y); empty or 0 is one row.
+    pub(crate) row_spacings: String,
     /// The `--pitch` value as typed.
     pub(crate) pitch: String,
     /// The `--offset-end` value as typed.
@@ -144,13 +170,22 @@ impl Default for Panel {
     fn default() -> Self {
         Self {
             parts: Vec::new(),
+            parts_done: false,
+            catalogue: Vec::new(),
+            catalogue_job: None,
+            catalogue_for: None,
+            standard: String::new(),
+            pinned_digest: None,
+            pinned_designation: None,
+            fastener_touched: false,
+            form_for: None,
+            highlight: Default::default(),
             point1: None,
             point2: None,
             name: "Bolt group".into(),
             library: String::new(),
             designation: String::new(),
             entries: Vec::new(),
-            entries_job: None,
             groups: Vec::new(),
             groups_job: None,
             groups_base: None,
@@ -172,6 +207,7 @@ impl Default for Panel {
             offset_start: "50".into(),
             spacing: Spacing::default(),
             spacings: "150".into(),
+            row_spacings: String::new(),
             pitch: "150".into(),
             offset_end: "50".into(),
             count: "2".into(),
@@ -387,7 +423,7 @@ impl MultipleGroups {
         });
         if let Some(pattern) = self.pattern {
             let (label, value) = match pattern {
-                Spacing::List => ("Spacings, mm", &mut self.spacings),
+                Spacing::List => ("Bolt dist X, mm", &mut self.spacings),
                 Spacing::Pitch => ("Pitch, mm", &mut self.pitch),
                 Spacing::OffsetEnd => ("Offset end, mm", &mut self.end),
             };
@@ -433,6 +469,7 @@ impl MultipleGroups {
             depth_mm: spec.depth_mm,
             offset_start_mm: spec.offset_start_mm,
             spacing: original_spacing.clone(),
+            row_spacings_mm: None,
             washer_under_head: Some(spec.washer_under_head),
             washer_under_nut: Some(spec.washer_under_nut),
             length: None,
@@ -549,10 +586,7 @@ impl Panel {
     pub(crate) fn spec_query(&self) -> Option<(String, String)> {
         let library = self.library.trim().to_owned();
         let designation = self.designation.trim().to_owned();
-        if library.is_empty()
-            || designation.is_empty()
-            || !self.entries.iter().any(|listed| listed == &designation)
-        {
+        if designation.is_empty() || !self.entries.iter().any(|listed| listed == &designation) {
             return None;
         }
         match &self.spec_for {
@@ -570,9 +604,86 @@ impl Panel {
         self.commit_job.is_some()
     }
 
+    /// Takes a listed catalogue and keeps the form's choice on it: the chosen designation stays
+    /// when the catalogue still has it, else the first size of the first standard is chosen.
+    fn set_catalogue(&mut self, catalogue: Vec<CatalogueFastener>) {
+        self.entries = catalogue.iter().map(|e| e.designation.clone()).collect();
+        self.catalogue = catalogue;
+        if self.edit_target.is_some() {
+            self.match_pinned();
+            return;
+        }
+        let chosen = self
+            .catalogue
+            .iter()
+            .find(|e| e.designation == self.designation)
+            .or_else(|| self.catalogue.first());
+        match chosen.map(|e| (e.designation.clone(), standard_name(e))) {
+            Some((designation, standard)) => {
+                self.designation = designation;
+                self.standard = standard;
+            }
+            None => {
+                self.designation.clear();
+                self.standard.clear();
+                self.note = Some(Err("The project catalogue lists no bolts.".into()));
+            }
+        }
+    }
+
+    /// Shows a loaded group's own fastener in the standard and diameter choices: the catalogue
+    /// entry whose definition digest the group pins. A pinned definition the catalogue does not
+    /// list leaves the choices empty, and nothing is repinned unless the user picks one.
+    fn match_pinned(&mut self) {
+        let Some(digest) = self.pinned_digest.as_deref() else {
+            return;
+        };
+        let found = self
+            .catalogue
+            .iter()
+            .find(|e| e.digest.as_deref() == Some(digest))
+            .map(|e| (e.designation.clone(), standard_name(e)));
+        match found {
+            Some((designation, standard)) => {
+                self.designation = designation.clone();
+                self.standard = standard;
+                self.pinned_designation = Some(designation);
+            }
+            None => {
+                self.designation.clear();
+                self.standard.clear();
+                self.pinned_designation = None;
+            }
+        }
+    }
+
+    /// The standards of the catalogue, in first-listed order.
+    fn standards(&self) -> Vec<String> {
+        let mut standards: Vec<String> = Vec::new();
+        for entry in &self.catalogue {
+            let name = standard_name(entry);
+            if !standards.contains(&name) {
+                standards.push(name);
+            }
+        }
+        standards
+    }
+
+    /// The sizes the chosen standard offers, smallest first.
+    pub(crate) fn sizes(&self) -> Vec<&CatalogueFastener> {
+        let mut sizes: Vec<&CatalogueFastener> = self
+            .catalogue
+            .iter()
+            .filter(|e| standard_name(e) == self.standard)
+            .collect();
+        sizes.sort_by(|a, b| a.nominal_diameter_mm.total_cmp(&b.nominal_diameter_mm));
+        sizes
+    }
+
     /// Forgets the picked parts and points; the form keeps its typed values.
     fn clear_placement(&mut self) {
         self.parts.clear();
+        self.parts_done = false;
         self.point1 = None;
         self.point2 = None;
     }
@@ -583,6 +694,9 @@ impl Panel {
         self.edit_target = None;
         self.normal = None;
         self.repin = false;
+        self.pinned_digest = None;
+        self.pinned_designation = None;
+        self.fastener_touched = false;
         self.clear_placement();
         let fresh = Self::empty();
         self.name = fresh.name;
@@ -592,6 +706,7 @@ impl Panel {
         self.offset_start = fresh.offset_start;
         self.spacing = fresh.spacing;
         self.spacings = fresh.spacings;
+        self.row_spacings = fresh.row_spacings;
         self.pitch = fresh.pitch;
         self.offset_end = fresh.offset_end;
         self.count = fresh.count;
@@ -606,6 +721,11 @@ impl Panel {
         let spec = &listing.spec;
         self.edit_target = Some(listing.id.to_string());
         self.parts = listing.parts.iter().map(ToString::to_string).collect();
+        self.parts_done = true;
+        self.pinned_digest = Some(spec.fastener.to_string());
+        self.fastener_touched = false;
+        self.repin = false;
+        self.match_pinned();
         self.point1 = Some(spec.point1_mm);
         self.point2 = Some(spec.point2_mm);
         self.normal = Some(spec.plane_normal_mm);
@@ -631,9 +751,15 @@ impl Panel {
                     .iter()
                     .map(|gap| clean(*gap))
                     .collect::<Vec<_>>()
-                    .join(",");
+                    .join(" ");
             }
         }
+        self.row_spacings = spec
+            .row_spacings_mm
+            .iter()
+            .map(|gap| clean(*gap))
+            .collect::<Vec<_>>()
+            .join(" ");
         self.washer_head = spec.washer_under_head;
         self.washer_nut = spec.washer_under_nut;
         self.holes = match HoleMode::from_token(&spec.hole_mode) {
@@ -646,6 +772,27 @@ impl Panel {
 }
 
 /// One stored number, back as the form's text: at most six decimals, no trailing zeros.
+/// The standard an entry is listed under; an entry without one is listed as unspecified.
+fn standard_name(entry: &CatalogueFastener) -> String {
+    entry
+        .standard
+        .clone()
+        .unwrap_or_else(|| "Unspecified standard".into())
+}
+
+/// The size choice's label: the diameter, the grade and the designation.
+fn size_label(entry: &CatalogueFastener) -> String {
+    let grade = entry
+        .grade
+        .as_ref()
+        .map_or_else(String::new, |grade| format!(" · {grade}"));
+    format!(
+        "{} mm{grade} · {}",
+        clean(entry.nominal_diameter_mm),
+        entry.designation
+    )
+}
+
 fn clean(value: f64) -> String {
     let text = format!("{value:.6}")
         .trim_end_matches('0')
@@ -692,23 +839,51 @@ fn count(label: &'static str, value: &str) -> Result<usize, String> {
 }
 
 /// The `--spacings` list: comma-separated finite numbers.
-fn spacings(value: &str) -> Result<Vec<f64>, String> {
+/// Parses a distance list as detailers type it: values separated by spaces or commas, and
+/// `n*v` for `n` equal distances `v` (`3*100 150`). At most 512 values.
+fn distances(label: &str, value: &str) -> Result<Vec<f64>, String> {
     let value = value.trim();
-    if value.is_empty() || value.len() > 256 {
-        return Err("Spacings: enter comma-separated numbers".into());
+    if value.len() > 256 {
+        return Err(format!("{label}: at most 256 characters"));
     }
-    let parsed = value
-        .split(',')
-        .map(|part| {
-            part.trim().parse::<f64>().map_err(|_| {
-                format!("Spacings: \"{value}\" is not a comma-separated list of numbers")
-            })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    if parsed.is_empty() || parsed.iter().any(|n| !n.is_finite()) {
-        return Err("Spacings: enter comma-separated numbers".into());
+    let malformed = || format!("{label}: \"{value}\" is not a list like 3*100 150");
+    let mut parsed = Vec::new();
+    for part in value
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|part| !part.is_empty())
+    {
+        let (times, distance) = match part.split_once('*') {
+            Some((times, distance)) => (
+                times.trim().parse::<usize>().map_err(|_| malformed())?,
+                distance,
+            ),
+            None => (1, part),
+        };
+        let distance = distance.trim().parse::<f64>().map_err(|_| malformed())?;
+        if times == 0 || !distance.is_finite() {
+            return Err(malformed());
+        }
+        if parsed.len().saturating_add(times) > 512 {
+            return Err(format!("{label}: at most 512 distances"));
+        }
+        parsed.extend(std::iter::repeat_n(distance, times));
     }
     Ok(parsed)
+}
+
+/// The distances along the row line (Bolt dist X): at least one.
+fn spacings(value: &str) -> Result<Vec<f64>, String> {
+    let parsed = distances("Bolt dist X", value)?;
+    if parsed.is_empty() {
+        return Err("Bolt dist X: enter the distances between the bolts, like 3*100".into());
+    }
+    Ok(parsed)
+}
+
+/// The distances between the rows across the line (Bolt dist Y): empty or 0 is one row.
+fn row_spacings(value: &str) -> Result<Vec<f64>, String> {
+    let parsed = distances("Bolt dist Y", value)?;
+    Ok(if parsed == [0.0] { Vec::new() } else { parsed })
 }
 
 /// The checked name, parts and points of the form.
@@ -755,20 +930,16 @@ fn checked_placement(panel: &Panel) -> Result<Placement, String> {
     Ok((name.to_owned(), parts, point1, point2))
 }
 
-/// The checked fastener library entry of the form: path and designation.
+/// The checked fastener entry of the form: the designation, and the library file when one is
+/// named (without one the project's catalogue answers).
 fn checked_fastener(panel: &Panel) -> Result<LibraryFastener, String> {
     let library = panel.library.trim();
-    if library.is_empty() {
-        return Err("Library: enter the path of the fastener library file.".into());
-    }
     if library.len() > MAX_PATH {
         return Err(format!("Library: at most {MAX_PATH} bytes"));
     }
     let designation = panel.designation.trim();
     if designation.is_empty() {
-        return Err(
-            "Designation: pick a fastener from the library (Load entries lists them).".into(),
-        );
+        return Err("Fastener: pick a standard and a diameter.".into());
     }
     if designation.len() > MAX_TEXT {
         return Err(format!("Designation: at most {MAX_TEXT} bytes"));
@@ -776,6 +947,7 @@ fn checked_fastener(panel: &Panel) -> Result<LibraryFastener, String> {
     Ok(LibraryFastener {
         library: library.to_owned(),
         designation: designation.to_owned(),
+        store: None,
     })
 }
 
@@ -812,6 +984,7 @@ fn group_input(panel: &Panel, normal: [f64; 3]) -> Result<(String, GroupInput), 
             depth_mm,
             offset_start_mm,
             spacing,
+            row_spacings_mm: Some(row_spacings(&panel.row_spacings)?),
             washer_under_head: Some(panel.washer_head),
             washer_under_nut: Some(panel.washer_nut),
             length: None,
@@ -1010,7 +1183,7 @@ impl App {
         let Some(loaded) = &self.loaded else {
             return;
         };
-        if self.bolt.parts.len() < 2 {
+        if !self.bolt.parts_done {
             let view = self.views.active_view().cloned();
             let picked = match view.as_ref() {
                 Some(view) => beamcraft_engine::views::pick_visible(
@@ -1031,6 +1204,12 @@ impl App {
                         self.bolt.note = Some(Err(
                             "Already picked; pick a different part for the other side.".into(),
                         ));
+                        return;
+                    }
+                    if self.bolt.parts.len() >= MAX_PICKED_PARTS {
+                        self.bolt.note = Some(Err(format!(
+                            "At most {MAX_PICKED_PARTS} parts; finish with a middle click."
+                        )));
                         return;
                     }
                     self.bolt.parts.push(id);
@@ -1066,41 +1245,151 @@ impl App {
         self.bolt.note = None;
     }
 
-    /// Starts the read-only fastener listing.
-    pub(crate) fn start_entries_load(&mut self) {
-        if self.other_command_running() {
+    /// Seats a new group on its parts, as a detailer expects: the head bears on the outer face
+    /// of the picked parts on the viewer's side of the work plane (the plane normal's side),
+    /// and the shank runs through all of them, wherever along that axis the two points were
+    /// picked. The shank axis turns against the plane normal, and the depth slides the head to
+    /// the first face the parts' bounds give along it; the typed depth offsets from there. An
+    /// edit keeps the stored normal and depth as they are.
+    pub(crate) fn seat_bolt_input(&self, mut input: GroupInput) -> GroupInput {
+        if self.bolt.edit_target.is_some() {
+            return input;
+        }
+        let Some(loaded) = self.loaded.as_ref() else {
+            return input;
+        };
+        let into = input.plane_normal_mm.map(|v| -v);
+        let Ok((_, _, z)) = steel::engine::bolt::group_frame(
+            input.point1_mm,
+            input.point2_mm,
+            into,
+            input.rotation_rad,
+        ) else {
+            return input;
+        };
+        let p = input.point1_mm;
+        let along = |corner: [f64; 3]| -> f64 {
+            (corner[0] - p[0]) * z[0] + (corner[1] - p[1]) * z[1] + (corner[2] - p[2]) * z[2]
+        };
+        let mut entry = f64::INFINITY;
+        for part in &input.parts {
+            let Ok(bounds) = loaded.snapshot.element_bounds(part) else {
+                return input;
+            };
+            let low = bounds.min.map(f64::from);
+            let high = bounds.max.map(f64::from);
+            for corner in 0..8_u8 {
+                let pick = |bit: u8, axis: usize| {
+                    let (lo, hi) = (
+                        low.get(axis).copied().unwrap_or(0.0),
+                        high.get(axis).copied().unwrap_or(0.0),
+                    );
+                    if corner & bit == 0 { lo } else { hi }
+                };
+                entry = entry.min(along([pick(1, 0), pick(2, 1), pick(4, 2)]));
+            }
+        }
+        if entry.is_finite() {
+            input.plane_normal_mm = into;
+            input.depth_mm += entry;
+        }
+        input
+    }
+
+    /// Finishes part picking (the middle click): the bench then picks the two points. Needs the
+    /// main part and at least one secondary part. Returns whether the click was consumed.
+    pub(crate) fn finish_bolt_parts(&mut self) -> bool {
+        if self.bench != super::workbench::Bench::Bolt || self.bolt.parts_done {
+            return false;
+        }
+        if self.bolt.parts.len() < 2 {
             self.bolt.note = Some(Err(
-                "another command is running; wait for it to finish.".into()
+                "Pick the main part and at least one secondary part first.".into(),
             ));
-            return;
+            return true;
         }
-        let library = self.bolt.library.trim().to_owned();
-        if library.is_empty() {
-            self.bolt.note = Some(Err(
-                "Library: enter the path of the fastener library file.".into()
-            ));
-            return;
+        self.bolt.parts_done = true;
+        self.bolt.note = None;
+        true
+    }
+
+    /// A short readable name of a picked part: its kind and the head of its identity.
+    fn part_label(&self, id: &str) -> String {
+        let kind = self
+            .loaded
+            .as_ref()
+            .zip(ElementId::parse(id).ok())
+            .and_then(|(loaded, id)| loaded.snapshot.element(&id).map(|e| e.kind.as_token()));
+        // The tail of the identity: a UUIDv7 starts with its creation time, so parts made
+        // together share their first characters.
+        let head: String = id
+            .chars()
+            .rev()
+            .take(6)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        match kind {
+            Some(kind) => {
+                let mut chars = kind.chars();
+                let name: String = chars
+                    .next()
+                    .map(|c| c.to_uppercase().chain(chars).collect())
+                    .unwrap_or_default();
+                format!("{name} · {head}")
+            }
+            None => head,
         }
-        if library.len() > MAX_PATH {
-            self.bolt.note = Some(Err(format!("Library: at most {MAX_PATH} bytes")));
+    }
+
+    /// Outlines the picked parts on the pane, as a selection is outlined.
+    pub(super) fn paint_bolt_parts(&mut self, ui: &egui::Ui, rect: egui::Rect, view: &View) {
+        let Some(loaded) = &self.loaded else {
             return;
+        };
+        let key = format!(
+            "{}|{}",
+            self.bolt.parts.join(","),
+            loaded.snapshot.token().as_str()
+        );
+        if self.bolt.highlight.0 != key {
+            let edges = self
+                .bolt
+                .parts
+                .iter()
+                .flat_map(|id| super::work_area::selection_edges(&loaded.snapshot, id))
+                .collect();
+            self.bolt.highlight = (key, edges);
         }
+        super::draw_selection(
+            &ui.painter_at(rect),
+            rect,
+            view,
+            loaded.summary.origin_mm,
+            &self.bolt.highlight.1,
+            None,
+        );
+    }
+
+    /// Starts the listing of the open project's bolt catalogue.
+    pub(crate) fn start_catalogue_load(&mut self) {
+        let store = self.source.store.clone();
+        self.bolt.catalogue_for = Some(store.clone());
         let (tx, rx) = channel();
         let spawned = std::thread::Builder::new()
-            .name("beamcraft-bolt-entries".into())
+            .name("beamcraft-bolt-catalogue".into())
             .spawn(move || {
                 let result = (|| {
                     let worker = command::model_worker()?;
                     let control = command::control_for(Cancellation::default())?;
-                    Ok(worker::list_fasteners_at(&worker, library, &control)?)
+                    Ok(worker::fastener_catalogue_at(&worker, store, &control)?)
                 })();
                 let _ = tx.send(result);
             });
         match spawned {
-            Ok(_) => self.bolt.entries_job = Some(rx),
-            Err(_) => {
-                self.bolt.note = Some(Err("The library listing could not be started.".into()))
-            }
+            Ok(_) => self.bolt.catalogue_job = Some(rx),
+            Err(_) => self.bolt.note = Some(Err("The bolt catalogue could not be listed.".into())),
         }
     }
 
@@ -1145,6 +1434,7 @@ impl App {
         let query = LibraryFastener {
             library: pair.0.clone(),
             designation: pair.1.clone(),
+            store: Some(self.source.store.clone()),
         };
         self.bolt.spec = None;
         let (tx, rx) = channel();
@@ -1176,13 +1466,24 @@ impl App {
             ));
             return;
         }
+        // A loaded group whose standard or diameter the user changed takes the new catalogue
+        // entry: the edit repins it.
+        if self.bolt.edit_target.is_some()
+            && self.bolt.fastener_touched
+            && self.bolt.pinned_designation.as_deref() != Some(self.bolt.designation.as_str())
+        {
+            self.bolt.repin = true;
+        }
         let request = match edit_request(
             &self.bolt,
             self.bolt_plane_normal(),
             self.source.store.clone(),
             self.source.actor.clone(),
         ) {
-            Ok(request) => request,
+            Ok(mut request) => {
+                request.input = self.seat_bolt_input(request.input);
+                request
+            }
             Err(message) => {
                 self.bolt.note = Some(Err(message));
                 return;
@@ -1269,35 +1570,18 @@ impl App {
                 None => {}
             }
         }
-        if let Some(rx) = &self.bolt.entries_job {
+        if let Some(rx) = &self.bolt.catalogue_job {
             let outcome = match rx.try_recv() {
                 Ok(result) => result,
                 Err(TryRecvError::Empty) => return,
                 Err(TryRecvError::Disconnected) => Err(ToolError::local(
                     "BACKEND_UNAVAILABLE",
-                    "The library listing ended without a result.",
+                    "The bolt catalogue listing ended without a result.",
                 )),
             };
-            self.bolt.entries_job = None;
+            self.bolt.catalogue_job = None;
             match outcome {
-                Ok(entries) if entries.is_empty() => {
-                    self.bolt.entries = Vec::new();
-                    self.bolt.note = Some(Err("The library lists no fasteners.".into()));
-                }
-                Ok(entries) => {
-                    let count = entries.len();
-                    if !self
-                        .bolt
-                        .entries
-                        .iter()
-                        .any(|listed| listed == &self.bolt.designation)
-                        && let Some(first) = entries.first().cloned()
-                    {
-                        self.bolt.designation = first;
-                    }
-                    self.bolt.entries = entries;
-                    self.bolt.note = Some(Ok(format!("{count} fasteners listed.")));
-                }
+                Ok(catalogue) => self.bolt.set_catalogue(catalogue),
                 Err(error) => self.bolt.note = Some(Err(error.to_string())),
             }
         }
@@ -1331,6 +1615,43 @@ impl App {
                 }
                 self.bolt.note = Some(Err(error.to_string()));
             }
+        }
+    }
+
+    /// The properties of one selected bolt group: the creation form filled with the group's
+    /// stored values, applied as one `update-bolt-group` edit. A changed standard or diameter
+    /// repins the group to that catalogue entry.
+    pub(super) fn bolt_group_properties(&mut self, ui: &mut egui::Ui, id: &str) {
+        let listed = ElementId::parse(id)
+            .ok()
+            .and_then(|wanted| self.bolt.groups.iter().find(|g| g.id == wanted).cloned());
+        let current = self.props.head_stamp().is_some()
+            && self.bolt.groups_base.as_ref() == self.props.head_stamp();
+        let Some(listed) = listed.filter(|_| current) else {
+            if self.bolt.groups_job.is_none() && !self.other_command_running() {
+                self.bolt_load();
+            }
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Reading the bolt group…");
+            });
+            return;
+        };
+        let key = (id.to_owned(), self.bolt.groups_base.clone());
+        if self.bolt.form_for.as_ref() != Some(&key) || self.bolt.edit_target.as_deref() != Some(id)
+        {
+            self.bolt.load_group(&listed);
+            self.bolt.note = None;
+            self.bolt.form_for = Some(key);
+        }
+        self.bolt_form(ui, true);
+        ui.add_space(crate::kit::SPACE_S);
+        let busy = self.bolt.busy() || self.other_command_running();
+        if crate::theme::button(ui, crate::theme::Kind::Primary, "Apply", !busy).clicked() {
+            self.start_bolt_commit();
+        }
+        if let Some(Err(message)) = &self.bolt.note {
+            ui.colored_label(super::RED, message);
         }
     }
 
@@ -1439,6 +1760,7 @@ impl App {
         }
         let fastener = self.bolt.spec.as_ref()?;
         let (_, input) = group_input(&self.bolt, self.bolt_plane_normal()).ok()?;
+        let input = self.seat_bolt_input(input);
         let inputs = input.bind(fastener.clone(), None);
         let row = steel::engine::bolt::preview_row(&inputs).ok()?;
         // The display budget: a preview past this many candidate holes is noise, and the
@@ -1496,11 +1818,25 @@ impl App {
         }
     }
 
+    /// The inspector panel of the Bolt bench.
     pub(crate) fn bolt_panel(&mut self, ui: &mut egui::Ui) {
+        self.bolt_form(ui, false);
+    }
+
+    /// The bolt group form: the bench's (`in_properties` false: the group list, the picks and
+    /// their hints) or a selected group's properties (the same values, no picking).
+    pub(crate) fn bolt_form(&mut self, ui: &mut egui::Ui, in_properties: bool) {
         use crate::kit;
         let palette = crate::theme::Palette::current(ui);
         ui.set_max_width(ui.available_width());
-        let busy = self.bolt.busy() || self.other_command_running();
+        // The catalogue of the open project is listed once per project.
+        if self.bolt.library.trim().is_empty()
+            && self.bolt.catalogue_job.is_none()
+            && self.bolt.catalogue_for.as_ref() != Some(&self.source.store)
+            && !self.other_command_running()
+        {
+            self.start_catalogue_load();
+        }
         let editing = self.bolt.edit_target.is_some();
         kit::type_box(
             ui,
@@ -1519,70 +1855,91 @@ impl App {
             .as_deref()
             .and_then(|id| ElementId::parse(id).ok());
         kit::section(ui, "bolt", "Group", true, |ui| {
-            kit::prop_row(ui, "Groups", |ui| {
-                let loaded = listed_groups
-                    .iter()
-                    .find(|listed| Some(listed.id) == loaded_id);
-                egui::ComboBox::from_id_salt("bolt-groups")
-                    .width((ui.available_width() - kit::SPACE_XS).max(60.0))
-                    .truncate()
-                    .selected_text(match loaded {
-                        Some(listed) => listed.name.as_str(),
-                        None if listed_groups.is_empty() => "None in the model yet",
-                        None => "Pick a group to edit",
-                    })
-                    .show_ui(ui, |ui| {
-                        for listed in &listed_groups {
-                            let label =
-                                format!("{} · {}", listed.name, listed.spec.spacings_mm.len() + 1);
-                            if ui
-                                .selectable_label(loaded.is_some_and(|l| l.id == listed.id), label)
-                                .clicked()
-                            {
-                                let loaded = listed.clone();
-                                self.bolt.load_group(&loaded);
+            if !in_properties {
+                kit::prop_row(ui, "Groups", |ui| {
+                    let loaded = listed_groups
+                        .iter()
+                        .find(|listed| Some(listed.id) == loaded_id);
+                    egui::ComboBox::from_id_salt("bolt-groups")
+                        .width((ui.available_width() - kit::SPACE_XS).max(60.0))
+                        .truncate()
+                        .selected_text(match loaded {
+                            Some(listed) => listed.name.as_str(),
+                            None if listed_groups.is_empty() => "None in the model yet",
+                            None => "Pick a group to edit",
+                        })
+                        .show_ui(ui, |ui| {
+                            for listed in &listed_groups {
+                                let label = format!(
+                                    "{} · {}",
+                                    listed.name,
+                                    listed.spec.spacings_mm.len() + 1
+                                );
+                                if ui
+                                    .selectable_label(
+                                        loaded.is_some_and(|l| l.id == listed.id),
+                                        label,
+                                    )
+                                    .clicked()
+                                {
+                                    let loaded = listed.clone();
+                                    self.bolt.load_group(&loaded);
+                                }
                             }
+                        });
+                });
+                if editing {
+                    kit::prop_row(ui, "", |ui| {
+                        if ui.button("New group").clicked() {
+                            self.bolt.exit_edit();
                         }
                     });
-            });
-            if editing {
-                kit::prop_row(ui, "", |ui| {
-                    if ui.button("New group").clicked() {
-                        self.bolt.exit_edit();
-                    }
-                });
+                }
             }
             kit::prop_text(ui, "Name", &mut self.bolt.name);
         });
         kit::section(ui, "bolt", "Parts and points", true, |ui| {
             let parts = self.bolt.parts.clone();
             for (index, part) in parts.iter().enumerate() {
-                kit::prop_info(ui, &format!("Part {}", index + 1), Some(part), "");
+                let label = self.part_label(part);
+                let title = if index == 0 {
+                    "Main part".to_owned()
+                } else {
+                    format!("Secondary {index}")
+                };
+                kit::prop_info(ui, &title, Some(&label), "");
             }
-            if parts.len() < 2 {
-                kit::prop_info(
-                    ui,
-                    &format!("Part {}", parts.len() + 1),
-                    None,
-                    "Click a part",
-                );
+            if !self.bolt.parts_done {
+                let (title, hint) = if parts.is_empty() {
+                    ("Main part".to_owned(), "Click a part")
+                } else {
+                    (format!("Secondary {}", parts.len()), "Click a part")
+                };
+                kit::prop_info(ui, &title, None, hint);
             }
             let point1 = self.bolt.point1.map(|p| PointText(p).to_string());
             let point2 = self.bolt.point2.map(|p| PointText(p).to_string());
             kit::prop_info(ui, "Point 1", point1.as_deref(), "Click a point");
             kit::prop_info(ui, "Point 2", point2.as_deref(), "Click a point");
+            if in_properties {
+                return;
+            }
             kit::prop_row(ui, "", |ui| {
                 ui.label(
                     egui::RichText::new(
                         match (
+                            self.bolt.parts_done,
                             self.bolt.parts.len(),
                             self.bolt.point1.is_some(),
                             self.bolt.point2.is_some(),
                         ) {
-                            (0..=0, _, _) => "Click the main part in the model view.",
-                            (1, _, _) => "Click the secondary part in the model view.",
-                            (_, false, _) => "Click the first point on the work plane.",
-                            (_, true, false) => "Click the second point: the row runs towards it.",
+                            (false, 0, _, _) => "Click the main part in the model view.",
+                            (false, 1, _, _) => "Click a secondary part in the model view.",
+                            (false, _, _, _) => {
+                                "Click more secondary parts, or middle-click to go on to the points."
+                            }
+                            (_, _, false, _) => "Click the first point on the work plane.",
+                            (_, _, true, false) => "Click the second point: the row runs towards it.",
                             _ => "Parts and points are picked.",
                         },
                     )
@@ -1605,38 +1962,76 @@ impl App {
             });
         });
         kit::section(ui, "bolt", "Fastener", true, |ui| {
-            kit::prop_text(ui, "Library (path)", &mut self.bolt.library);
-            kit::prop_row(ui, "", |ui| {
-                if ui
-                    .add_enabled(!busy, egui::Button::new("Load entries"))
-                    .clicked()
-                {
-                    self.start_entries_load();
+            let standards = self.bolt.standards();
+            kit::prop_row(ui, "Standard", |ui| {
+                let mut picked = None;
+                egui::ComboBox::from_id_salt("bolt-standard")
+                    .width((ui.available_width() - kit::SPACE_XS).max(60.0))
+                    .truncate()
+                    .selected_text(if self.bolt.standard.is_empty() {
+                        if editing && self.bolt.catalogue_job.is_none() {
+                            "Not in the catalogue"
+                        } else {
+                            "Listing the catalogue…"
+                        }
+                    } else {
+                        self.bolt.standard.as_str()
+                    })
+                    .show_ui(ui, |ui| {
+                        for standard in &standards {
+                            if ui
+                                .selectable_label(self.bolt.standard == *standard, standard)
+                                .clicked()
+                            {
+                                picked = Some(standard.clone());
+                            }
+                        }
+                    });
+                if let Some(standard) = picked {
+                    self.bolt.fastener_touched = true;
+                    self.bolt.standard = standard;
+                    // The size follows the standard: keep it when it offers the same designation,
+                    // else the smallest size.
+                    let first = self.bolt.sizes().first().map(|e| e.designation.clone());
+                    if !self
+                        .bolt
+                        .sizes()
+                        .iter()
+                        .any(|e| e.designation == self.bolt.designation)
+                        && let Some(first) = first
+                    {
+                        self.bolt.designation = first;
+                    }
                 }
             });
-            kit::prop_row(ui, "Designation", |ui| {
+            let sizes: Vec<(String, String)> = self
+                .bolt
+                .sizes()
+                .iter()
+                .map(|e| (e.designation.clone(), size_label(e)))
+                .collect();
+            kit::prop_row(ui, "Diameter", |ui| {
                 egui::ComboBox::from_id_salt("bolt-designation")
                     .width((ui.available_width() - kit::SPACE_XS).max(60.0))
                     .truncate()
-                    .selected_text(if self.bolt.designation.is_empty() {
-                        "Load a library first"
-                    } else {
-                        self.bolt.designation.as_str()
-                    })
+                    .selected_text(
+                        sizes
+                            .iter()
+                            .find(|(designation, _)| *designation == self.bolt.designation)
+                            .map_or("–", |(_, label)| label.as_str()),
+                    )
                     .show_ui(ui, |ui| {
-                        for listed in &self.bolt.entries {
+                        for (designation, label) in &sizes {
                             if ui
-                                .selectable_label(self.bolt.designation == *listed, listed.as_str())
+                                .selectable_label(self.bolt.designation == *designation, label)
                                 .clicked()
                             {
-                                self.bolt.designation = listed.clone();
+                                self.bolt.fastener_touched = true;
+                                self.bolt.designation = designation.clone();
                             }
                         }
                     });
             });
-            if editing {
-                kit::prop_check(ui, "Follow library", &mut self.bolt.repin);
-            }
         });
         kit::section(ui, "bolt", "Holes and washers", true, |ui| {
             kit::prop_choice(
@@ -1673,7 +2068,7 @@ impl App {
             );
             match self.bolt.spacing {
                 Spacing::List => {
-                    kit::prop_text(ui, "Spacings, mm", &mut self.bolt.spacings);
+                    kit::prop_text(ui, "Bolt dist X, mm", &mut self.bolt.spacings);
                 }
                 Spacing::Pitch => {
                     kit::prop_text(ui, "Pitch, mm", &mut self.bolt.pitch);
@@ -1685,6 +2080,17 @@ impl App {
             if self.bolt.spacing != Spacing::List {
                 kit::prop_text(ui, "Count", &mut self.bolt.count);
             }
+            kit::prop_text(ui, "Bolt dist Y, mm", &mut self.bolt.row_spacings);
+            kit::prop_row(ui, "", |ui| {
+                ui.label(
+                    egui::RichText::new(
+                        "X runs along the line from point 1 to point 2; Y across it, rows \
+                         centred on the line. Type 3*100 150 for repeated distances.",
+                    )
+                    .size(11.0)
+                    .color(palette.muted),
+                );
+            });
         });
         // Its outcome is told in the status bar (`App::status_note`).
     }
@@ -1694,6 +2100,57 @@ impl App {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn a_loaded_group_shows_its_own_catalogue_entry_and_repins_only_when_changed() {
+        let entry = |designation: &str, diameter: f64, digest: &str| CatalogueFastener {
+            designation: designation.into(),
+            standard: Some("ISO 4014".into()),
+            grade: Some("8.8".into()),
+            nominal_diameter_mm: diameter,
+            digest: Some(digest.into()),
+        };
+        let mut panel = form();
+        panel.edit_target = Some(OTHER.into());
+        panel.pinned_digest = Some("b".into());
+        panel.set_catalogue(vec![
+            entry("ISO-M12", 12.0, "a"),
+            entry("ISO-M16", 16.0, "b"),
+        ]);
+        assert_eq!(panel.designation, "ISO-M16");
+        assert_eq!(panel.pinned_designation.as_deref(), Some("ISO-M16"));
+        assert_eq!(panel.standard, "ISO 4014");
+        // A pinned definition the catalogue does not list leaves the choice empty.
+        panel.pinned_digest = Some("z".into());
+        panel.match_pinned();
+        assert!(panel.designation.is_empty() && panel.pinned_designation.is_none());
+    }
+
+    #[test]
+    fn bolt_dist_y_reaches_the_command_as_row_spacings() {
+        let mut panel = form();
+        panel.row_spacings = "2*75".into();
+        let request = edit_request(&panel, [0.0, 0.0, 1.0], PathBuf::from("S"), None).unwrap();
+        assert_eq!(request.input.row_spacings_mm, Some(vec![75.0, 75.0]));
+        panel.row_spacings = "0".into();
+        let request = edit_request(&panel, [0.0, 0.0, 1.0], PathBuf::from("S"), None).unwrap();
+        assert_eq!(request.input.row_spacings_mm, Some(Vec::new()));
+    }
+
+    #[test]
+    fn distances_read_as_detailers_type_them() {
+        assert_eq!(
+            spacings("3*100 150").unwrap(),
+            vec![100.0, 100.0, 100.0, 150.0]
+        );
+        assert_eq!(spacings("80, 90").unwrap(), vec![80.0, 90.0]);
+        assert_eq!(row_spacings("").unwrap(), Vec::<f64>::new());
+        assert_eq!(row_spacings("0").unwrap(), Vec::<f64>::new());
+        assert_eq!(row_spacings("2*60").unwrap(), vec![60.0, 60.0]);
+        for bad in ["0*100", "a", "3*", "1e999", "600*1"] {
+            assert!(spacings(bad).is_err(), "{bad}");
+        }
+    }
 
     const MAIN: &str = "0197aabb-ccdd-7ebb-9beb-59df63a5fc11";
     const OTHER: &str = "0197aabb-ccdd-7ebb-9beb-59df63a5fc12";
@@ -1780,15 +2237,15 @@ mod tests {
         assert!(refused(&|p| p.point1 = None).contains("two points"));
         assert!(refused(&|p| p.point2 = None).contains("two points"));
         assert!(refused(&|p| p.point2 = Some([100.0, 250.0, 0.0])).contains("coincide"));
-        assert!(refused(&|p| p.library = " ".into()).contains("Library"));
-        assert!(refused(&|p| p.designation = String::new()).contains("Designation"));
+        assert!(refused(&|p| p.designation = String::new()).contains("Fastener"));
         assert!(refused(&|p| p.offset_start = "wide".into()).contains("Offset start"));
         assert!(refused(&|p| p.on_plane = "wide".into()).contains("On plane"));
         assert!(refused(&|p| p.rotation = "wide".into()).contains("Rotation"));
         assert!(refused(&|p| p.depth = "wide".into()).contains("Depth"));
         assert!(refused(&|p| p.clearance = "wide".into()).contains("Clearance"));
-        assert!(refused(&|p| p.spacings = "150,".into()).contains("Spacings"));
-        assert!(refused(&|p| p.spacings = String::new()).contains("Spacings"));
+        assert!(refused(&|p| p.spacings = "150,x".into()).contains("Bolt dist X"));
+        assert!(refused(&|p| p.spacings = String::new()).contains("Bolt dist X"));
+        assert!(refused(&|p| p.row_spacings = "2*".into()).contains("Bolt dist Y"));
         let pitched = |change: &dyn Fn(&mut Panel)| {
             let mut panel = form();
             panel.spacing = Spacing::Pitch;
@@ -1834,8 +2291,6 @@ mod tests {
         assert!(edit.input.length.is_none());
 
         panel.repin = true;
-        panel.library.clear();
-        assert!(request(&panel).unwrap_err().contains("Library"));
         panel.library = "fasteners.usda".into();
         assert_eq!(
             request(&panel).unwrap().edit,
@@ -1844,6 +2299,7 @@ mod tests {
                 repin: Some(LibraryFastener {
                     library: "fasteners.usda".into(),
                     designation: "SYN-BOLT-12x50".into(),
+                    store: None,
                 }),
             }
         );

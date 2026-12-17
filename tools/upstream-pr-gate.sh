@@ -4,7 +4,8 @@
 # branch can silently revert other people's upstream commits; the gate
 # refuses a stale base and upstream file deletions before the PR is opened.
 # Read-only: it checks the named branch against upstream/master and never
-# pushes, merges or rewrites anything. See CONTRIBUTING.md, step 8.
+# pushes, merges or rewrites anything. See docs/development.md, "Fork and mirror
+# maintenance", step 3.
 #
 # Usage:
 #   bash tools/upstream-pr-gate.sh <head-branch>

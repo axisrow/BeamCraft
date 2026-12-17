@@ -210,6 +210,9 @@ pub struct GroupSpec {
     pub spacing_value_mm: f64,
     /// The authoritative distances between neighbouring fasteners.
     pub spacings_mm: Vec<f64>,
+    /// The distances between neighbouring rows across the row line; empty is one row.
+    #[serde(default)]
+    pub row_spacings_mm: Vec<f64>,
     /// `auto` or `fixed`.
     pub length_mode: String,
     /// The resolved shank length in millimetres.
@@ -320,6 +323,14 @@ pub(crate) fn bolt_group_of(
             spacing_mode: token("steel:bolt:spacingMode")?,
             spacing_value_mm: number_of("steel:bolt:spacingValueMm")?,
             spacings_mm: spacings,
+            row_spacings_mm: match property(prim, "steel:bolt:rowSpacingsMm") {
+                Some(Value::Array(items)) => items
+                    .iter()
+                    .map(|v| number(v).ok_or_else(damaged))
+                    .collect::<Result<Vec<_>, _>>()?,
+                Some(_) => return Err(damaged()),
+                None => Vec::new(),
+            },
             length_mode: token("steel:bolt:lengthMode")?,
             length_mm: number_of("steel:bolt:lengthMm")?,
             washer_under_head: flag("steel:bolt:washerUnderHead")?,
@@ -789,6 +800,7 @@ fn expected_spec(
         spacing_mode,
         spacing_value_mm,
         spacings_mm: placed.spacings_mm.clone(),
+        row_spacings_mm: inputs.row_spacings_mm.clone(),
         length_mode: match inputs.length {
             BoltLength::Auto => "auto".to_owned(),
             BoltLength::Fixed(_) => "fixed".to_owned(),
@@ -1138,6 +1150,7 @@ fn layer_group(
             BoltSpacing::OffsetEnd { offset_end_mm, .. } => *offset_end_mm,
         },
         spacings_mm: placed.spacings_mm.clone(),
+        row_spacings_mm: inputs.row_spacings_mm.clone(),
         length_mode: match inputs.length {
             BoltLength::Auto => "auto".to_owned(),
             BoltLength::Fixed(_) => "fixed".to_owned(),
@@ -1754,6 +1767,7 @@ pub(crate) fn follow_moved_part(
         };
         let count = spec.spacings_mm.len() + 1;
         let inputs = BoltGroupInputs {
+            row_spacings_mm: spec.row_spacings_mm.clone(),
             parts: group.parts.clone(),
             fastener_digest: spec.fastener,
             fastener,

@@ -121,14 +121,24 @@ Every model file, IFC/DSTV import, script and keystroke is untrusted input.
 
 ## 5. Dependencies
 
-Third-party dependencies use permissive licences only (`deny.toml`, enforced in CI), with the
-scoped official OpenUSD exception in §1.2. Do not add TOST to the global Cargo licence allowlist;
+Third-party dependencies use permissive licences only (`deny.toml`, enforced in CI), subject to
+the scoped OpenUSD exception in §1.2 and the IFClite exception below. Do not add TOST to the
+global Cargo licence allowlist;
 if an official OpenUSD dependency enters the Cargo graph, record an explicit package/version
 exception and its provenance. Non-Cargo SDK components require their own recorded audit.
-BeamCraft's own workspace crates use `MPL-2.0` and have explicit package-specific exceptions in
-`deny.toml`;
-add an exception for each new project-owned crate. Prefer well-maintained pure-Rust crates.
-New outbound network access is the owner's decision, not an agent's.
+
+**Scoped exception: IFClite for read-only IFC4 reference conversion.** The owner permits
+`MPL-2.0` for the official crates.io packages `ifc-lite-core`, `ifc-lite-export`,
+`ifc-lite-geometry` and `ifc-lite-processing`, each at exactly `33.0.0`, for conversion from
+IFC4 to USD in E04/X05. Record their provenance in `ATTRIBUTION.md` and keep the exact
+package/version exceptions in `deny.toml`. Before integration, validate the conversion and
+audit the dependency graph. Meet MPL-2.0 notice and source availability obligations when
+redistributing the covered software.
+
+Keep `MPL-2.0` out of the global Cargo licence allowlist. BeamCraft's own workspace crates
+use `MPL-2.0` and have explicit package-specific exceptions in `deny.toml`. Add an exception
+for each new project-owned crate. Prefer well-maintained pure-Rust crates. New outbound network
+access is the owner's decision, not an agent's.
 
 ## 6. Branch naming
 

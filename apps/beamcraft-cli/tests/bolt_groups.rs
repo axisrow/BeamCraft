@@ -491,6 +491,51 @@ fn generators_expand_and_an_offset_end_follows_a_moved_point2() {
 }
 
 #[test]
+fn row_spacings_repeat_the_row_across_the_line_and_edit_back_to_one_row() {
+    let mut f = Fixture::new();
+    let parts = f.parts();
+    // Two rows 100 apart, centred on y = 250, two fasteners each: four holes per plate.
+    f.ok(&strs(
+        "create-bolt-group",
+        &f.group_args(
+            GROUP,
+            &parts,
+            WASHERED,
+            &["--spacings", "150", "--row-spacings", "100"],
+        ),
+    ));
+    let group = &f.groups()[0];
+    assert!(strings(group, "row_spacings_mm") == ["100"], "{group:?}");
+    assert_eq!(text(group, "count"), "4");
+    for part in &parts {
+        assert_eq!(holes_of(&f, part).len(), 4, "{part}");
+    }
+    // An edit that names no rows keeps them; `none` returns the group to one row.
+    f.ok(&f_args_edit(GROUP, &["--offset-start", "120"], &[]));
+    assert_eq!(text(&f.groups()[0], "count"), "4");
+    f.ok(&f_args_edit(GROUP, &["--row-spacings", "none"], &[]));
+    let group = &f.groups()[0];
+    assert!(strings(group, "row_spacings_mm").is_empty(), "{group:?}");
+    assert_eq!(text(group, "count"), "2");
+    for part in &parts {
+        assert_eq!(holes_of(&f, part).len(), 2, "{part}");
+    }
+    // A grid past 512 fasteners and a non-positive row spacing are refused.
+    let wide = vec!["1"; 300].join(",");
+    for rows in [wide.as_str(), "0", "-5"] {
+        f.rejected(&strs(
+            "create-bolt-group",
+            &f.group_args(
+                GROUP2,
+                &parts,
+                WASHERED,
+                &["--spacings", "150", "--row-spacings", rows],
+            ),
+        ));
+    }
+}
+
+#[test]
 fn length_modes_and_washer_cases_follow_the_amendment() {
     let mut f = Fixture::new();
     let parts = f.parts();

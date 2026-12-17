@@ -652,6 +652,7 @@ pub(super) fn bolt_properties(p: &Prim) -> Result<(), Diagnostic> {
                 | "steel:bolt:spacingMode"
                 | "steel:bolt:spacingValueMm"
                 | "steel:bolt:spacingsMm"
+                | "steel:bolt:rowSpacingsMm"
                 | "steel:bolt:lengthMode"
                 | "steel:bolt:lengthMm"
                 | "steel:bolt:washerUnderHead"
@@ -792,6 +793,14 @@ pub(super) fn bolt_group_values(b: &BoltGroup) -> Result<(), Diagnostic> {
     if b.spacings_mm.iter().any(|s| *s <= 0.0) {
         return Err(invalid());
     }
+    // The rows across the line are positive and capped, and the grid stays within 512.
+    finite(b.row_spacings_mm.iter().copied())?;
+    cap(b.row_spacings_mm.iter().copied(), 1e6)?;
+    if b.row_spacings_mm.iter().any(|s| *s <= 0.0)
+        || (b.spacings_mm.len() + 1).saturating_mul(b.row_spacings_mm.len() + 1) > 512
+    {
+        return Err(invalid());
+    }
     // The stored pattern agrees with the authoritative list it expanded to: an explicit list
     // carries no value, an equal pitch repeats its value, and an offset-end pattern re-expands
     // from the stored points within a micron.
@@ -915,6 +924,15 @@ pub(super) fn bolt_group_properties(p: &Prim, prims: &[Prim]) -> Result<(), Diag
     let spacing_mode = text(p, "steel:bolt:spacingMode", "token")?.to_owned();
     let spacing_value = number(p, "steel:bolt:spacingValueMm")?;
     let spacings = bolt_f64s(p, "steel:bolt:spacingsMm")?;
+    let row_spacings = if p
+        .properties
+        .iter()
+        .any(|v| v.name == "steel:bolt:rowSpacingsMm")
+    {
+        bolt_f64s(p, "steel:bolt:rowSpacingsMm")?
+    } else {
+        Vec::new()
+    };
     let length_mode = text(p, "steel:bolt:lengthMode", "token")?.to_owned();
     let length = number(p, "steel:bolt:lengthMm")?;
     let washer_under_head = matches!(
@@ -940,6 +958,7 @@ pub(super) fn bolt_group_properties(p: &Prim, prims: &[Prim]) -> Result<(), Diag
         spacing_mode,
         spacing_value_mm: spacing_value,
         spacings_mm: spacings,
+        row_spacings_mm: row_spacings,
         length_mode,
         length_mm: length,
         washer_under_head,

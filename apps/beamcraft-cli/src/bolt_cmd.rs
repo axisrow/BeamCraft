@@ -90,6 +90,20 @@ fn f64_list(text: &str, what: &'static str) -> Run<Vec<f64>> {
     Ok(values)
 }
 
+/// `--row-spacings`: absent keeps the stored rows (one row on a creation), `none` is one row,
+/// else the distances between neighbouring rows across the row line.
+fn row_spacings(options: &BTreeMap<&str, &str>) -> Run<Option<Vec<f64>>> {
+    match options.get("--row-spacings").map(|t| t.trim()) {
+        None => Ok(None),
+        Some("none") => Ok(Some(Vec::new())),
+        Some(text) => f64_list(
+            text,
+            "--row-spacings is none or a comma-separated list of positive numbers",
+        )
+        .map(Some),
+    }
+}
+
 fn boolean(text: &str) -> Run<bool> {
     match text {
         "true" => Ok(true),
@@ -136,6 +150,7 @@ fn spec_fields(view: &BoltGroupView) -> Vec<(&'static str, Json)> {
             Json::text(view.spec.spacing_value_mm.to_string()),
         ),
         doubles("spacings_mm", &view.spec.spacings_mm),
+        doubles("row_spacings_mm", &view.spec.row_spacings_mm),
         ("length_mode", Json::text(view.spec.length_mode.clone())),
         ("length_mm", Json::text(view.spec.length_mm.to_string())),
         (
@@ -220,7 +235,11 @@ fn group_entry(v: &BoltGroupView) -> Json {
     );
     fields.insert(
         "count".to_owned(),
-        Json::text((v.spec.spacings_mm.len() + 1).to_string()),
+        Json::text(
+            (v.spec.spacings_mm.len() + 1)
+                .saturating_mul(v.spec.row_spacings_mm.len() + 1)
+                .to_string(),
+        ),
     );
     for (name, value) in spec_fields(v) {
         fields.insert(name.to_owned(), value);
@@ -333,6 +352,7 @@ fn run(args: &[OsString], candidates: &mut Vec<Json>) -> Run<Json> {
         "--depth",
         "--offset-start",
         "--spacings",
+        "--row-spacings",
         "--count",
         "--pitch",
         "--offset-end",
@@ -581,6 +601,7 @@ fn run(args: &[OsString], candidates: &mut Vec<Json>) -> Run<Json> {
                 depth_mm: depth,
                 offset_start_mm: offset_start,
                 spacing: spacing(&options)?,
+                row_spacings_mm: row_spacings(&options)?,
                 washer_under_head: optional_flag("--washer-under-head")?,
                 washer_under_nut: optional_flag("--washer-under-nut")?,
                 length: Some(length_choice(&options)?),
@@ -749,6 +770,7 @@ fn run(args: &[OsString], candidates: &mut Vec<Json>) -> Run<Json> {
             depth_mm: depth,
             offset_start_mm: offset_start,
             spacing,
+            row_spacings_mm: row_spacings(&options)?,
             washer_under_head: optional_flag("--washer-under-head")?,
             washer_under_nut: optional_flag("--washer-under-nut")?,
             length,

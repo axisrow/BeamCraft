@@ -166,6 +166,12 @@ impl App {
         }
         let finish_click = response.clicked_by(egui::PointerButton::Secondary)
             || response.clicked_by(egui::PointerButton::Middle);
+        if self.bench == Bench::Bolt
+            && response.clicked_by(egui::PointerButton::Middle)
+            && self.finish_bolt_parts()
+        {
+            return true;
+        }
         if self.beam_mode && finish_click {
             self.set_bench(Bench::Select);
             return true;
@@ -221,7 +227,7 @@ impl App {
     pub(super) fn picking_point(&self) -> bool {
         self.two_point.is_some()
             || (self.bench == super::workbench::Bench::Bolt
-                && self.bolt.parts.len() >= 2
+                && self.bolt.parts_done
                 && self.bolt.point2.is_none())
             || self.bench == super::workbench::Bench::Hole
             || (self.bench == super::workbench::Bench::Cut
@@ -577,6 +583,58 @@ impl App {
             } else {
                 None
             };
+            let joint = joint.map(|(point, distance)| (point, distance, SnapKind::Intersection));
+            // The middle of a visible joint line is a midpoint like the middle of a part edge.
+            let joint = if kinds.contains(&SnapKind::Midpoint) {
+                let flat = self.flat_pick_plane();
+                let on_plane = if flat == plane && orthographic {
+                    None
+                } else {
+                    plane
+                };
+                loaded
+                    .uploaded
+                    .joint_segments
+                    .iter()
+                    .filter_map(|segment| {
+                        let [a, b] = segment.points;
+                        let mid = [
+                            (a[0] + b[0]) * 0.5,
+                            (a[1] + b[1]) * 0.5,
+                            (a[2] + b[2]) * 0.5,
+                        ];
+                        let seen = segment.normals.iter().all(|normal| {
+                            normal
+                                .iter()
+                                .zip(ray.direction)
+                                .map(|(a, b)| a * b)
+                                .sum::<f64>()
+                                <= 1e-5
+                        }) && shown.is_none_or(|view| view.contains(mid))
+                            && cut_planes
+                                .as_ref()
+                                .is_none_or(|planes| planes.iter().all(|p| p.distance(mid) >= 0.0));
+                        let distance = screen_distance(mid).filter(|d| *d <= 10.0)?;
+                        let on = on_plane.is_none_or(|plane| {
+                            plane.to_local(mid).is_ok_and(|[_, _, z]| z.abs() <= 1e-6)
+                        });
+                        (seen && on).then_some((mid, distance))
+                    })
+                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                    .and_then(|(mid, distance)| {
+                        let mid = match flat.filter(|_| on_plane.is_none()) {
+                            Some(flat) => point_at_plane_depth(flat, mid, 0.0).ok()?,
+                            None => mid,
+                        };
+                        // The middle wins over the line it lies on.
+                        joint
+                            .is_none_or(|(_, line, _)| distance <= line + 1e-6)
+                            .then_some((mid, distance, SnapKind::Midpoint))
+                    })
+                    .or(joint)
+            } else {
+                joint
+            };
             let (from, excluded) = match gesture {
                 SnapGesture::PlacePoint | SnapGesture::PlaceContour => {
                     (self.last_picked_point(), None)
@@ -611,8 +669,12 @@ impl App {
                 nearest: self.selection.snap_nearest,
                 from,
             };
-            // Exact targets get first refusal; a nearby line must not steal an intersection
-            // or midpoint just because its perpendicular distance is smaller.
+            // The candidates under the cursor in priority order: exact points first (a vertex,
+            // a midpoint — of a part edge or of a joint line — by screen distance), then the
+            // nearest point on a joint line, then the nearest lines. A nearby line never steals
+            // an exact point; Tab cycles through the rest (`snap_cycle`).
+            let mut points: Vec<([f64; 3], SnapKind, f64)> = Vec::new();
+            let mut lines: Vec<([f64; 3], SnapKind, f64)> = Vec::new();
             for discrete in [true, false] {
                 let kinds = kinds
                     .iter()
@@ -627,9 +689,6 @@ impl App {
                     })
                     .collect::<Vec<_>>();
                 if kinds.is_empty() {
-                    if discrete && let Some((point, _)) = joint {
-                        return Ok((point, Some(SnapKind::Intersection)));
-                    }
                     continue;
                 }
                 let result = snap_with_context(
@@ -643,7 +702,7 @@ impl App {
                     &context,
                 )
                 .map_err(|error| ToolError::local("INVALID_ARGUMENT", error.to_string()))?;
-                if let Some((hit, distance)) = result
+                let found = result
                     .candidates
                     .iter()
                     .filter(|hit| excluded != Some(hit.element_id))
@@ -675,23 +734,45 @@ impl App {
                     .filter_map(|hit| {
                         screen_distance(hit.point_world_mm)
                             .filter(|d| *d <= 10.0)
-                            .map(|d| (hit, d))
-                    })
-                    .min_by(|(a, da), (b, db)| {
-                        let preferred = |kind| dragging && kind == SnapKind::Perpendicular;
-                        preferred(b.kind)
-                            .cmp(&preferred(a.kind))
-                            .then_with(|| da.total_cmp(db))
-                    })
-                    && (!discrete
-                        || hit.kind == SnapKind::Perpendicular
-                        || joint.is_none_or(|(_, joint_distance)| distance < joint_distance))
-                {
-                    return Ok((hit.point_world_mm, Some(hit.kind)));
+                            .map(|d| (hit.point_world_mm, hit.kind, d))
+                    });
+                if discrete {
+                    points.extend(found);
+                } else {
+                    lines.extend(found);
                 }
-                if discrete && let Some((point, _)) = joint {
-                    return Ok((point, Some(SnapKind::Intersection)));
+            }
+            let mut joint_line = None;
+            match joint {
+                Some((at, distance, SnapKind::Midpoint)) => {
+                    points.push((at, SnapKind::Midpoint, distance));
                 }
+                Some((at, distance, kind)) => joint_line = Some((at, kind, distance)),
+                None => {}
+            }
+            // While a grip drags, the perpendicular foot leads: it is what the drag aims for.
+            let order = |a: &([f64; 3], SnapKind, f64), b: &([f64; 3], SnapKind, f64)| {
+                let preferred = |kind| dragging && kind == SnapKind::Perpendicular;
+                preferred(b.1)
+                    .cmp(&preferred(a.1))
+                    .then_with(|| a.2.total_cmp(&b.2))
+            };
+            points.sort_by(order);
+            lines.sort_by(order);
+            let mut candidates: Vec<([f64; 3], SnapKind)> = Vec::new();
+            for (at, kind, _) in points.into_iter().chain(joint_line).chain(lines) {
+                // One entry per place and kind: two parts sharing a corner offer it once.
+                let same = |(other, other_kind): &([f64; 3], SnapKind)| {
+                    *other_kind == kind && other.iter().zip(at).all(|(a, b)| (a - b).abs() <= 1e-6)
+                };
+                if !candidates.iter().any(same) {
+                    candidates.push((at, kind));
+                }
+            }
+            if let Some(len) = std::num::NonZeroUsize::new(candidates.len())
+                && let Some((at, kind)) = candidates.get(self.snap_cycle % len)
+            {
+                return Ok((*at, Some(*kind)));
             }
         }
         Ok((point, None))

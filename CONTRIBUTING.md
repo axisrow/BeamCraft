@@ -5,10 +5,8 @@ Thanks for helping. Humans and AI agents follow the same rules.
 1. Read [`AGENTS.md`](AGENTS.md). The asset and provenance rules are absolute: nothing from Tekla
    Structures or any Trimble product may enter this repository; engineering rules come from public
    standards or are our own.
-2. Find the task in the [GitHub task catalogue](https://github.com/Apibim-com/BeamCraft/issues/474)
-   and read its issue for scope, dependencies and acceptance. Use milestones for delivery grouping.
-   New task scope needs the code owner's approval.
-   Branch from the verified current `origin/master`, keep the change small and focused.
+2. Pick a task (see [Picking a task](#picking-a-task)) and read its issue for scope, dependencies
+   and acceptance. Branch from the verified current `origin/master`, keep the change small and focused.
    Use `<type>/<short-description>` with lowercase hyphenated words: `feat/`, `bug/`, `docs/`,
    `chore/`, `refactor/` or `test/`, as defined in `AGENTS.md` section 6. Include the task ID when
    applicable (for example `feat/f07-fixtures`); do not use agent/provider prefixes.
@@ -26,43 +24,42 @@ Thanks for helping. Humans and AI agents follow the same rules.
    on dispatch. See [the gate guide](tools/test-gate/README.md).
 4. Add a test for new behaviour. For a bug fix, confirm the test fails without the fix.
 5. Open a PR with the template filled in. CI must be green.
-6. Keep the fork aligned with upstream: `bash tools/fork-sync.sh status` inspects the
-   divergence, `bash tools/fork-sync.sh sync` merges `upstream/master`, gates it on the local
-   recorded full gate and pushes `master`. A conflict on a fork-only path keeps the fork
-   version (including fork deletions); other files merge normally. Any other conflict aborts
-   the merge and exits 2 with the file list: it needs manual integration in a separate branch,
-   because auto-keeping the fork side would silently drop upstream work. After a green sync it
-   lists the fork-only commits upstream does not have yet, with the exact commands for their
-   upstream PR. Never land a sync merge through a squash-merged PR: the squash drops the merge
-   ancestry, and every later sync re-merges a phantom upstream delta against a stale base.
-   Upstream commits that touch `.github/workflows/` can only be pushed by the
-   optional `FORK_SYNC_TOKEN` secret (a PAT with repo and workflow scopes):
-   granting the default token the `workflows` permission makes GitHub reject
-   the whole workflow file as invalid, so without the secret such a sync stops
-   at the push (exit 4) until one is set. A PAT push also carries the account
-   identity, so every synced master tip gets a CI run. The script doubles as the
-   reference example for the small, single-purpose shell tools that live in [`tools/`](tools/).
-7. Mirror a merged fork PR to upstream: `bash tools/upstream-mirror.sh mirror <pr-number>`
-   replays the PR's reviewed commits (the merge commit's second parent) on a fresh
-   `upstream/master` and opens a mirror PR in `Apibim-com/BeamCraft` whose head is the replay
-   branch. Commits already upstream drop out as empty cherry-picks; a PR touching only
-   fork-only paths (the sync tooling, the fork icon pipeline) is skipped; any other conflict
-   stops the run for manual resolution — the mirror never auto-merges. The same workflow runs
-   automatically when a PR merges into fork `master` and on `workflow_dispatch` with a PR
-   number. Direct pushes to fork `master` bypass the PR trigger: mirror those by hand.
-8. Gate a branch before it becomes an upstream PR: `bash tools/upstream-pr-gate.sh <head-branch>`
-   fails when the branch is based on a stale `upstream/master` (it prints how many upstream commits
-   are missed) or when its diff deletes files that exist in `upstream/master` — rerun with
-   `--allow-delete <path> ...` listing every path meant to be deleted. On success it prints a short
-   diff summary. The script is read-only: it checks and never pushes, merges or rewrites anything.
 
-Mirrors (forks) of this repository keep their own `master` aligned with this one. This
-repository ships only [`tools/sync.schema.example`](tools/sync.schema.example) — the schema
-of such a sync, given as an example. No runnable sync script is committed here: upstream has
-no write access to any mirror, so sync automation cannot run from here. Keep your script
-inside your mirror and hold it to the schema: merge upstream commits without rewriting them,
-stop on a conflict for a human decision, and run the full recorded gate from step 3 before committing
-the merge.
+## Picking a task
+
+- **What to take.** Start with issues labelled `good first issue` or `help wanted`. Any other
+  open issue is fine if it has no `in progress` label, no `decision` label and no unmerged
+  dependency. The [task catalogue](https://github.com/Apibim-com/BeamCraft/issues/474) is an index
+  of task IDs; the issue holds scope, dependencies and acceptance.
+- **Claiming.** The only sign that an issue is taken is the `in progress` label; an empty assignee
+  does not mean free or taken. To claim an issue, add the label (`gh issue edit N --add-label
+  "in progress"`) and leave a comment. If the label is already there, pick another issue. Remove
+  the label if you stop without a merged PR.
+- **Owner decisions.** An issue labelled `decision`, or one that says "blocked on an owner
+  decision", is not for implementation. Discuss it in a comment on the issue.
+- **No UI work from contributors.** Native UI changes are accepted by the owner in the running
+  application, which a contributor cannot reproduce. Contributors work on the engine, the kernel,
+  the CLI, file formats, data and documentation. Interactive UI issues stay with the owner.
+- **Proposing a new task.** Open an issue (the *Feature request* template) describing the
+  workflow and the public standard behind it. Wait for the owner to agree in the issue before you
+  start; the author of an agreed issue sets its milestone. Task IDs in the catalogue are
+  assigned by the owner.
+- **Order.** The owner decides the delivery order. An issue without a milestone is not scheduled
+  yet, but it can still be taken.
+- **Questions.** Ask in a comment on the issue (the `question` label is for standalone questions).
+
+## Rules that surprise newcomers
+
+- **AI agents** follow the same rules as people. Because a person reviews and owns the change,
+  do not add a `Co-authored-by` trailer (`AGENTS.md` §7).
+- **Provenance.** Knowing how other detailing programs behave is fine, for example to choose
+  which common profiles to include first. Copying is not: no catalogues, tables, icons, text or
+  screenshots from Tekla or any other commercial product ever enter the repository. Profile data
+  is entered by hand from public standards or from manufacturer data whose licence allows it,
+  and recorded in `ATTRIBUTION.md`. Prefer the familiar, widely used profiles over a whole
+  table.
+- **Fork and mirror maintenance** is not part of sending a change; see
+  [`docs/development.md`](docs/development.md#fork-and-mirror-maintenance).
 
 An AI agent that works through a hosted GitHub integration needs write access for that
 integration. For example, OpenAI Codex cloud fails to create a branch or a pull request with
