@@ -38,6 +38,8 @@ pub enum Route {
     Annotation,
     /// The Q03 recorded-input commands.
     Record,
+    /// `calc`, the dimension calculator.
+    Calc,
     /// The history inspection and compaction commands.
     History,
     /// The reference model commands.
@@ -2396,6 +2398,19 @@ pub const COMMANDS: &[Command] = &[
         Access::Read,
         Ids::None,
         &[req("--store", "ROOT")],
+    ),
+    entry(
+        Route::Calc,
+        "calc",
+        "calc",
+        Access::Read,
+        Ids::None,
+        &[
+            opt("--rule", "ID"),
+            opt("--input", "NAME=NUMBER|X,Y,Z|TOKEN"),
+            opt("--store", "ROOT"),
+            opt("--profile", "NAME"),
+        ],
     ),
     entry(
         Route::Record,

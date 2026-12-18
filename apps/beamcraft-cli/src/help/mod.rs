@@ -12,6 +12,7 @@ mod attribute;
 mod blobs;
 mod bolt;
 mod bom;
+mod calc;
 mod changeset;
 mod checks;
 mod commands;
@@ -77,6 +78,7 @@ const SECTIONS: &[&str] = &[
     construction::HELP,
     annotation::HELP,
     record::HELP,
+    calc::HELP,
     grid::LINES,
     grid::UPDATE,
     grid::QUERIES,
@@ -120,6 +122,7 @@ pub(crate) fn for_family(family: &str) -> String {
         "blobs" => &[blobs::HELP],
         "bolt" => &[bolt::HELP],
         "bom" => &[bom::HELP],
+        "calc" => &[calc::HELP],
         "checks" => &[checks::HELP],
         "changeset" => &[changeset::HELP],
         "commands" => &[commands::HELP],

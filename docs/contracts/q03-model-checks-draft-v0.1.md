@@ -831,6 +831,56 @@ same channel carries checks that exceed a command or script reply's budget. The 
 must capture both streams and deliver the check reports to the model. The legacy
 `BEAMCRAFT_CHECKS_SUMMARY=off` setting applies to standalone model checks.
 
+## 15. The dimension calculator (fork issue 858)
+
+Added 2026-12-18 by slice 1 of [#858](https://github.com/axisrow/BeamCraft/issues/858). Rule 1 of
+section 1 keeps its meaning — the product invents nothing — and gains a second source beside the
+recorded requirement: **a derivation by a pinned rule from stated inputs**. `calc` is read-only:
+it changes no model and records nothing. The derived requirement as a `record-create` kind,
+`check-model` against it and the `check-calculations` audit are slice 2. The design note is
+[`docs/design/calc.md`](../design/calc.md).
+
+### 15.1 Rules
+
+- **Geometry** rules rest on a geometric identity or on the engine's member frame
+  (`geom::MemberFrame`, F06 section 4) and carry no normative number.
+- **A standard rule enters the supported set only with a row of section 15.2**: document,
+  edition, clause, inputs and retrieval. A rule id that is not pinned is refused (`NOT_FOUND`)
+  with the pinned ids named, never guessed.
+- **A number the clause leaves to a design calculation is refused** (`DEPENDENCY_UNAVAILABLE`)
+  with that named. It is a missing input like any other, never "unreadable".
+- The applicable standard is a per-project choice (section 3.2, finding 4). Every pinned rule
+  carries its standard in its id, and no standard is selected by default.
+
+### 15.2 Pinned rules of SP 16.13330.2017
+
+Retrieved 2026-12-18 from the public text mirror of section 3.1 (the mirror #634 cites), read as
+consolidated with its amendments up to No. 6. Facts are re-entered as our own data; no text or
+table is copied. `d` is the **hole** diameter, `t` the thinner and `T` the thicker element.
+
+| Rule | Clause | What it establishes | Inputs | Not computed |
+|------|--------|---------------------|--------|--------------|
+| `sp16-2017-bolt-spacing` | 14.2.2; Table 40, items 1 and 2, as amended by Changes No. 5 and No. 6 | least centre distance in any direction 2,5d, and 3d at Ryn of 540 N/mm² and above; least edge distance along the force 2d, and 2,5d on the same condition; across the force 1,5d at a cut edge and 1,2d at a rolled edge; greatest distances: the smaller of 8d or 12t in outer rows, 16d or 24t in middle rows in tension, 12d or 18t in compression, and 4d or 8t from an edge | `d`, `ryn`, `edge`, `t` | item 3 (staggered bolts, u + 1,5d), item 2g (1,3d in a friction connection), note 2 (1,35d for a single-bolt lattice connection) and note 5 (reduction by 14.2.9) |
+| `sp16-2017-hole-diameter` | 14.2.8; Table 40, note 1 | class A: d = db; class B: db + 1 mm in the structures the note names, db + 1, 2 or 3 mm otherwise | `db`, `class`, `clearance` | the clause leaves the choice among 1, 2 and 3 open: the clearance is an input, and one outside that set is refused |
+| `sp16-2017-fillet-weld` | 14.1.7 a), b) and d); Table 38 in the edition of Change No. 2 | kf at most 1,2t; least by joint type and T: 3, 4, 6, 10, 12, 16 mm for a T-joint with two-sided fillets, a lap and a corner joint and 3, 5, 8, 12, 16, 22 mm for a one-sided joint at T of 4–5, 6–10, 11–16, 17–22, 23–32 and 33–40 mm, while t is at least 0,6T; a lap of at least 5t | `t`, `T`, `joint` | above 40 mm, and when t is below 0,6T, the least leg is fixed by the calculation (notes 2 and 3) and is refused as named; 0,9t on a rounded edge (a), second sentence), the least length of c), and e) to g) |
+| `sp16-2017-truss-gap` | 15.2.3 | the gap between the edges of a lattice member and the chord at a node of a welded truss with gussets: (6t − 20) mm, at most 80 mm | `t`, the gusset | welded trusses with gussets only |
+
+### 15.3 Correction to section 3.1
+
+Source S2 describes the Table 38 minimum as given "by element thickness and steel strength
+class". In the edition of Change No. 2 the table has no strength column: its rows are the joint
+type and its columns T. Whether the table applies is decided by t against 0,6T (its footnote and
+note 3), not by the steel grade.
+
+### 15.4 Not pinned
+
+- The stiffener proportions of 8.5.9 and 7.3.3: the width formulas were read, but the thickness
+  formula is an image in the retrieved mirror, so no stiffener rule enters the supported set
+  until a text retrieval records it.
+- Every clause of EN 1993, AISC, RCSC and the other standards.
+- Structural design and the choice of a section by its loads are out of scope (issue 858); the
+  audit of slice 2 names the inputs such a design needs.
+
 The CLI command registry is the operation inventory. `beamcraft commands` exposes the
 current command names, families, access and options. The #559 audit covers write entries
 taking `--store`, `--workspace-dir` or `--model-store`, as well as the project creation, batch

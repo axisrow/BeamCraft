@@ -27,6 +27,11 @@ cargo build --offline -p beamcraft-cli --bins
 - **Units.** Millimetres and radians, right-handed, Z up. Never convert inside a CLI argument.
 - **Real runs only.** Run the real binary for every step and quote the JSON you captured. Never
   invent, paraphrase or simulate output. "It works" means you captured the JSON.
+- **Derive, never assume.** A dimension the source does not show is the start of a calculation,
+  not a guess. Compute it with `beamcraft calc --rule ID --input NAME=VALUE ...` and quote the
+  reply's `basis` and `results`; `calc` with no `--rule` lists the pinned rules. A rule that is
+  not pinned, or a value the standard leaves to the design calculation, is refused with what is
+  missing named: report that as a missing basis, never as permission to assume.
 - **Never crashes.** The CLI does not panic on input. Every refusal is one JSON object with a
   stable `code` and `message` and exit code 2; treat it as the normal error channel and read it.
 - **`--op-id` on every write.** Repeat the same id on a retry: the same id with the same

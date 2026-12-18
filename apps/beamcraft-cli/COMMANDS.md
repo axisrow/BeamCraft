@@ -1423,6 +1423,16 @@ read.
 annotation-list --store ROOT
 ```
 
+## calc
+
+### calc
+
+read.
+
+```text
+calc [--rule ID] [--input NAME=NUMBER|X,Y,Z|TOKEN] [--store ROOT] [--profile NAME]
+```
+
 ## record
 
 ### record-create
