@@ -4,8 +4,13 @@
 //! Help owned by the revision command family.
 
 pub(super) const CONTROL: &str = concat!(
-    "Control (blob and revision commands): [--timeout-ms 1..120000] [--cancel-after-ms ",
-    "0..120000]",
+    "Control: [--timeout-ms 1..120000] [--cancel-after-ms 0..120000]. The blob and revision ",
+    "commands (default 30000) and batch-commit run their whole operation under the timeout. ",
+    "Every other command whose usage lists the two options runs each of its layer-engine ",
+    "operations under the timeout (default 60000): a large model or a slow machine needs a ",
+    "larger one, a command the deadline cancelled names it in its reply, and a command that ",
+    "runs no such operation is not bounded by it. --cancel-after-ms stops the operations after ",
+    "the delay.",
 );
 
 pub(super) const HELP: &str = concat!(
