@@ -160,7 +160,17 @@ pub(crate) fn for_family(family: &str) -> String {
     if sections.is_empty() {
         return render();
     }
-    sections.join("\n")
+    let mut book = sections.join("\n");
+    // The control options are the same for every family that takes them, so its help ends
+    // with the one paragraph that states them.
+    if registry::COMMANDS
+        .iter()
+        .any(|c| c.family == family && c.takes_control_options())
+    {
+        book.push('\n');
+        book.push_str(revision::CONTROL);
+    }
+    book
 }
 
 fn render() -> String {
