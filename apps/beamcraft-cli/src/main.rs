@@ -27,6 +27,7 @@ mod calc_cmd;
 mod changeset_cmd;
 mod check_cmd;
 mod command_context;
+mod command_control;
 mod compensate_cmd;
 mod construction_cmd;
 mod coordination_cmd;
@@ -180,8 +181,26 @@ fn main() -> std::process::ExitCode {
 /// refuses an unregistered word. The seam is here, not around it: both the one-shot CLI and
 /// the session's ordinary command lines answer through this one tail, so a successful
 /// model-store write carries its `checks` summary in either mode (Q03 slice 5).
+///
+/// The control options (`--timeout-ms`, `--cancel-after-ms`) are taken here as well, before
+/// any adapter sees the line, and a command the deadline cancelled names its deadline.
 fn dispatch(route: Option<Route>, args: &[std::ffi::OsString]) -> (Json, u8) {
-    let (json, exit) = match route {
+    match command_control::CommandControl::take(args) {
+        Ok(control) => {
+            // The budget outlives the command's own reply: its checks summary reads the new
+            // revision through the layer engine too.
+            let _budget = control.install();
+            let (json, exit) = dispatch_routed(route, control.args());
+            check_cmd::with_summary(args, control.name_deadline(json), exit)
+        }
+        // A malformed, out-of-bounds or repeated control option.
+        Err(refusal) => report::report(Err(refusal)),
+    }
+}
+
+/// The routes themselves; the control options are already out of `args`.
+fn dispatch_routed(route: Option<Route>, args: &[std::ffi::OsString]) -> (Json, u8) {
+    match route {
         Some(Route::View) => view::execute(args),
         Some(Route::Views) => views_cmd::execute(args),
         Some(Route::Annotation) => annotation_cmd::execute(args),
@@ -227,8 +246,7 @@ fn dispatch(route: Option<Route>, args: &[std::ffi::OsString]) -> (Json, u8) {
             | Route::Script,
         )
         | None => run_store_command(args.to_vec()),
-    };
-    check_cmd::with_summary(args, json, exit)
+    }
 }
 /// Runs a store-level blob or revision command, or refuses an unregistered word.
 fn run_store_command(args: Vec<std::ffi::OsString>) -> (Json, u8) {

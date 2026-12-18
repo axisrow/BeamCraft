@@ -451,3 +451,60 @@ fn a_session_refuses_screenshot_view_with_the_typed_word() {
         "batch_abandoned"
     );
 }
+
+#[test]
+fn a_session_line_takes_the_control_options_like_a_one_process_command() {
+    // #852: the budget of the layer-engine operations is an option of the command itself, so
+    // a session on a large model asks for more than the default minute, between the batch
+    // brackets as well, and a deadline names itself exactly as in the one-process CLI.
+    let (_root, store) = fresh();
+    let root = store.arg();
+    let mut session = Session::start(&store);
+    let first = session.ask(&format!(
+        "create-plate --store {root} --new-id 019a7bf0-0000-7000-8000-0000000000c1 --op-id 019a7bf0-0000-7000-8000-0000000000c2 --width 200 --length 200 --thickness 8 --name first --timeout-ms 120000 --cancel-after-ms 120000"
+    ));
+    assert_eq!(Session::outcome(&first), "plate_created");
+    assert_eq!(store.sequence(), 1);
+    assert_eq!(Session::outcome(&session.ask("batch-open")), "batch_opened");
+    let carried = create_plate(
+        &root,
+        "019a7bf0-0000-7000-8000-0000000000c3",
+        "019a7bf0-0000-7000-8000-0000000000c4",
+        "10",
+    );
+    assert_eq!(
+        Session::outcome(&session.ask(&format!("{carried} --timeout-ms 120000"))),
+        "plate_created"
+    );
+    assert_eq!(
+        store.sequence(),
+        1,
+        "nothing between the brackets hits the disk"
+    );
+    assert_eq!(
+        Session::outcome(&session.ask("batch-commit --timeout-ms 120000")),
+        "batch_committed"
+    );
+    assert_eq!(store.sequence(), 2);
+    // A deadline on a session line names itself exactly as in the one-process CLI.
+    let refused = session.ask(&format!(
+        "create-plate --store {root} --new-id 019a7bf0-0000-7000-8000-0000000000c5 --op-id 019a7bf0-0000-7000-8000-0000000000c6 --width 200 --length 200 --thickness 8 --name third --timeout-ms 1"
+    ));
+    assert_eq!(Session::outcome(&refused), "rejected", "{refused:?}");
+    assert_eq!(
+        refused.get("message").unwrap().string().unwrap(),
+        "a layer-engine operation exceeded its 1 ms deadline; raise it with --timeout-ms (at most 120000)"
+    );
+    assert_eq!(store.sequence(), 2);
+    // The session stays alive, and a line without the options keeps the default budget.
+    assert_eq!(
+        Session::outcome(&session.ask(&create_plate(
+            &root,
+            "019a7bf0-0000-7000-8000-0000000000c7",
+            "019a7bf0-0000-7000-8000-0000000000c8",
+            "12",
+        ))),
+        "plate_created"
+    );
+    assert_eq!(store.sequence(), 3);
+}

@@ -145,6 +145,11 @@ pub const COMMON_IDENTITY_OPTIONS: [&str; 5] = [
     "--workspace-id",
 ];
 
+/// The control options added to a command that takes them ([`Command::takes_control_options`]):
+/// the budget of each layer-engine operation the command runs, and the delay after which they
+/// are cancelled.
+pub const CONTROL_OPTIONS: [&str; 2] = ["--timeout-ms", "--cancel-after-ms"];
+
 /// Whether a parameter must be given.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Need {
@@ -228,6 +233,30 @@ const fn entry(
         access,
         ids,
         params,
+    }
+}
+
+impl Command {
+    /// Whether the command takes [`CONTROL_OPTIONS`]: every command the binary dispatches
+    /// through its command seam, so a command that reads or writes a large model can be given a
+    /// larger budget (`#852`). Not the store-level commands, which list them as ordinary
+    /// parameters with the same bounds; not the coordinator and IFC study commands, which run
+    /// under their own deadlines; not the modes and words that never reach the seam (`session`,
+    /// `run-script`, the batch words, the exports, `commands`).
+    pub const fn takes_control_options(&self) -> bool {
+        !matches!(
+            self.route,
+            Route::Generic
+                | Route::Commands
+                | Route::ExportView
+                | Route::ScreenshotView
+                | Route::Export
+                | Route::Ifc
+                | Route::Coordinator
+                | Route::Session
+                | Route::Batch
+                | Route::Script
+        )
     }
 }
 
@@ -3004,7 +3033,8 @@ fn usage_item(param: &Param) -> String {
 }
 
 /// The usage items of a command: required options, then each one-of group as `(--a X | --b Y)`,
-/// then optional options in brackets, then the common identity options when it takes them.
+/// then optional options in brackets, then the common identity options and the control options
+/// when it takes them.
 fn usage_items(command: &Command) -> Vec<String> {
     let mut items: Vec<String> = command
         .params
@@ -3045,6 +3075,9 @@ fn usage_items(command: &Command) -> Vec<String> {
                 .map(|name| format!("[{name} UUID]")),
         );
     }
+    if command.takes_control_options() {
+        items.extend(CONTROL_OPTIONS.iter().map(|name| format!("[{name} MS]")));
+    }
     items
 }
 
@@ -3080,7 +3113,11 @@ pub fn reference_markdown() -> String {
          required, `[--option VALUE]` is optional, and `(--a X | --b Y)` means exactly one of them is\n\
          required. A rule that links optional options (for example `--width` with `--length`) is in\n\
          the family help, `beamcraft --help`, and in the refusal. `read` commands change nothing\n\
-         persistent; `write` commands change the store, the settings, a library or an output file.\n",
+         persistent; `write` commands change the store, the settings, a library or an output file.\n\
+         A usage line that ends in `[--timeout-ms MS] [--cancel-after-ms MS]` takes a control:\n\
+         `--timeout-ms` is the budget of each layer-engine operation the command runs (1..120000,\n\
+         60000 by default) and `--cancel-after-ms` the delay after which they are cancelled\n\
+         (0..120000). A command that runs no such operation is not bounded by them.\n",
     );
     let mut family = "";
     for command in COMMANDS {
@@ -3115,17 +3152,23 @@ fn param_json(param: &Param) -> Json {
     ])
 }
 
-/// Every option the command takes: its own, then the common identity options when it has them.
+/// Every option the command takes: its own, then the common identity options and the control
+/// options when it has them.
 fn parameters(command: &Command) -> Vec<Json> {
     let identity = match command.ids {
         Ids::None => &[][..],
         Ids::Common => &COMMON_IDENTITY_OPTIONS[..],
+    };
+    let control = match command.takes_control_options() {
+        true => &CONTROL_OPTIONS[..],
+        false => &[][..],
     };
     command
         .params
         .iter()
         .map(param_json)
         .chain(identity.iter().map(|name| param_json(&opt(name, "UUID"))))
+        .chain(control.iter().map(|name| param_json(&opt(name, "MS"))))
         .collect()
 }
 
@@ -3229,6 +3272,42 @@ mod tests {
                 let members = c.params.iter().filter(|p| p.need == Need::OneOf(g)).count();
                 assert!(members >= 2, "{}: group {g} has one member", c.name);
             }
+        }
+    }
+
+    #[test]
+    fn the_control_options_belong_to_the_dispatched_commands() {
+        let takes = |name: &str| {
+            COMMANDS
+                .iter()
+                .find(|c| c.name == name)
+                .map(Command::takes_control_options)
+        };
+        for name in ["create-member", "array-linear", "inspect-elements"] {
+            assert_eq!(takes(name), Some(true), "{name}");
+        }
+        for name in [
+            "commit-revision",
+            "session",
+            "run-script",
+            "batch-commit",
+            "export-ifc",
+            "ifc-convert",
+            "serve-coordinator",
+        ] {
+            assert_eq!(takes(name), Some(false), "{name}");
+        }
+        // A command that lists them as its own does not take them through the seam as well.
+        for command in COMMANDS {
+            let own = command
+                .params
+                .iter()
+                .any(|p| CONTROL_OPTIONS.contains(&p.name));
+            assert!(
+                !(command.takes_control_options() && own),
+                "{}",
+                command.name
+            );
         }
     }
 }

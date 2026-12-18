@@ -20,7 +20,7 @@ use beamcraft_layer_engine::{
 use beamcraft_model::digest::{ContentDigest, Sha256};
 use beamcraft_model::error::ErrorCode;
 use beamcraft_model::id::{OpId, ProjectId, WorkspaceId};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
@@ -88,11 +88,55 @@ pub fn integrity(message: &'static str) -> Refusal {
     Refusal::new(ErrorCode::IntegrityError, message)
 }
 
-/// The cancellation and the one-minute deadline a layer-engine call runs under.
+/// The budget [`control`] gives a layer-engine operation when the command installed none: the
+/// one-minute deadline every operation ran under before commands took control options.
+pub const DEFAULT_OPERATION_BUDGET: Duration = Duration::from_secs(60);
+
+/// The largest budget one operation can get: the layer engine refuses a deadline further ahead
+/// (the request-deadline maximum of the U01 budget table).
+pub const MAX_OPERATION_BUDGET: Duration = Duration::from_secs(120);
+
+/// The cancellation and the deadline one layer-engine operation runs under.
+///
+/// An operation gets its budget from the moment it starts, so the deadline bounds that
+/// operation, never the command as a whole: a command runs several operations, each under its
+/// own deadline, and its work outside the layer engine is not bounded at all. The budget is the
+/// one the current command installed with [`set_operation_budget`], or
+/// [`DEFAULT_OPERATION_BUDGET`].
 pub fn control() -> Control {
+    let (budget, cancellation) = OPERATION_BUDGET
+        .with(|slot| slot.borrow().clone())
+        .unwrap_or_else(|| (DEFAULT_OPERATION_BUDGET, Cancellation::default()));
     Control {
-        cancellation: Cancellation::default(),
-        deadline: Instant::now() + Duration::from_secs(60),
+        cancellation,
+        deadline: Instant::now() + budget,
+    }
+}
+
+thread_local! {
+    static OPERATION_BUDGET: RefCell<Option<(Duration, Cancellation)>> = const { RefCell::new(None) };
+}
+
+/// The budget of the layer-engine operations of the current thread's command, held until it is
+/// dropped. Every [`control`] of the thread hands out that budget and the same cancellation
+/// while it is held. Budgets nest and restore the previous one.
+#[must_use = "the budget ends when it is dropped"]
+pub struct OperationBudget {
+    previous: Option<(Duration, Cancellation)>,
+}
+
+/// Installs the budget of every layer-engine operation of the current command, until the
+/// returned guard is dropped. A budget above [`MAX_OPERATION_BUDGET`] is refused by the layer
+/// engine as an invalid deadline.
+pub fn set_operation_budget(budget: Duration, cancellation: Cancellation) -> OperationBudget {
+    OperationBudget {
+        previous: OPERATION_BUDGET.with(|slot| slot.replace(Some((budget, cancellation)))),
+    }
+}
+
+impl Drop for OperationBudget {
+    fn drop(&mut self) {
+        OPERATION_BUDGET.with(|slot| *slot.borrow_mut() = self.previous.take());
     }
 }
 
@@ -417,4 +461,46 @@ pub fn open_base(base: &Base) -> Result<OpenRequest, Refusal> {
         base.assets.clone(),
         &base.external,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+
+    use super::*;
+
+    /// Whole milliseconds left before the deadline of `control`.
+    fn left(control: &Control) -> u128 {
+        control
+            .deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis()
+    }
+
+    #[test]
+    fn without_an_installed_budget_every_operation_gets_one_minute() {
+        // A second below the full budget: the assertions hold under a loaded machine too.
+        let ms = left(&control());
+        assert!(ms > 58_000 && ms <= 60_000, "{ms}");
+        let again = left(&control());
+        assert!(again > 58_000 && again <= 60_000, "{again}");
+    }
+
+    #[test]
+    fn an_installed_budget_reaches_every_operation_until_its_guard_is_dropped() {
+        assert_eq!(MAX_OPERATION_BUDGET, Duration::from_secs(120));
+        let outer = set_operation_budget(MAX_OPERATION_BUDGET, Cancellation::default());
+        for _ in 0..2 {
+            let ms = left(&control());
+            assert!(ms > 118_000 && ms <= 120_000, "{ms}");
+        }
+        // A nested budget ends with its own guard and restores the outer one.
+        {
+            let _inner = set_operation_budget(Duration::from_millis(5), Cancellation::default());
+            assert!(left(&control()) <= 5);
+        }
+        assert!(left(&control()) > 118_000);
+        drop(outer);
+        assert!(left(&control()) <= 60_000);
+    }
 }
