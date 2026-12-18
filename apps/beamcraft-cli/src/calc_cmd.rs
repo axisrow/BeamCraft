@@ -15,6 +15,24 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::Path;
 use steel::engine::calc::{self, Basis, RULES, Value};
+use steel::model::section::{SectionFamily, SectionShape};
+
+/// The section families whose material reaches +h/2 and -h/2 on the vertical through the axis,
+/// as the member rules assume: all but an angle, a Z, an omega section and a custom outline.
+const WITH_FACES: [SectionFamily; 8] = [
+    SectionFamily::IShape,
+    SectionFamily::Channel,
+    SectionFamily::TaperedI,
+    SectionFamily::TaperedC,
+    SectionFamily::Rhs,
+    SectionFamily::Chs,
+    SectionFamily::LippedC,
+    SectionFamily::PlainC,
+];
+const NO_FACE: &str = "the member rules take a section as its centred b by h rectangle with a face \
+     at +h/2 and at -h/2 across the axis; this profile has no such face (an angle, a Z, an \
+     omega section or a custom outline), so --profile is refused for it here, while \
+     section-frame still gives its box";
 
 /// Why the command answered nothing: an option the adapter refused, or a rule that refused.
 enum Step {
@@ -105,9 +123,16 @@ fn run(args: &[OsString]) -> Result<Json, Step> {
         let store = options
             .get("--store")
             .ok_or_else(|| invalid("--profile is read from the libraries of a --store ROOT"))?;
-        let (h, b, source) = catalogue(store, designation)?;
-        // The size enters where the rule declares it and the caller gave none.
+        let (h, b, faces, source) = catalogue(store, designation)?;
+        // The size enters where the rule declares it and the caller gave none; a section
+        // without the faces the member rules assume is refused before it answers them.
         if let Some(rule) = calc::rule(id) {
+            if rule.id != "section-frame" && !faces {
+                return Err(Step::Option(Refusal::new(
+                    ErrorCode::UnsupportedGeometry,
+                    NO_FACE,
+                )));
+            }
             for (name, value) in [("h", h), ("b", b)] {
                 let declared = rule.inputs().iter().any(|(n, _, _)| *n == name);
                 let given_already = given.iter().any(|(n, _, _)| n == name);
@@ -122,10 +147,11 @@ fn run(args: &[OsString]) -> Result<Json, Step> {
     reply_json(&reply)
 }
 
-/// The section a catalogue designation answers with: its height and width in millimetres, and
-/// the library, standard and designation they were read from.
+/// The section a catalogue designation answers with: its height and width in millimetres,
+/// whether its material has the faces the member rules assume, and the library, standard and
+/// designation they were read from.
 #[rustfmt::skip]
-fn catalogue(store: &str, designation: &str) -> Result<(f64, f64, String), Step> {
+fn catalogue(store: &str, designation: &str) -> Result<(f64, f64, bool, String), Step> {
     let chain = || project_library_chain(Path::new(store), None);
     let resolution =
         resolve(None, chain, Namespace::Profile, designation).map_err(Step::Option)?;
@@ -136,13 +162,17 @@ fn catalogue(store: &str, designation: &str) -> Result<(f64, f64, String), Step>
              defined only in the model's head is not read here, so give h and b as inputs",
         )));
     };
-    let (h, b, section) = match &found.record {
+    let (h, b, faces, section) = match &found.record {
         DefinitionRecord::RectangleProfile { width_mm, height_mm, section, .. } => {
-            (*height_mm, *width_mm, section)
+            (*height_mm, *width_mm, true, section)
         }
         DefinitionRecord::SectionProfile { shape, section } => {
+            let faces = match shape {
+                SectionShape::Parametric(p) => WITH_FACES.contains(&p.family()),
+                SectionShape::Custom(_) => false,
+            };
             let (width, height) = shape.extent_mm();
-            (height, width, section)
+            (height, width, faces, section)
         }
         _ => {
             return Err(Step::Option(Refusal::new(
@@ -153,7 +183,8 @@ fn catalogue(store: &str, designation: &str) -> Result<(f64, f64, String), Step>
     };
     let library = found.library.map_or_else(|| found.layer.to_owned(), |info| info.id.clone());
     let standard = section.standard.as_deref().unwrap_or("catalogue");
-    Ok((h, b, format!("{standard} {designation} (library {library}, {} layer)", found.layer)))
+    let place = format!("{standard} {designation} (library {library}, {} layer)", found.layer);
+    Ok((h, b, faces, place))
 }
 
 /// A JSON object from static keys.

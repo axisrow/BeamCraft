@@ -31,6 +31,7 @@ const FLANGES_VERTICAL: &str = "the flange planes are vertical for this axis and
      axis lies on them; section-frame gives the extents";
 const AXIS_NOT_ADMITTED: &str =
     "the axis is not admitted: its two points must differ and lie inside the coordinate range";
+const ZERO_VECTOR: &str = "the two points coincide: a zero-length vector has no direction";
 
 /// One value of an input or of a result: a number, a world point, or a token.
 #[derive(Debug, Clone, PartialEq)]
@@ -195,7 +196,7 @@ pub static RULES: &[Rule] = &[
             "the member frame of geom::MemberFrame: the section's height axis is the \
              projection of world Z onto the plane normal to the axis, turned by the roll",
         ),
-        inputs: "p1 (mm): start of the member axis X,Y,Z; p2 (mm): second point of the member axis X,Y,Z; h (mm): depth of the section along the member's height axis; station (mm): point X,Y,Z whose vertical plane, square to the horizontal run, fixes the station; roll (rad): roll about the axis, optional, 0 when absent",
+        inputs: "p1 (mm): start of the member axis X,Y,Z; p2 (mm): second point of the member axis X,Y,Z; h (mm): depth of the section along the member's height axis, the section being taken as its centred rectangle with a face at +h/2 and at -h/2 across the axis; station (mm): point X,Y,Z whose vertical plane, square to the horizontal run, fixes the station; roll (rad): roll about the axis, optional, 0 when absent",
         compute: member_station,
     },
     Rule {
@@ -205,7 +206,7 @@ pub static RULES: &[Rule] = &[
             "the member's fibre line is its axis moved along world Z by the flange offset; \
              two lines meet where their closest points coincide",
         ),
-        inputs: "a1 (mm): start of the member axis X,Y,Z; b1 (mm): second point of the member axis X,Y,Z; h (mm): depth of the section along the member's height axis; a2 (mm): start of the line that meets the member X,Y,Z; b2 (mm): second point of that line X,Y,Z; side (token): the line of the member that is met, top, underside or axis; roll (rad): roll about the axis, optional, 0 when absent",
+        inputs: "a1 (mm): start of the member axis X,Y,Z; b1 (mm): second point of the member axis X,Y,Z; h (mm): depth of the section along the member's height axis, the section being taken as its centred rectangle with a face at +h/2 and at -h/2 across the axis; a2 (mm): start of the line that meets the member X,Y,Z; b2 (mm): second point of that line X,Y,Z; side (token): the line of the member that is met, top, underside or axis; roll (rad): roll about the axis, optional, 0 when absent",
         compute: member_intersection,
     },
     Rule {
@@ -215,7 +216,7 @@ pub static RULES: &[Rule] = &[
             "a square cut is the section normal to the axis; a plumb cut is the vertical plane \
              square to the horizontal run; the corners sit half the depth along the height axis",
         ),
-        inputs: "p1 (mm): start of the member axis X,Y,Z; p2 (mm): the axis point at the end, the vertical plane through it being square to the run; h (mm): depth of the section along the member's height axis; cut (token): square, normal to the axis, or plumb, vertical; corner (token): with a square cut, top or underside, the corner of the end face that lies in the plane through p2, optional; roll (rad): roll about the axis, optional, 0 when absent",
+        inputs: "p1 (mm): start of the member axis X,Y,Z; p2 (mm): the axis point at the end, the vertical plane through it being square to the run; h (mm): depth of the section along the member's height axis, the section being taken as its centred rectangle with a face at +h/2 and at -h/2 across the axis; cut (token): square, normal to the axis, or plumb, vertical; corner (token): with a square cut, top or underside, the corner of the end face that lies in the plane through p2, optional; roll (rad): roll about the axis, optional, 0 when absent",
         compute: end_cut,
     },
     Rule {
@@ -554,6 +555,9 @@ fn angle_deg([zx, zy, zz]: [f64; 3]) -> f64 {
 fn points(i: &Inputs) -> Result<Vec<Quantity>, Refused> {
     let [dx, dy, dz] = sub(i.point("p2")?, i.point("p1")?);
     let run = dx.hypot(dy);
+    if run == 0.0 && dz == 0.0 {
+        return Err(Refused::geometry(ZERO_VECTOR));
+    }
     let angle = dz.atan2(run);
     let mut out = vec![
         q("length_mm", dz.hypot(run), "mm", "|p2 - p1|"),
@@ -916,6 +920,9 @@ mod tests {
         gives("points", slope, "slope", 0.233333);
         gives("points", "p1=0,0,0 p2=0,0,1", "angle_deg", 90.0);
         assert!(results("points", "p1=0,0,0 p2=0,0,1").iter().all(|r| r.name != "slope"));
+        let same = refused("points", "p1=12000,0,15025 p2=12000,0,15025");
+        assert_eq!(same.code, ErrorCode::UnsupportedGeometry);
+        assert!(same.missing_inputs.is_empty(), "{same:?}");
     }
 
     #[test]

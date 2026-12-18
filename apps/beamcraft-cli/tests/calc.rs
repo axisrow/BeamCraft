@@ -229,6 +229,17 @@ fn catalogue_sizes_match_what_the_engine_builds() {
     close(scalar(&tube, "x_extent_mm"), 140.0);
     close(scalar(&tube, "y_extent_mm"), 180.0);
 
+    // The member rules take a section as its centred rectangle: an angle is refused and told
+    // why, while section-frame, which needs only the box, takes it.
+    let axis = "--input p1=0,0,0 --input p2=3000,0,0";
+    let line = format!("--store {store} --rule member-station --profile L-75x75x6 {axis} --input station=0,0,0");
+    let (code, reply) = calc(&line);
+    assert_eq!(code, 2);
+    assert_eq!(text(&reply, "code"), "UNSUPPORTED_GEOMETRY");
+    assert!(text(&reply, "message").contains("centred b by h rectangle"), "{reply:?}");
+    let angle = ok(&format!("--store {store} --rule section-frame --profile L-75x75x6 {axis}"));
+    close(scalar(&angle, "z_extent_mm"), 75.0);
+
     let defs = f.script(&store, &[Scripted::ok(&words(&format!("define-material --store {store} --density 7850")))]);
     let material = text(at(&defs[0], &["definition"]), "digest");
     let mut expected = Vec::new();

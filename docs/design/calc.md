@@ -41,6 +41,10 @@ beamcraft calc [--rule ID] [--input NAME=VALUE ...] [--store ROOT] [--profile NA
   CLI; results also give degrees where an agent reads an angle more easily there.
 - **`--profile` reads the library chain only.** A profile defined just in the model's head is
   not read; the refusal says so and asks for `h` and `b`.
+- **A section is its centred rectangle.** The member rules assume material at +h/2 and −h/2 on
+  the vertical through the axis. For them `--profile` refuses an angle, a Z, an omega section
+  and a custom outline, and says why; `section-frame`, which needs only the box, takes every
+  shape. A zero-length vector between two points is refused: it has no direction.
 - **The standard stays in the id.** Which standard applies is a per-project decision (Q03
   section 3.2). Nothing is selected by default; a rule of another standard is a new row.
 
@@ -81,7 +85,8 @@ end face lies in the vertical plane through that axis point and the face stays o
   design calculation, lines that do not meet, a vertical axis).
 - `apps/beamcraft-cli` `tests/calc.rs`, through the real binary: the reply, its basis and the
   listing; the refusal codes and the `missing_inputs` diagnostic; the catalogue lookup with its
-  source; four catalogue members whose `inspect-elements` boxes equal the `section-frame` box;
-  and the roof of the issue, green on the derived numbers and red on the hand-made ones.
+  source, and its refusal of an angle for the member rules; four catalogue members whose
+  `inspect-elements` boxes equal the `section-frame` box; and the roof of the issue, green on the
+  derived numbers and red on the hand-made ones.
 - No USD field, schema version or binary snapshot of an existing element changes: `calc` reads
   libraries and writes nothing.

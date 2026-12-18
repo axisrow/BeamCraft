@@ -10,6 +10,7 @@ pub(super) const HELP: &str = concat!(
     "A reply carries the rule, its basis, the inputs as read and each result with its value, unit and formula. ",
     "A rule that is not pinned is refused (NOT_FOUND) with the pinned ids named, never guessed; a missing input, or a value the standard leaves to the design calculation, is refused with missing_inputs named, never as unreadable. ",
     "--profile DESIGNATION with --store ROOT reads the height h and the width b of a catalogue entry from the libraries of the project's chain (its environment copy, the firm libraries and the neutral environment; a profile defined only in the model's head is not read) and names the library and the standard as the source of both. ",
+    "The member rules take a section as its centred rectangle with a face at +h/2 and at -h/2 across the axis; for them --profile refuses an angle, a Z, an omega section or a custom outline and says why, while section-frame, which needs only the box, takes every shape. ",
     "Rules: points (length, run, rise, slope, angle, cos and sin between two points); ",
     "member-station (axis, top and underside of a sloped or rolled member at a station: the vertical offset from the axis is h / (2 cos a)); ",
     "member-intersection (where a line meets the top, underside or axis line of a member); ",
