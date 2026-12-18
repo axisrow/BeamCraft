@@ -52,8 +52,9 @@ const INERT: [&str; 6] = [
 pub(crate) struct Fold {
     stack: String,
     bytes: Arc<[u8]>,
-    /// By spec path: the layers that author a spec there, the stack layer first and then the
-    /// element layers in strength order.
+    /// By spec path: the layers that author a spec there, strongest first. A layer's own
+    /// opinion is stronger than its sublayers, so the stack layer comes before the element
+    /// layers it sublayers, and those in sublayer order.
     origins: BTreeMap<sdf::Path, Vec<String>>,
 }
 
@@ -765,6 +766,43 @@ mod tests {
             &Some(Value::Text("strongest".into()))
         );
         assert_eq!(layers(parts).len(), 4);
+    }
+
+    #[test]
+    fn a_stack_layer_with_its_own_opinions_composes_the_stored_stack() {
+        // The layout between the legacy one and U15: the stack layer keeps the `over`s of the
+        // ancestor chain and the emptied `over` of the element whose mesh moved to its layer.
+        let mut store = Store::new();
+        store.stack = format!(
+            concat!(
+                "over \"World\"\n{{\n    over \"Steel\"\n    {{\n        over \"Parts\"\n        {{\n",
+                "            over \"{part}\"\n            {{\n            }}\n        }}\n    }}\n}}\n"
+            ),
+            part = part(IDS[0])
+        );
+        let assets = store.assets();
+        let folded = crate::backend::open(request(&assets), &control()).unwrap();
+        let stored = crate::backend::unfolded(request(&assets), &control()).unwrap();
+        assert_eq!(folded.prims, stored.prims);
+        assert!(plan(&assets).served(STACK).is_some());
+        // A layer's own opinion is the strongest in its stack, ahead of its sublayers.
+        assert_eq!(
+            layers(prim(&folded.prims, "/World/Steel/Parts")),
+            vec![
+                "authored.usda",
+                STACK,
+                member(IDS[0]).as_str(),
+                member(IDS[1]).as_str(),
+                member(IDS[2]).as_str()
+            ]
+        );
+        assert_eq!(
+            layers(prim(
+                &folded.prims,
+                &format!("/World/Steel/Parts/{}", part(IDS[0]))
+            )),
+            vec!["authored.usda", STACK, member(IDS[0]).as_str()]
+        );
     }
 
     #[test]
