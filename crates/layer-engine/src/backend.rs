@@ -165,8 +165,9 @@ impl Memo {
 /// What a composition depends on besides the bytes (whose digests this commits to): the layers
 /// by name (a stage is composed from them by name, whatever order the request lists them in: the
 /// candidate of an edit appends its new element file after the geometry asset, the manifest of
-/// the committed revision lists it in its place), which are owned, the root, the backend pin and
-/// the budgets.
+/// the committed revision lists it in its place), which are owned, the root, the backend pin
+/// and every budget, the page size included: the open hands the request's budgets back, and
+/// the pages are read by them.
 fn composition_key(request: &OpenRequest) -> Result<ContentDigest, Diagnostic> {
     let mut h = Sha256::new();
     let mut add = |bytes: &[u8]| -> Result<(), Diagnostic> {
@@ -204,6 +205,7 @@ fn composition_key(request: &OpenRequest) -> Result<ContentDigest, Diagnostic> {
         b.text_bytes,
         b.decoded_bytes,
         b.snapshot_bytes,
+        b.page_items,
     ] {
         add(&budget.to_le_bytes())?;
     }
@@ -1444,5 +1446,12 @@ mod memo_tests {
         tighter.manifest = tighter.manifest_digest().unwrap();
         open_into(tighter, &control(), &memo).unwrap();
         assert_eq!(built(&memo), 2);
+        // The page size refuses nothing, but the open hands it back and the pages are read by it.
+        let mut paged = request(A, "a");
+        paged.budgets.page_items = 3;
+        paged.manifest = paged.manifest_digest().unwrap();
+        let opened = open_into(paged, &control(), &memo).unwrap();
+        assert_eq!(opened.budgets.page_items, 3);
+        assert_eq!(built(&memo), 3);
     }
 }

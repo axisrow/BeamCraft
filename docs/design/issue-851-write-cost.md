@@ -47,7 +47,9 @@ exactly those inputs, so the reused snapshot is the one the open would have buil
   in their order. The first version of the key hashed the list as given, and the verifier
   composed again: three compositions per write, not two.
 * Only the last composition is kept: one stage, whatever the number of readers in the process.
-* Other budgets are another composition, because the budgets refuse.
+* Every budget is part of the key: the budgets refuse, and the open hands them back (a reused
+  snapshot answered a request for pages of 3 with the page size of 64 until the page size
+  joined the key; the review of the PR found it).
 * The snapshot is kept by an `Arc` and cloned for a reused open, so the process holds one
   snapshot more than before while the next one is built.
 
