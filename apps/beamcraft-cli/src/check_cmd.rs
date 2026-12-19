@@ -210,13 +210,15 @@ fn check_revision(
 
 /// The recorded inputs of the verified head: the declared joint intents
 /// (a model may declare several; their scopes merge and their connections
-/// concatenate), the recorded gap requirements, and the weld facts of the
-/// A06 and A15 welds. A store with no records yields the default inputs and
-/// the connectivity rules stay not applicable for every element.
+/// concatenate), the recorded gap requirements, corner-cut requirements and
+/// derived requirements, and the weld facts of the A06 and A15 welds. A store
+/// with no records yields the default inputs and the rules that need them stay
+/// not applicable for every element.
 fn inputs_of(revision: &Revision) -> Run<steel::engine::check::RecordedInputs> {
     let mut inputs = steel::engine::check::RecordedInputs::default();
     let mut scope = Vec::new();
     for record in beamcraft_commands::record::records_revision(revision)? {
+        let id = record.id;
         match record.payload {
             beamcraft_model::record::RecordPayload::JointIntent(mut intent) => {
                 scope.append(&mut intent.scope);
@@ -230,6 +232,9 @@ fn inputs_of(revision: &Revision) -> Run<steel::engine::check::RecordedInputs> {
             }
             beamcraft_model::record::RecordPayload::CornerCut(corner) => {
                 inputs.corner_cuts.push(corner);
+            }
+            beamcraft_model::record::RecordPayload::DerivedRequirement(derived) => {
+                inputs.derived.push((id, derived));
             }
         }
     }

@@ -9,16 +9,18 @@
 //! by document, edition and clause — and a rule that is not pinned here is refused, never
 //! inferred. The member rules place the section in the engine's own member frame
 //! ([`MemberFrame`]), so the answer is the frame the kernel builds, not a second convention. A
-//! number a standard leaves to the design calculation is refused with that named. The design
-//! note is `docs/design/calc.md`; the pinned clauses and their retrieval are in section 15 of
+//! number a standard leaves to the design calculation is refused with that named. A size an
+//! agent records as a derived requirement is re-derived here from the recorded rule and inputs
+//! before it is stored ([`verified`]). The design note is `docs/design/calc.md`; the pinned
+//! clauses and their retrieval are in section 15 of
 //! `docs/contracts/q03-model-checks-draft-v0.1.md`.
 
 use beamcraft_geom::{MemberFrame, Point3, Vec3};
 use beamcraft_model::error::ErrorCode;
 use beamcraft_model::limits::{COORDINATE_CAP_MM, DIMENSION_CAP_MM};
 
-/// The most inputs one calculation takes.
-pub const MAX_INPUTS: usize = 24;
+/// The most inputs one calculation takes, and so one recorded derivation carries.
+pub const MAX_INPUTS: usize = beamcraft_model::record::MAX_DERIVED_INPUTS;
 
 /// Where and when the SP 16.13330.2017 clauses of this module were read.
 const SP16_RETRIEVED: &str =
@@ -454,6 +456,71 @@ pub fn calculate(id: &str, given: Vec<(String, Value, Option<String>)>) -> Resul
         inputs: inputs.given,
         results,
     })
+}
+
+/// The largest gap between a recorded size and the value its rule derives, in millimetres.
+const RECORDED_VALUE_MM: f64 = 1e-6;
+
+/// The size a pinned rule derives for one named result from inputs given as `NAME=VALUE`
+/// texts: the derivation a recorded requirement rests on (contract section 15.5). The result
+/// must be one of the rule's lengths in millimetres, because a recorded requirement is a size.
+pub fn rederive(rule: &str, inputs: &[String], result: &str) -> Result<f64, Refused> {
+    if inputs.len() > MAX_INPUTS {
+        return Err(Refused::new(
+            ErrorCode::LimitExceeded,
+            format!("a calculation takes at most {MAX_INPUTS} inputs"),
+        ));
+    }
+    let mut given: Vec<(String, Value, Option<String>)> = Vec::with_capacity(inputs.len());
+    for text in inputs {
+        let Some((name, value)) = text.split_once('=') else {
+            return Err(Refused::invalid("an input is NAME=VALUE"));
+        };
+        let parsed =
+            Value::parse(value).ok_or_else(|| Refused::invalid("an input value is not bounded"))?;
+        given.push((name.to_owned(), parsed, None));
+    }
+    let reply = calculate(rule, given)?;
+    let Some(found) = reply.results.iter().find(|q| q.name == result) else {
+        let names: Vec<&str> = reply.results.iter().map(|q| q.name).collect();
+        return Err(Refused::invalid(format!(
+            "rule {rule} gives no result named {result}; its results are {}",
+            names.join(", ")
+        )));
+    };
+    match &found.value {
+        Value::Scalar(value) if found.unit == "mm" => Ok(*value),
+        Value::Scalar(_) => Err(Refused::invalid(format!(
+            "result {result} of rule {rule} is in {}, not a length in millimetres",
+            found.unit
+        ))),
+        _ => Err(Refused::invalid(format!(
+            "result {result} of rule {rule} is not a single number, so it is not a length in \
+             millimetres"
+        ))),
+    }
+}
+
+/// Admits the derivation a recorded requirement rests on (contract section 15.5): the rule is
+/// pinned, the inputs are its own and complete, the result is one of its lengths, and the
+/// recorded size is the value it derives. A size computed by hand, or transcribed from another
+/// calculation, is refused with both values named (issue 858): the product re-checks the number
+/// the agent computed.
+pub fn verified(
+    rule: &str,
+    inputs: &[String],
+    result: &str,
+    required_mm: f64,
+) -> Result<(), Refused> {
+    let value = rederive(rule, inputs, result)?;
+    // A size that is no number is unlike every derived value, so it is refused with the rest.
+    if !required_mm.is_finite() || (value - required_mm).abs() > RECORDED_VALUE_MM {
+        return Err(Refused::invalid(format!(
+            "rule {rule} derives {value} for {result} from these inputs, not the recorded \
+             {required_mm}: record the value the calculator gives"
+        )));
+    }
+    Ok(())
 }
 
 fn ids() -> String {
@@ -1076,5 +1143,81 @@ mod tests {
         for given in ["p1=0,0,0 h=5", "p1=0,0,0 p1=1,0,0", "p1=0,0,0 p2=NaN", "p1=0,0,0 p2=1e12,0,0"] {
             assert_eq!(refused("points", given).code, ErrorCode::InvalidArgument);
         }
+    }
+
+    #[test]
+    fn a_recorded_size_is_the_value_its_rule_derives() {
+        let inputs = |text: &str| text.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+        let tube = inputs("p1=0,0,0 p2=0,0,3000 h=180 b=140");
+        assert_eq!(rederive("section-frame", &tube, "x_extent_mm"), Ok(140.0));
+        assert_eq!(verified("section-frame", &tube, "x_extent_mm", 140.0), Ok(()));
+        assert_eq!(verified("section-frame", &tube, "x_extent_mm", 140.0000005), Ok(()));
+        // The hand-made 180 of the issue: refused with both values named.
+        let hand_made = verified("section-frame", &tube, "x_extent_mm", 180.0).unwrap_err();
+        assert_eq!(hand_made.code, ErrorCode::InvalidArgument);
+        assert!(hand_made.message.contains("140") && hand_made.message.contains("180"));
+        assert!(hand_made.missing_inputs.is_empty());
+        assert_eq!(
+            verified("section-frame", &tube, "x_extent_mm", f64::NAN)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidArgument
+        );
+        // A standard rule records the same way.
+        let weld = inputs("t=6 T=10 joint=double");
+        assert_eq!(verified("sp16-2017-fillet-weld", &weld, "min_leg_mm", 4.0), Ok(()));
+        assert_eq!(
+            verified("sp16-2017-fillet-weld", &weld, "min_lap_mm", 4.0)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidArgument
+        );
+    }
+
+    #[test]
+    fn what_a_rule_does_not_derive_is_refused_with_the_reason() {
+        let inputs = |text: &str| text.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+        assert_eq!(
+            verified("stiffener", &inputs("t=10"), "thickness_mm", 10.0)
+                .unwrap_err()
+                .code,
+            ErrorCode::NotFound
+        );
+        let short = verified(
+            "member-station",
+            &inputs("p1=0,0,15025 p2=12000,0,17825 station=6000,0,0"),
+            "offset_mm",
+            177.647,
+        )
+        .unwrap_err();
+        assert_eq!(short.missing_inputs, ["h"]);
+        let design = verified(
+            "sp16-2017-fillet-weld",
+            &inputs("t=10 T=50 joint=double"),
+            "min_leg_mm",
+            10.0,
+        )
+        .unwrap_err();
+        assert_eq!(design.code, ErrorCode::DependencyUnavailable);
+        // An angle is no size, and neither is a point.
+        let angle = verified("points", &inputs("p1=0,0,0 p2=1,0,0"), "angle_deg", 0.0).unwrap_err();
+        assert!(angle.message.contains("deg, not a length"), "{angle:?}");
+        let point = verified(
+            "member-station",
+            &inputs("p1=0,0,15025 p2=12000,0,17825 h=346 station=6000,0,0"),
+            "top",
+            16602.647,
+        )
+        .unwrap_err();
+        assert!(point.message.contains("is not a single number"), "{point:?}");
+        let absent = verified("points", &inputs("p1=0,0,0 p2=1,0,0"), "x_extent_mm", 1.0).unwrap_err();
+        assert!(absent.message.contains("gives no result named x_extent_mm"));
+        let malformed = verified("points", &["p1".to_owned()], "length_mm", 1.0).unwrap_err();
+        assert_eq!(malformed.message, "an input is NAME=VALUE");
+        let many = vec!["p1=0,0,0".to_owned(); MAX_INPUTS + 1];
+        assert_eq!(
+            verified("points", &many, "length_mm", 1.0).unwrap_err().code,
+            ErrorCode::LimitExceeded
+        );
     }
 }
