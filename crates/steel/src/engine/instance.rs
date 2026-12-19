@@ -144,6 +144,7 @@ pub fn copy_member_instance(
 ) -> Result<AuthoredMember, CommandError> {
     let mut next = crate::engine::copy::copy_member(source, command)?;
     next.cuts.clone_from(&source.cuts);
+    next.hole_records.clone_from(&source.hole_records);
     Ok(next)
 }
 

@@ -185,62 +185,126 @@ impl PartRecord {
         }
     }
 
-    /// The copy of this part (P05), or its instance copy (P11). The body and quantities are the
-    /// source's, byte for byte.
+    /// The copy of this part (P05), or its instance copy (P11). When bolt-group-owned holes are
+    /// stripped from an independent copy, the body and quantities are re-evaluated without them.
     ///
     /// # Errors
     ///
-    /// The refusal of the kind's copy.
-    pub fn copied(&self, command: &CopyElement, instance: bool) -> Result<Self, CommandError> {
+    /// The refusal of the kind's copy, of a material lookup, or of the re-evaluation.
+    pub fn copied(
+        &self,
+        command: &CopyElement,
+        instance: bool,
+        material: impl Fn(&ContentDigest) -> Result<MaterialInfo, CommandError>,
+    ) -> Result<Self, CommandError> {
         Ok(match self {
-            Self::Plate(source) => Self::Plate(Box::new(PlateRecord {
-                authored: if instance {
+            Self::Plate(source) => {
+                let authored = if instance {
                     copy_plate_instance(&source.authored, command)?
                 } else {
                     copy_plate(&source.authored, command)?
-                },
-                body: source.body.clone(),
-                quantities: source.quantities,
-            })),
-            Self::Member(source) => Self::Member(Box::new(MemberRecord {
-                authored: if instance {
+                };
+                let (body, quantities) = if !instance
+                    && authored.hole_records.len() != source.authored.hole_records.len()
+                {
+                    let info = authored.material.as_ref().map(&material).transpose()?;
+                    let body = evaluate_plate(&authored)?;
+                    let quantities = body.quantities_for(info)?;
+                    (body, quantities)
+                } else {
+                    (source.body.clone(), source.quantities)
+                };
+                Self::Plate(Box::new(PlateRecord {
+                    authored,
+                    body,
+                    quantities,
+                }))
+            }
+            Self::Member(source) => {
+                let authored = if instance {
                     copy_member_instance(&source.authored, command)?
                 } else {
                     copy_member(&source.authored, command)?
-                },
-                body: source.body.clone(),
-                quantities: source.quantities,
-            })),
+                };
+                let (body, quantities) = if !instance
+                    && authored.hole_records.len() != source.authored.hole_records.len()
+                {
+                    let info = authored.material.as_ref().map(&material).transpose()?;
+                    let body = evaluate_member(&authored, source.body.profile.clone())?;
+                    let quantities = member_quantities(&body, info)?;
+                    (body, quantities)
+                } else {
+                    (source.body.clone(), source.quantities)
+                };
+                Self::Member(Box::new(MemberRecord {
+                    authored,
+                    body,
+                    quantities,
+                }))
+            }
         })
     }
 
-    /// The array copies of this part (T03), each with the source's body and quantities.
+    /// The array copies of this part (T03), re-evaluating the element-local body once if
+    /// bolt-group-owned holes were stripped.
     ///
     /// # Errors
     ///
-    /// The refusal of the kind's array.
-    pub fn arrayed(&self, command: &ArrayElements) -> Result<Vec<Self>, CommandError> {
+    /// The refusal of the kind's array, of a material lookup, or of the re-evaluation.
+    pub fn arrayed(
+        &self,
+        command: &ArrayElements,
+        material: impl Fn(&ContentDigest) -> Result<MaterialInfo, CommandError>,
+    ) -> Result<Vec<Self>, CommandError> {
         Ok(match self {
-            Self::Plate(source) => array_plate_copies(&source.authored, command)?
-                .into_iter()
-                .map(|authored| {
-                    Self::Plate(Box::new(PlateRecord {
-                        authored,
-                        body: source.body.clone(),
-                        quantities: source.quantities,
-                    }))
-                })
-                .collect(),
-            Self::Member(source) => array_member_copies(&source.authored, command)?
-                .into_iter()
-                .map(|authored| {
-                    Self::Member(Box::new(MemberRecord {
-                        authored,
-                        body: source.body.clone(),
-                        quantities: source.quantities,
-                    }))
-                })
-                .collect(),
+            Self::Plate(source) => {
+                let copies = array_plate_copies(&source.authored, command)?;
+                let (body, quantities) = match copies.first() {
+                    Some(first)
+                        if first.hole_records.len() != source.authored.hole_records.len() =>
+                    {
+                        let info = first.material.as_ref().map(&material).transpose()?;
+                        let body = evaluate_plate(first)?;
+                        let quantities = body.quantities_for(info)?;
+                        (body, quantities)
+                    }
+                    _ => (source.body.clone(), source.quantities),
+                };
+                copies
+                    .into_iter()
+                    .map(|authored| {
+                        Self::Plate(Box::new(PlateRecord {
+                            authored,
+                            body: body.clone(),
+                            quantities,
+                        }))
+                    })
+                    .collect()
+            }
+            Self::Member(source) => {
+                let copies = array_member_copies(&source.authored, command)?;
+                let (body, quantities) = match copies.first() {
+                    Some(first)
+                        if first.hole_records.len() != source.authored.hole_records.len() =>
+                    {
+                        let info = first.material.as_ref().map(&material).transpose()?;
+                        let body = evaluate_member(first, source.body.profile.clone())?;
+                        let quantities = member_quantities(&body, info)?;
+                        (body, quantities)
+                    }
+                    _ => (source.body.clone(), source.quantities),
+                };
+                copies
+                    .into_iter()
+                    .map(|authored| {
+                        Self::Member(Box::new(MemberRecord {
+                            authored,
+                            body: body.clone(),
+                            quantities,
+                        }))
+                    })
+                    .collect()
+            }
         })
     }
 

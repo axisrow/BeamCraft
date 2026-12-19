@@ -50,8 +50,8 @@ pub use drawing::{
     drawing_at, drawing_versions_at, edit_drawing_at, export_drawing_at,
 };
 pub use element::{
-    ChangedElement, CopyPart, DeleteElement, DeleteSelection, copy_part_at, delete_element_at,
-    delete_selection_at,
+    ChangedElement, CopyPart, CopySelection, DeleteElement, DeleteSelection, SelectionCopied,
+    copy_part_at, copy_selection_at, delete_element_at, delete_selection_at,
 };
 pub use fabrication::{
     CuttingPlane, FabricatePart, FabricationEdit, HoleInput, PartFabrication, fabricate_part_at,
@@ -112,6 +112,7 @@ enum Request {
     DeleteElement(DeleteElement),
     DeleteSelection(DeleteSelection),
     CopyPart(CopyPart),
+    CopySelection(CopySelection),
     ArrayParts(ArrayParts),
     CreateWeld(NewWeld),
     FabricatePart(Box<FabricatePart>),
@@ -178,7 +179,7 @@ impl Request {
     fn byte_limit(&self) -> usize {
         match self {
             Self::MatchFilter { .. } => MAX_FILTER_REQUEST,
-            Self::DeleteSelection(_) => MAX_SELECTION_REQUEST,
+            Self::DeleteSelection(_) | Self::CopySelection(_) => MAX_SELECTION_REQUEST,
             Self::PropertyBatch(_) => MAX_PROPERTY_REQUEST,
             _ => MAX_REQUEST,
         }
@@ -205,6 +206,7 @@ enum Reply {
     DeletedElement(ChangedElement),
     SelectionDeleted(ChangedElement),
     CopiedPart(ChangedElement),
+    SelectionCopied(SelectionCopied),
     ArrayCreated {
         copies: usize,
     },
@@ -423,6 +425,7 @@ fn exchange(
             | Request::DeleteElement(_)
             | Request::DeleteSelection(_)
             | Request::CopyPart(_)
+            | Request::CopySelection(_)
             | Request::ArrayParts(_)
             | Request::CreateWeld(_)
             | Request::FabricatePart(_)
@@ -931,6 +934,7 @@ pub fn serve(input: impl Read, mut output: impl Write) -> io::Result<()> {
         Request::DeleteElement(request) => element::delete(&request),
         Request::DeleteSelection(request) => element::delete_selection(&request),
         Request::CopyPart(request) => element::copy_part(&request),
+        Request::CopySelection(request) => element::copy_selection(&request),
         Request::ArrayParts(request) => array::commit(request),
         Request::CreateWeld(request) => weld::commit(request),
         Request::FabricatePart(request) => fabrication::commit(*request),

@@ -10,7 +10,9 @@ use beamcraft_commands::array::{ArrayRequest, array_elements, array_ids};
 use beamcraft_commands::bend::{
     BendRequest, CutByPassRequest, bend_plate_record, cut_by_pass_record,
 };
-use beamcraft_commands::copy::{CopyRequest, PartRecord, copy_element, copy_instance};
+use beamcraft_commands::copy::{
+    CopyRequest, CopySelectionRequest, PartRecord, copy_instance, copy_selection,
+};
 use beamcraft_commands::cut::{
     A13Command, A13Request, CutElement, CutRequest, a13_record, cut_by_plane_record,
 };
@@ -2729,16 +2731,24 @@ fn copy_command(
     options: &BTreeMap<&str, &str>,
     instance: bool,
 ) -> Run<Json> {
-    let source_id = ElementId::parse(
-        options
-            .get("--id")
-            .ok_or_else(|| invalid("--id is required"))?,
-    )
-    .map_err(id_error)?;
-    if beamcraft_commands::grid::grids(store)?
-        .iter()
-        .any(|g| g.id == source_id)
-        || options.contains_key("--new-axis-ids")
+    let raw_ids = options
+        .get("--id")
+        .copied()
+        .ok_or_else(|| invalid("--id is required"))?;
+    let source_ids: Vec<ElementId> = if !instance && raw_ids.contains(',') {
+        raw_ids
+            .split(',')
+            .map(|item| ElementId::parse(item.trim()).map_err(id_error))
+            .collect::<Run<Vec<_>>>()?
+    } else {
+        vec![ElementId::parse(raw_ids).map_err(id_error)?]
+    };
+    if source_ids.len() == 1
+        && let Some(&source_id) = source_ids.first()
+        && (beamcraft_commands::grid::grids(store)?
+            .iter()
+            .any(|g| g.id == source_id)
+            || options.contains_key("--new-axis-ids"))
     {
         if instance {
             return Err(invalid("a grid cannot be a part instance"));
@@ -2755,16 +2765,6 @@ fn copy_command(
         })
     };
     let given = |key: &str| options.get(key).copied();
-    let source_id = ElementId::parse(given("--id").ok_or_else(|| invalid("--id is required"))?)
-        .map_err(id_error)?;
-    let new_id = match given("--new-id") {
-        Some(text) => ElementId::parse(text).map_err(id_error)?,
-        None => ElementId::from_uuid(crate::command_context::default_id(
-            options.get("--op-id").copied(),
-            "new_id/0",
-            &mut fresh,
-        )?),
-    };
     let op_id = match given("--op-id") {
         Some(text) => OpId::parse(text).map_err(crate::plate_cmd::context_id_error)?,
         None => OpId::from_uuid(fresh()?),
@@ -2785,11 +2785,6 @@ fn copy_command(
         Some(text) => WorkspaceId::parse(text).map_err(crate::plate_cmd::context_id_error)?,
         None => WorkspaceId::from_uuid(fresh()?),
     };
-    let copy = if instance {
-        copy_instance
-    } else {
-        copy_element
-    };
     // T03: the two-point form of the copy offset; exclusive with the explicit offset.
     let copy_from = given("--copy-from").map(translation).transpose()?;
     let copy_to = given("--copy-to").map(translation).transpose()?;
@@ -2804,28 +2799,101 @@ fn copy_command(
     } else {
         given("--offset").map_or(Ok([0.0; 3]), translation)?
     };
-    let copied = copy(
+    if instance {
+        let source_id = *source_ids
+            .first()
+            .ok_or_else(|| invalid("--id is required"))?;
+        let new_id = match given("--new-id") {
+            Some(text) => ElementId::parse(text).map_err(id_error)?,
+            None => ElementId::from_uuid(crate::command_context::default_id(
+                options.get("--op-id").copied(),
+                "new_id/0",
+                &mut fresh,
+            )?),
+        };
+        let copied = copy_instance(
+            store,
+            &CopyRequest {
+                op_id,
+                revision_id,
+                actor,
+                project,
+                workspace,
+                command: CopyElement {
+                    source_id,
+                    new_id,
+                    name: given("--name").map(str::to_owned),
+                    offset_mm,
+                },
+            },
+            &mut NoFault,
+        )?;
+        let element = match &copied.element {
+            PartRecord::Plate(record) => plate_json(record)?,
+            PartRecord::Member(record) => member_json(record)?,
+        };
+        return Ok(Json::object([
+            (
+                "outcome",
+                Json::text(if copied.replayed {
+                    "element_copy_replayed"
+                } else {
+                    "element_copied"
+                }),
+            ),
+            ("op_id", Json::text(op_id.to_string())),
+            ("source_id", Json::text(source_id.to_string())),
+            (
+                "changed_layers",
+                Json::Array(copied.changed_layers.iter().map(Json::text).collect()),
+            ),
+            ("element", element),
+            ("revision", revision_json(&copied.revision)),
+            ("footprint", footprint_json(copied.footprint.as_ref())),
+        ]));
+    }
+
+    let new_ids = match given("--new-id") {
+        Some(text) if text.contains(',') => Some(
+            text.split(',')
+                .map(|item| ElementId::parse(item.trim()).map_err(id_error))
+                .collect::<Run<Vec<_>>>()?,
+        ),
+        Some(text) => Some(vec![ElementId::parse(text).map_err(id_error)?]),
+        None if source_ids.len() == 1 => Some(vec![ElementId::from_uuid(
+            crate::command_context::default_id(
+                options.get("--op-id").copied(),
+                "new_id/0",
+                &mut fresh,
+            )?,
+        )]),
+        None => None,
+    };
+    let copied = copy_selection(
         store,
-        &CopyRequest {
+        &CopySelectionRequest {
             op_id,
             revision_id,
             actor,
             project,
             workspace,
-            command: CopyElement {
-                source_id,
-                new_id,
-                name: given("--name").map(str::to_owned),
-                offset_mm,
-            },
+            source_ids: source_ids.clone(),
+            new_ids,
+            name: given("--name").map(str::to_owned),
+            offset_mm,
         },
         &mut NoFault,
     )?;
-    let element = match &copied.element {
-        PartRecord::Plate(record) => plate_json(record)?,
-        PartRecord::Member(record) => member_json(record)?,
+    let part_json = |part: &PartRecord| match part {
+        PartRecord::Plate(record) => plate_json(record),
+        PartRecord::Member(record) => member_json(record),
     };
-    Ok(Json::object([
+    let first = copied
+        .elements
+        .first()
+        .ok_or_else(|| invalid("no part was copied"))?;
+    let element = part_json(first)?;
+    let mut fields = vec![
         (
             "outcome",
             Json::text(if copied.replayed {
@@ -2835,15 +2903,54 @@ fn copy_command(
             }),
         ),
         ("op_id", Json::text(op_id.to_string())),
-        ("source_id", Json::text(source_id.to_string())),
+    ];
+    if let [source_id] = source_ids.as_slice() {
+        fields.push(("source_id", Json::text(source_id.to_string())));
+    } else {
+        fields.push((
+            "source_ids",
+            Json::Array(
+                source_ids
+                    .iter()
+                    .map(|id| Json::text(id.to_string()))
+                    .collect(),
+            ),
+        ));
+    }
+    fields.extend([
         (
             "changed_layers",
             Json::Array(copied.changed_layers.iter().map(Json::text).collect()),
         ),
         ("element", element),
+    ]);
+    if copied.elements.len() > 1 {
+        let elements = copied
+            .elements
+            .iter()
+            .map(part_json)
+            .collect::<Run<Vec<_>>>()?;
+        fields.push(("elements", Json::Array(elements)));
+    }
+    if !copied.bolt_groups.is_empty() {
+        fields.push((
+            "bolt_groups",
+            Json::Array(
+                copied
+                    .bolt_groups
+                    .iter()
+                    .map(|id| Json::text(id.to_string()))
+                    .collect(),
+            ),
+        ));
+    }
+    fields.extend([
         ("revision", revision_json(&copied.revision)),
         ("footprint", footprint_json(copied.footprint.as_ref())),
-    ]))
+    ]);
+    Ok(Json::Object(
+        fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
+    ))
 }
 
 /// The `create-lofted-plate` command (A11): a plate between two contours that need not be

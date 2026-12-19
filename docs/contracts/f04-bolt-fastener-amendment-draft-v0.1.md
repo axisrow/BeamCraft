@@ -93,7 +93,7 @@ and the spacings.
 | `on_plane` | Offset of the whole group along `y` (in the rotated frame), default `0` |
 | `depth` | Offset of the whole group along `z`, default `0`. The bearing face of the head (under the head washer if there is one) lies at `point1 + on_plane * y + depth * z`, and the shank runs along `+z` towards the nut |
 | `offset_start` | Distance along `x` from `point1` to the first fastener |
-| `spacings` | The distances between neighbouring fasteners, a list; unequal values are allowed. `n = len(spacings) + 1` |
+| `spacings` | The distances between neighbouring fasteners, a list; unequal values are allowed. `n = len(spacings) + 1`, so an empty list is one fastener per row |
 | generators | Kept for editing and expanded to `spacings`, which stay authoritative: `count` + `pitch` (equal spacing); or `count` + `offset_end` (equal spacing so that the last fastener lies `offset_end` before `point2`, re-expanded when the points move) |
 
 The axis is therefore not a separate input: it follows from the reference plane, the rotation and
@@ -101,8 +101,8 @@ the position values. One group is one straight row. A rectangular pattern is sev
 (owner decision 2026-10-23); circular and free-point patterns are not planned for the MVP. Group
 size is 1 to 512 fasteners (the cap of A05).
 
-**Connected parts.** A group lists two or more plates, beams or columns (the `connects` record of
-A05 allows 2 to 1024; A05 limited it to two). The first is the main part. Every listed part must be
+**Connected parts.** A group lists 1 to 1024 plates, beams or columns. The first is the main
+part. One part is a group placed in a single part, as anchor or erection holes are. Every listed part must be
 crossed by the axis of at least one fastener, else `INVALID_ARGUMENT` (`GEO_OP_NO_EFFECT`).
 
 **Length.** `length_mode` is `auto` (default) or `fixed` with a value from the definition's list.
@@ -115,7 +115,7 @@ long enough is `UNSUPPORTED_GEOMETRY`.
 definition. A definition without a washer refuses `true`. A `screw` has no nut, so no washer
 under a nut.
 
-## 5. Holes: generated or none
+## 5. Holes: generated, hole only or none
 
 `hole_mode` is a setting of the group:
 
@@ -123,6 +123,21 @@ under a nut.
 |-------|-----------|-------------|
 | `generate` | A through hole is cut in **every** listed part at every fastener the shank crosses, with the hole diameter `nominal_diameter + clearance` (the definition's clearance, or the group's own `hole_clearance`); depth is always through the part. Blind holes and different hole types per part come after the MVP | `kind = bolt` |
 | `none` | No hole is cut and no part is changed; the shank is drawn through the material (self-tapping screws, studs welded on, anchors) | `kind = screw` |
+| `only` | A **hole group**: it names no fastener definition and places no bolt, washer or nut; it cuts the holes of `generate` with its own `hole_diameter`. A group setting only; a fastener definition carries `generate` or `none` | — |
+
+A hole group takes `hole_diameter` (required, above zero, within the dimension cap) and refuses a
+fastener, a washer, a fixed length and a clearance; its stored length is zero. A bolt group refuses
+`hole_diameter` and `only`. Naming a fastener in an edit turns a hole group into a bolt group, and
+`only` turns a bolt group into a hole group.
+
+`hole_type` is the shape of every hole the group cuts, for a bolt group and a hole group alike:
+
+| Value | Shape |
+|-------|-------|
+| `round` (default) | A round hole of the hole diameter |
+| `slotted` | Two half circles of the hole diameter joined by straight sides: `slot_length` end to end (longer than the hole diameter), elongated along `slot_axis` — `x` along the row (default) or `y` across it, the group's own axes. In a plate the slot runs along the in-plane part of that axis; in a member wall, along its projection onto the wall. A slot axis more than 60 degrees off the cut plane is `UNSUPPORTED_GEOMETRY` |
+
+A slotted hole needs cut holes: `slotted` with `hole_mode = none` is refused.
 
 * Generated holes are ordinary hole **operation records** of the connected parts (F04 section 4);
   each carries the ElementId of the group that generated it. They are created, replayed, moved and
@@ -147,7 +162,7 @@ under a nut.
 
 | Command (CLI) | Arguments | Behaviour |
 |---------------|-----------|-----------|
-| `CreateBoltGroup` (`create-bolt`) | new_id, name, `parts` (2 or more), `fastener` (designation, with `--fastener-library FILE`), `point1`, `point2`, `plane_normal`, `rotation`, `on_plane`, `depth`, `offset_start`, spacings or a generator, `washer_under_head`, `washer_under_nut`, `hole_mode`, optional `hole_clearance`, `length_mode` | Resolves and pins the definition, validates, builds the group, generates the holes, in one transaction |
+| `CreateBoltGroup` (`create-bolt`) | new_id, name, `parts` (1 to 1024), `fastener` (designation, with `--fastener-library FILE`; absent for a hole group), `point1`, `point2`, `plane_normal`, `rotation`, `on_plane`, `depth`, `offset_start`, spacings or a generator, `washer_under_head`, `washer_under_nut`, `hole_mode`, optional `hole_clearance`, `hole_diameter` (a hole group), `hole_type` with `slot_length` and `slot_axis`, `length_mode` | Resolves and pins the definition (none for a hole group), validates, builds the group, generates the holes, in one transaction |
 | `UpdateBoltGroup` (`update-bolt`) | target_id, changes: any of the inputs above, plus `repin` (take the current library definition) | One atomic edit and one undo unit; holes are regenerated; a failure changes nothing. `repin` is the only way a group follows a changed library |
 | `DeleteElement` | target_id | Deletes the group and its generated holes; the connected parts stay |
 
@@ -190,6 +205,10 @@ Positive:
    `nominal_diameter + clearance`, the group and its holes undo as one unit; deleting the group
    removes the holes.
 6. `hole_mode = none`: no part is written; the parts' volumes are unchanged.
+6a. `hole_mode = only`: a hole group with `hole_diameter` 26 names no fastener; the parts get
+   26 mm holes; the group places no fastener hardware and draws no bolt.
+6b. `hole_type = slotted`, `slot_length` 40, `slot_axis = y`: every hole is 40 mm long across the
+   row and as wide as the hole diameter.
 7. A group pins its definition: deleting the library changes nothing; `repin` follows the library.
 8. Two groups with the same inputs under different `op_id` are two groups; the BOM counts
    components once.

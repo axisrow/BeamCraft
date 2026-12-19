@@ -41,7 +41,8 @@ binary64 value, and the inputs are those binary64 values. Units are mm, kg/m3 an
 - A member is `<profile>=values start=x,y,z end=x,y,z`. The profile is `rectangle=w,h` or a
   section family token with its values in the family's stored order.
 - A bolt component is `part=washer|head|shank|nut diameter= head=af,h nut=af,h washer=od,id,t
-  length=`. It is built with a washer under the head.
+  length=`. It is built with a washer under the head. The length runs from the head's far
+  face to the thread tip, so the shank solid is `length - head height` long.
 - The rotation is `identity` or `half_turn_z`, the quaternion `(0, 0, 1, 0)`, which is exact.
 
 **References.** Each reference cell is `fraction decimal`. The fraction is the exact rational in

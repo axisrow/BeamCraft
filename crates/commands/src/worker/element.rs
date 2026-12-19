@@ -58,6 +58,36 @@ pub struct CopyPart {
     pub instance: bool,
 }
 
+/// Copies one or more selected elements at a shared offset as one revision, carrying along every
+/// bolt or hole group whose connected parts are all included in the selection.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CopySelection {
+    /// Model store.
+    pub store: PathBuf,
+    /// Selected element identities in selection order.
+    #[serde(with = "crate::view::identity::list")]
+    pub sources: Vec<ElementId>,
+    /// Acting profile when supplied by the client.
+    pub actor: Option<String>,
+    /// Model-space displacement in millimetres.
+    pub offset_mm: [f64; 3],
+}
+
+/// The committed result of copying a selection.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SelectionCopied {
+    /// Copied part identities in source order.
+    #[serde(with = "crate::view::identity::list")]
+    pub parts: Vec<ElementId>,
+    /// Dependent bolt or hole group identities created with the copied parts.
+    #[serde(with = "crate::view::identity::list")]
+    pub bolt_groups: Vec<ElementId>,
+    /// Revision holding the change.
+    pub revision: crate::catalog::Revision,
+    /// Whether an existing operation was replayed.
+    pub replayed: bool,
+}
+
 /// Removes selected elements, adjusting affected assembly memberships first.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct DeleteSelection {
@@ -128,11 +158,61 @@ pub fn copy_part_at(
     }
 }
 
+/// Copies a selection (and any bolt or hole groups whose connected parts are all included) as one
+/// atomic revision.
+pub fn copy_selection_at(
+    executable: &Path,
+    request: CopySelection,
+    control: &Control,
+) -> Result<SelectionCopied, Failure> {
+    if request.sources.len() > MAX_ELEMENTS {
+        return Err(request_limit());
+    }
+    match exchange(executable, Request::CopySelection(request), Some(control))? {
+        (Reply::SelectionCopied(copied), bundle)
+            if !copied.parts.is_empty() && bundle.is_empty() =>
+        {
+            Ok(copied)
+        }
+        _ => Err(unknown_outcome()),
+    }
+}
+
 pub(super) fn copy_part(input: &CopyPart) -> Result<(Reply, Vec<u8>), Refusal> {
     steel::layer::install();
     let store = crate::view::open_store(&input.store)?;
     let context = mutation_context(input.actor.as_deref())?;
     let id = ElementId::from_uuid(fresh_id()?);
+    if !input.instance {
+        let change = crate::copy::copy_selection(
+            &store,
+            &crate::copy::CopySelectionRequest {
+                op_id: context.op_id,
+                revision_id: context.revision_id,
+                actor: context.actor,
+                project: context.project,
+                workspace: context.workspace,
+                source_ids: vec![input.source],
+                new_ids: Some(vec![id]),
+                name: None,
+                offset_mm: input.offset_mm,
+            },
+            &mut NoFault,
+        )?;
+        let copied_id = change
+            .elements
+            .first()
+            .map(|e| e.id())
+            .ok_or_else(|| Refusal::invalid("no part was copied"))?;
+        return Ok((
+            Reply::CopiedPart(ChangedElement {
+                id: copied_id,
+                revision: (&change.revision).into(),
+                replayed: change.replayed,
+            }),
+            Vec::new(),
+        ));
+    }
     let request = crate::copy::CopyRequest {
         op_id: context.op_id,
         revision_id: context.revision_id,
@@ -146,15 +226,46 @@ pub(super) fn copy_part(input: &CopyPart) -> Result<(Reply, Vec<u8>), Refusal> {
             offset_mm: input.offset_mm,
         },
     };
-    let copy = if input.instance {
-        crate::copy::copy_instance
-    } else {
-        crate::copy::copy_element
-    };
-    let change = copy(&store, &request, &mut NoFault)?;
+    let change = crate::copy::copy_instance(&store, &request, &mut NoFault)?;
     Ok((
         Reply::CopiedPart(ChangedElement {
             id: change.element.id(),
+            revision: (&change.revision).into(),
+            replayed: change.replayed,
+        }),
+        Vec::new(),
+    ))
+}
+
+pub(super) fn copy_selection(input: &CopySelection) -> Result<(Reply, Vec<u8>), Refusal> {
+    if input.sources.len() > MAX_ELEMENTS {
+        return Err(Refusal::new(
+            ErrorCode::LimitExceeded,
+            "the selection exceeds the model element limit",
+        ));
+    }
+    steel::layer::install();
+    let store = crate::view::open_store(&input.store)?;
+    let context = mutation_context(input.actor.as_deref())?;
+    let change = crate::copy::copy_selection(
+        &store,
+        &crate::copy::CopySelectionRequest {
+            op_id: context.op_id,
+            revision_id: context.revision_id,
+            actor: context.actor,
+            project: context.project,
+            workspace: context.workspace,
+            source_ids: input.sources.clone(),
+            new_ids: None,
+            name: None,
+            offset_mm: input.offset_mm,
+        },
+        &mut NoFault,
+    )?;
+    Ok((
+        Reply::SelectionCopied(SelectionCopied {
+            parts: change.elements.iter().map(|e| e.id()).collect(),
+            bolt_groups: change.bolt_groups,
             revision: (&change.revision).into(),
             replayed: change.replayed,
         }),

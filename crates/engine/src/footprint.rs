@@ -342,7 +342,7 @@ impl Footprint {
     pub fn for_bolt_group(
         id: ElementId,
         parts: &[ElementId],
-        fastener: ContentDigest,
+        fastener: Option<ContentDigest>,
     ) -> Result<Self, CommandError> {
         let mut footprint = Self::for_create_with(id, None, None)?;
         for part in parts {
@@ -351,12 +351,15 @@ impl Footprint {
                 group: Group::Lifecycle,
             });
         }
-        let definition = Entry {
-            target: Target::Definition(fastener),
-            group: Group::Relationship,
-        };
-        footprint.reads.insert(definition);
-        footprint.writes.insert(definition);
+        // A hole group pins no fastener definition.
+        if let Some(fastener) = fastener {
+            let definition = Entry {
+                target: Target::Definition(fastener),
+                group: Group::Relationship,
+            };
+            footprint.reads.insert(definition);
+            footprint.writes.insert(definition);
+        }
         footprint.check_bound()?;
         Ok(footprint)
     }
@@ -369,7 +372,7 @@ impl Footprint {
     pub fn for_bolt_group_edit(
         id: ElementId,
         parts: &[ElementId],
-        fastener: ContentDigest,
+        fastener: Option<ContentDigest>,
         renamed: bool,
     ) -> Result<Self, CommandError> {
         let entry = |group| Entry {
@@ -387,16 +390,16 @@ impl Footprint {
                 group: Group::Lifecycle,
             });
         }
-        let definition = Entry {
-            target: Target::Definition(fastener),
-            group: Group::Relationship,
-        };
-        reads.insert(definition);
-        let mut writes = BTreeSet::from([
-            entry(Group::ShapeInputs),
-            entry(Group::Relationship),
-            definition,
-        ]);
+        let mut writes = BTreeSet::from([entry(Group::ShapeInputs), entry(Group::Relationship)]);
+        // A hole group pins no fastener definition.
+        if let Some(fastener) = fastener {
+            let definition = Entry {
+                target: Target::Definition(fastener),
+                group: Group::Relationship,
+            };
+            reads.insert(definition);
+            writes.insert(definition);
+        }
         if renamed {
             writes.insert(entry(Group::Label));
         }
@@ -453,6 +456,30 @@ impl Footprint {
                 target: Target::Element(assembly),
                 group: Group::Relationship,
             }]),
+        };
+        footprint.check_bound()?;
+        Ok(footprint)
+    }
+
+    /// The membership reads of the weld assembly amendment: the lifecycle and relationships of
+    /// each named part, nothing written. A workshop weld decides from the parts' current
+    /// assemblies even when it writes no membership itself (both parts already in one
+    /// assembly, the weld only) or writes one part's membership while deciding from the
+    /// other's (the second part joins the main part's assembly), so a concurrent attach or
+    /// detach of either part must conflict (the amendment's negative case 3).
+    pub fn for_membership_read(parts: &[ElementId]) -> Result<Self, CommandError> {
+        let mut reads = BTreeSet::new();
+        for id in parts {
+            for group in [Group::Lifecycle, Group::Relationship] {
+                reads.insert(Entry {
+                    target: Target::Element(*id),
+                    group,
+                });
+            }
+        }
+        let footprint = Self {
+            reads,
+            writes: BTreeSet::new(),
         };
         footprint.check_bound()?;
         Ok(footprint)

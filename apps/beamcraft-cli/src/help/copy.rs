@@ -4,10 +4,11 @@
 //! Help owned by the copy command family.
 
 pub(super) const HELP: &str = concat!(
-    "Copy (P05): copy-element --store ROOT --id UUID [--name TEXT] [--offset X,Y,Z] [--new-id ",
-    "UUID] [--op-id UUID] [--revision-id UUID] [--actor-id UUID] [--project-id UUID] ",
-    "[--workspace-id UUID] (new element with the source's authored inputs, the same body and ",
-    "mesh digest; the source is only read; editing the copy later never changes the source; ",
+    "Copy (P05): copy-element --store ROOT --id UUID[,UUID...] [--name TEXT] [--offset X,Y,Z] [--new-id ",
+    "UUID[,UUID...]] [--op-id UUID] [--revision-id UUID] [--actor-id UUID] [--project-id UUID] ",
+    "[--workspace-id UUID] (new elements with the sources' authored inputs; copying multiple parts ",
+    "together carries along every bolt or hole group whose connected parts are all included, while ",
+    "copying a single part strips group-owned bolt holes from uncopied joints; ",
     "--copy-from X,Y,Z --copy-to X,Y,Z is the two-point form of the offset)\n",
     "Instance (P11): copy-instance takes the same part options as copy-element. Shape, profile, ",
     "material and operations share the canonical source definition; edits affect the whole group. ",

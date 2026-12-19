@@ -776,6 +776,8 @@ pub fn member_hole_input(
         )
     })?;
     Ok(crate::engine::bolt::MemberHoleInput {
+        i_section: matches!(profile, ProfileInfo::Section {shape: SectionShape::Parametric(section), ..}
+            if section.family() == crate::model::section::SectionFamily::IShape),
         faces,
         frame: [
             turn(element_frame[0]),

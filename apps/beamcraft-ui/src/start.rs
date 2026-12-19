@@ -693,6 +693,7 @@ impl StartPage {
     /// Draws the page and returns the store to open, once one was chosen or created.
     pub fn ui(&mut self, ui: &mut egui::Ui) -> Option<PathBuf> {
         self.poll();
+        self.picker.show_folder(ui.ctx());
         self.poll_picker();
         self.poll_preview(ui.ctx());
         let busy = self.busy();

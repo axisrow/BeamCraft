@@ -1140,25 +1140,6 @@ fn decode_stored(prim: &Prim) -> Option<Option<StoredRecord>> {
     Some(Some(record))
 }
 
-/// The stored placement values of a committed group, for the view snapshot's re-derivation
-/// (issue 512). The definition, holes and labels are not the view's business.
-pub(crate) fn bolt_placement(spec: crate::bolt::GroupSpec) -> steel::engine::bolt::StoredPlacement {
-    steel::engine::bolt::StoredPlacement {
-        point1_mm: spec.point1_mm,
-        point2_mm: spec.point2_mm,
-        plane_normal_mm: spec.plane_normal_mm,
-        rotation_rad: spec.rotation_rad,
-        on_plane_mm: spec.on_plane_mm,
-        depth_mm: spec.depth_mm,
-        offset_start_mm: spec.offset_start_mm,
-        spacings_mm: spec.spacings_mm,
-        row_spacings_mm: spec.row_spacings_mm,
-        length_mm: spec.length_mm,
-        washer_under_head: spec.washer_under_head,
-        washer_under_nut: spec.washer_under_nut,
-    }
-}
-
 /// Reads every prim of the pinned stage and decodes the plates and their derived meshes.
 pub(crate) fn decode(
     reader: &Reader,
@@ -1268,7 +1249,7 @@ fn decode_observing(
             // its bolts from the picture.
             Some("connection")
                 if property(prim, "steel:connection:type").and_then(text) == Some("bolt_group")
-                    && property(prim, "steel:bolt:fastener").is_some() =>
+                    && property(prim, "steel:bolt:point1Mm").is_some() =>
             {
                 other += 1;
                 bolt_views.push(crate::bolt::bolt_group_of(prim, id, &ids)?);
