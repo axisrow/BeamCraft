@@ -194,8 +194,10 @@ fn refused(field: &'static str, message: &'static str) -> FastenerFailure {
 /// The bearing face of the head assembly — the washer's joint face when there is one, the
 /// head's own face otherwise — is the plane z = 0, where the placement puts the group's
 /// bearing point (bolt amendment section 4). The head washer and the head stack on the
-/// **outside** of the joint, below the bearing plane; the shank starts inside the head and
-/// runs along +Z through the joint, and the nut stack hangs downward from the thread tip:
+/// **outside** of the joint, below the bearing plane; the shank starts at the head's joint
+/// face, so it never runs inside the head, and runs along +Z through the joint to the thread
+/// tip, which stays `length_mm` above the head's far face. The nut stack hangs downward from
+/// the thread tip:
 /// the tip protrudes past the nut and the nut washer sits under the nut, so a length that
 /// covers the grip and the hardware seats the washer exactly on the far plate. Stacking the
 /// head into the joint instead put it inside the supported plates and floated the nut on
@@ -230,10 +232,18 @@ pub fn build(
         0.0
     };
     // The head's far face: the washer and the head live below the bearing plane (outside the
-    // joint) and the shank starts there, so it crosses the whole head on its way through the
-    // joint — the shank-through-head overlap the union volume subtracts is preserved.
+    // joint). The length runs from there to the thread tip; the shank itself starts at the
+    // head's joint face, so no solid overlaps another and the head shows no shank inside it.
     let head_base = -(under_head + spec.head_height_mm);
     let shank_end = head_base + length_mm;
+    let shank_base = -under_head;
+    let shank_height = length_mm - spec.head_height_mm;
+    if shank_height < ABSOLUTE_FLOOR_MM {
+        return Err(refused(
+            "length_mm",
+            "the length does not reach past the head",
+        ));
+    }
     let mut components = Vec::new();
     let mut push = |component: ComponentKind,
                     z_offset_mm: f64,
@@ -280,9 +290,9 @@ pub fn build(
     let (outer, approximation) = ring(spec.nominal_diameter_mm / 2.0)?;
     push(
         ComponentKind::Shank,
-        head_base,
-        length_mm,
-        extrude(&outer, &[], length_mm),
+        shank_base,
+        shank_height,
+        extrude(&outer, &[], shank_height),
         Some(approximation),
     )?;
     if spec.kind == FastenerKind::Bolt {
@@ -458,12 +468,13 @@ mod tests {
         let nut = of(&build, ComponentKind::Nut);
         let top = of(&build, ComponentKind::WasherNut);
         // The washer bears on the plane z = 0 (the joint face); the head is outside the joint,
-        // below it, the shank starts inside the head and runs through the joint, and the nut
-        // stack hangs downward from the thread tip (37): washer nut 14.2..17.2, nut 17.2..32.
+        // below it, the shank starts at the head's joint face (under the washer) and runs
+        // through the joint to the tip (37), and the nut stack hangs downward from the tip:
+        // washer nut 14.2..17.2, nut 17.2..32.
         assert_eq!(washer.z_offset_mm, -3.0);
         assert_eq!(head.z_offset_mm, -13.0);
-        assert_eq!(shank.z_offset_mm, -13.0);
-        assert_eq!(shank.height_mm, 50.0);
+        assert_eq!(shank.z_offset_mm, -3.0);
+        assert_eq!(shank.height_mm, 40.0);
         assert_eq!(nut.z_offset_mm, 17.2);
         assert_eq!(top.z_offset_mm, 14.2);
         assert_eq!(build.components.len(), 5);
@@ -475,7 +486,8 @@ mod tests {
         // The head occupies the band below the bearing plane; its joint face is z = 0, the
         // tip is at 40 and the nut hangs 5 mm of protrusion plus its own height below it.
         assert_eq!(of(&build, ComponentKind::Head).z_offset_mm, -10.0);
-        assert_eq!(of(&build, ComponentKind::Shank).z_offset_mm, -10.0);
+        assert_eq!(of(&build, ComponentKind::Shank).z_offset_mm, 0.0);
+        assert_eq!(of(&build, ComponentKind::Shank).height_mm, 40.0);
         assert_eq!(of(&build, ComponentKind::Nut).z_offset_mm, 20.2);
         assert_eq!(build.components.len(), 3);
     }
@@ -499,6 +511,15 @@ mod tests {
                 .iter()
                 .any(|s| matches!(s.component, ComponentKind::Nut | ComponentKind::WasherNut))
         );
+    }
+
+    #[test]
+    fn a_length_that_ends_inside_the_head_is_refused() {
+        // The head is 10 mm high: the shank must reach past it.
+        let error = refusal(build(&bolt(), 10.0, false, false));
+        assert_eq!(error.field, "length_mm");
+        let short = build(&bolt(), 12.0, false, false).unwrap();
+        assert_eq!(of(&short, ComponentKind::Shank).height_mm, 2.0);
     }
 
     #[test]

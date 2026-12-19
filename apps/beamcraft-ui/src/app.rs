@@ -11,6 +11,7 @@
 pub mod annotation_panel;
 mod array_panel;
 mod assembly_panel;
+mod bolt_catalog;
 mod bolt_panel;
 mod contour_grips;
 mod creation_panel;
@@ -281,6 +282,7 @@ pub struct App {
     /// The A10 directional pass bench: the picked bent plate, the form and its commit job.
     pass: pass_panel::Panel,
     /// The V19 Bolt bench: the picked parts and points, the form and its jobs.
+    bolt_catalog: bolt_catalog::State,
     bolt: bolt_panel::Panel,
     /// The Assemblies bench (#844).
     assembly: assembly_panel::Panel,
@@ -669,7 +671,6 @@ pub(super) fn profile_row(
     choices: &[Choice],
     required: bool,
 ) -> bool {
-    let mut open_catalog = false;
     let selected = current
         .as_ref()
         .map(|digest| {
@@ -682,12 +683,13 @@ pub(super) fn profile_row(
             )
         })
         .unwrap_or_else(|| if required { "choose…" } else { "none" }.to_owned());
-    crate::kit::prop_row(ui, "Profile", |ui| {
-        ui.horizontal(|ui| {
-            let button_width = 26.0;
-            let bounds = ui.available_width() - button_width - ui.spacing().item_spacing.x;
+    catalog_row(
+        ui,
+        "Profile",
+        "Open Profile Catalogue (browse, preview & create profiles)",
+        |ui, width| {
             egui::ComboBox::from_id_salt(id)
-                .width(bounds.max(0.0))
+                .width(width)
                 .truncate()
                 .selected_text(selected)
                 .show_ui(ui, |ui| {
@@ -702,12 +704,29 @@ pub(super) fn profile_row(
                         );
                     }
                 });
+        },
+    )
+}
+
+/// Shared property picker with the same catalogue button and spacing for every definition.
+fn catalog_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    tip: &str,
+    picker: impl FnOnce(&mut egui::Ui, f32),
+) -> bool {
+    let mut open_catalog = false;
+    crate::kit::prop_row(ui, label, |ui| {
+        ui.horizontal(|ui| {
+            let button_width = 26.0;
+            let bounds = ui.available_width() - button_width - ui.spacing().item_spacing.x;
+            picker(ui, bounds.max(0.0));
             if ui
                 .add_sized(
                     [button_width, ui.spacing().interact_size.y],
                     egui::Button::new("…"),
                 )
-                .on_hover_text("Open Profile Catalogue (browse, preview & create profiles)")
+                .on_hover_text(tip)
                 .clicked()
             {
                 open_catalog = true;
@@ -1303,6 +1322,7 @@ impl App {
             weld: weld_panel::Panel::empty(),
             fit: fit_panel::Panel::empty(),
             pass: pass_panel::Panel::empty(),
+            bolt_catalog: Default::default(),
             bolt: bolt_panel::Panel::empty(),
             assembly: assembly_panel::Panel::empty(),
             numbering: numbering_panel::Panel::empty(),
@@ -1828,6 +1848,9 @@ impl App {
         self.sync_grid_selection();
         if !self.source.read_only() && self.loaded.is_some() && self.perf.is_none() {
             self.assembly_load();
+            if self.source.store.is_dir() {
+                self.bolt_load();
+            }
         }
         if std::mem::take(&mut self.reload_queued) {
             self.reload();
@@ -2311,6 +2334,14 @@ impl App {
             self.edit_note = Some(Err("Select an element first.".into()));
             return;
         }
+        let selected_ids = self.selection_ids();
+        if selected_ids.is_empty()
+            || selected_ids
+                .iter()
+                .all(|id| self.unreadable_kind(id).is_some())
+        {
+            return;
+        }
         if kind == EditKind::Move
             && let Some((axis, end)) = self.editor.axis_point()
             && let Some(selected) = self.editor.selected()
@@ -2415,12 +2446,46 @@ impl App {
             return;
         }
         let ids = self.selection_ids();
+        if armed.kind == EditKind::Copy {
+            let parsed = ids
+                .iter()
+                .map(|id| ElementId::parse(id))
+                .collect::<Result<Vec<_>, _>>();
+            let sources = match parsed {
+                Ok(sources) if !sources.is_empty() => sources,
+                Ok(_) => return,
+                Err(error) => {
+                    self.edit_note = Some(Err(error.to_string()));
+                    return;
+                }
+            };
+            if !self.editor.begin_batch() {
+                return;
+            }
+            let request = beamcraft_commands::worker::CopySelection {
+                store: self.source.store.clone(),
+                actor: self.source.actor.clone(),
+                sources,
+                offset_mm: beamcraft_commands::edit::translation_between(from, point),
+            };
+            self.spawn_edit_task(false, move || {
+                command::commit_copy_selection(&command::model_worker()?, request)
+            });
+            return;
+        }
         if ids.len() > 1 {
             if armed.kind == EditKind::Move && from == point {
                 return;
             }
-            let count = ids.len();
-            let edits: Result<Vec<_>, _> = ids
+            let part_ids: Vec<String> = ids
+                .into_iter()
+                .filter(|id| self.unreadable_kind(id).is_none())
+                .collect();
+            if part_ids.is_empty() {
+                return;
+            }
+            let count = part_ids.len();
+            let edits: Result<Vec<_>, _> = part_ids
                 .into_iter()
                 .map(|id| {
                     self.editor
@@ -2664,8 +2729,6 @@ impl App {
             || self.fit.commit_job.is_some()
             || self.pass.commit_job.is_some()
             || self.bolt.commit_job.is_some()
-            || self.bolt.groups_job.is_some()
-            || self.bolt.spec_job.is_some()
             || self.assembly.commit_job.is_some()
             || self.numbering.approve_job.is_some()
             || self.reference.commit_job.is_some()
@@ -2888,26 +2951,38 @@ impl App {
     /// element, named from the bolt listing when it is loaded. `None` for anything else, whose
     /// unreadable details stay an error.
     fn unreadable_kind(&self, id: &str) -> Option<(&'static str, String)> {
-        let loaded = self.loaded.as_ref()?;
         let wanted = beamcraft_model::id::ElementId::parse(id).ok()?;
+        if let Some(group) = self.bolt.groups.iter().find(|group| group.id == wanted) {
+            return Some(("bolt group", group.name.clone()));
+        }
+        let loaded = self.loaded.as_ref()?;
         let entry = loaded
             .snapshot
             .elements()
             .iter()
             .find(|entry| entry.id == wanted)?;
         match entry.kind {
-            beamcraft_engine::ElementKind::Connection => {
-                let name = self
-                    .bolt
-                    .groups
-                    .iter()
-                    .find(|group| group.id == wanted)
-                    .map(|group| group.name.clone())
-                    .unwrap_or_default();
-                Some(("bolt group", name))
-            }
+            beamcraft_engine::ElementKind::Connection => Some(("bolt group", String::new())),
             _ => None,
         }
+    }
+
+    /// Selects a placed bolt or hole group directly and opens its properties on the Select bench.
+    pub(super) fn select_bolt_group(&mut self, id: &str, name: &str) {
+        self.clear_contour_corner();
+        self.selected_many.clear();
+        self.reset_part_properties();
+        self.editor
+            .select_kind(id.to_owned(), "bolt group", name.to_owned());
+        self.edit_note = None;
+        self.props_note = None;
+        self.props.load(
+            id,
+            Err(ToolError::local(
+                "NOT_A_PART",
+                "bolt group properties are read from the bolt listing",
+            )),
+        );
     }
 
     /// The read-only properties of a picked body of a received IFC file: exactly what the
@@ -3187,6 +3262,41 @@ impl App {
                         });
                     });
                 });
+            }
+            if let Ok(part_id) = ElementId::parse(&details.id) {
+                let attached: Vec<(String, String, bool)> = self
+                    .bolt
+                    .groups
+                    .iter()
+                    .filter(|group| group.parts.contains(&part_id))
+                    .map(|group| {
+                        (
+                            group.id.to_string(),
+                            group.name.clone(),
+                            group.spec.hole_mode == "only",
+                        )
+                    })
+                    .collect();
+                if !attached.is_empty() {
+                    let mut pick_group = None;
+                    crate::kit::section(ui, "part", "Bolt & hole groups", true, |ui| {
+                        for (gid, gname, hole_only) in &attached {
+                            let kind_label = if *hole_only { "Holes" } else { "Bolts" };
+                            crate::kit::prop_row(ui, kind_label, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(gname);
+                                    if ui.small_button("Select").clicked() {
+                                        pick_group = Some((gid.clone(), gname.clone()));
+                                    }
+                                });
+                            });
+                        }
+                    });
+                    if let Some((gid, gname)) = pick_group {
+                        self.select_bolt_group(&gid, &gname);
+                        return;
+                    }
+                }
             }
             let base = self.props.baseline().clone();
             let open_profile = ui
@@ -4647,6 +4757,7 @@ impl App {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        self.picker.show_folder(ui.ctx());
         self.poll_picker();
         let picking = self.picker.pending();
         if picking {
@@ -4719,7 +4830,8 @@ impl eframe::App for App {
         } else if ui.input(|i| i.key_pressed(egui::Key::Escape))
             && !(wants_text
                 || self.other_command_running()
-                || self.profile_catalog.open && ui.ctx().embed_viewports())
+                || (self.profile_catalog.open || self.bolt_catalog.open)
+                    && ui.ctx().embed_viewports())
         {
             self.handle_escape();
         }
@@ -4750,6 +4862,7 @@ impl eframe::App for App {
                 self.menu_page(ui);
                 if !ctx.embed_viewports() {
                     self.show_profile_catalog(&ctx);
+                    self.show_bolt_catalog(&ctx);
                 }
                 return;
             }
@@ -4764,6 +4877,7 @@ impl eframe::App for App {
             self.details_window(&ctx);
             self.numbering_preview_window(&ctx);
             self.show_profile_catalog(&ctx);
+            self.show_bolt_catalog(&ctx);
             self.publish_dialog(&ctx);
             self.sheet_editor.window(&ctx, self.source.actor.as_deref());
             self.drawing_manager.window(
@@ -7872,6 +7986,22 @@ pub(crate) mod tests {
             plate(&store, "019a7bf0-0000-7000-8000-00000071b001", "0"),
             plate(&store, "019a7bf0-0000-7000-8000-00000071b002", "10"),
         );
+        run(
+            &store,
+            &[
+                "create-grid",
+                "--name",
+                "Bolt layout",
+                "--u-expression",
+                "150 250",
+                "--v-expression",
+                "250",
+                "--u-span",
+                "0,500",
+                "--v-span",
+                "0,1000",
+            ],
+        );
         let (hand_a, hand_b) = (
             plate(&hand, "019a7bf0-0000-7000-8000-00000071b101", "0"),
             plate(&hand, "019a7bf0-0000-7000-8000-00000071b102", "10"),
@@ -7907,6 +8037,7 @@ pub(crate) mod tests {
                     app.status_bar(ui);
                     app.inspector(ui);
                     app.project_browser(ui);
+                    app.show_bolt_catalog(ui.ctx());
                     egui::CentralPanel::default().show(ui, |_| {});
                 },
             );
@@ -7990,6 +8121,74 @@ pub(crate) mod tests {
             )
         };
         assert!(pinned.is_ok(), "{:?}", pinned.err());
+        // Browse without changing the form, then explicitly accept the selected definition.
+        let catalog_button = frame(&mut app, vec![])
+            .into_iter()
+            .find(|(text, _)| text == "Bolt catalogue")
+            .unwrap()
+            .1;
+        frame(&mut app, click(catalog_button));
+        assert!(app.bolt_catalog.open);
+        frame(&mut app, vec![]);
+        let row = frame(&mut app, vec![])
+            .into_iter()
+            .find(|(text, _)| text.ends_with("ISO-M16"))
+            .unwrap()
+            .1;
+        frame(&mut app, click(row));
+        assert_eq!(app.bolt.designation, "ISO-M12");
+        let select = frame(&mut app, vec![])
+            .into_iter()
+            .find(|(text, _)| text == "Select bolt")
+            .unwrap()
+            .1;
+        frame(&mut app, click(select));
+        assert!(!app.bolt_catalog.open);
+        assert_eq!(app.bolt.designation, "ISO-M16");
+        assert_eq!(app.bolt.spec, pinned.ok());
+        let inspection = beamcraft_commands::view::inspect_store(store.to_str().unwrap()).unwrap();
+        app.grid_scene = crate::grid::GridScene::from_guides(
+            beamcraft_commands::view::guides(&inspection).unwrap(),
+        )
+        .unwrap();
+        app.set_grids_shown(true);
+        app.selection
+            .set(beamcraft_engine::query::pick::SelectionClass::Grids, true);
+        let origin = app.view_origin();
+        let plane = beamcraft_engine::work_plane::WorkPlane::parallel("xy", 0.0).unwrap();
+        let camera = crate::camera::Camera::aligned_to(plane, origin, 2000.0, 2000.0).unwrap();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::splat(720.0));
+        let pane = app.views.active_pane_mut().unwrap();
+        pane.camera = camera;
+        pane.body = rect;
+        let key = pane.key;
+        let view = camera.view(1.0).unwrap();
+        let viewport_ctx = egui::Context::default();
+        let viewport_frame = |app: &mut App, events| {
+            viewport_ctx
+                .run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(rect),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        app.construction_keyboard(ui.ctx());
+                        let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+                        app.pane_input(
+                            ui,
+                            &super::work_area::PaneDraw {
+                                key,
+                                response,
+                                view,
+                            },
+                        );
+                    },
+                )
+                .drop_without_applying_deltas();
+        };
+        let project = |point| crate::grid::project(point, rect, &view, origin).unwrap();
+        viewport_frame(&mut app, vec![]);
         // The picks resolve on the snapshot on screen. The low plate is picked through its side
         // face (the upper plate hides it from above), the high one through its top.
         let ray = |x, y| crate::edit::Ray {
@@ -8002,20 +8201,51 @@ pub(crate) mod tests {
         };
         app.bolt_click(side);
         assert_eq!(app.bolt.parts.first().map(String::as_str), Some(a.as_str()));
-        app.bolt_click(ray(500.0, 250.0));
+        viewport_frame(&mut app, click(project([500.0, 250.0, 0.0])));
         assert_eq!(app.bolt.parts.last().map(String::as_str), Some(b.as_str()));
         assert!(app.finish_bolt_parts());
-        // The two points lie on the active work plane, as a placement click resolves them.
+        // The same grid line is available for snapping during placement and for ordinary
+        // selection after leaving the tool. Click slightly off the first intersection.
+        for kind in beamcraft_engine::query::pick::SnapKind::ALL {
+            app.selection.set_snap(
+                kind,
+                kind == beamcraft_engine::query::pick::SnapKind::GridIntersection,
+            );
+        }
+        app.selection.snap_nearest = false;
+        app.tools.plane = Some(plane);
+        let first = project([150.0, 250.0, 0.0]) + egui::vec2(2.0, 0.0);
+        assert!(
+            app.grid_scene
+                .hit_test(rect, &view, origin, first, None)
+                .is_some()
+        );
+        viewport_frame(&mut app, click(first));
+        assert_eq!(app.bolt.point1, Some([150.0, 250.0, 0.0]));
+        assert!(app.grid_edit.is_none());
+        assert_eq!(app.bench, super::workbench::Bench::Bolt);
+        viewport_frame(
+            &mut app,
+            vec![egui::Event::PointerMoved(project([400.0, 250.0, 0.0]))],
+        );
+        assert_eq!(app.member_cursor, Some([400.0, 250.0, 0.0]));
+        viewport_frame(&mut app, vec![egui::Event::Text("250".into())]);
+        assert_eq!(app.distance_input, "250");
+        viewport_frame(
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert_eq!(app.bolt.point2, Some([400.0, 250.0, 0.0]));
+        assert!(app.distance_input.is_empty());
         for kind in beamcraft_engine::query::pick::SnapKind::ALL {
             app.selection.set_snap(kind, false);
         }
-        app.selection.snap_nearest = false;
-        app.tools.plane =
-            Some(beamcraft_engine::work_plane::WorkPlane::parallel("xy", 0.0).unwrap());
-        app.bolt_click(ray(150.0, 250.0));
-        assert_eq!(app.bolt.point1, Some([150.0, 250.0, 0.0]));
-        app.bolt_click(ray(400.0, 250.0));
-        assert_eq!(app.bolt.point2, Some([400.0, 250.0, 0.0]));
         app.bolt.name = "Bolts 1".into();
         app.bolt.library = library.to_string_lossy().into_owned();
         app.bolt.designation = "SYN-BOLT-12x50".into();
@@ -8201,7 +8431,8 @@ pub(crate) mod tests {
         assert!(app.finish_bolt_parts());
         app.bolt_click(ray(150.0, 250.0));
         app.bolt_click(ray(400.0, 250.0));
-        app.bolt.spacings = "0".into();
+        // A lone 0 is one bolt per row; a zero inside a list is refused.
+        app.bolt.spacings = "0 80".into();
         let create_now = frame(&mut app, vec![])
             .iter()
             .find(|(text, _)| text == "Create bolts")
@@ -8239,6 +8470,11 @@ pub(crate) mod tests {
         frame(&mut app, click(cancel));
         assert_eq!(app.bench, super::workbench::Bench::Select);
         assert!(app.bolt.parts.is_empty() && app.bolt.point1.is_none() && app.bolt.note.is_none());
+        viewport_frame(&mut app, click(first));
+        assert!(
+            app.grid_edit.is_some(),
+            "ordinary selection can pick the grid"
+        );
         assert_eq!(
             run(&store, &["bolts"])
                 .get("bolt_groups")
@@ -8247,6 +8483,111 @@ pub(crate) mod tests {
                 .ok(),
             Some(1),
             "the cancel published nothing"
+        );
+        // Dependent bolt copying in the UI: copying one plate alone does not copy the 2-plate
+        // bolt group, whereas copying both connected plates together copies the bolt group too.
+        let wait_edit = |app: &mut App| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while app.edit_job.is_some() && std::time::Instant::now() < deadline {
+                app.poll_edit();
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(app.edit_job.is_none(), "the copy job timed out");
+        };
+        app.grid_edit = None;
+        app.selected_many.clear();
+        app.editor.select(crate::edit::ElementInfo {
+            id: a.clone(),
+            kind: "plate".into(),
+            name: "A".into(),
+            translation_mm: [0.0, 0.0, 0.0],
+            contour: None,
+        });
+        app.arm_two_point(crate::edit::EditKind::Copy);
+        app.accept_two_point([0.0, 0.0, 0.0]);
+        app.accept_two_point([0.0, 700.0, 0.0]);
+        wait_edit(&mut app);
+        assert_eq!(
+            run(&store, &["bolts"])
+                .get("bolt_groups")
+                .and_then(|j| j.array())
+                .map(|g| g.len())
+                .ok(),
+            Some(1),
+            "copying one plate of a 2-plate joint must not copy the bolt group"
+        );
+        app.selected_many = vec![a.clone(), b.clone()];
+        app.arm_two_point(crate::edit::EditKind::Copy);
+        app.accept_two_point([0.0, 0.0, 0.0]);
+        app.accept_two_point([0.0, 1400.0, 0.0]);
+        wait_edit(&mut app);
+        assert_eq!(
+            run(&store, &["bolts"])
+                .get("bolt_groups")
+                .and_then(|j| j.array())
+                .map(|g| g.len())
+                .ok(),
+            Some(2),
+            "copying all connected plates copies the bolt group automatically"
+        );
+        // The `Bolt holes` ribbon button creates a single-part hole-only group (`Create holes`).
+        let bolt_holes_btn = frame(&mut app, vec![])
+            .iter()
+            .find(|(text, _)| text == "Bolt holes")
+            .map(|(_, pos)| *pos)
+            .expect("the Steel ribbon shows Bolt holes");
+        frame(&mut app, click(bolt_holes_btn));
+        assert_eq!(app.bench, super::workbench::Bench::Bolt);
+        assert!(app.bolt.hole_only_tool);
+        app.bolt_click(side);
+        assert_eq!(app.bolt.parts, vec![a.clone()]);
+        assert!(app.finish_bolt_parts(), "1 part finishes cleanly");
+        app.bolt_click(ray(150.0, 120.0));
+        app.bolt_click(ray(400.0, 120.0));
+        // A hole group names no fastener: only the hole diameter is given.
+        app.bolt.library.clear();
+        app.bolt.designation.clear();
+        app.bolt.hole_diameter = "18".into();
+        app.bolt.spacings = "150".into();
+        // The hole form lists hole properties only: no fastener, washers or bolt wording.
+        let shown = frame(&mut app, vec![]);
+        for wanted in ["New holes", "Diameter, mm", "Hole type", "Hole dist X, mm"] {
+            assert!(shown.iter().any(|(text, _)| text == wanted), "{wanted}");
+        }
+        for unwanted in [
+            "Fastener",
+            "Standard",
+            "Clearance, mm",
+            "Washer under head",
+            "Bolt dist X, mm",
+            "Create bolts",
+        ] {
+            assert!(
+                !shown.iter().any(|(text, _)| text == unwanted),
+                "{unwanted}"
+            );
+        }
+        let create_holes = shown
+            .iter()
+            .find(|(text, _)| text == "Create holes")
+            .map(|(_, pos)| *pos)
+            .expect("the Bolt holes mode shows Create holes");
+        frame(&mut app, click(create_holes));
+        wait(&mut app);
+        assert!(matches!(app.bolt.note, Some(Ok(_))), "{:?}", app.bolt.note);
+        let groups_after = run(&store, &["bolts"]);
+        let listed_after = groups_after
+            .get("bolt_groups")
+            .and_then(|j| j.array())
+            .unwrap();
+        assert_eq!(listed_after.len(), 3);
+        assert!(
+            listed_after
+                .iter()
+                .any(|g| value(g, "hole_mode").as_deref() == Some("only")
+                    && value(g, "hole_diameter_mm").as_deref() == Some("18")
+                    && strings(g, "parts") == [a.as_str()]),
+            "1-part hole group of its own diameter must be committed"
         );
         drop(app);
         std::fs::remove_dir_all(root).unwrap();
@@ -8454,50 +8795,72 @@ pub(crate) mod tests {
                 },
             ]
         };
-        app.set_bench(super::workbench::Bench::Bolt);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while app.bolt.groups_job.is_some() && std::time::Instant::now() < deadline {
-            app.poll_bolt();
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert!(
-            app.bolt.groups_job.is_none(),
-            "the groups listing timed out"
+        let wait_for_model = |app: &mut App| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while app.bolt.commit_job.is_some()
+                || app.bolt.groups_job.is_some()
+                || app.bolt.catalogue_job.is_some()
+                || app.reload_job.is_some()
+            {
+                assert!(std::time::Instant::now() < deadline, "bolt edit timed out");
+                app.poll_bolt();
+                app.poll_reload();
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+        let target = group_id(&store);
+        app.set_bench(super::workbench::Bench::Select);
+        app.editor
+            .select_kind(target.clone(), "bolt group", "G1".into());
+        app.props.load(
+            &target,
+            Err(ToolError::local("NOT_FOUND", "no part properties")),
         );
-        assert_eq!(app.bolt.groups.len(), 1);
-        // Loading the listed group fills the form with the stored spec, as the combo's click
-        // does.
-        let listed = app.bolt.groups.first().cloned().unwrap();
-        app.bolt.load_group(&listed);
-        assert_eq!(
-            app.bolt.edit_target.as_deref(),
-            Some(group_id(&store).as_str())
-        );
+        app.bolt_load();
+        wait_for_model(&mut app);
+        // Selecting the bolt group fills its Properties form with the stored spec and shows
+        // pure properties without inline prose hints; Copy/Move shortcuts never arm a two-point
+        // line picker on a bolt group.
+        let initial_labels = frame(&mut app, vec![]);
+        wait_for_model(&mut app);
+        let initial_labels = if initial_labels
+            .iter()
+            .any(|(t, _)| t == "Reading the bolt group…")
+        {
+            frame(&mut app, vec![])
+        } else {
+            initial_labels
+        };
+        assert_eq!(app.bolt.edit_target.as_deref(), Some(target.as_str()));
         assert_eq!(app.bolt.name, "G1");
         assert_eq!(app.bolt.parts, store_parts);
         assert_eq!(app.bolt.point1, Some([100.0, 250.0, 0.0]));
         assert_eq!(app.bolt.offset_start, "50");
         assert_eq!(app.bolt.spacings, "150");
         assert_eq!(app.bolt.normal, Some([0.0, 0.0, 1.0]));
-        assert!(frame(&mut app, vec![]).iter().any(|(text, _)| text == "G1"));
-        // The edit moves the offset start and adds a fastener; Update group runs the same
-        // `update-bolt-group` a user types.
+        assert!(
+            !initial_labels
+                .iter()
+                .any(|(text, _)| text.contains("Type 3*100 150")),
+            "properties keep prose hints in tooltips, not inline rows"
+        );
+        app.arm_two_point(crate::edit::EditKind::Copy);
+        assert!(app.two_point.is_none());
+        app.arm_two_point(crate::edit::EditKind::Move);
+        assert!(app.two_point.is_none());
+
+        // Editing in Properties and clicking Apply runs the same `update-bolt-group` a user types.
         app.bolt.offset_start = "70".into();
         app.bolt.spacings = "120,130".into();
         let edit_labels = frame(&mut app, vec![]);
-        let update = edit_labels
+        let apply_pos = edit_labels
             .iter()
-            .find(|(text, _)| text == "Update group")
+            .find(|(text, _)| text == "Apply")
             .map(|(_, pos)| *pos)
-            .unwrap_or_else(|| panic!("the edit form shows Update group, got {:?}", edit_labels));
-        frame(&mut app, click(update));
-        assert!(app.bolt.commit_job.is_some(), "the click starts the update");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while app.bolt.commit_job.is_some() && std::time::Instant::now() < deadline {
-            app.poll_bolt();
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert!(app.bolt.commit_job.is_none(), "the update timed out");
+            .unwrap_or_else(|| panic!("bolt properties show Apply, got {:?}", edit_labels));
+        frame(&mut app, click(apply_pos));
+        assert!(app.bolt.commit_job.is_some(), "Apply starts the update");
+        wait_for_model(&mut app);
         assert!(matches!(app.bolt.note, Some(Ok(_))), "{:?}", app.bolt.note);
         let value = |json: &beamcraft_json::Json, key: &str| {
             json.get(key)
@@ -8521,9 +8884,6 @@ pub(crate) mod tests {
         assert_eq!(value(&made, "offset_start_mm").as_deref(), Some("70"));
         assert_eq!(value(&made, "count").as_deref(), Some("3"));
         assert_eq!(strings(&made, "spacings_mm"), ["120", "130"]);
-        // The same command by hand saves the same edit: every user-visible field agrees. The
-        // hand update carries the bench's new values and names no library entry, keeping the
-        // pinned definition as the bench's update does.
         let hand_target = group_id(&hand);
         run(
             &hand,
@@ -8588,46 +8948,34 @@ pub(crate) mod tests {
         ] {
             assert_eq!(strings(&made, key), strings(&by_hand, key), "{key}");
         }
-        // A repin without the library fields refuses in the form and starts no command. The
-        // update refreshed the groups listing; the buttons wait for it.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while app.bolt.groups_job.is_some() && std::time::Instant::now() < deadline {
-            app.poll_bolt();
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        app.bolt.repin = true;
-        // The update cleared the picks; reload the group from the refreshed listing so the
-        // form is complete again, then ask for a repin with no library named.
-        let listed = app.bolt.groups.first().cloned().unwrap();
-        let target = listed.id.to_string();
-        app.bolt.load_group(&listed);
+        frame(&mut app, vec![]);
         assert_eq!(app.bolt.edit_target.as_deref(), Some(target.as_str()));
+        assert_eq!(app.bolt.parts, store_parts);
         app.bolt.repin = true;
         // A repin takes the catalogue's entry: with no fastener chosen the form refuses.
         app.bolt.catalogue_job = None;
-        app.bolt.designation.clear();
-        let update_now = frame(&mut app, vec![])
+        let saved_designation = std::mem::take(&mut app.bolt.designation);
+        let apply_now = frame(&mut app, vec![])
             .iter()
-            .find(|(text, _)| text == "Update group")
+            .find(|(text, _)| text == "Apply")
             .map(|(_, pos)| *pos)
-            .expect("the edit form still shows Update group");
-        frame(&mut app, click(update_now));
+            .expect("bolt properties still show Apply");
+        frame(&mut app, click(apply_now));
         assert!(app.bolt.commit_job.is_none(), "the form refused the repin");
         let refused = match &app.bolt.note {
             Some(Err(message)) => message.clone(),
             other => panic!("a repin without a fastener must refuse, got {other:?}"),
         };
         assert!(refused.contains("Fastener"), "{refused}");
-        // New group returns the bench to the create flow.
         app.bolt.repin = false;
-        let new_group = frame(&mut app, vec![])
-            .iter()
-            .find(|(text, _)| text == "New group")
-            .map(|(_, pos)| *pos)
-            .expect("the edit form shows New group");
-        frame(&mut app, click(new_group));
+        app.bolt.designation = saved_designation;
+        app.bolt.note = None;
+
+        // Switching to the Bolt bench enters clean creation mode without keeping the edited group.
+        app.set_bench(super::workbench::Bench::Bolt);
         assert!(app.bolt.edit_target.is_none());
         assert!(app.bolt.parts.is_empty());
+        wait_for_model(&mut app);
         assert_eq!(
             run(&store, &["bolts"])
                 .get("bolt_groups")
@@ -8637,6 +8985,150 @@ pub(crate) mod tests {
             Some(1),
             "the update remained one atomic edit"
         );
+
+        app.set_bench(super::workbench::Bench::Select);
+        app.editor
+            .select_kind(target.clone(), "bolt group", "G1".into());
+        app.props.load(
+            &target,
+            Err(ToolError::local("NOT_FOUND", "no part properties")),
+        );
+        let selected = std::slice::from_ref(&target);
+        let centre_count = |app: &mut App| {
+            let snapshot = &app.loaded.as_ref().unwrap().snapshot;
+            let centres = app.bolt.selected_centres(selected, snapshot);
+            centres.first().map(|group| group.bearings_mm.len())
+        };
+        assert_eq!(centre_count(&mut app), Some(3));
+        frame(&mut app, vec![]);
+        let apply = |app: &mut App| {
+            let labels = frame(app, vec![]);
+            let (_, pos) = labels.iter().find(|(text, _)| text == "Apply").unwrap();
+            frame(app, click(*pos));
+            assert!(
+                app.bolt.commit_job.is_some(),
+                "Apply starts the property edit"
+            );
+        };
+        let before = app.props.head_stamp().cloned().unwrap();
+        // Closely spaced rows cause overlapping holes. Keep the previous revision, show the
+        // reason beside Apply and keep the typed value so it can be corrected.
+        app.bolt.row_spacings = "5".into();
+        apply(&mut app);
+        wait_for_model(&mut app);
+        assert!(
+            frame(&mut app, vec![])
+                .iter()
+                .any(|(text, _)| { text.contains("Bolt holes must fit inside the plate") })
+        );
+        assert_eq!(app.props.head_stamp(), Some(&before));
+        assert_eq!(app.bolt.row_spacings, "5");
+        assert_eq!(centre_count(&mut app), Some(3));
+
+        app.bolt.row_spacings = "70".into();
+        apply(&mut app);
+        wait_for_model(&mut app);
+        assert!(
+            frame(&mut app, vec![])
+                .iter()
+                .any(|(text, _)| text == "Updated bolt group.")
+        );
+        assert_eq!(
+            app.props.head_stamp().unwrap().sequence,
+            before.sequence + 1
+        );
+        assert_eq!(app.bolt.row_spacings, "70");
+        let snapshot = &app.loaded.as_ref().unwrap().snapshot;
+        let centres = app.bolt.selected_centres(selected, snapshot);
+        let group = centres.first().unwrap();
+        assert_eq!(group.point1_mm, [100.0, 250.0, 0.0]);
+        assert_eq!(group.point2_mm, [600.0, 250.0, 0.0]);
+        assert_eq!(group.bearings_mm.len(), 6);
+        assert!(group.bearings_mm.contains(&[170.0, 215.0, 0.0]));
+        assert!(group.bearings_mm.contains(&[170.0, 285.0, 0.0]));
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 600.0));
+        let origin = app.view_origin();
+        let plane = beamcraft_engine::work_plane::WorkPlane::new(
+            [500.0, 250.0, 0.0],
+            [1., 0., 0.],
+            [0., 1., 0.],
+        )
+        .unwrap();
+        let pane = app.views.active_pane_mut().unwrap();
+        pane.camera = crate::camera::Camera::aligned_to(plane, origin, 1200.0, 1200.0).unwrap();
+        let key = pane.key;
+        let drawn = egui::Context::default().run_ui(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                ..Default::default()
+            },
+            |ui| {
+                let response = ui.allocate_rect(rect, egui::Sense::click());
+                app.draw_pane(ui, key, rect, response, None).unwrap();
+            },
+        );
+        assert_eq!(
+            drawn
+                .shapes
+                .iter()
+                .filter(|shape| {
+                    matches!(&shape.shape, egui::Shape::Circle(circle) if circle.radius == 4.0)
+                })
+                .count(),
+            6,
+            "the selected group draws one centre marker per fastener"
+        );
+        assert_eq!(
+            drawn
+                .shapes
+                .iter()
+                .filter(|shape| {
+                    matches!(
+                        &shape.shape,
+                        egui::Shape::Rect(rect) if rect.rect.size() == egui::Vec2::splat(8.0)
+                    )
+                })
+                .count(),
+            2,
+            "the selected group draws distinct start and end point handles"
+        );
+        drawn.drop_without_applying_deltas();
+        // Convert the same two-row group in both directions. Its original synthetic
+        // fastener is absent from the project catalogue, but its pin supplies the diameter.
+        let labels = frame(&mut app, vec![]);
+        assert!(labels.iter().any(|(label, _)| label == "…"));
+        assert!(
+            !labels
+                .iter()
+                .any(|(label, _)| label.contains("Open Bolt Catalogue"))
+        );
+        app.change_bolt_mode(super::bolt_panel::Holes::Only);
+        assert_eq!(app.bolt.hole_diameter, "13.5");
+        apply(&mut app);
+        wait_for_model(&mut app);
+        frame(&mut app, vec![]);
+        assert_eq!(
+            app.bolt.holes,
+            super::bolt_panel::Holes::Only,
+            "{:?}",
+            app.bolt.note
+        );
+        assert!(app.bolt.pinned_digest.is_none());
+        assert_eq!(app.bolt.row_spacings, "70");
+        assert_eq!(group_id(&store), target);
+        app.change_bolt_mode(super::bolt_panel::Holes::Generate);
+        app.open_bolt_catalog();
+        app.select_catalog_bolt("ISO-M12");
+        assert_eq!(app.bolt.edit_target.as_deref(), Some(target.as_str()));
+        apply(&mut app);
+        wait_for_model(&mut app);
+        frame(&mut app, vec![]);
+        assert!(app.bolt.pinned_digest.is_some(), "{:?}", app.bolt.note);
+        assert_eq!(app.bolt.designation, "ISO-M12");
+        assert_eq!(app.bolt.row_spacings, "70");
+        assert_eq!(app.bolt.point1, Some([100.0, 250.0, 0.0]));
+        assert_eq!(app.bolt.parts, store_parts);
+        assert_eq!(group_id(&store), target);
         drop(app);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -14191,6 +14683,113 @@ mod navigation_tests {
                 .all(|(a, b)| (a - b).abs() < 10.0),
             "the snap lands on the 2/B intersection, got {point:?}"
         );
+    }
+
+    #[test]
+    fn a_face_on_view_snaps_to_midpoints_at_any_depth() {
+        // The PR 958 remark: in a saved orthographic view the bolt tool found no midpoint on a
+        // plate edge. A face-on view searched edges at any depth but vertices and midpoints
+        // only on its own plane, so a plan above the plate, or a view plane through the
+        // origin, offered none. They now snap like the edge and land on the view plane.
+        use beamcraft_engine::query::pick::SnapKind;
+        let Some(mut app) = headless() else { return };
+        let cli = super::tests::workspace_cli();
+        assert!(cli.is_file(), "build beamcraft-cli before native tests");
+        let root = std::env::temp_dir().join(format!(
+            "bc-958-face-on-snap-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = root.to_str().unwrap().to_owned();
+        let views_file = format!("{store}.views.usda");
+        let run = |command: &str, args: &[&str]| {
+            let out = std::process::Command::new(&cli)
+                .arg(command)
+                .args(["--store", &store])
+                .args(args)
+                .env(
+                    "BEAMCRAFT_CONFIG_DIR",
+                    std::env::temp_dir().join("bc-958-cli-config"),
+                )
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{command}: {}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+        };
+        run(
+            "create-plate",
+            &[
+                "--contour",
+                "0,0;2000,0;2000,1000;0,1000",
+                "--thickness",
+                "20",
+                "--name",
+                "PL",
+            ],
+        );
+        for (name, plane) in [
+            ("Plan above", &["--parallel", "xy", "--offset", "3000"][..]),
+            ("Face on", &["--yaw", "-0.9", "--pitch", "0.6"][..]),
+        ] {
+            let mut args = vec![
+                "--file",
+                &views_file,
+                "--name",
+                name,
+                "--span",
+                "4000",
+                "--projection",
+                "orthographic",
+            ];
+            args.extend_from_slice(plane);
+            run("save-view", &args);
+        }
+        app.source.store = root.clone();
+        let reloaded = crate::source::refresh_store(&root, &crate::source::Known::default(), None);
+        deliver(&mut app, reloaded);
+        let book = crate::views::load(&root).unwrap();
+        app.views.baseline = book.clone();
+        app.views.book = book;
+        app.set_bench(super::workbench::Bench::Bolt);
+        for kind in SnapKind::ALL {
+            app.selection.set_snap(kind, true);
+        }
+        let views: Vec<_> = app.views.book.views().to_vec();
+        for view in views {
+            app.browser_action(super::view_panel::BrowserAction::Activate(view.id));
+            let origin = app.view_origin();
+            let camera = app
+                .views
+                .active_pane()
+                .unwrap()
+                .camera
+                .view(app.aspect())
+                .unwrap();
+            // The middle of the plate's top front edge.
+            let local = std::array::from_fn(|i| ([1000.0, 0.0, 20.0][i] - origin[i]) as f32);
+            let [x, y, _] = camera.project(local);
+            let ray = crate::edit::ray_through(&camera, [x, y], origin).unwrap();
+            let (point, kind) = app.creation_hit(ray, false).unwrap();
+            assert_eq!(
+                kind,
+                Some(SnapKind::Midpoint),
+                "{}: snapped {kind:?} at {point:?}",
+                view.name
+            );
+            assert!(
+                view.plane.to_local(point).unwrap()[2].abs() < 1e-6,
+                "{}: the midpoint lands on the view plane, got {point:?}",
+                view.name
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

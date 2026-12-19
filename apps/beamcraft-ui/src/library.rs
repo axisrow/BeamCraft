@@ -279,6 +279,7 @@ impl NewModelForm {
         host: &Host<'_>,
         outer_busy: bool,
     ) -> Option<FormEvent> {
+        self.picker.show_folder(ui.ctx());
         let mut event = self.poll();
         if self.job.is_some() {
             ui.ctx().request_repaint_after(Duration::from_millis(50));
@@ -560,6 +561,7 @@ impl ModelPicker {
         current: &Path,
         outer_busy: bool,
     ) -> Option<PickEvent> {
+        self.picker.show_folder(ui.ctx());
         let mut event = self.poll();
         if let Some(((), result)) = self.picker.poll() {
             match folder_text(result) {

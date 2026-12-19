@@ -310,6 +310,31 @@ fn flange_range_hole_removes_area_times_flange_thickness() {
 }
 
 #[test]
+fn flange_holes_clear_faceted_web_roots_inside_the_depth_range() {
+    let mut outline = i_outline(false);
+    // A sloping segment at the web root shares the cutter depth, but is well
+    // outside the projected circle. Keep the actual flange and its fillet.
+    outline.splice(
+        4..5,
+        [
+            Point2::new(TW / 2.0, H / 2.0 - TF - 8.0),
+            Point2::new(TW / 2.0 + 8.0, H / 2.0 - TF),
+        ],
+    );
+    let body = x_extruded(&outline, &[]);
+    let cut = drill(
+        &body,
+        circle(L / 2.0, B / 4.0, R),
+        H / 2.0 - TF - 1.0,
+        H / 2.0 + 1.0,
+        1,
+    );
+    assert_sealed(&cut);
+    assert_eq!(genus(&cut), 1);
+    assert!((volume(&body) - volume(cut.body()) - polygon_area() * TF).abs() < 1e-5);
+}
+
+#[test]
 fn flange_through_hole_removes_both_walls() {
     let body = i_body(false);
     let before = volume(&body);

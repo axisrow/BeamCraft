@@ -461,7 +461,9 @@ fn decode_fastener(prim: &Prim) -> Result<FastenerSpec, Refusal> {
     };
     let kind = FastenerKind::from_token(&token("steel:fastener:kind")?).ok_or_else(bad)?;
     let head_kind = HeadKind::from_token(&token("steel:fastener:headKind")?).ok_or_else(bad)?;
-    let hole_mode = HoleMode::from_token(&token("steel:fastener:holeMode")?).ok_or_else(bad)?;
+    let hole_mode = HoleMode::from_token(&token("steel:fastener:holeMode")?)
+        .filter(|m| *m != HoleMode::Only)
+        .ok_or_else(bad)?;
     let washer = match (
         optional_double("steel:fastener:washerOuterDiameterMm")?,
         optional_double("steel:fastener:washerInnerDiameterMm")?,

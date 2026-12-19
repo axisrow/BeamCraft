@@ -443,6 +443,34 @@ fn f_args_edit(id: &str, values: &[&str], op: &[(&str, &str)]) -> Vec<String> {
 }
 
 #[test]
+fn cut_depth_limits_complete_walls_and_round_trips_independently_of_depth() {
+    let mut f = Fixture::new();
+    let parts = f.parts();
+    let create = |depth: &str| {
+        strs(
+            "create-bolt-group",
+            &f.group_args(
+                GROUP,
+                &parts,
+                WASHERED,
+                &["--spacings", "150", "--cut-depth", depth],
+            ),
+        )
+    };
+    let base = f.head();
+    for limit in ["0", "-1", "39"] {
+        assert_eq!(f.rejected(&create(limit)), "INVALID_ARGUMENT");
+        assert_eq!(f.head(), base);
+    }
+    f.ok(&create("40"));
+    assert_eq!(text(&f.groups()[0], "cut_depth_mm"), "40");
+    f.ok(&f_args_edit(GROUP, &["--name", "Renamed"], &[]));
+    assert_eq!(text(&f.groups()[0], "cut_depth_mm"), "40");
+    f.ok(&f_args_edit(GROUP, &["--cut-depth", "auto"], &[]));
+    assert!(matches!(f.groups()[0].get("cut_depth_mm"), Ok(Json::Null)));
+}
+
+#[test]
 fn generators_expand_and_an_offset_end_follows_a_moved_point2() {
     let mut f = Fixture::new();
     let parts = f.parts();
@@ -747,7 +775,7 @@ fn wrong_rows_and_parts_are_refused_with_nothing_written() {
         "INVALID_ARGUMENT"
     );
 
-    // An assembly part, one part alone, a taken identity, and exclusive spacing forms.
+    // An assembly part, a repeated part, a taken identity, and exclusive spacing forms.
     let assembly = f.ok(&owned("create-assembly", &["--name", "Frame"]));
     let assembly = text(&assembly, "element_id");
     let args = f.group_args(
@@ -762,7 +790,7 @@ fn wrong_rows_and_parts_are_refused_with_nothing_written() {
     );
     let args = f.group_args(
         GROUP2,
-        &[parts[0].clone()],
+        &[parts[0].clone(), parts[0].clone()],
         WASHERED,
         &["--spacings", "150"],
     );
@@ -1456,4 +1484,263 @@ fn a_framed_plate_in_a_bolt_group_refuses_instead_of_reading_a_wrong_slab() {
         )),
         "UNSUPPORTED_GEOMETRY"
     );
+}
+
+#[test]
+fn a_hole_group_drills_its_own_diameter_and_slots_without_any_fastener() {
+    let f = Fixture::new();
+    let single = f.plate("019a7bf0-0000-7000-8000-0000007100e1", "0");
+    let volume = |f: &Fixture| {
+        let inspected = f.ok(&strs("inspect-elements", &[]));
+        let plates = at(&inspected, &["plates"]).array().unwrap().to_vec();
+        let record = plates
+            .iter()
+            .find(|p| text(p, "element_id") == single)
+            .unwrap()
+            .clone();
+        at(&record, &["quantities", "volume", "mm3"])
+            .float()
+            .unwrap()
+    };
+    let blank = volume(&f);
+    // A hole group names no fastener: the library and the designation are left out.
+    let with_fastener = f.group_args(
+        GROUP,
+        std::slice::from_ref(&single),
+        WASHERED,
+        &[
+            "--spacings",
+            "150",
+            "--hole-mode",
+            "only",
+            "--hole-diameter",
+            "26",
+        ],
+    );
+    let args: Vec<String> = with_fastener
+        .chunks(2)
+        .filter(|pair| !matches!(pair[0].as_str(), "--fastener-library" | "--designation"))
+        .flatten()
+        .cloned()
+        .collect();
+    // Naming a fastener, or leaving out the diameter, is refused.
+    assert_eq!(
+        f.rejected(&strs("create-bolt-group", &with_fastener)),
+        "INVALID_ARGUMENT"
+    );
+    let no_diameter: Vec<String> = args
+        .chunks(2)
+        .filter(|pair| pair[0] != "--hole-diameter")
+        .flatten()
+        .cloned()
+        .collect();
+    assert_eq!(
+        f.rejected(&strs("create-bolt-group", &no_diameter)),
+        "INVALID_ARGUMENT"
+    );
+    let created = f.ok(&strs("create-bolt-group", &args));
+    assert_eq!(text(&created, "outcome"), "bolt_group_committed");
+    let listed = created.get("bolt_groups").unwrap().array().unwrap();
+    assert_eq!(text(&listed[0], "hole_mode"), "only");
+    assert_eq!(text(&listed[0], "hole_diameter_mm"), "26");
+    assert_eq!(text(&listed[0], "hole_type"), "round");
+    assert!(matches!(listed[0].get("fastener"), Ok(Json::Null)));
+    assert!(matches!(listed[0].get("hole_clearance_mm"), Ok(Json::Null)));
+    assert_eq!(holes_of(&f, &single).len(), 2);
+    // Two round 26 mm holes through the 10 mm plate (the inscribed polygon, within 1%).
+    let round = blank - volume(&f);
+    let exact = 2.0 * std::f64::consts::PI * 13.0 * 13.0 * 10.0;
+    assert!(round < exact && round > exact * 0.99, "{round} vs {exact}");
+
+    // No 3D bolt hardware is emitted into the model view for a hole group.
+    let view =
+        beamcraft_commands::view::inspect_store(f.shared.root.join("store").to_str().unwrap())
+            .unwrap();
+    assert!(
+        view.snapshot
+            .elements()
+            .iter()
+            .all(|e| e.id.to_string() != GROUP),
+        "a hole group must emit no 3D fastener mesh"
+    );
+
+    // Slotting the holes across the row keeps the diameter as the width and cuts more.
+    let slotted = f.ok(&owned(
+        "update-bolt-group",
+        &[
+            "--target",
+            GROUP,
+            "--hole-type",
+            "slotted",
+            "--slot-length",
+            "40",
+            "--slot-axis",
+            "y",
+        ],
+    ));
+    let listed = slotted.get("bolt_groups").unwrap().array().unwrap();
+    assert_eq!(text(&listed[0], "hole_type"), "slotted");
+    assert_eq!(text(&listed[0], "slot_length_mm"), "40");
+    assert_eq!(text(&listed[0], "slot_axis"), "y");
+    assert_eq!(text(&listed[0], "hole_diameter_mm"), "26");
+    assert_eq!(holes_of(&f, &single).len(), 2);
+    let slot = blank - volume(&f);
+    let exact_slot = 2.0 * (26.0 * 14.0 + std::f64::consts::PI * 13.0 * 13.0) * 10.0;
+    assert!(
+        slot < exact_slot && slot > exact_slot * 0.99,
+        "{slot} vs {exact_slot}"
+    );
+    // A slot no longer than the hole is refused.
+    assert_eq!(
+        f.rejected(&owned(
+            "update-bolt-group",
+            &[
+                "--target",
+                GROUP,
+                "--hole-type",
+                "slotted",
+                "--slot-length",
+                "26"
+            ],
+        )),
+        "INVALID_ARGUMENT"
+    );
+
+    // `--spacings none` is one hole per row.
+    let one = f.ok(&owned(
+        "update-bolt-group",
+        &[
+            "--target",
+            GROUP,
+            "--spacings",
+            "none",
+            "--hole-type",
+            "round",
+        ],
+    ));
+    let listed = one.get("bolt_groups").unwrap().array().unwrap();
+    assert!(
+        listed[0]
+            .get("spacings_mm")
+            .unwrap()
+            .array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(holes_of(&f, &single).len(), 1);
+
+    // Deleting the hole group removes its generated holes from the single plate.
+    f.ok(&owned("delete-element", &["--id", GROUP]));
+    assert!(holes_of(&f, &single).is_empty());
+}
+
+#[test]
+fn a_bolt_group_takes_no_hole_diameter_and_can_slot_its_holes() {
+    let mut f = Fixture::new();
+    let parts = f.parts();
+    let sized = f.group_args(
+        GROUP,
+        &parts,
+        WASHERED,
+        &["--spacings", "150", "--hole-diameter", "26"],
+    );
+    assert_eq!(
+        f.rejected(&strs("create-bolt-group", &sized)),
+        "INVALID_ARGUMENT"
+    );
+    let slotted = f.group_args(
+        GROUP,
+        &parts,
+        WASHERED,
+        &[
+            "--spacings",
+            "150",
+            "--hole-type",
+            "slotted",
+            "--slot-length",
+            "30",
+        ],
+    );
+    let created = f.ok(&strs("create-bolt-group", &slotted));
+    let listed = created.get("bolt_groups").unwrap().array().unwrap();
+    assert_eq!(text(&listed[0], "hole_type"), "slotted");
+    // The slot axis defaults to along the row.
+    assert_eq!(text(&listed[0], "slot_axis"), "x");
+    assert_eq!(holes_of(&f, &parts[0]).len(), 2);
+    assert_eq!(holes_of(&f, &parts[1]).len(), 2);
+}
+
+#[test]
+fn copying_parts_carries_dependent_bolt_groups_only_when_all_parts_are_copied() {
+    let mut f = Fixture::new();
+    let parts = f.parts();
+    let (p1, p2) = (parts[0].clone(), parts[1].clone());
+    f.group(GROUP, &parts);
+    assert_eq!(holes_of(&f, &p1).len(), 2);
+    assert_eq!(holes_of(&f, &p2).len(), 2);
+
+    // Copying one plate alone copies only that plate, without bolt-owned holes or the bolt group.
+    let solo = f.ok(&owned(
+        "copy-element",
+        &["--id", &p1, "--offset", "0,700,0"],
+    ));
+    assert!(solo.get("bolt_groups").is_err());
+    let solo_id = text(at(&solo, &["element"]), "element_id");
+    assert!(
+        holes_of(&f, &solo_id).is_empty(),
+        "uncopied bolt group's holes must not remain as orphan holes on a solo plate copy"
+    );
+    assert_eq!(f.groups().len(), 1);
+
+    // Copying both connected plates together copies both plates AND the bolt group + its holes
+    // as one atomic revision and one undo step.
+    let pair_ids = format!("{p1},{p2}");
+    let copied = f.ok(&owned(
+        "copy-element",
+        &[
+            "--id",
+            &pair_ids,
+            "--offset",
+            "0,1400,0",
+            "--op-id",
+            "019a7bf0-0000-7000-8000-0000007100e9",
+        ],
+    ));
+    let copied_elements = copied.get("elements").unwrap().array().unwrap();
+    assert_eq!(copied_elements.len(), 2);
+    let c1 = text(&copied_elements[0], "element_id");
+    let c2 = text(&copied_elements[1], "element_id");
+    let copied_groups = copied.get("bolt_groups").unwrap().array().unwrap();
+    assert_eq!(copied_groups.len(), 1);
+    let g_copy = copied_groups[0].string().unwrap().to_owned();
+    assert_ne!(g_copy, GROUP);
+    assert_eq!(f.groups().len(), 2);
+    for (part, expected_owner) in [(&c1, &g_copy), (&c2, &g_copy)] {
+        let holes = holes_of(&f, part);
+        assert_eq!(holes.len(), 2);
+        assert!(
+            holes
+                .iter()
+                .all(|h| text(h, "generated_by") == *expected_owner)
+        );
+    }
+
+    // Replaying the same `--op-id` is idempotent.
+    let replayed = f.ok(&owned(
+        "copy-element",
+        &[
+            "--id",
+            &pair_ids,
+            "--offset",
+            "0,1400,0",
+            "--op-id",
+            "019a7bf0-0000-7000-8000-0000007100e9",
+        ],
+    ));
+    assert_eq!(text(&replayed, "outcome"), "element_copy_replayed");
+    assert_eq!(f.groups().len(), 2);
+
+    // One undo removes both copied plates and the copied bolt group together.
+    f.undo();
+    assert_eq!(f.groups().len(), 1);
 }

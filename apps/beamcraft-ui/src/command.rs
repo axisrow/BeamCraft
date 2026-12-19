@@ -55,6 +55,23 @@ pub fn commit_many(worker: &Path, edits: Vec<Edit>) -> Result<Edited, ToolError>
     last.ok_or_else(|| ToolError::local("INVALID_ARGUMENT", "nothing is selected"))
 }
 
+/// Copies one or more selected elements together (along with any bolt or hole groups whose
+/// connected parts are all included) as one atomic revision and one undo step.
+pub fn commit_copy_selection(
+    worker: &Path,
+    request: beamcraft_commands::worker::CopySelection,
+) -> Result<Edited, ToolError> {
+    let control = control_for(Cancellation::default())?;
+    let copied = beamcraft_commands::worker::copy_selection_at(worker, request, &control)?;
+    Ok(Edited {
+        kind: EditKind::Copy,
+        element_id: copied.parts.first().map(ToString::to_string),
+        manifest_digest: copied.revision.manifest,
+        sequence: copied.revision.sequence,
+        replayed: copied.replayed,
+    })
+}
+
 /// What a click found: the element id the engine's `pick` returned and, apart from it, whether
 /// the element's details could be read (a failure there never loses the selection).
 #[derive(Debug)]

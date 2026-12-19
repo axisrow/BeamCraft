@@ -38,7 +38,7 @@ use session::Refusal;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use steel::model::command::{BoltLength, BoltSpacing, CreateBoltGroup, UpdateBoltGroup};
-use steel::model::fastener::HoleMode;
+use steel::model::fastener::{HoleMode, HoleType, SlotAxis};
 
 type Run<T> = Result<T, Refusal>;
 
@@ -139,6 +139,7 @@ fn spec_fields(view: &BoltGroupView) -> Vec<(&'static str, Json)> {
             Json::text(view.spec.rotation_rad.to_string()),
         ),
         ("on_plane_mm", Json::text(view.spec.on_plane_mm.to_string())),
+        ("cut_depth_mm", optional(view.spec.cut_depth_mm)),
         ("depth_mm", Json::text(view.spec.depth_mm.to_string())),
         (
             "offset_start_mm",
@@ -162,22 +163,68 @@ fn spec_fields(view: &BoltGroupView) -> Vec<(&'static str, Json)> {
             Json::text(view.spec.washer_under_nut.to_string()),
         ),
         ("hole_mode", Json::text(view.spec.hole_mode.clone())),
+        ("hole_clearance_mm", optional(view.spec.hole_clearance_mm)),
+        ("hole_diameter_mm", optional(view.spec.hole_diameter_mm)),
+        ("hole_type", Json::text(view.spec.hole_type.clone())),
+        ("slot_length_mm", optional(view.spec.slot_length_mm)),
         (
-            "hole_clearance_mm",
-            match view.spec.hole_clearance_mm {
-                Some(clearance) => Json::text(clearance.to_string()),
+            "slot_axis",
+            match &view.spec.slot_axis {
+                Some(axis) => Json::text(axis.clone()),
                 None => Json::Null,
             },
         ),
     ]
 }
 
+/// An optional stored number: its text, or `null` when the record carries none.
+fn optional(value: Option<f64>) -> Json {
+    match value {
+        Some(value) => Json::text(value.to_string()),
+        None => Json::Null,
+    }
+}
+
+/// The `--hole-type`, `--slot-length` and `--slot-axis` options: `None` when none is given (an
+/// edit then keeps the stored shape, a creation is round). A slotted hole needs its length; the
+/// axis defaults to `x`, along the row.
+fn hole_type(options: &BTreeMap<&str, &str>) -> Run<Option<HoleType>> {
+    let slot_length = options
+        .get("--slot-length")
+        .map(|v| {
+            v.parse::<f64>()
+                .map_err(|_| invalid("--slot-length is a number of millimetres"))
+        })
+        .transpose()?;
+    let slot_axis = options
+        .get("--slot-axis")
+        .map(|v| SlotAxis::from_token(v).ok_or_else(|| invalid("--slot-axis is x or y")))
+        .transpose()?;
+    match options.get("--hole-type").copied() {
+        None if slot_length.is_none() && slot_axis.is_none() => Ok(None),
+        None => Err(invalid(
+            "--slot-length and --slot-axis need --hole-type slotted",
+        )),
+        Some("round") if slot_length.is_none() && slot_axis.is_none() => Ok(Some(HoleType::Round)),
+        Some("round") => Err(invalid(
+            "a round hole takes no --slot-length or --slot-axis",
+        )),
+        Some("slotted") => Ok(Some(HoleType::Slotted {
+            length_mm: slot_length
+                .ok_or_else(|| invalid("--hole-type slotted needs --slot-length"))?,
+            axis: slot_axis.unwrap_or(SlotAxis::X),
+        })),
+        Some(_) => Err(invalid("--hole-type is round or slotted")),
+    }
+}
+
 /// The `--hole-mode` option: the amendment tokens, or the definition's preference when absent.
 fn hole_mode(text: &str) -> Run<HoleMode> {
     match text {
         "generate" => Ok(HoleMode::Generate),
+        "only" => Ok(HoleMode::Only),
         "none" => Ok(HoleMode::None),
-        _ => Err(invalid("--hole-mode is generate or none")),
+        _ => Err(invalid("--hole-mode is generate, only or none")),
     }
 }
 
@@ -231,7 +278,10 @@ fn group_entry(v: &BoltGroupView) -> Json {
     );
     fields.insert(
         "fastener".to_owned(),
-        Json::text(v.spec.fastener.to_string()),
+        match v.spec.fastener {
+            Some(digest) => Json::text(digest.to_string()),
+            None => Json::Null,
+        },
     );
     fields.insert(
         "count".to_owned(),
@@ -350,6 +400,7 @@ fn run(args: &[OsString], candidates: &mut Vec<Json>) -> Run<Json> {
         "--rotation-deg",
         "--on-plane",
         "--depth",
+        "--cut-depth",
         "--offset-start",
         "--spacings",
         "--row-spacings",
@@ -362,6 +413,10 @@ fn run(args: &[OsString], candidates: &mut Vec<Json>) -> Run<Json> {
         "--length",
         "--hole-mode",
         "--hole-clearance",
+        "--hole-diameter",
+        "--hole-type",
+        "--slot-length",
+        "--slot-axis",
     ];
     let own: &[&str] = match *command {
         "create-bolt-group" => create_options.leak(),
@@ -491,20 +546,23 @@ fn run(args: &[OsString], candidates: &mut Vec<Json>) -> Run<Json> {
             "give --fastener-digest, or --designation with --fastener-library, not both",
         ));
     }
+    let named = ["--fastener-library", "--designation", "--fastener-digest"]
+        .iter()
+        .any(|key| options.contains_key(*key));
     let element = |key: &str, missing: &'static str| -> Run<ElementId> {
         ElementId::parse(required(key, missing)?).map_err(id_error)
     };
     let parts = |options: &BTreeMap<&str, &str>| -> Run<Vec<ElementId>> {
         let text = options
             .get("--parts")
-            .ok_or_else(|| invalid("--parts is two or more comma-separated part identities"))?;
+            .ok_or_else(|| invalid("--parts is one or more comma-separated part identities"))?;
         let parsed = text
             .split(',')
             .map(|p| ElementId::parse(p.trim()).map_err(id_error))
             .collect::<Run<Vec<_>>>()?;
-        if parsed.len() < 2 {
+        if parsed.is_empty() {
             return Err(invalid(
-                "--parts is two or more comma-separated part identities",
+                "--parts is one or more comma-separated part identities",
             ));
         }
         Ok(parsed)
@@ -527,10 +585,14 @@ fn run(args: &[OsString], candidates: &mut Vec<Json>) -> Run<Json> {
             options.get("--pitch"),
             options.get("--offset-end"),
         ) {
-            (Some(text), None, None) => Ok(BoltSpacing::Spacings(f64_list(
-                text,
-                "--spacings is a comma-separated list of positive numbers",
-            )?)),
+            (Some(text), None, None) => Ok(BoltSpacing::Spacings(if text.trim() == "none" {
+                Vec::new()
+            } else {
+                f64_list(
+                    text,
+                    "--spacings is none or a comma-separated list of positive numbers",
+                )?
+            })),
             (None, Some(pitch), None) => Ok(BoltSpacing::Pitch {
                 count: count(options)?,
                 pitch_mm: pitch
@@ -583,11 +645,30 @@ fn run(args: &[OsString], candidates: &mut Vec<Json>) -> Run<Json> {
             )?),
         };
         let mut lookups = Lookups::default();
+        // A hole group (`--hole-mode only`) names no fastener: its holes take --hole-diameter.
+        let hole_group = opt_hole_mode(&options)? == Some(HoleMode::Only);
         let definition = match given("--fastener-digest") {
-            Some(text) => fastener_by_digest(&store, &digest_option(text)?)?,
-            None => designated(&store, &options, candidates, true, &mut lookups)?,
+            _ if hole_group => {
+                if named {
+                    return Err(invalid(
+                        "a hole group (--hole-mode only) names no fastener; give --hole-diameter",
+                    ));
+                }
+                None
+            }
+            Some(text) => Some(fastener_by_digest(&store, &digest_option(text)?)?),
+            None => Some(designated(
+                &store,
+                &options,
+                candidates,
+                true,
+                &mut lookups,
+            )?),
         };
-        let fastener = PinnedFastener::from_record(&definition)?;
+        let fastener = definition
+            .as_ref()
+            .map(PinnedFastener::from_record)
+            .transpose()?;
         let command = CreateBoltGroup {
             new_id,
             name,
@@ -598,6 +679,10 @@ fn run(args: &[OsString], candidates: &mut Vec<Json>) -> Run<Json> {
                 plane_normal_mm: normal,
                 rotation_rad: rotation,
                 on_plane_mm: on_plane,
+                cut_depth_mm: match given("--cut-depth") {
+                    Some("auto") => None,
+                    _ => optional_number("--cut-depth")?,
+                },
                 depth_mm: depth,
                 offset_start_mm: offset_start,
                 spacing: spacing(&options)?,
@@ -607,11 +692,19 @@ fn run(args: &[OsString], candidates: &mut Vec<Json>) -> Run<Json> {
                 length: Some(length_choice(&options)?),
                 hole_mode: opt_hole_mode(&options)?,
                 hole_clearance_mm: optional_number("--hole-clearance")?,
+                hole_diameter_mm: optional_number("--hole-diameter")?,
+                hole_type: hole_type(&options)?,
             }
             .bind(fastener, None),
         };
         let subject = command.new_id;
-        let change = create_bolt_group(&store, &context, &command, &definition, &mut NoFault)?;
+        let change = create_bolt_group(
+            &store,
+            &context,
+            &command,
+            definition.as_ref(),
+            &mut NoFault,
+        )?;
         return Ok(with_lookups(
             change_json(subject, context.op_id, &change),
             &lookups,
@@ -632,33 +725,50 @@ fn run(args: &[OsString], candidates: &mut Vec<Json>) -> Run<Json> {
         Some("false") => false,
         Some(_) => return Err(invalid("--repin is true or false")),
     };
-    let named = ["--fastener-library", "--designation", "--fastener-digest"]
-        .iter()
-        .any(|key| options.contains_key(*key));
     // A repin always names the definition it follows, a library entry or a digest of the head; a
     // library without a repin on a stored group would silently follow a changed definition,
     // which only --repin may do. The upgrade of an A05 annotation group is different: it has no
     // definition yet, so naming a fastener is the only way. A retry of an already accepted
     // operation skips the guard and reaches the adapter's replay comparison, whose verdict names
     // the real state.
-    if repin != named
-        && current.is_some()
-        && !beamcraft_commands::bolt::op_accepted(&store, &context.op_id)?
-    {
+    // A hole group pins nothing to repin: naming a fastener turns it into a bolt group.
+    let pins = current.as_ref().is_some_and(|g| g.spec.fastener.is_some());
+    if repin != named && pins && !beamcraft_commands::bolt::op_accepted(&store, &context.op_id)? {
         return Err(invalid(
             "--repin needs --designation (through the project environment or --fastener-library) or --fastener-digest",
         ));
     }
     let mut lookups = Lookups::default();
-    let definition = if let Some(text) = given("--fastener-digest") {
-        fastener_by_digest(&store, &digest_option(text)?)?
+    let hole_mode = opt_hole_mode(&options)?;
+    let definition = if hole_mode == Some(HoleMode::Only) {
+        // `only` makes the group a hole group, which pins no definition.
+        if named {
+            return Err(invalid(
+                "a hole group (--hole-mode only) names no fastener; give --hole-diameter",
+            ));
+        }
+        None
+    } else if let Some(text) = given("--fastener-digest") {
+        Some(fastener_by_digest(&store, &digest_option(text)?)?)
     } else {
         match (&current, repin || named) {
             // A repin follows the current library entry, so it never consults the model; the
             // upgrade of an A05 annotation group is a creation and resolves the model first.
-            (_, true) => designated(&store, &options, candidates, !repin, &mut lookups)?,
+            (_, true) => Some(designated(
+                &store,
+                &options,
+                candidates,
+                !repin,
+                &mut lookups,
+            )?),
             (Some(group), false) => {
-                // No repin: the group keeps its pinned definition, whatever the library says now.
+                // No repin: the group keeps its pinned definition, whatever the library says
+                // now; a hole group stays one.
+                if group.spec.fastener.is_none() && hole_mode.is_some() {
+                    return Err(invalid(
+                        "a hole group becomes a bolt group with --designation (through the project environment or --fastener-library) or --fastener-digest",
+                    ));
+                }
                 pinned_fastener(&store, &group.spec)?
             }
             (None, false) => {
@@ -668,7 +778,10 @@ fn run(args: &[OsString], candidates: &mut Vec<Json>) -> Run<Json> {
             }
         }
     };
-    let fastener = PinnedFastener::from_record(&definition)?;
+    let fastener = definition
+        .as_ref()
+        .map(PinnedFastener::from_record)
+        .transpose()?;
     // Each placement input is read on its own: an absent one keeps the stored value, and a
     // stored A05 group has no placement, so the upgrade must name every required one.
     let upgrade_needs = |key: &str| -> &'static str {
@@ -743,7 +856,6 @@ fn run(args: &[OsString], candidates: &mut Vec<Json>) -> Run<Json> {
         Some(_) => Some(length_choice(&options)?),
         None => None,
     };
-    let hole_mode = opt_hole_mode(&options)?;
     let hole_clearance_mm = optional_number("--hole-clearance")?;
     let command = UpdateBoltGroup {
         target_id: target,
@@ -767,6 +879,11 @@ fn run(args: &[OsString], candidates: &mut Vec<Json>) -> Run<Json> {
             plane_normal_mm: normal,
             rotation_rad: rotation,
             on_plane_mm: on_plane,
+            cut_depth_mm: match given("--cut-depth") {
+                None => stored.and_then(|s| s.cut_depth_mm),
+                Some("auto") => None,
+                Some(_) => optional_number("--cut-depth")?,
+            },
             depth_mm: depth,
             offset_start_mm: offset_start,
             spacing,
@@ -776,10 +893,18 @@ fn run(args: &[OsString], candidates: &mut Vec<Json>) -> Run<Json> {
             length,
             hole_mode,
             hole_clearance_mm,
+            hole_diameter_mm: optional_number("--hole-diameter")?,
+            hole_type: hole_type(&options)?,
         }
         .bind(fastener, stored),
     };
-    let change = update_bolt_group(&store, &context, &command, &definition, &mut NoFault)?;
+    let change = update_bolt_group(
+        &store,
+        &context,
+        &command,
+        definition.as_ref(),
+        &mut NoFault,
+    )?;
     Ok(with_lookups(
         change_json(target, context.op_id, &change),
         &lookups,

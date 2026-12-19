@@ -166,8 +166,10 @@ impl App {
         }
         let finish_click = response.clicked_by(egui::PointerButton::Secondary)
             || response.clicked_by(egui::PointerButton::Middle);
+        let enter_finish = !response.ctx.egui_wants_keyboard_input()
+            && response.ctx.input(|i| i.key_pressed(egui::Key::Enter));
         if self.bench == Bench::Bolt
-            && response.clicked_by(egui::PointerButton::Middle)
+            && (response.clicked_by(egui::PointerButton::Middle) || enter_finish)
             && self.finish_bolt_parts()
         {
             return true;
@@ -201,7 +203,7 @@ impl App {
     }
     /// The last point the running gesture picked, the start of a perpendicular snap: a
     /// plate's last corner, a beam's start, the origin of a copy or move, or the first point
-    /// of a bolt group.
+    /// of a grid line or bolt group.
     pub(super) fn last_picked_point(&self) -> Option<[f64; 3]> {
         if self.ctrl_reference.is_some() {
             return self.ctrl_reference;
@@ -215,10 +217,10 @@ impl App {
         if let Some(two) = &self.two_point {
             return two.from;
         }
-        if self.bench == super::workbench::Bench::Bolt && self.bolt.point2.is_none() {
+        if self.bolt_picking_point() {
             return self.bolt.point1;
         }
-        None
+        self.grid_line_start_point()
     }
 
     /// Whether the pointer is picking a point outside plate and member placement: a copy or
@@ -226,9 +228,7 @@ impl App {
     /// point, or a leader endpoint.
     pub(super) fn picking_point(&self) -> bool {
         self.two_point.is_some()
-            || (self.bench == super::workbench::Bench::Bolt
-                && self.bolt.parts_done
-                && self.bolt.point2.is_none())
+            || self.bolt_picking_point()
             || self.bench == super::workbench::Bench::Hole
             || (self.bench == super::workbench::Bench::Cut
                 && matches!(
@@ -642,8 +642,9 @@ impl App {
                 SnapGesture::DragPoint { from, exclude } => (from, exclude),
             };
             let dragging = matches!(gesture, SnapGesture::DragPoint { .. });
-            let drawing_on_view = (matches!(gesture, SnapGesture::PlaceContour) || self.plate_mode)
-                && plane == self.flat_pick_plane();
+            // A face-on view draws on its own plane (a plan installs it as the work plane): what
+            // it shows snaps at any depth and lands on that plane, as its edges always did.
+            let drawing_on_view = plane.is_some() && plane == self.flat_pick_plane();
             let line_projection = plane.filter(|plane| {
                 orthographic
                     && (dragging || drawing_on_view || self.tools.plane.is_none())
@@ -811,16 +812,7 @@ impl App {
         ray: crate::edit::Ray,
         planar: bool,
     ) -> Result<([f64; 3], Option<SnapKind>), ToolError> {
-        let reference = self.ctrl_reference.or_else(|| {
-            if planar {
-                self.plate_draft.points().last().copied()
-            } else {
-                self.beam
-                    .start()
-                    .or_else(|| self.two_point.as_ref().and_then(|t| t.from))
-                    .or_else(|| self.grid_line_start_point())
-            }
-        });
+        let reference = self.last_picked_point();
         let flat = self.flat_pick_plane();
         let Some(mut reference) = reference else {
             return Ok((
@@ -945,13 +937,10 @@ impl App {
         let typing_mode = self.plate_mode
             || self.beam_mode
             || self.two_point.is_some()
-            || self.grid_line.click.is_some();
-        let has_ref = (self.plate_mode && !self.plate_draft.points().is_empty())
-            || (self.beam_mode && self.beam.start().is_some())
-            || self.two_point.as_ref().and_then(|t| t.from).is_some()
-            || self.selected_points_reference().is_some()
-            || self.grid_line_start_point().is_some()
-            || self.ctrl_reference.is_some();
+            || self.grid_line.click.is_some()
+            || self.bolt_picking_point();
+        let has_ref =
+            self.last_picked_point().is_some() || self.selected_points_reference().is_some();
         let events = ctx.input(|i| i.events.clone());
         for event in events {
             match event {
@@ -1026,18 +1015,7 @@ impl App {
     fn accept_distance(&mut self, chain: bool) {
         let result = (|| {
             let reference = self
-                .ctrl_reference
-                .or_else(|| {
-                    if self.plate_mode {
-                        self.plate_draft.points().last().copied()
-                    } else if self.beam_mode {
-                        self.beam.start()
-                    } else if self.grid_line.click == Some(true) {
-                        self.grid_line_start_point()
-                    } else {
-                        self.two_point.as_ref().and_then(|t| t.from)
-                    }
-                })
+                .last_picked_point()
                 .or_else(|| self.selected_points_reference())
                 .ok_or_else(|| {
                     "Pick the first point (or Ctrl+click a reference point).".to_owned()
@@ -1064,6 +1042,8 @@ impl App {
                 self.accept_member_point(point);
             } else if self.grid_line.click.is_some() {
                 self.accept_grid_point(point);
+            } else if self.bolt_picking_point() {
+                self.accept_bolt_point(point)?;
             } else if self.two_point.is_some() {
                 if let Some(move_points) = self.two_point.as_mut()
                     && move_points.points.is_some()

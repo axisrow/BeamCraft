@@ -337,6 +337,17 @@ fn changed_id() -> egui::Id {
     egui::Id::unique("kit-next-row-changed")
 }
 
+/// Attaches a hover tooltip to the next property table row's label cell.
+pub fn mark_next_tooltip(ui: &Ui, tooltip: &'static str) {
+    if !tooltip.is_empty() {
+        ui.data_mut(|d| d.insert_temp(tooltip_id(), tooltip));
+    }
+}
+
+fn tooltip_id() -> egui::Id {
+    egui::Id::unique("kit-next-row-tooltip")
+}
+
 /// One row of a properties table, as Revit's properties palette lays them out: the label
 /// cell on the left, a rule between the cells and the value cell on the right, a rule under
 /// the row. The value's widgets are flat until they are hovered or edited, so the table reads
@@ -347,10 +358,12 @@ pub fn prop_row<R>(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> R) -> 
     let row = ui.horizontal(|ui| {
         ui.set_min_height(ROW_HEIGHT);
         ui.spacing_mut().item_spacing.x = 0.0;
-        let (label_rect, _) = ui.allocate_exact_size(vec2(LABEL_WIDTH, ROW_HEIGHT), Sense::hover());
+        let (label_rect, label_resp) =
+            ui.allocate_exact_size(vec2(LABEL_WIDTH, ROW_HEIGHT), Sense::hover());
         let changed = ui
             .data_mut(|d| d.remove_temp::<bool>(changed_id()))
             .unwrap_or(false);
+        let tooltip = ui.data_mut(|d| d.remove_temp::<&'static str>(tooltip_id()));
         let painter = ui.painter();
         if changed {
             painter.circle_filled(
@@ -386,17 +399,22 @@ pub fn prop_row<R>(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> R) -> 
             palette.text,
         );
         ui.add_space(SPACE_XS);
-        ui.scope(|ui| {
-            // Flat value cells: no frame or fill until the pointer is on the widget.
-            let w = &mut ui.visuals_mut().widgets;
-            w.inactive.bg_stroke = Stroke::NONE;
-            w.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
-            w.inactive.bg_fill = egui::Color32::TRANSPARENT;
-            ui.visuals_mut().extreme_bg_color = egui::Color32::TRANSPARENT;
-            ui.set_width((width - LABEL_WIDTH - SPACE_XS).max(30.0));
-            add(ui)
-        })
-        .inner
+        let out = ui
+            .scope(|ui| {
+                // Flat value cells: no frame or fill until the pointer is on the widget.
+                let w = &mut ui.visuals_mut().widgets;
+                w.inactive.bg_stroke = Stroke::NONE;
+                w.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
+                w.inactive.bg_fill = egui::Color32::TRANSPARENT;
+                ui.visuals_mut().extreme_bg_color = egui::Color32::TRANSPARENT;
+                ui.set_width((width - LABEL_WIDTH - SPACE_XS).max(30.0));
+                add(ui)
+            })
+            .inner;
+        if let Some(tip) = tooltip {
+            label_resp.on_hover_text(tip);
+        }
+        out
     });
     let rect = row.response.rect;
     let line = Stroke::new(1.0, palette.rule.gamma_multiply(0.7));
@@ -449,7 +467,7 @@ pub fn prop_choice<T: PartialEq + Copy>(
     label: &str,
     value: &mut T,
     choices: &[(T, &str)],
-) {
+) -> Response {
     prop_row(ui, label, |ui| {
         let shown = choices
             .iter()
@@ -463,8 +481,9 @@ pub fn prop_choice<T: PartialEq + Copy>(
                 for (choice, name) in choices {
                     ui.selectable_value(value, *choice, *name);
                 }
-            });
-    });
+            })
+            .response
+    })
 }
 
 /// A picked value shown read-only in a table row, or `missing` muted while nothing is picked.

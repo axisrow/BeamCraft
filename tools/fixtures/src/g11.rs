@@ -424,7 +424,11 @@ pub fn expectation(case: &Case) -> Result<Expectation, String> {
             let (volume, curved) = match part {
                 Part::Head => (hexagon(bolt.head_af, bolt.head_h)?, false),
                 Part::Nut => (hexagon(bolt.nut_af, bolt.nut_h)?, false),
-                Part::Shank => (disc(bolt.diameter)?.mul(&r(bolt.length)?), true),
+                // The shank starts at the head's joint face: the length less the head.
+                Part::Shank => (
+                    disc(bolt.diameter)?.mul(&r(bolt.length)?.sub(&r(bolt.head_h)?)),
+                    true,
+                ),
                 Part::Washer => (disc(od)?.sub(&disc(id)?).mul(&r(wt)?), true),
             };
             Expectation {
