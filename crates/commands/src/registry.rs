@@ -2450,7 +2450,10 @@ pub const COMMANDS: &[Command] = &[
         &[
             req("--store", "ROOT"),
             req("--name", "TEXT"),
-            req("--kind", "joint_intent|gap_requirement|corner_cut"),
+            req(
+                "--kind",
+                "joint_intent|gap_requirement|corner_cut|derived_requirement",
+            ),
             req("--new-id", "UUID"),
             opt("--scope", "UUID,UUID,..."),
             opt("--connection", "UUID:WELD|CONTACT:UUID"),
@@ -2466,6 +2469,11 @@ pub const COMMANDS: &[Command] = &[
             opt("--upper-bound-mm", "MM"),
             opt("--upper-bound-tolerance-mm", "MM"),
             opt("--purpose", "clearance|access"),
+            opt("--axis", "x|y|z"),
+            opt("--rule", "ID"),
+            opt("--input", "NAME=VALUE"),
+            opt("--result", "NAME"),
+            opt("--read-from", "TEXT"),
         ],
     ),
     entry(

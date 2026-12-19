@@ -350,3 +350,244 @@ fn the_hand_made_numbers_of_the_issue_clash_and_the_derived_ones_do_not() {
     };
     close(meets("top") - meets("underside"), 355.294);
 }
+
+// The recorded derived size (issue 858, contract 15.5): the synthetic model is the vertical
+// 180x140x6 tube of the issue, whose 140 mm lie along X.
+
+/// The ids of the tube and of its derived requirement, pinned so the lines of one script can
+/// name them.
+const TUBE: &str = "0199e7a0-0000-7000-8000-0000000000d1";
+const DERIVED: &str = "0199e7a0-0000-7000-8000-0000000000d2";
+
+/// The derivation of the tube's 140 mm along X, as `record-create` takes it after `calc`.
+const FRAME: &str = "--rule section-frame --input p1=0,0,0 --input p2=0,0,3000 --input h=180 --input b=140 --result x_extent_mm";
+
+const READ_FROM: &str = "catalogue_GOST_30245-2003_180x140x6";
+
+fn tube_line(store: &str, material: &str, extra: &str) -> Scripted {
+    Scripted::ok(&words(&format!(
+        "create-member --store {store} --name tube --new-id {TUBE} --profile 180x140x6 \
+         --material-digest {material} --start 0,0,0 --end 0,0,3000 {extra}"
+    )))
+}
+
+/// The `record-create` line of the tube's size along X: the rule and the inputs `calc` took,
+/// the result it named and the value it gave.
+fn derived_line(store: &str, target: &str, required: &str) -> Scripted {
+    Scripted::ok(&words(&format!(
+        "record-create --store {store} --name tube_along_x --kind derived_requirement \
+         --target {target} --axis x {FRAME} --required-mm {required} --tolerance-mm 1 \
+         --read-from {READ_FROM} --new-id {DERIVED}"
+    )))
+}
+
+fn derived_record(reply: &Json) -> &Json {
+    list(reply, "records")
+        .iter()
+        .find(|record| text(record, "kind") == "derived_requirement")
+        .unwrap_or_else(|| panic!("no derived requirement in {reply:?}"))
+}
+
+fn rule_count(reply: &Json, rule: &str, status: &str) -> u64 {
+    at(at(reply, &["counts"]).get(rule).unwrap(), &[status])
+        .unsigned()
+        .unwrap()
+}
+
+fn material(f: &Fixture, store: &str) -> String {
+    let defs = f.script(
+        store,
+        &[Scripted::ok(&words(&format!(
+            "define-material --store {store} --density 7850"
+        )))],
+    );
+    text(at(&defs[0], &["definition"]), "digest")
+}
+
+#[rustfmt::skip]
+#[test]
+fn a_recorded_derived_size_the_body_meets_leaves_check_model_green() {
+    let f = Fixture::new();
+    let store = f.project();
+    let steel = material(&f, &store);
+    // The agent computes first: the catalogue answers h and b, and the rule gives 140 along X.
+    let frame = ok(&format!("--store {store} --rule section-frame --profile 180x140x6 --input p1=0,0,0 --input p2=0,0,3000"));
+    let given = scalar(&frame, "x_extent_mm");
+    close(given, 140.0);
+    let replies = f.script(&store, &[
+        tube_line(&store, &steel, ""),
+        derived_line(&store, TUBE, &format!("{given}")),
+        Scripted::ok(&words(&format!("record-list --store {store}"))),
+        Scripted::ok(&words(&format!("check-model --store {store}"))),
+    ]);
+    let (created, listed, checked) = (&replies[1], &replies[2], &replies[3]);
+    assert_eq!(text(created, "outcome"), "record_created");
+    let record = derived_record(created);
+    assert_eq!(text(record, "id"), DERIVED);
+    assert_eq!(text(record, "target"), TUBE);
+    assert_eq!(text(record, "axis"), "x");
+    assert_eq!(text(record, "rule"), "section-frame");
+    assert_eq!(text(record, "result"), "x_extent_mm");
+    let inputs: Vec<&str> = list(record, "inputs").iter().map(|i| i.string().unwrap()).collect();
+    assert_eq!(inputs, ["p1=0,0,0", "p2=0,0,3000", "h=180", "b=140"]);
+    assert_eq!(at(record, &["required_mm"]).float().unwrap(), 140.0);
+    assert_eq!(at(record, &["tolerance_mm"]).float().unwrap(), 1.0);
+    assert_eq!(text(record, "read_from"), READ_FROM);
+    // The recording write's own summary is green: the body meets the size.
+    let summary = at(created, &["checks"]);
+    assert_eq!(text(summary, "status"), "green", "{summary:?}");
+    assert_eq!(rule_count(summary, "DERIVED_MISMATCH", "fail"), 0);
+    // The stored derivation reads back unchanged, and the check of the head is green with
+    // the rule applicable.
+    assert_eq!(derived_record(listed), record);
+    assert_eq!(text(checked, "status"), "green", "{checked:?}");
+    assert_eq!(rule_count(checked, "DERIVED_MISMATCH", "fail"), 0);
+    assert_eq!(rule_count(checked, "DERIVED_MISMATCH", "unknown"), 0);
+    assert!(text(at(checked, &["coverage"]), "limitations")
+        .contains("the derived rule ran over 1 recorded requirement"));
+}
+
+#[rustfmt::skip]
+#[test]
+fn a_body_that_misses_the_recorded_size_is_red_with_the_rule_and_both_values() {
+    let f = Fixture::new();
+    let store = f.project();
+    let steel = material(&f, &store);
+    // Mistake 3 of the issue: the tube is placed with its 180 mm along X. The calculator
+    // says the same of that body, so the mismatch is the placement, not the derivation.
+    let rolled = ok(&format!("--store {store} --rule section-frame --profile 180x140x6 --input p1=0,0,0 --input p2=0,0,3000 --input roll=1.5707963267948966"));
+    close(scalar(&rolled, "x_extent_mm"), 180.0);
+    let replies = f.script(&store, &[
+        tube_line(&store, &steel, "--roll 1.5707963267948966"),
+        derived_line(&store, TUBE, "140"),
+        Scripted::refused(&words(&format!("check-model --store {store}"))),
+    ]);
+    let (created, checked) = (&replies[1], &replies[2]);
+    // The recording write already reports the mismatch beside its own result.
+    assert_eq!(text(at(created, &["checks"]), "status"), "red");
+    assert_eq!(
+        rule_count(at(created, &["checks"]), "DERIVED_MISMATCH", "fail"),
+        1
+    );
+    assert_eq!(text(checked, "outcome"), "model_checked");
+    assert_eq!(text(checked, "status"), "red", "{checked:?}");
+    assert_eq!(at(checked, &["findings_total"]).unsigned().unwrap(), 1);
+    let finding = &list(checked, "findings")[0];
+    assert_eq!(
+        (text(finding, "rule").as_str(), text(finding, "status").as_str()),
+        ("DERIVED_MISMATCH", "fail")
+    );
+    let elements = list(finding, "elements");
+    assert_eq!(elements.len(), 1);
+    assert_eq!(
+        (text(&elements[0], "id"), text(&elements[0], "name")),
+        (TUBE.to_owned(), "tube".to_owned())
+    );
+    assert_eq!(at(finding, &["measured_mm"]).float().unwrap(), 180.0);
+    assert_eq!(at(finding, &["required_mm"]).float().unwrap(), 140.0);
+    assert_eq!(at(finding, &["tolerance_mm"]).float().unwrap(), 1.0);
+    // The finding carries the rule, the inputs, where they were read from and the record.
+    let basis = text(finding, "basis");
+    for part in [
+        DERIVED,
+        "calc rule section-frame",
+        "result x_extent_mm",
+        "p1=0,0,0; p2=0,0,3000; h=180; b=140",
+        &format!("read from: {READ_FROM}"),
+        "x extent of the final evaluated body",
+    ] {
+        assert!(basis.contains(part), "{part} is missing from {basis}");
+    }
+    let message = text(finding, "message");
+    assert!(message.contains("180") && message.contains("140"), "{message}");
+    assert_eq!(finding.get("fix").unwrap(), &Json::Null);
+    let bounds = list(finding, "bounds");
+    assert_eq!(bounds.len(), 2);
+    assert_eq!(
+        (text(&bounds[0], "name").as_str(), text(&bounds[0], "source").as_str()),
+        ("required", "derived")
+    );
+    assert_eq!(
+        (text(&bounds[1], "name").as_str(), text(&bounds[1], "source").as_str()),
+        ("extent", "measured")
+    );
+}
+
+#[rustfmt::skip]
+#[test]
+fn a_size_the_rule_does_not_derive_is_refused_before_it_is_recorded() {
+    let f = Fixture::new();
+    let store = f.project();
+    let head = format!("--name size --kind derived_requirement --target {TUBE} --axis x");
+    let tail = format!("--tolerance-mm 1 --read-from catalogue --new-id {DERIVED}");
+    let line = |rule: &str, inputs: &str, result: &str, required: &str| {
+        format!("{head} --rule {rule} {inputs} --result {result} --required-mm {required} {tail}")
+    };
+    let record = |line: String| support::StoreFixture::run_in(&store, "record-create", &words(&line));
+    let refused = |line: String, code: &str, part: &str| {
+        let (exit, reply) = record(line.clone());
+        assert_eq!(exit, 2, "{line}: {reply:?}");
+        assert_eq!(text(&reply, "code"), code, "{line}: {reply:?}");
+        let message = text(&reply, "message");
+        assert!(message.contains(part), "{part} is missing from {message} ({line})");
+        reply
+    };
+    let frame = "--input p1=0,0,0 --input p2=0,0,3000 --input h=180 --input b=140";
+    // The hand-made 180 of the issue: the rule derives 140, and the reply names both.
+    let reply = refused(line("section-frame", frame, "x_extent_mm", "180"), "INVALID_ARGUMENT", "derives 140 for x_extent_mm from these inputs, not the recorded 180");
+    assert_eq!(text(&list(&reply, "diagnostics")[0], "rule"), "section-frame");
+    // An input the rule does not take, and one it lacks.
+    refused(line("section-frame", &format!("{frame} --input t=5"), "x_extent_mm", "140"), "INVALID_ARGUMENT", "takes no input named t");
+    let reply = refused(line("section-frame", "--input p1=0,0,0 --input p2=0,0,3000 --input b=140", "x_extent_mm", "140"), "INVALID_ARGUMENT", "input h is required");
+    assert_eq!(list(&list(&reply, "diagnostics")[0], "missing_inputs")[0].string().unwrap(), "h");
+    // A result the rule does not give, one that is no length, and one that is a point.
+    refused(line("section-frame", frame, "width_mm", "140"), "INVALID_ARGUMENT", "gives no result named width_mm");
+    refused(line("points", "--input p1=0,0,0 --input p2=1,0,0", "angle_deg", "1"), "INVALID_ARGUMENT", "is in deg, not a length in millimetres");
+    refused(line("member-station", "--input p1=0,0,15025 --input p2=12000,0,17825 --input h=346 --input station=6000,0,0", "top", "16602.647"), "INVALID_ARGUMENT", "is not a single number");
+    // A rule that is not pinned, and a number the standard leaves to a design calculation.
+    refused(line("sp16-2017-stiffener-thickness", "--input t=10", "thickness_mm", "10"), "NOT_FOUND", "no rule is pinned");
+    refused(line("sp16-2017-fillet-weld", "--input t=10 --input T=50 --input joint=double", "min_leg_mm", "10"), "DEPENDENCY_UNAVAILABLE", "design calculation");
+
+    // The command's own admission: the axis, the provenance, the size and the tolerance.
+    let (exit, reply) = record(format!("--name size --kind derived_requirement --target {TUBE} --axis q {FRAME} --required-mm 140 --tolerance-mm 1 --read-from catalogue --new-id {DERIVED}"));
+    assert_eq!((exit, text(&reply, "code").as_str()), (2, "INVALID_ARGUMENT"));
+    assert!(text(&reply, "message").contains("--axis is one of x, y or z"), "{reply:?}");
+    let derived = format!("{head} {FRAME} --required-mm 140 --new-id {DERIVED}");
+    for (line, part) in [
+        (format!("{derived} --tolerance-mm 1"), "needs --read-from"),
+        (format!("{derived} --tolerance-mm -1 --read-from catalogue"), "a tolerance is never negative"),
+        (format!("{head} {FRAME} --required-mm 0 --tolerance-mm 1 --read-from catalogue --new-id {DERIVED}"), "a derived size is positive"),
+    ] {
+        let (exit, reply) = record(line);
+        assert_eq!(exit, 2, "{reply:?}");
+        assert!(text(&reply, "message").contains(part), "{reply:?}");
+    }
+    let (exit, reply) = record(format!("--name cut --kind corner_cut --target {TUBE} --input h=180"));
+    assert_eq!((exit, text(&reply, "message").as_str()), (2, "--input belongs to a derived requirement"));
+    // None of it reached the store.
+    let (_, listed) = support::StoreFixture::run_in(&store, "record-list", &[]);
+    assert!(list(&listed, "records").is_empty(), "{listed:?}");
+}
+
+#[rustfmt::skip]
+#[test]
+fn a_requirement_whose_target_is_no_part_stays_unknown() {
+    let f = Fixture::new();
+    let store = f.project();
+    let ghost = "0199e7a0-0000-7000-8000-0000000000ee";
+    let replies = f.script(&store, &[
+        derived_line(&store, ghost, "140"),
+        Scripted::ok(&words(&format!("check-model --store {store}"))),
+    ]);
+    let checked = &replies[1];
+    assert_eq!(text(checked, "status"), "unknown", "{checked:?}");
+    assert_eq!(rule_count(checked, "DERIVED_MISMATCH", "unknown"), 1);
+    let finding = &list(checked, "findings")[0];
+    assert_eq!(
+        (text(finding, "rule").as_str(), text(finding, "status").as_str()),
+        ("DERIVED_MISMATCH", "unknown")
+    );
+    assert_eq!(list(finding, "missing_inputs")[0].string().unwrap(), "target_unresolved");
+    assert_eq!(at(finding, &["required_mm"]).float().unwrap(), 140.0);
+    assert_eq!(finding.get("measured_mm").unwrap(), &Json::Null);
+}

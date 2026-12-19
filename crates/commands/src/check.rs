@@ -12,7 +12,10 @@
 //! over the recorded inputs, and since slice 4 the corner-cut rules
 //! `CORNER_NOT_CUT` and `CORNER_OVERCUT` over the recorded corner-cut
 //! requirements — and reports the findings with the whole-scope counts and
-//! coverage. Partial evaluation is explicit: evaluated and unevaluated
+//! coverage. Since the slice of issue 858 the derived rule `DERIVED_MISMATCH`
+//! judges each recorded derived requirement: the extent of its target's final
+//! evaluated body against the size a recorded calculator rule derived (contract
+//! section 15.5). Partial evaluation is explicit: evaluated and unevaluated
 //! elements are collected separately and every element of the scope lands in
 //! exactly one coverage bucket, so a model that cannot be fully evaluated is
 //! never silently green. A model with no recorded requirements still checks
@@ -32,13 +35,14 @@ use steel::engine::transform::placement_to_local;
 type Run<T> = Result<T, Refusal>;
 
 /// The supported rule tokens of this slice, in report order.
-pub const RULES: [&str; 9] = [
+pub const RULES: [&str; 10] = [
     "PART_CLASH",
     "PART_UNCONNECTED",
     "WELD_WITHOUT_CONTACT",
     "CONTACT_WITHOUT_CONNECTION",
     "CORNER_NOT_CUT",
     "CORNER_OVERCUT",
+    "DERIVED_MISMATCH",
     "PART_WITHOUT_MATERIAL",
     "PART_DEGENERATE",
     "QUANTITY_STALE",
@@ -191,10 +195,23 @@ fn limitations_text(inputs: &check::RecordedInputs) -> String {
              a requirement when no weld sits between its recorded neighbours"
         ),
     };
+    let derived = match inputs.derived.len() {
+        0 => "no derived requirement is recorded, so the derived rule (DERIVED_MISMATCH) is \
+              not applicable for any element"
+            .to_owned(),
+        count => format!(
+            "the derived rule ran over {count} recorded requirement(s), each judging the extent \
+             of its target's final evaluated body along the recorded world axis against the \
+             size its recorded calculator rule derived; a target that does not resolve stays \
+             unknown (target_unresolved), and the recorded size is the requirement, which the \
+             check does not recompute"
+        ),
+    };
     format!(
         "the supported set covers the geometric clash rule, the completeness rules, the \
-         connectivity rules under recorded joint intent and the corner-cut rules under \
-         recorded requirements; {connectivity}; {corner}; weld adequacy is not validated, \
+         connectivity rules under recorded joint intent, the corner-cut rules under recorded \
+         requirements and the derived rule under recorded derived requirements; \
+         {connectivity}; {corner}; {derived}; weld adequacy is not validated, \
          welds and bolt groups are not clash subjects yet, lofted plates and bent plates \
          outside the evaluated sets are not re-evaluated here, and the checks decide \
          contact and clearance, not structural adequacy"
@@ -432,30 +449,7 @@ pub fn check_model(
         &model_elements,
         CONTACT_TOLERANCE_MM,
     ) {
-        push(Finding {
-            elements: finding
-                .elements
-                .iter()
-                .map(|id| {
-                    (
-                        *id,
-                        id_name(id, inspection).unwrap_or_else(|| id.to_string()),
-                    )
-                })
-                .collect::<Vec<_>>(),
-            rule: finding.rule,
-            status: finding.status,
-            message: finding.message,
-            basis: finding.basis,
-            measured_mm: finding.measured_mm,
-            required_mm: finding.required_mm,
-            tolerance_mm: finding.tolerance_mm,
-            bounds: finding.bounds,
-            mesh_bound_mm: finding.mesh_bound_mm,
-            effective_tolerance_mm: finding.delta_mm,
-            missing_inputs: finding.missing_inputs,
-            fix: None,
-        });
+        push(recorded_finding(finding, inspection));
     }
 
     // The corner-cut rules over the recorded corner-cut requirements (contract
@@ -473,31 +467,24 @@ pub fn check_model(
         CONTACT_TOLERANCE_MM,
     ) {
         let fix = corner_fix(&corner, inspection);
-        push(Finding {
-            elements: corner
-                .finding
-                .elements
-                .iter()
-                .map(|id| {
-                    (
-                        *id,
-                        id_name(id, inspection).unwrap_or_else(|| id.to_string()),
-                    )
-                })
-                .collect::<Vec<_>>(),
-            rule: corner.finding.rule,
-            status: corner.finding.status,
-            message: corner.finding.message,
-            basis: corner.finding.basis,
-            measured_mm: corner.finding.measured_mm,
-            required_mm: corner.finding.required_mm,
-            tolerance_mm: corner.finding.tolerance_mm,
-            bounds: corner.finding.bounds,
-            mesh_bound_mm: corner.finding.mesh_bound_mm,
-            effective_tolerance_mm: corner.finding.delta_mm,
-            missing_inputs: corner.finding.missing_inputs,
-            fix,
-        });
+        let mut finding = recorded_finding(corner.finding, inspection);
+        finding.fix = fix;
+        push(finding);
+    }
+
+    // The derived rule over the recorded derived requirements (contract section
+    // 15.5). With no recorded requirement it produces nothing — an established absence
+    // the coverage paragraph names. The recorded size is the requirement: a finding
+    // carries the rule, the inputs and both values, and no fix, because whether the
+    // geometry or the inputs are wrong is not the check's to decide.
+    for finding in check::derived_findings(
+        inputs,
+        &bodies,
+        &scope,
+        &model_elements,
+        CONTACT_TOLERANCE_MM,
+    ) {
+        push(recorded_finding(finding, inspection));
     }
 
     // PART_DEGENERATE over the established degenerate states, and the
@@ -690,6 +677,35 @@ fn material_of(inspection: &Inspection, id: &ElementId) -> bool {
             .any(|r| r.authored.id == *id && r.authored.material.is_some())
 }
 
+/// A finding of the engine's recorded-input rules as the report carries it: the engine's
+/// finding with the element labels of the checked revision, and no fix.
+fn recorded_finding(finding: check::ConnectivityFinding, inspection: &Inspection) -> Finding {
+    Finding {
+        elements: finding
+            .elements
+            .iter()
+            .map(|id| {
+                (
+                    *id,
+                    id_name(id, inspection).unwrap_or_else(|| id.to_string()),
+                )
+            })
+            .collect(),
+        rule: finding.rule,
+        status: finding.status,
+        message: finding.message,
+        basis: finding.basis,
+        measured_mm: finding.measured_mm,
+        required_mm: finding.required_mm,
+        tolerance_mm: finding.tolerance_mm,
+        bounds: finding.bounds,
+        mesh_bound_mm: finding.mesh_bound_mm,
+        effective_tolerance_mm: finding.delta_mm,
+        missing_inputs: finding.missing_inputs,
+        fix: None,
+    }
+}
+
 /// The one unambiguous repair a `CORNER_NOT_CUT` finding may carry (contract section
 /// 9): `set-plate-corner` with the required chamfer at the authored vertex the derived
 /// corner maps back to — the derived corner is a kept sharp contour point, so the
@@ -828,12 +844,45 @@ mod tests {
 
     #[test]
     fn the_supported_rules_are_the_slice_scope() {
-        assert_eq!(RULES.len(), 9);
+        assert_eq!(RULES.len(), 10);
         assert_eq!(RULES[0], "PART_CLASH");
         assert_eq!(RULES[1], "PART_UNCONNECTED");
         assert_eq!(RULES[2], "WELD_WITHOUT_CONTACT");
         assert_eq!(RULES[3], "CONTACT_WITHOUT_CONNECTION");
         assert_eq!(RULES[4], "CORNER_NOT_CUT");
         assert_eq!(RULES[5], "CORNER_OVERCUT");
+        assert_eq!(RULES[6], "DERIVED_MISMATCH");
+    }
+
+    #[test]
+    fn the_limitations_name_the_derived_rule_in_both_cases() {
+        let none = limitations_text(&check::RecordedInputs::default());
+        assert!(
+            none.contains(
+                "no derived requirement is recorded, so the derived rule \
+                           (DERIVED_MISMATCH) is not applicable"
+            ),
+            "{none}"
+        );
+        let one = limitations_text(&check::RecordedInputs {
+            derived: vec![(
+                ElementId::parse("019a7bf0-0000-7000-8000-0000000000f0").unwrap(),
+                check::DerivedRequirement {
+                    target: ElementId::parse("019a7bf0-0000-7000-8000-000000000001").unwrap(),
+                    axis: check::ExtentAxis::X,
+                    rule: "section-frame".to_owned(),
+                    inputs: vec!["h=180".to_owned()],
+                    result: "x_extent_mm".to_owned(),
+                    required_mm: 140.0,
+                    tolerance_mm: 1.0,
+                    read_from: "catalogue".to_owned(),
+                },
+            )],
+            ..check::RecordedInputs::default()
+        });
+        assert!(
+            one.contains("the derived rule ran over 1 recorded requirement"),
+            "{one}"
+        );
     }
 }

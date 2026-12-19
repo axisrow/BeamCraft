@@ -6,8 +6,9 @@
 use super::*;
 use beamcraft_model::id::ElementId;
 use beamcraft_model::record::{
-    ConnectionKind, CornerCutRequirement, CutPurpose, DeclaredConnection, GapRequirement,
-    JointIntent, MAX_CONNECTIONS, MAX_SCOPE, Record, RecordPayload, UpperBound,
+    ConnectionKind, CornerCutRequirement, CutPurpose, DeclaredConnection, DerivedRequirement,
+    ExtentAxis, GapRequirement, JointIntent, MAX_CONNECTIONS, MAX_DERIVED_INPUTS, MAX_SCOPE,
+    Record, RecordPayload, UpperBound,
 };
 use openusd::sdf;
 
@@ -29,6 +30,11 @@ pub const FIELDS: &[(&str, &str)] = &[
     ("bim:record:upperBoundMm", "double"),
     ("bim:record:upperBoundToleranceMm", "double"),
     ("bim:record:purpose", "token"),
+    ("bim:record:axis", "token"),
+    ("bim:record:rule", "string"),
+    ("bim:record:inputs", "string[]"),
+    ("bim:record:result", "string"),
+    ("bim:record:readFrom", "string"),
 ];
 
 pub(super) fn validate_record(r: &Record) -> Result<(), Diagnostic> {
@@ -157,8 +163,38 @@ pub(super) fn author(data: &mut sdf::Data, path: &str, r: &Record) -> Result<(),
                 sdf::Value::token(corner.purpose.token()),
             )?;
         }
+        RecordPayload::DerivedRequirement(derived) => {
+            let size = |data: &mut sdf::Data, name: &str, value: f64| {
+                edit::attr(data, path, name, "double", sdf::Value::Double(value))
+            };
+            text_attr(data, path, "bim:record:target", &derived.target.to_string())?;
+            edit::attr(
+                data,
+                path,
+                "bim:record:axis",
+                "token",
+                sdf::Value::token(derived.axis.token()),
+            )?;
+            text_attr(data, path, "bim:record:rule", &derived.rule)?;
+            strings(data, path, "bim:record:inputs", &derived.inputs)?;
+            text_attr(data, path, "bim:record:result", &derived.result)?;
+            size(data, "bim:record:requiredMm", derived.required_mm)?;
+            size(data, "bim:record:toleranceMm", derived.tolerance_mm)?;
+            text_attr(data, path, "bim:record:readFrom", &derived.read_from)?;
+        }
     }
     Ok(())
+}
+
+/// One `string` attribute.
+fn text_attr(data: &mut sdf::Data, path: &str, name: &str, value: &str) -> Result<(), Diagnostic> {
+    edit::attr(
+        data,
+        path,
+        name,
+        "string",
+        sdf::Value::String(value.to_owned()),
+    )
 }
 
 fn strings(
@@ -303,6 +339,23 @@ pub fn read(p: &Prim) -> Result<Record, Diagnostic> {
                 upper_bound,
                 purpose: CutPurpose::of_token(text(p, "bim:record:purpose", "token")?)
                     .ok_or_else(invalid)?,
+            })
+        }
+        "derived_requirement" => {
+            let inputs = strings_of(p, "bim:record:inputs")?;
+            if inputs.is_empty() || inputs.len() > MAX_DERIVED_INPUTS {
+                return Err(limit());
+            }
+            RecordPayload::DerivedRequirement(DerivedRequirement {
+                target: element(text(p, "bim:record:target", "string")?)?,
+                axis: ExtentAxis::of_token(text(p, "bim:record:axis", "token")?)
+                    .ok_or_else(invalid)?,
+                rule: text(p, "bim:record:rule", "string")?.to_owned(),
+                inputs,
+                result: text(p, "bim:record:result", "string")?.to_owned(),
+                required_mm: number(p, "bim:record:requiredMm")?,
+                tolerance_mm: number(p, "bim:record:toleranceMm")?,
+                read_from: text(p, "bim:record:readFrom", "string")?.to_owned(),
             })
         }
         _ => return Err(unsupported()),

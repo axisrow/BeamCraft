@@ -55,7 +55,10 @@ pub fn execute(args: &[OsString]) -> (Json, u8) {
     }
 }
 
-fn rule_refusal(id: String, refused: calc::Refused) -> (Json, u8) {
+/// The rejected reply of a rule's refusal. The reply carries the rule and its missing inputs in
+/// the diagnostics, where an agent reads them; its message names the values that led there.
+/// `record-create` answers the same way when the calculator refuses a recorded derivation.
+pub(crate) fn rule_refusal(id: String, refused: calc::Refused) -> (Json, u8) {
     let mut diagnostic = vec![("rule".to_owned(), Json::text(id))];
     if !refused.missing_inputs.is_empty() {
         let missing = refused

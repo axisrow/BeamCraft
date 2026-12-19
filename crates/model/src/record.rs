@@ -8,9 +8,11 @@
 //! and the identity placement. Its payload is either the declared joint intent — the scope
 //! of the joint and the connections the owner declares must join its parts — or the gap
 //! requirement of one declared weld connection: the permitted gap range with the tolerance
-//! on the comparison. Both are check inputs for `check-model`: the engine never infers
-//! them from geometry or from a weld, and only explicit commands create them. A record
-//! never blocks export or publication, and deleting it is an explicit `delete-element`.
+//! on the comparison. A derived requirement is one size the calculator derived by a pinned
+//! rule from stated inputs (contract section 15.5). All are check inputs for `check-model`:
+//! the engine never infers them from geometry or from a weld, and only explicit commands
+//! create them. A record never blocks export or publication, and deleting it is an explicit
+//! `delete-element`.
 
 use crate::command::{CommandError, label_is_valid};
 use crate::digest::{ContentDigest, Sha256};
@@ -26,6 +28,18 @@ pub const MAX_SCOPE: usize = 256;
 
 /// The most declared connections of one joint intent.
 pub const MAX_CONNECTIONS: usize = 256;
+
+/// The most inputs of one derived requirement. The calculator takes no more.
+pub const MAX_DERIVED_INPUTS: usize = 24;
+
+/// The longest rule id of one derived requirement, in bytes.
+pub const MAX_RULE_BYTES: usize = 64;
+
+/// The longest `NAME=VALUE` entry of one derived requirement, in bytes.
+pub const MAX_DERIVED_INPUT_BYTES: usize = 128;
+
+/// The longest result name of one derived requirement, in bytes.
+pub const MAX_RESULT_BYTES: usize = 32;
 
 /// The declared kind of one connection (contract section 5). Bolted kinds are refused in
 /// v0.1 and arrive with the fastener slices, so no variant exists for them.
@@ -169,6 +183,65 @@ pub struct GapRequirement {
     pub tolerance_mm: f64,
 }
 
+/// The world axis a derived requirement measures its target along (contract section 15.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtentAxis {
+    /// World X.
+    X,
+    /// World Y,
+    Y,
+    /// World Z.
+    Z,
+}
+
+impl ExtentAxis {
+    /// The stored token of the axis.
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::X => "x",
+            Self::Y => "y",
+            Self::Z => "z",
+        }
+    }
+
+    /// The axis of a stored token, and nothing else.
+    pub fn of_token(token: &str) -> Option<Self> {
+        match token {
+            "x" => Some(Self::X),
+            "y" => Some(Self::Y),
+            "z" => Some(Self::Z),
+            _ => None,
+        }
+    }
+}
+
+/// The recorded derived requirement (contract section 15.5): one size the calculator derived
+/// by a pinned rule from stated inputs, which the target's final evaluated body must meet.
+/// The size is the extent of that body along the recorded world axis. The rule, the inputs
+/// and the result name are what the derivation rests on, and the calculator re-derives the
+/// size from them when the requirement is created; the value stays the recorded one and is
+/// never recomputed or replaced by a check.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DerivedRequirement {
+    /// The element whose final evaluated body carries the derived size.
+    pub target: ElementId,
+    /// The world axis the body's extent is measured along.
+    pub axis: ExtentAxis,
+    /// The pinned calculator rule the size was derived by.
+    pub rule: String,
+    /// The rule's inputs as given, each `NAME=VALUE`.
+    pub inputs: Vec<String>,
+    /// The name of the rule's result the size is.
+    pub result: String,
+    /// The derived size in millimetres.
+    pub required_mm: f64,
+    /// The recorded tolerance on the comparison (contract section 7.3).
+    pub tolerance_mm: f64,
+    /// What the inputs were read from: the drawing, the catalogue, the video, with their
+    /// places. A derivation rests on inputs that were read somewhere, so it is never empty.
+    pub read_from: String,
+}
+
 /// What one record stores.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RecordPayload {
@@ -178,6 +251,8 @@ pub enum RecordPayload {
     GapRequirement(GapRequirement),
     /// The corner-cut requirement of one rib corner.
     CornerCut(CornerCutRequirement),
+    /// The derived requirement of one size of one element.
+    DerivedRequirement(DerivedRequirement),
 }
 
 /// One recorded input: an authored element of kind `record`.
@@ -371,6 +446,80 @@ fn admit_gap(gap: &GapRequirement) -> Result<(), CommandError> {
     Ok(())
 }
 
+/// The shape of a recorded derivation. The calculator judges its content when the
+/// requirement is created: whether the rule is pinned, whether the inputs are the rule's,
+/// and whether the size is the value it derives.
+fn admit_derived(derived: &DerivedRequirement) -> Result<(), CommandError> {
+    let invalid = |field: &'static str, what: &'static str| {
+        CommandError::new(ErrorCode::InvalidArgument, field, what)
+    };
+    let lower = |text: &str, extra: fn(u8) -> bool| {
+        !text.is_empty()
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || extra(b))
+    };
+    let plain =
+        |text: &str| !text.is_empty() && !text.chars().any(|c| c <= '\u{1f}' || c == '\u{7f}');
+    if derived.rule.len() > MAX_RULE_BYTES || !lower(&derived.rule, |b| b == b'-') {
+        return Err(invalid(
+            "rule",
+            "must be 1 to 64 bytes of lower-case letters, digits and hyphens",
+        ));
+    }
+    if derived.inputs.is_empty() || derived.inputs.len() > MAX_DERIVED_INPUTS {
+        return Err(invalid(
+            "inputs",
+            "a derived requirement carries 1 to 24 inputs",
+        ));
+    }
+    for input in &derived.inputs {
+        // A rule names its inputs itself, `T` among them, so a name is a word of letters and
+        // digits; the calculator judges whether the rule takes it.
+        let admitted = input.split_once('=').is_some_and(|(name, value)| {
+            input.len() <= MAX_DERIVED_INPUT_BYTES
+                && !name.is_empty()
+                && name.bytes().all(|b| b.is_ascii_alphanumeric())
+                && plain(value)
+        });
+        if !admitted {
+            return Err(invalid(
+                "inputs",
+                "an input is a NAME=VALUE of at most 128 bytes, its name letters and digits",
+            ));
+        }
+    }
+    if derived.result.len() > MAX_RESULT_BYTES || !lower(&derived.result, |b| b == b'_') {
+        return Err(invalid(
+            "result",
+            "must be 1 to 32 bytes of lower-case letters, digits and underscores",
+        ));
+    }
+    admit_dimension(
+        derived.required_mm,
+        "required_mm",
+        "must be a bounded millimetre value",
+    )?;
+    if derived.required_mm <= 0.0 {
+        return Err(invalid("required_mm", "a derived size is positive"));
+    }
+    admit_dimension(
+        derived.tolerance_mm,
+        "tolerance_mm",
+        "must be a bounded millimetre value",
+    )?;
+    if derived.tolerance_mm < 0.0 {
+        return Err(invalid("tolerance_mm", "a tolerance is never negative"));
+    }
+    if !label_is_valid(&derived.read_from) {
+        return Err(invalid(
+            "read_from",
+            "must be 1 to 256 bytes without control characters",
+        ));
+    }
+    Ok(())
+}
+
 impl Record {
     /// Admits the label and the payload, in that order.
     pub fn validate(&self) -> Result<(), CommandError> {
@@ -386,6 +535,7 @@ impl Record {
             RecordPayload::JointIntent(intent) => admit_intent(intent),
             RecordPayload::GapRequirement(gap) => admit_gap(gap),
             RecordPayload::CornerCut(corner) => admit_corner_cut(corner),
+            RecordPayload::DerivedRequirement(derived) => admit_derived(derived),
         }
     }
 
@@ -395,6 +545,7 @@ impl Record {
             RecordPayload::JointIntent(_) => "joint_intent",
             RecordPayload::GapRequirement(_) => "gap_requirement",
             RecordPayload::CornerCut(_) => "corner_cut",
+            RecordPayload::DerivedRequirement(_) => "derived_requirement",
         }
     }
 }
@@ -464,6 +615,25 @@ impl CreateRecord {
                     }
                 }
                 bytes.extend_from_slice(corner.purpose.token().as_bytes());
+            }
+            RecordPayload::DerivedRequirement(derived) => {
+                bytes.extend_from_slice(b"derived:");
+                bytes.extend_from_slice(&derived.target.to_string().into_bytes());
+                bytes.push(b'|');
+                bytes.extend_from_slice(derived.axis.token().as_bytes());
+                bytes.push(b'|');
+                bytes.extend_from_slice(derived.rule.as_bytes());
+                bytes.push(b'|');
+                for input in &derived.inputs {
+                    bytes.extend_from_slice(input.as_bytes());
+                    bytes.push(b',');
+                }
+                bytes.push(b'|');
+                bytes.extend_from_slice(derived.result.as_bytes());
+                bytes.extend_from_slice(&derived.required_mm.to_le_bytes());
+                bytes.extend_from_slice(&derived.tolerance_mm.to_le_bytes());
+                bytes.push(b'|');
+                bytes.extend_from_slice(derived.read_from.as_bytes());
             }
         }
         Sha256::digest(&bytes).map_err(|_| {

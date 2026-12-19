@@ -3,7 +3,9 @@
 
 //! Q03 headless commands: `record-create` and `record-list`. They call the engine API
 //! through `beamcraft_commands::record` and print one JSON object with the same error
-//! shape and exit codes as the annotation commands.
+//! shape and exit codes as the annotation commands. A derived requirement (issue 858) is
+//! checked by the calculator before it is stored, and the calculator's refusal is the
+//! reply's own message.
 
 use crate::command_context::{self, CONTEXT_OPTIONS};
 use crate::plate_cmd::{check_project_option, footprint_json, id_error, revision_json};
@@ -17,14 +19,34 @@ use beamcraft_json::Json;
 use beamcraft_model::error::ErrorCode;
 use beamcraft_model::id::{ElementId, OpId};
 use beamcraft_model::record::{
-    ConnectionKind, CornerCutRequirement, CutPurpose, DeclaredConnection, GapRequirement,
-    JointIntent, Record, RecordPayload,
+    ConnectionKind, CornerCutRequirement, CutPurpose, DeclaredConnection, DerivedRequirement,
+    ExtentAxis, GapRequirement, JointIntent, MAX_DERIVED_INPUTS, Record, RecordPayload,
 };
 use session::Refusal;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 
 type Run<T> = Result<T, Refusal>;
+
+/// Why the command answered nothing: the ordinary refusal path, or the calculator refusing the
+/// derivation a derived requirement rests on, whose own words the reply carries.
+enum Step {
+    /// An option, the store or the engine API refused.
+    Refused(Refusal),
+    /// The calculator refused the recorded derivation.
+    Derivation {
+        /// The recorded rule.
+        rule: String,
+        /// What the calculator refused.
+        refused: steel::engine::calc::Refused,
+    },
+}
+
+impl From<Refusal> for Step {
+    fn from(refusal: Refusal) -> Self {
+        Self::Refused(refusal)
+    }
+}
 
 fn invalid(message: &'static str) -> Refusal {
     Refusal {
@@ -34,12 +56,21 @@ fn invalid(message: &'static str) -> Refusal {
     }
 }
 
-/// Runs one record command and returns the JSON result and the process exit code.
-pub fn execute(args: &[OsString]) -> (Json, u8) {
-    crate::report::report(run(args))
+/// The same refusal where the command's step is the error.
+fn refuse(message: &'static str) -> Step {
+    Step::Refused(invalid(message))
 }
 
-fn run(args: &[OsString]) -> Run<Json> {
+/// Runs one record command and returns the JSON result and the process exit code.
+pub fn execute(args: &[OsString]) -> (Json, u8) {
+    match run(args) {
+        Ok(reply) => (reply, 0),
+        Err(Step::Refused(refusal)) => crate::report::report(Err(refusal)),
+        Err(Step::Derivation { rule, refused }) => crate::calc_cmd::rule_refusal(rule, refused),
+    }
+}
+
+fn run(args: &[OsString]) -> Result<Json, Step> {
     let args: Vec<&str> = args
         .iter()
         .map(|a| {
@@ -71,20 +102,34 @@ fn run(args: &[OsString]) -> Run<Json> {
             "--upper-bound-mm",
             "--upper-bound-tolerance-mm",
             "--purpose",
+            "--axis",
+            "--rule",
+            "--input",
+            "--result",
+            "--read-from",
         ],
         "record-list" => &["--store"],
-        _ => return Err(invalid("unknown command")),
+        _ => return Err(refuse("unknown command")),
     };
-    if !tail.len().is_multiple_of(2) || tail.len() > 60 {
-        return Err(invalid("options are KEY VALUE pairs"));
+    // `--input` repeats, once per input of a derived requirement.
+    if !tail.len().is_multiple_of(2) || tail.len() > 2 * (MAX_DERIVED_INPUTS + 20) {
+        return Err(refuse("options are KEY VALUE pairs"));
     }
     let mut options = BTreeMap::new();
+    let mut inputs = Vec::new();
     for pair in tail.as_chunks::<2>().0 {
         let [key, value] = pair;
+        if *key == "--input" && *command == "record-create" {
+            if inputs.len() >= MAX_DERIVED_INPUTS {
+                return Err(refuse("a derived requirement takes at most 24 inputs"));
+            }
+            inputs.push(*value);
+            continue;
+        }
         let allowed =
             own.contains(key) || (*command != "record-list" && CONTEXT_OPTIONS.contains(key));
         if !allowed || options.insert(*key, *value).is_some() {
-            return Err(invalid("unknown or repeated option"));
+            return Err(refuse("unknown or repeated option"));
         }
     }
     let store_root = options
@@ -132,7 +177,11 @@ fn run(args: &[OsString]) -> Run<Json> {
     let name = given("--name")
         .ok_or_else(|| invalid("--name is required"))?
         .to_owned();
-    let payload = match given("--kind").ok_or_else(|| invalid("--kind is required"))? {
+    let kind = given("--kind").ok_or_else(|| invalid("--kind is required"))?;
+    if !inputs.is_empty() && kind != "derived_requirement" {
+        return Err(refuse("--input belongs to a derived requirement"));
+    }
+    let payload = match kind {
         "joint_intent" => {
             let scope = given("--scope")
                 .ok_or_else(|| invalid("a joint intent needs --scope UUID,UUID,..."))?
@@ -150,12 +199,12 @@ fn run(args: &[OsString]) -> Run<Json> {
                     for text in text_list {
                         let parts: Vec<&str> = text.split(':').collect();
                         let [a, kind, b] = parts.as_slice() else {
-                            return Err(invalid("--connection takes UUID:weld|contact:UUID"));
+                            return Err(refuse("--connection takes UUID:weld|contact:UUID"));
                         };
                         let kind = match *kind {
                             "weld" => ConnectionKind::Weld,
                             "contact" => ConnectionKind::Contact,
-                            _ => return Err(invalid("--connection takes UUID:weld|contact:UUID")),
+                            _ => return Err(refuse("--connection takes UUID:weld|contact:UUID")),
                         };
                         connections.push(DeclaredConnection {
                             a: ElementId::parse(a).map_err(id_error)?,
@@ -200,7 +249,7 @@ fn run(args: &[OsString]) -> Run<Json> {
             let (Some(first), Some(second), None) =
                 (neighbours.next(), neighbours.next(), neighbours.next())
             else {
-                return Err(invalid(
+                return Err(refuse(
                     "--neighbours takes exactly two comma-separated element ids",
                 ));
             };
@@ -229,7 +278,7 @@ fn run(args: &[OsString]) -> Run<Json> {
                 None | Some("clearance") => CutPurpose::Clearance,
                 Some("access") => CutPurpose::Access,
                 Some(_) => {
-                    return Err(invalid("--purpose is one of clearance or access"));
+                    return Err(refuse("--purpose is one of clearance or access"));
                 }
             };
             RecordPayload::CornerCut(CornerCutRequirement {
@@ -247,9 +296,56 @@ fn run(args: &[OsString]) -> Run<Json> {
                 purpose,
             })
         }
+        "derived_requirement" => {
+            let number = |key: &'static str, what: &'static str| -> Run<f64> {
+                given(key)
+                    .map(|text| text.parse::<f64>())
+                    .transpose()
+                    .map_err(|_| invalid(what))?
+                    .ok_or_else(|| invalid(what))
+            };
+            let text = |key: &'static str, what: &'static str| -> Run<String> {
+                given(key).map(str::to_owned).ok_or_else(|| invalid(what))
+            };
+            RecordPayload::DerivedRequirement(DerivedRequirement {
+                target: ElementId::parse(&text(
+                    "--target",
+                    "a derived requirement needs --target, the element whose body carries the size",
+                )?)
+                .map_err(id_error)?,
+                axis: ExtentAxis::of_token(&text(
+                    "--axis",
+                    "a derived requirement needs --axis x|y|z, the world axis of the measured extent",
+                )?)
+                .ok_or_else(|| {
+                    invalid("--axis is one of x, y or z, the world axis the extent is measured along")
+                })?,
+                rule: text(
+                    "--rule",
+                    "a derived requirement needs --rule ID, a pinned calculator rule",
+                )?,
+                inputs: inputs.iter().map(|input| (*input).to_owned()).collect(),
+                result: text(
+                    "--result",
+                    "a derived requirement needs --result NAME, the rule's result that is recorded",
+                )?,
+                required_mm: number(
+                    "--required-mm",
+                    "a derived requirement needs --required-mm, the size the calculator gave",
+                )?,
+                tolerance_mm: number(
+                    "--tolerance-mm",
+                    "a derived requirement needs --tolerance-mm",
+                )?,
+                read_from: text(
+                    "--read-from",
+                    "a derived requirement needs --read-from TEXT, what its inputs were read from",
+                )?,
+            })
+        }
         _ => {
-            return Err(invalid(
-                "--kind is one of joint_intent, gap_requirement or corner_cut",
+            return Err(refuse(
+                "--kind is one of joint_intent, gap_requirement, corner_cut or derived_requirement",
             ));
         }
     };
@@ -260,8 +356,21 @@ fn run(args: &[OsString]) -> Run<Json> {
             payload,
         },
     };
+    command.validate_arguments().map_err(Refusal::from)?;
+    // The derivation is checked by the calculator before anything is written (issue 858). The
+    // engine API refuses it again with a fixed message; here the reply carries the calculator's
+    // own words.
+    let derivation = beamcraft_commands::record::derivation(&command.record);
+    if let (RecordPayload::DerivedRequirement(derived), Err(refused)) =
+        (&command.record.payload, derivation)
+    {
+        return Err(Step::Derivation {
+            rule: derived.rule.clone(),
+            refused,
+        });
+    }
     let change = create_record(&store, &context, &command, &mut NoFault)?;
-    change_json(new_id, context.op_id, &change)
+    change_json(new_id, context.op_id, &change).map_err(Step::Refused)
 }
 
 /// The records as JSON.
@@ -342,6 +451,26 @@ fn list_json(stored: &[Record]) -> Run<Json> {
                             },
                         ));
                         fields.push(("purpose", Json::text(corner.purpose.token())));
+                    }
+                    RecordPayload::DerivedRequirement(derived) => {
+                        fields.push(("kind", Json::text("derived_requirement")));
+                        fields.push(("target", Json::text(derived.target.to_string())));
+                        fields.push(("axis", Json::text(derived.axis.token())));
+                        fields.push(("rule", Json::text(derived.rule.clone())));
+                        fields.push((
+                            "inputs",
+                            Json::Array(
+                                derived
+                                    .inputs
+                                    .iter()
+                                    .map(|input| Json::text(input.clone()))
+                                    .collect(),
+                            ),
+                        ));
+                        fields.push(("result", Json::text(derived.result.clone())));
+                        fields.push(("required_mm", number(derived.required_mm)?));
+                        fields.push(("tolerance_mm", number(derived.tolerance_mm)?));
+                        fields.push(("read_from", Json::text(derived.read_from.clone())));
                     }
                 }
                 Ok(Json::Object(

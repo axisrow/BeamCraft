@@ -24,6 +24,11 @@
 //! per-body arc-deviation value recorded at construction; a bound below half
 //! the contact tolerance can never decide a verdict alone, because
 //! `delta = max(bound, t/2)`.
+//!
+//! The recorded-input rules live here too: the connectivity rules, the corner-cut rules and
+//! the derived rule over the recorded derived requirements (contract section 15.5), which
+//! judges the extent of a target's final evaluated body against the size a recorded
+//! calculator rule derived.
 
 use crate::engine::committed::{MemberRecord, PlateRecord};
 use crate::kernel::section::detailed_sagitta_bound;
@@ -33,6 +38,7 @@ use beamcraft_kernel::topology::Limits;
 use beamcraft_kernel::trimesh::TriMesh;
 use beamcraft_model::command::Placement;
 use beamcraft_model::id::ElementId;
+use std::collections::BTreeMap;
 
 /// The product contact tolerance `t` in millimetres: what counts as touching
 /// (contract section 7.3). It is a product decision, not a normative
@@ -256,13 +262,14 @@ pub fn range_threshold(
     }
 }
 
-/// The recorded-input types of the contract (sections 4.1 and 5): the joint
-/// intent, its declared connections and the gap requirements. They are model
-/// data (`beamcraft_model::record`, kind `record`), stored through explicit
-/// commands and read back as plain rule input; the engine never infers them.
+/// The recorded-input types of the contract (sections 4.1, 5 and 15.5): the joint
+/// intent, its declared connections, the gap requirements, the corner-cut requirements
+/// and the derived requirements. They are model data (`beamcraft_model::record`, kind
+/// `record`), stored through explicit commands and read back as plain rule input; the
+/// engine never infers them.
 pub use beamcraft_model::record::{
-    ConnectionKind, CornerCutRequirement, CutPurpose, DeclaredConnection, GapRequirement,
-    JointIntent, UpperBound,
+    ConnectionKind, CornerCutRequirement, CutPurpose, DeclaredConnection, DerivedRequirement,
+    ExtentAxis, GapRequirement, JointIntent, UpperBound,
 };
 
 /// The weld facts the connectivity and clearance rules consume: which weld
@@ -318,6 +325,8 @@ pub struct RecordedInputs {
     pub welds: Vec<WeldFact>,
     /// The recorded corner-cut requirements, one per required rib corner.
     pub corner_cuts: Vec<CornerCutRequirement>,
+    /// The recorded derived requirements with the id of the record that carries each.
+    pub derived: Vec<(ElementId, DerivedRequirement)>,
 }
 
 /// One finding of the connectivity rules: the same shape the command layer
@@ -1142,6 +1151,152 @@ fn weld_connection(
             }
         }
     }
+}
+
+/// One world coordinate of a point.
+fn coordinate(axis: ExtentAxis, [x, y, z]: [f64; 3]) -> f64 {
+    match axis {
+        ExtentAxis::X => x,
+        ExtentAxis::Y => y,
+        ExtentAxis::Z => z,
+    }
+}
+
+/// What a finding of the derived rule rests on (contract section 6): the requirement's id,
+/// the calculator rule, its inputs and where they were read from, and the identity of the
+/// measurement.
+fn derivation_basis(record: &ElementId, requirement: &DerivedRequirement) -> String {
+    format!(
+        "recorded derived requirement {record} (contract 15.5): calc rule {}, result {}, from {}; \
+         read from: {}; measured as the {} extent of the final evaluated body",
+        requirement.rule,
+        requirement.result,
+        requirement.inputs.join("; "),
+        requirement.read_from,
+        requirement.axis.token()
+    )
+}
+
+/// The derived rule over the recorded derived requirements (contract section 15.5): the
+/// extent of the target's final evaluated body along the recorded world axis, judged against
+/// the size the recorded rule derived through the recorded tolerance and the near-threshold
+/// rule (contract section 7.3). The recorded size is the requirement: it is never recomputed
+/// or replaced here. With no recorded derived requirement the rule is not applicable for any
+/// element and no finding is produced.
+///
+/// A target inside the checked scope that is no evaluated part is `unknown`
+/// (`target_unresolved`), and so is one absent from the model altogether; a target the model
+/// carries but the checked scope omits is outside the checked scope, like any element of a
+/// subtree check.
+pub fn derived_findings(
+    inputs: &RecordedInputs,
+    bodies: &[ElementBody],
+    scope: &[ElementId],
+    model_elements: &[ElementId],
+    tolerance_mm: f64,
+) -> Vec<ConnectivityFinding> {
+    if inputs.derived.is_empty() {
+        return Vec::new();
+    }
+    // One index of the checked bodies by identity: the check runs after every write, and a
+    // store may carry thousands of bodies and of derived requirements.
+    let checked: BTreeMap<ElementId, &ElementBody> =
+        bodies.iter().map(|body| (body.id, body)).collect();
+    let mut findings = Vec::new();
+    for (record, requirement) in &inputs.derived {
+        let elements = vec![requirement.target];
+        let basis = derivation_basis(record, requirement);
+        let Some(body) = checked.get(&requirement.target).copied() else {
+            if scope.binary_search(&requirement.target).is_ok()
+                || model_elements.binary_search(&requirement.target).is_err()
+            {
+                findings.push(ConnectivityFinding {
+                    rule: "DERIVED_MISMATCH",
+                    status: "unknown",
+                    elements,
+                    message: "the derived requirement targets an element that is not an evaluated \
+                              part of the checked revision, so its size stays unjudged and the \
+                              requirement stays recorded"
+                        .into(),
+                    basis,
+                    measured_mm: None,
+                    required_mm: Some(requirement.required_mm),
+                    tolerance_mm: Some(requirement.tolerance_mm),
+                    bounds: Vec::new(),
+                    mesh_bound_mm: None,
+                    delta_mm: None,
+                    missing_inputs: vec!["target_unresolved"],
+                });
+            }
+            continue;
+        };
+        let axis = requirement.axis.token();
+        let (required, tolerance) = (requirement.required_mm, requirement.tolerance_mm);
+        let measured = coordinate(requirement.axis, body.bounds.1)
+            - coordinate(requirement.axis, body.bounds.0);
+        // The body's mesh approximation bound and the effective comparison tolerance it
+        // feeds (contract sections 7.2 and 7.3), reported with the finding.
+        let delta = body.mesh_bound_mm.max(tolerance_mm / 2.0);
+        // The measured extent beside the recorded size (contract section 8.1): an entry's
+        // tolerance is the measurement's uncertainty, not a recorded tolerance.
+        let bounds = || {
+            vec![
+                NamedBound {
+                    name: "required",
+                    bound_mm: required,
+                    tolerance_mm: tolerance,
+                    source: "derived",
+                },
+                NamedBound {
+                    name: "extent",
+                    bound_mm: measured,
+                    tolerance_mm: delta,
+                    source: "measured",
+                },
+            ]
+        };
+        match range_threshold(measured, required, required, tolerance, delta) {
+            ClashState::Clear => {}
+            ClashState::Indeterminate => findings.push(ConnectivityFinding {
+                rule: "DERIVED_MISMATCH",
+                status: "unknown",
+                elements,
+                message: format!(
+                    "the {axis} extent of the final evaluated body is {measured} mm, within the \
+                     measurement uncertainty of the acceptance band edge, so the derived size \
+                     {required} mm stays undecidable"
+                ),
+                basis,
+                measured_mm: Some(measured),
+                required_mm: Some(required),
+                tolerance_mm: Some(tolerance),
+                bounds: bounds(),
+                mesh_bound_mm: Some(body.mesh_bound_mm),
+                delta_mm: Some(delta),
+                missing_inputs: vec!["indeterminate"],
+            }),
+            ClashState::Penetrated => findings.push(ConnectivityFinding {
+                rule: "DERIVED_MISMATCH",
+                status: "fail",
+                elements,
+                message: format!(
+                    "the {axis} extent of the final evaluated body is {measured} mm, outside the \
+                     {required} mm the recorded rule {} derives for {} with the tolerance \
+                     {tolerance} mm",
+                    requirement.rule, requirement.result
+                ),
+                basis,
+                measured_mm: Some(measured),
+                required_mm: Some(required),
+                tolerance_mm: Some(tolerance),
+                bounds: bounds(),
+                mesh_bound_mm: Some(body.mesh_bound_mm),
+                delta_mm: Some(delta),
+                missing_inputs: Vec::new(),
+            }),
+        }
+    }
+    findings
 }
 
 /// One finding of the corner-cut rules: the shared finding shape plus the derived
@@ -2605,6 +2760,7 @@ mod tests {
             gaps: Vec::new(),
             welds: Vec::new(),
             corner_cuts: Vec::new(),
+            derived: Vec::new(),
         }
     }
 
@@ -3137,6 +3293,186 @@ mod tests {
         assert_eq!(findings[0].elements, vec![id(1), id(3)]);
     }
 
+    // The derived fixture (contract section 15.5): the 1000 x 500 x 10 plate of `plate_at`,
+    // whose size the plate-outline rule derives from a bolt pattern.
+    fn derived(
+        record: u8,
+        target: u8,
+        axis: ExtentAxis,
+        required: f64,
+        tolerance: f64,
+    ) -> (ElementId, DerivedRequirement) {
+        (
+            id(record),
+            DerivedRequirement {
+                target: id(target),
+                axis,
+                rule: "plate-outline".to_owned(),
+                inputs: ["edge_along=50", "edge_across=250", "pitch=300", "count=4"]
+                    .map(str::to_owned)
+                    .to_vec(),
+                result: "length_mm".to_owned(),
+                required_mm: required,
+                tolerance_mm: tolerance,
+                read_from: "the synthetic plate".to_owned(),
+            },
+        )
+    }
+
+    fn derived_inputs(entries: Vec<(u8, u8, ExtentAxis, f64, f64)>) -> RecordedInputs {
+        RecordedInputs {
+            derived: entries
+                .into_iter()
+                .map(|(record, target, axis, required, tolerance)| {
+                    derived(record, target, axis, required, tolerance)
+                })
+                .collect(),
+            ..RecordedInputs::default()
+        }
+    }
+
+    #[test]
+    fn a_body_that_meets_the_derived_size_produces_no_finding() {
+        // The extent is read on the placed body, whatever its position.
+        let body = plate_at(1, 100.0, 200.0, 300.0).unwrap();
+        for (axis, required) in [
+            (ExtentAxis::X, 1000.0),
+            (ExtentAxis::Y, 500.0),
+            (ExtentAxis::Z, 10.0),
+        ] {
+            let findings = derived_findings(
+                &derived_inputs(vec![(0xf0, 1, axis, required, 1.0)]),
+                std::slice::from_ref(&body),
+                &[id(1)],
+                &[id(1)],
+                CONTACT_TOLERANCE_MM,
+            );
+            assert!(findings.is_empty(), "{axis:?}: {findings:?}");
+        }
+    }
+
+    #[test]
+    fn a_body_that_misses_the_derived_size_is_a_finding_with_the_derivation() {
+        let body = plate_at(1, 0.0, 0.0, 0.0).unwrap();
+        let findings = derived_findings(
+            &derived_inputs(vec![(0xf0, 1, ExtentAxis::X, 140.0, 1.0)]),
+            std::slice::from_ref(&body),
+            &[id(1)],
+            &[id(1)],
+            CONTACT_TOLERANCE_MM,
+        );
+        assert_eq!(findings.len(), 1);
+        let finding = &findings[0];
+        assert_eq!((finding.rule, finding.status), ("DERIVED_MISMATCH", "fail"));
+        assert_eq!(finding.elements, vec![id(1)]);
+        assert_eq!(
+            (
+                finding.measured_mm,
+                finding.required_mm,
+                finding.tolerance_mm
+            ),
+            (Some(1000.0), Some(140.0), Some(1.0))
+        );
+        // The uncertainty of the measurement is half the contact tolerance for a flat body.
+        assert_eq!(
+            (finding.mesh_bound_mm, finding.delta_mm),
+            (Some(0.0), Some(0.25))
+        );
+        // The finding names the rule, the inputs, where they were read from and the record.
+        for part in [
+            "plate-outline",
+            "length_mm",
+            "edge_along=50; edge_across=250; pitch=300; count=4",
+            "read from: the synthetic plate",
+            &id(0xf0).to_string(),
+            "x extent of the final evaluated body",
+        ] {
+            assert!(
+                finding.basis.contains(part),
+                "{part} is missing from {}",
+                finding.basis
+            );
+        }
+        assert!(
+            finding.message.contains("1000") && finding.message.contains("140"),
+            "{}",
+            finding.message
+        );
+        assert_eq!(
+            finding
+                .bounds
+                .iter()
+                .map(|bound| (bound.name, bound.bound_mm, bound.source))
+                .collect::<Vec<_>>(),
+            vec![
+                ("required", 140.0, "derived"),
+                ("extent", 1000.0, "measured")
+            ]
+        );
+        assert!(finding.missing_inputs.is_empty());
+    }
+
+    #[test]
+    fn a_size_at_the_band_edge_stays_indeterminate() {
+        // A size that meets the body exactly with no tolerance is one of them: the
+        // uncertainty of the measurement straddles both band edges (contract section 7.3).
+        let body = plate_at(1, 0.0, 0.0, 0.0).unwrap();
+        for (required, tolerance) in [(1000.0, 0.0), (1000.1, 0.0), (1000.3, 0.2), (1000.0, 0.1)] {
+            let findings = derived_findings(
+                &derived_inputs(vec![(0xf0, 1, ExtentAxis::X, required, tolerance)]),
+                std::slice::from_ref(&body),
+                &[id(1)],
+                &[id(1)],
+                CONTACT_TOLERANCE_MM,
+            );
+            assert_eq!(findings.len(), 1, "{required} {tolerance}");
+            assert_eq!(
+                (findings[0].status, findings[0].measured_mm),
+                ("unknown", Some(1000.0))
+            );
+            assert_eq!(findings[0].missing_inputs, vec!["indeterminate"]);
+        }
+    }
+
+    #[test]
+    fn an_unresolved_target_is_unknown_and_one_outside_the_scope_is_not_judged() {
+        let body = plate_at(1, 0.0, 0.0, 0.0).unwrap();
+        let run = |scope: &[u8], model: &[u8]| {
+            let ids = |ns: &[u8]| ns.iter().map(|n| id(*n)).collect::<Vec<_>>();
+            derived_findings(
+                &derived_inputs(vec![(0xf0, 2, ExtentAxis::X, 1000.0, 1.0)]),
+                std::slice::from_ref(&body),
+                &ids(scope),
+                &ids(model),
+                CONTACT_TOLERANCE_MM,
+            )
+        };
+        // In scope but no evaluated part, and absent from the model altogether.
+        for (scope, model) in [(&[1u8, 2][..], &[1u8, 2][..]), (&[1][..], &[1][..])] {
+            let findings = run(scope, model);
+            assert_eq!(findings.len(), 1);
+            assert_eq!(
+                (findings[0].status, findings[0].required_mm),
+                ("unknown", Some(1000.0))
+            );
+            assert_eq!(findings[0].missing_inputs, vec!["target_unresolved"]);
+            assert_eq!(findings[0].elements, vec![id(2)]);
+        }
+        // Carried by the model, omitted by a subtree check: outside the checked scope.
+        assert!(run(&[1], &[1, 2]).is_empty());
+        // With no recorded derived requirement the rule is not applicable.
+        assert!(
+            derived_findings(
+                &RecordedInputs::default(),
+                std::slice::from_ref(&body),
+                &[id(1)],
+                &[id(1)],
+                CONTACT_TOLERANCE_MM
+            )
+            .is_empty()
+        );
+    }
+
     // The corner-cut fixture (contract section 3): a base plate on the world
     // floor, a column standing on it, and a rib perpendicular to the column
     // face. The rib's welded edge runs on the column face, its bottom runs on
@@ -3318,6 +3654,7 @@ mod tests {
                 gaps: Vec::new(),
                 welds: Vec::new(),
                 corner_cuts: vec![requirement],
+                derived: Vec::new(),
             }
         }
 

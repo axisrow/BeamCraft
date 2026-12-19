@@ -64,6 +64,7 @@ Each planned check is classified by what kind of basis it may consume:
 | `CONTACT_WITHOUT_CONNECTION` | owner constraint + geometric | a contact that declared joint intent requires to be connected has no such connection; contact alone never proves a weld is needed |
 | `CORNER_NOT_CUT` | owner constraint + geometric | a required corner cut is absent, undersized, or does not provide the recorded local clearance — including the dependent weld-clearance judgement of section 4.4, which rides this token; v0.1 checks existence and size only against recorded requirements — no normative existence rule for this joint is supported (section 3.2) |
 | `CORNER_OVERCUT` | owner constraint | a cut exceeds the upper edge of the recorded requirement's acceptance band (section 7.3): the explicitly recorded size is itself the upper bound #634 allows, and a recorded standalone maximum tightens it; no normative upper bound exists (section 3.2); with no recorded corner-cut requirement at all the check is `not_applicable` |
+| `DERIVED_MISMATCH` | owner constraint + geometric | the extent of the target's final evaluated body along a recorded world axis lies outside the recorded size widened by its recorded tolerance (section 7.3); the size is a recorded derivation — a pinned calculator rule, its inputs and what they were read from (section 15.5) — which the calculator re-derives when it is recorded and the check never recomputes; with no recorded derived requirement the check is `not_applicable`; a target that is no evaluated part of the checked revision is `unknown` (`target_unresolved`) |
 
 A check requested but not in this table is `unknown` with reason `unsupported_rule`; it never
 enters the supported set and never reports pass or fail. Unverified rules stay unknown: that is
@@ -176,6 +177,12 @@ A **corner-cut requirement** (the sample's case) records:
 A **gap requirement** records, for one declared connection (section 5): permitted minimum and
 maximum gap with tolerances, and basis `{ source: "owner" }`. It feeds `WELD_WITHOUT_CONTACT`
 in v0.1 without any normative rule.
+
+A **derived requirement** (section 15.5) records, for one target element and one world axis,
+one size the calculator derived: the pinned rule, the inputs as given, the name of the rule's
+result, the value, the tolerance on the comparison and what the inputs were read from. Its
+basis is the rule, not the owner's word: the calculator re-derives the value from the recorded
+rule and inputs when the requirement is created, and refuses what the rule does not give.
 
 Other requirement kinds are refused at admission in v0.1; unknown kinds never pass silently.
 
@@ -870,8 +877,9 @@ publication and diagnostic exports retain their check and exit behaviour.
 Added 2026-12-18 by slice 1 of [#858](https://github.com/axisrow/BeamCraft/issues/858). Rule 1 of
 section 1 keeps its meaning — the product invents nothing — and gains a second source beside the
 recorded requirement: **a derivation by a pinned rule from stated inputs**. `calc` is read-only:
-it changes no model and records nothing. The derived requirement as a `record-create` kind,
-`check-model` against it and the `check-calculations` audit are slice 2. The design note is
+it changes no model and records nothing. The derived requirement as a `record-create` kind and
+`check-model` against it are section 15.5 (added 2026-12-19); the `check-calculations` audit and
+the rest of the `model` skill remain open. The design note is
 [`docs/design/calc.md`](../design/calc.md).
 
 ### 15.1 Rules
@@ -919,3 +927,61 @@ note 3), not by the steel grade.
 - Every clause of EN 1993, AISC, RCSC and the other standards.
 - Structural design and the choice of a section by its loads are out of scope (issue 858); the
   audit of slice 2 names the inputs such a design needs.
+
+### 15.5 Recorded derived requirements
+
+Added 2026-12-19 by the next slice of [#858](https://github.com/axisrow/BeamCraft/issues/858).
+A value that a source does not show becomes a requirement once the model must meet it:
+
+```text
+record-create --store ROOT --name TEXT --kind derived_requirement --target UUID --axis x|y|z
+    --rule ID --input NAME=VALUE [--input NAME=VALUE ...] --result NAME --required-mm MM
+    --tolerance-mm MM --read-from TEXT
+```
+
+**What is recorded.** One size of one element: the target, the world axis, the pinned calculator
+rule, the inputs as `calc` took them, the name of the rule's result, the value, the tolerance on
+the comparison (section 7.3) and what the inputs were read from — the drawing, the catalogue,
+the video, with their places. The record carries the parts of the basis the issue names: the
+rule, the inputs and their provenance, and the value they derive. `--read-from` is required: a
+derivation rests on inputs that were read somewhere. The record is model data like the other
+requirements (section 4.1): it is created only by this command, removed only by `delete-element`,
+and nothing in the check writes it.
+
+**Admission re-derives the value.** Before anything is stored, the calculator runs the recorded
+rule over the recorded inputs and takes the recorded result. A rule that is not pinned
+(`NOT_FOUND`), an input the rule does not take or that is missing, a result the rule does not
+give, a result that is not a single length in millimetres (an angle, a ratio, a point) and a
+value the rule does not derive are refused; the last refusal names both values. The agent
+records a size it has already computed, and the product proves it to be the rule's own: a
+number computed by hand, or copied from another calculation, never becomes a requirement. The
+stored value is then the recorded requirement (rule 2 of section 1): `check-model` compares the
+model with it and never recomputes or replaces it.
+
+**The check.** `DERIVED_MISMATCH` measures the extent of the target's final evaluated body
+along the recorded world axis — the difference between its largest and smallest coordinates on
+that axis, the body's world box — and judges it against the recorded size through the recorded
+tolerance and the near-threshold rule (section 7.3), with the body's mesh approximation bound as
+the uncertainty of the measurement. A pass is no finding. A failure carries the rule, the
+inputs, where they were read from and both values, and no fix: whether the geometry or the
+inputs are wrong is not the check's to decide. A target inside the checked scope that is no
+evaluated part, or that the model does not carry at all, is `unknown` (`target_unresolved`); a
+target the model carries but the scope omits is not judged, like any element outside a subtree
+check. With no recorded derived requirement the rule is `not_applicable` for every element, and
+the coverage paragraph says so.
+
+**Recorded ceilings.**
+
+- One measure exists: the extent of a body along a world axis. A size the model meets in
+  another way — an axis end, a surface at a station, the top of a sloped member — has no
+  recorded form yet, and the point results of `calc` cannot be recorded.
+- The uncertainty of the measurement is at least half the contact tolerance (0.25 mm), so a
+  recorded tolerance at or below it can never pass: a body that meets the size exactly stays
+  `unknown` (`indeterminate`).
+- The check reads the world box of the final evaluated body, so a plane cut, a hole or an end
+  treatment that moves no extreme vertex of that axis changes nothing in what it measures.
+- `record-create` reads no library: the section size enters as the inputs `h` and `b`, and the
+  catalogue is named in `--read-from`.
+- Not delivered: `check-calculations`, the audit that recomputes every derived value against the
+  authored geometry and lists a dimension without a basis; the `model` skill; every other
+  measure.
