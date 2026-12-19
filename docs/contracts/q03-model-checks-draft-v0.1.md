@@ -953,7 +953,9 @@ the video, with their places. The measure is what the target's final evaluated b
 | a point, `--measure axis-start` | where the member's axis meets the end face of its body at its first axis point | the recorded point `X,Y,Z` |
 | a point, `--measure axis-end` | where the member's axis meets the end face of its body at its second axis point | the recorded point `X,Y,Z` |
 | a point, `--measure top` | the top surface of the body on the vertical line through the recorded point | the recorded point `X,Y,Z`; its horizontal position is the station |
-| a point, `--measure underside` | the underside of the body on the vertical line through the recorded point | the recorded point `X,Y,Z`; its horizontal position is the station | The record carries the parts of the basis the issue names: the
+| a point, `--measure underside` | the underside of the body on the vertical line through the recorded point | the recorded point `X,Y,Z`; its horizontal position is the station |
+
+The record carries the parts of the basis the issue names: the
 rule, the inputs and their provenance, and the value they derive. `--read-from` is required: a
 derivation rests on inputs that were read somewhere. The record is model data like the other
 requirements (section 4.1): it is created only by this command, removed only by `delete-element`,
