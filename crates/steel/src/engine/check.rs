@@ -27,10 +27,11 @@
 //!
 //! The recorded-input rules live here too: the connectivity rules, the corner-cut rules and
 //! the derived rule over the recorded derived requirements (contract section 15.5), which
-//! judges the extent of a target's final evaluated body against the size a recorded
-//! calculator rule derived.
+//! judges what a target's final evaluated body measures — its extent along a world axis, or
+//! a point of it — against the value a recorded calculator rule derived.
 
 use crate::engine::committed::{MemberRecord, PlateRecord};
+use crate::engine::transform::placement_to_world;
 use crate::kernel::section::detailed_sagitta_bound;
 use beamcraft_engine::solid::SolidMesh;
 use beamcraft_kernel::contact::{self, ContactError, Relation};
@@ -66,6 +67,9 @@ pub struct ElementBody {
     /// The mesh approximation bound in millimetres: the largest chord
     /// deviation any faceted arc of this body keeps.
     pub mesh_bound_mm: f64,
+    /// The world axis of a straight member: its two axis points as placed. `None` for a
+    /// plate, a polybeam and a curved member, which have no single axis line.
+    pub axis: Option<[[f64; 3]; 2]>,
 }
 
 impl ElementBody {
@@ -101,14 +105,28 @@ impl ElementBody {
             .arc_deviation_mm
             .unwrap_or(0.0)
             .max(section_bound);
-        Self::of_placed(
+        // The body is placed by the same rigid motion as its axis points, so the axis of a
+        // straight member is the line a point measure of its ends follows.
+        let axis = match (
+            record.authored.curved,
+            record.authored.axis_points_mm.as_slice(),
+        ) {
+            (false, [start, end]) => Some([
+                placement_to_world(&record.authored.placement, *start),
+                placement_to_world(&record.authored.placement, *end),
+            ]),
+            _ => None,
+        };
+        let mut body = Self::of_placed(
             record.authored.id,
             record.authored.name.clone(),
             kind,
             &record.body.solid,
             &record.authored.placement,
             mesh_bound,
-        )
+        )?;
+        body.axis = axis;
+        Ok(body)
     }
 
     fn of_placed(
@@ -139,6 +157,7 @@ impl ElementBody {
             mesh,
             bounds,
             mesh_bound_mm,
+            axis: None,
         })
     }
 
@@ -268,8 +287,8 @@ pub fn range_threshold(
 /// `record`), stored through explicit commands and read back as plain rule input; the
 /// engine never infers them.
 pub use beamcraft_model::record::{
-    ConnectionKind, CornerCutRequirement, CutPurpose, DeclaredConnection, DerivedRequirement,
-    ExtentAxis, GapRequirement, JointIntent, UpperBound,
+    ConnectionKind, CornerCutRequirement, CutPurpose, DeclaredConnection, DerivedMeasure,
+    DerivedRequirement, ExtentAxis, GapRequirement, JointIntent, PointOf, UpperBound,
 };
 
 /// The weld facts the connectivity and clearance rules consume: which weld
@@ -1162,32 +1181,273 @@ fn coordinate(axis: ExtentAxis, [x, y, z]: [f64; 3]) -> f64 {
     }
 }
 
+/// Why a point of a body cannot be read; the finding names it.
+const NO_AXIS: &str = "the target is not a straight member, so its axis is not one line";
+const NO_END_FACE: &str = "no single plane of the body faces the end of the axis and is crossed by it inside the \
+     body's length";
+const UNPROVEN: &str = "the exact point classification could not prove where the line crosses \
+                        the surface";
+const MISSES: &str = "the vertical line through the recorded point meets no surface of the body";
+
+/// How far on either side of a crossing found on the triangles the exact classification looks,
+/// in millimetres: far below the least comparison tolerance and far above the rounding of the
+/// crossing.
+const PROBE_MM: f64 = 1e-6;
+/// Below this a triangle's plane counts as parallel to a line: the rounding of a cross product
+/// over the coordinates of the model.
+const PARALLEL: f64 = 1e-12;
+/// An intersection this far outside a triangle, in its barycentric coordinates, counts as on
+/// the triangle: one that falls on an edge two triangles share reaches both.
+const ON_EDGE: f64 = 1e-9;
+/// Below this an outward normal counts as square to a direction: a face tilted by less is
+/// square to it for every purpose of a measure.
+const SQUARE: f64 = 1e-9;
+/// Two parameters of the line this close are the same crossing or the same plane: the rounding
+/// of an intersection over the coordinates of the model, far below the least comparison
+/// tolerance.
+const SAME_MM: f64 = 1e-6;
+
+fn offset(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn moved(a: [f64; 3], direction: [f64; 3], k: f64) -> [f64; 3] {
+    [
+        a[0] + direction[0] * k,
+        a[1] + direction[1] * k,
+        a[2] + direction[2] * k,
+    ]
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn length(v: [f64; 3]) -> f64 {
+    dot(v, v).sqrt()
+}
+
+/// The unit vector of a direction; `None` for one with no length.
+fn unit(v: [f64; 3]) -> Option<[f64; 3]> {
+    let size = length(v);
+    (size > 0.0 && size.is_finite()).then(|| moved([0.0; 3], v, 1.0 / size))
+}
+
+/// A number as the message of a finding shows a point or a distance: to a micrometre, without
+/// trailing zeros. The reply carries the value itself.
+fn microns(value: f64) -> String {
+    let text = format!("{value:.6}");
+    let Some((whole, fraction)) = text.split_once('.') else {
+        return text;
+    };
+    let fraction = fraction.trim_end_matches('0');
+    let shown = if fraction.is_empty() {
+        whole.to_owned()
+    } else {
+        format!("{whole}.{fraction}")
+    };
+    if shown == "-0" { "0".to_owned() } else { shown }
+}
+
+fn place([x, y, z]: [f64; 3]) -> String {
+    format!("{},{},{}", microns(x), microns(y), microns(z))
+}
+
+/// The last point of a line that is on or inside a body, travelling from `origin` along the
+/// unit `direction`: the top of a body above a station, or its underside below one. The
+/// crossing is looked for on the mesh's triangles, which are a measurement; the kernel's exact
+/// point classification then decides it, as it decides contact (contract section 7.2): the
+/// point just beyond must be strictly outside, and the point just before on or inside the
+/// body. Symmetric stations make that proof necessary — a vertical line through the centre of
+/// a face runs along the diagonal two triangles share — and so does a line a rounding away
+/// from an edge, which the triangles alone place on the body. A line that only touches the
+/// surface at a crossing from outside grazes it, and the search goes on behind.
+fn line_exit(
+    mesh: &TriMesh,
+    origin: [f64; 3],
+    direction: [f64; 3],
+) -> Result<[f64; 3], &'static str> {
+    let vertices = mesh.vertices();
+    let at = |index: u32| -> Result<[f64; 3], &'static str> {
+        usize::try_from(index)
+            .ok()
+            .and_then(|i| vertices.get(i).copied())
+            .ok_or(UNPROVEN)
+    };
+    let on_body = |point| contact::on_or_inside(mesh, point, CONTACT_LIMITS).map_err(|_| UNPROVEN);
+    let mut crossings = Vec::new();
+    for triangle in mesh.triangles() {
+        let [a, b, c] = [at(triangle[0])?, at(triangle[1])?, at(triangle[2])?];
+        // The line meets the triangle's plane where its barycentric coordinates over the
+        // triangle and its parameter along the line solve together.
+        let (e1, e2) = (offset(b, a), offset(c, a));
+        let p = cross(direction, e2);
+        let det = dot(e1, p);
+        let scale = length(e1) * length(e2);
+        if !scale.is_finite() || det.abs() <= PARALLEL * scale {
+            continue;
+        }
+        let s = offset(origin, a);
+        let (u, q) = (dot(s, p) / det, cross(s, e1));
+        let v = dot(direction, q) / det;
+        if u < -ON_EDGE || v < -ON_EDGE || u + v > 1.0 + ON_EDGE {
+            continue;
+        }
+        crossings.push(dot(e2, q) / det);
+    }
+    crossings.sort_by(f64::total_cmp);
+    for t in crossings.iter().rev() {
+        let found = moved(origin, direction, *t);
+        match (
+            on_body(moved(found, direction, PROBE_MM))?,
+            on_body(moved(found, direction, -PROBE_MM))?,
+        ) {
+            (Some(false), Some(true)) => return Ok(found),
+            (Some(false), Some(false)) => {}
+            _ => return Err(UNPROVEN),
+        }
+    }
+    Err(MISSES)
+}
+
+/// Where the axis line of a straight member meets the end face of its final evaluated body,
+/// travelling from `origin` on the axis along the unit `toward`: the plane of the body that
+/// faces the end of the axis, has the whole body on one side and is crossed by the axis inside
+/// the body's length. It reads the body and not the authored axis point, so a member trimmed by
+/// a plane cut ends where the cut is, and a section whose axis runs through the void of a hollow
+/// part, or beside the material of an open one, ends where its end face is. The triangles are
+/// wound counter-clockwise seen from outside, so their outward normal is known. One plane
+/// answers: none is an end the axis never reaches, several an end that is not one plane.
+fn axis_end(mesh: &TriMesh, origin: [f64; 3], toward: [f64; 3]) -> Result<[f64; 3], &'static str> {
+    let vertices = mesh.vertices();
+    let at = |index: u32| -> Result<[f64; 3], &'static str> {
+        usize::try_from(index)
+            .ok()
+            .and_then(|i| vertices.get(i).copied())
+            .ok_or(NO_END_FACE)
+    };
+    let mut span = [f64::INFINITY, f64::NEG_INFINITY];
+    for v in vertices {
+        let t = dot(offset(*v, origin), toward);
+        span[0] = span[0].min(t);
+        span[1] = span[1].max(t);
+    }
+    if span[1] - span[0] <= SAME_MM {
+        return Err(NO_END_FACE);
+    }
+    let mut end: Option<f64> = None;
+    for triangle in mesh.triangles() {
+        let [a, b, c] = [at(triangle[0])?, at(triangle[1])?, at(triangle[2])?];
+        let normal = cross(offset(b, a), offset(c, a));
+        let size = length(normal);
+        if size == 0.0 || !size.is_finite() {
+            continue;
+        }
+        let facing = dot(normal, toward) / size;
+        if facing <= SQUARE {
+            continue;
+        }
+        let outward = moved([0.0; 3], normal, 1.0 / size);
+        let plane = dot(outward, a);
+        let t = (plane - dot(outward, origin)) / facing;
+        if t < span[0] - SAME_MM || t > span[1] + SAME_MM {
+            continue;
+        }
+        if vertices.iter().any(|v| dot(outward, *v) > plane + SAME_MM) {
+            continue;
+        }
+        match end {
+            None => end = Some(t),
+            Some(seen) if (seen - t).abs() <= SAME_MM => {}
+            Some(_) => return Err(NO_END_FACE),
+        }
+    }
+    end.map(|t| moved(origin, toward, t)).ok_or(NO_END_FACE)
+}
+
+/// The point of a body that a point measure reads (contract section 15.5), or why it cannot.
+fn body_point(
+    body: &ElementBody,
+    of: PointOf,
+    recorded: [f64; 3],
+) -> Result<[f64; 3], &'static str> {
+    match of {
+        // A surface is read on the vertical line through the recorded point.
+        PointOf::Top => line_exit(&body.mesh, recorded, [0.0, 0.0, 1.0]),
+        PointOf::Underside => line_exit(&body.mesh, recorded, [0.0, 0.0, -1.0]),
+        // An axis end is read travelling from the other axis point towards the measured one.
+        PointOf::AxisStart | PointOf::AxisEnd => {
+            let Some([start, end]) = body.axis else {
+                return Err(NO_AXIS);
+            };
+            let (from, to) = match of {
+                PointOf::AxisStart => (end, start),
+                _ => (start, end),
+            };
+            axis_end(&body.mesh, from, unit(offset(to, from)).ok_or(NO_AXIS)?)
+        }
+    }
+}
+
 /// What a finding of the derived rule rests on (contract section 6): the requirement's id,
 /// the calculator rule, its inputs and where they were read from, and the identity of the
 /// measurement.
 fn derivation_basis(record: &ElementId, requirement: &DerivedRequirement) -> String {
+    let measured_as = match requirement.measure {
+        DerivedMeasure::Extent { axis, .. } => {
+            format!("the {} extent of the final evaluated body", axis.token())
+        }
+        DerivedMeasure::Point { of, .. } => measured_as(of).to_owned(),
+    };
     format!(
         "recorded derived requirement {record} (contract 15.5): calc rule {}, result {}, from {}; \
-         read from: {}; measured as the {} extent of the final evaluated body",
+         read from: {}; measured as {measured_as}",
         requirement.rule,
         requirement.result,
         requirement.inputs.join("; "),
-        requirement.read_from,
-        requirement.axis.token()
+        requirement.read_from
     )
 }
 
-/// The derived rule over the recorded derived requirements (contract section 15.5): the
-/// extent of the target's final evaluated body along the recorded world axis, judged against
-/// the size the recorded rule derived through the recorded tolerance and the near-threshold
-/// rule (contract section 7.3). The recorded size is the requirement: it is never recomputed
-/// or replaced here. With no recorded derived requirement the rule is not applicable for any
-/// element and no finding is produced.
+/// What a point measure reads of the body, as a finding names it.
+fn measured_as(of: PointOf) -> &'static str {
+    match of {
+        PointOf::AxisStart => "the start of the member's axis in the final evaluated body",
+        PointOf::AxisEnd => "the end of the member's axis in the final evaluated body",
+        PointOf::Top => {
+            "the top surface of the final evaluated body on the vertical line through the \
+             recorded point"
+        }
+        PointOf::Underside => {
+            "the underside of the final evaluated body on the vertical line through the \
+             recorded point"
+        }
+    }
+}
+
+/// The derived rule over the recorded derived requirements (contract section 15.5). A size
+/// judges the extent of the target's final evaluated body along the recorded world axis. A
+/// point judges the point of that body the measure reads — the end of a member's axis, or its
+/// top or underside on a vertical line — by its distance from the recorded point. Both go
+/// through the recorded tolerance and the near-threshold rule (contract section 7.3). The
+/// recorded value is the requirement: it is never recomputed or replaced here. With no
+/// recorded derived requirement the rule is not applicable for any element and no finding is
+/// produced.
 ///
 /// A target inside the checked scope that is no evaluated part is `unknown`
 /// (`target_unresolved`), and so is one absent from the model altogether; a target the model
 /// carries but the checked scope omits is outside the checked scope, like any element of a
-/// subtree check.
+/// subtree check. A point the body does not give — no axis line, no single end face, a
+/// vertical line that misses the body, a crossing the exact classification cannot prove — is
+/// `unknown` (`measure_unresolved`).
 pub fn derived_findings(
     inputs: &RecordedInputs,
     bodies: &[ElementBody],
@@ -1215,12 +1475,15 @@ pub fn derived_findings(
                     status: "unknown",
                     elements,
                     message: "the derived requirement targets an element that is not an evaluated \
-                              part of the checked revision, so its size stays unjudged and the \
+                              part of the checked revision, so its value stays unjudged and the \
                               requirement stays recorded"
                         .into(),
                     basis,
                     measured_mm: None,
-                    required_mm: Some(requirement.required_mm),
+                    required_mm: match requirement.measure {
+                        DerivedMeasure::Extent { required_mm, .. } => Some(required_mm),
+                        DerivedMeasure::Point { .. } => Some(0.0),
+                    },
                     tolerance_mm: Some(requirement.tolerance_mm),
                     bounds: Vec::new(),
                     mesh_bound_mm: None,
@@ -1230,73 +1493,163 @@ pub fn derived_findings(
             }
             continue;
         };
-        let axis = requirement.axis.token();
-        let (required, tolerance) = (requirement.required_mm, requirement.tolerance_mm);
-        let measured = coordinate(requirement.axis, body.bounds.1)
-            - coordinate(requirement.axis, body.bounds.0);
         // The body's mesh approximation bound and the effective comparison tolerance it
         // feeds (contract sections 7.2 and 7.3), reported with the finding.
         let delta = body.mesh_bound_mm.max(tolerance_mm / 2.0);
-        // The measured extent beside the recorded size (contract section 8.1): an entry's
-        // tolerance is the measurement's uncertainty, not a recorded tolerance.
-        let bounds = || {
-            vec![
-                NamedBound {
-                    name: "required",
-                    bound_mm: required,
-                    tolerance_mm: tolerance,
-                    source: "derived",
-                },
-                NamedBound {
-                    name: "extent",
-                    bound_mm: measured,
-                    tolerance_mm: delta,
-                    source: "measured",
-                },
-            ]
+        let tolerance = requirement.tolerance_mm;
+        // The fields every finding of this requirement carries; the measure fills the rest.
+        let base = ConnectivityFinding {
+            rule: "DERIVED_MISMATCH",
+            status: "fail",
+            elements,
+            message: String::new(),
+            basis,
+            measured_mm: None,
+            required_mm: None,
+            tolerance_mm: Some(tolerance),
+            bounds: Vec::new(),
+            mesh_bound_mm: Some(body.mesh_bound_mm),
+            delta_mm: Some(delta),
+            missing_inputs: Vec::new(),
         };
-        match range_threshold(measured, required, required, tolerance, delta) {
-            ClashState::Clear => {}
-            ClashState::Indeterminate => findings.push(ConnectivityFinding {
-                rule: "DERIVED_MISMATCH",
-                status: "unknown",
-                elements,
-                message: format!(
-                    "the {axis} extent of the final evaluated body is {measured} mm, within the \
-                     measurement uncertainty of the acceptance band edge, so the derived size \
-                     {required} mm stays undecidable"
-                ),
-                basis,
-                measured_mm: Some(measured),
-                required_mm: Some(required),
-                tolerance_mm: Some(tolerance),
-                bounds: bounds(),
-                mesh_bound_mm: Some(body.mesh_bound_mm),
-                delta_mm: Some(delta),
-                missing_inputs: vec!["indeterminate"],
-            }),
-            ClashState::Penetrated => findings.push(ConnectivityFinding {
-                rule: "DERIVED_MISMATCH",
-                status: "fail",
-                elements,
-                message: format!(
-                    "the {axis} extent of the final evaluated body is {measured} mm, outside the \
-                     {required} mm the recorded rule {} derives for {} with the tolerance \
-                     {tolerance} mm",
-                    requirement.rule, requirement.result
-                ),
-                basis,
-                measured_mm: Some(measured),
-                required_mm: Some(required),
-                tolerance_mm: Some(tolerance),
-                bounds: bounds(),
-                mesh_bound_mm: Some(body.mesh_bound_mm),
-                delta_mm: Some(delta),
-                missing_inputs: Vec::new(),
-            }),
+        // The recorded value, the measurement, what the near-threshold rule made of it and the
+        // bounds beside it (contract section 8.1: an entry's tolerance is the measurement's
+        // uncertainty, not a recorded tolerance).
+        let (required, measured, state, message, bounds) = match requirement.measure {
+            DerivedMeasure::Extent { axis, required_mm } => {
+                let extent = coordinate(axis, body.bounds.1) - coordinate(axis, body.bounds.0);
+                let state = range_threshold(extent, required_mm, required_mm, tolerance, delta);
+                let said = |what: String| {
+                    format!(
+                        "the {} extent of the final evaluated body is {extent} mm, {what}",
+                        axis.token()
+                    )
+                };
+                let message = match state {
+                    ClashState::Clear => String::new(),
+                    ClashState::Indeterminate => said(format!(
+                        "within the measurement uncertainty of the acceptance band edge, so \
+                         the derived size {required_mm} mm stays undecidable"
+                    )),
+                    ClashState::Penetrated => said(format!(
+                        "outside the {required_mm} mm the recorded rule {} derives for {} with \
+                         the tolerance {tolerance} mm",
+                        requirement.rule, requirement.result
+                    )),
+                };
+                (
+                    required_mm,
+                    extent,
+                    state,
+                    message,
+                    vec![
+                        required_bound(required_mm, tolerance),
+                        NamedBound {
+                            name: "extent",
+                            bound_mm: extent,
+                            tolerance_mm: delta,
+                            source: "measured",
+                        },
+                    ],
+                )
+            }
+            DerivedMeasure::Point {
+                of,
+                required: point,
+            } => {
+                let measured = match body_point(body, of, point) {
+                    Ok(measured) => measured,
+                    Err(reason) => {
+                        findings.push(ConnectivityFinding {
+                            status: "unknown",
+                            message: format!(
+                                "{} cannot be read: {reason}, so the recorded point {} stays \
+                                 unjudged and the requirement stays recorded",
+                                measured_as(of),
+                                place(point)
+                            ),
+                            required_mm: Some(0.0),
+                            missing_inputs: vec!["measure_unresolved"],
+                            ..base
+                        });
+                        continue;
+                    }
+                };
+                // A point is met when the measured one lies within the tolerance: the
+                // measurement is the distance between them, whose band starts at zero.
+                let gap = distance(measured, point);
+                let state = range_threshold(gap, 0.0, 0.0, tolerance, delta);
+                let said = |what: String| {
+                    format!(
+                        "{} is at {}, {} mm from the recorded point {}, {what}",
+                        measured_as(of),
+                        place(measured),
+                        microns(gap),
+                        place(point)
+                    )
+                };
+                let message = match state {
+                    ClashState::Clear => String::new(),
+                    ClashState::Indeterminate => said(
+                        "within the measurement uncertainty of the tolerance band edge, so \
+                         the recorded point stays undecidable"
+                            .to_owned(),
+                    ),
+                    ClashState::Penetrated => said(format!(
+                        "which the recorded rule {} derives for {}, beyond the tolerance \
+                         {tolerance} mm",
+                        requirement.rule, requirement.result
+                    )),
+                };
+                (
+                    0.0,
+                    gap,
+                    state,
+                    message,
+                    vec![
+                        required_bound(0.0, tolerance),
+                        NamedBound {
+                            name: "distance",
+                            bound_mm: gap,
+                            tolerance_mm: delta,
+                            source: "measured",
+                        },
+                    ],
+                )
+            }
+        };
+        if state == ClashState::Clear {
+            continue;
         }
+        findings.push(ConnectivityFinding {
+            status: if state == ClashState::Penetrated {
+                "fail"
+            } else {
+                "unknown"
+            },
+            message,
+            measured_mm: Some(measured),
+            required_mm: Some(required),
+            bounds,
+            missing_inputs: if state == ClashState::Indeterminate {
+                vec!["indeterminate"]
+            } else {
+                Vec::new()
+            },
+            ..base
+        });
     }
     findings
+}
+
+/// The recorded value as a finding's bound names it (contract section 8.1).
+fn required_bound(required_mm: f64, tolerance_mm: f64) -> NamedBound {
+    NamedBound {
+        name: "required",
+        bound_mm: required_mm,
+        tolerance_mm,
+        source: "derived",
+    }
 }
 
 /// One finding of the corner-cut rules: the shared finding shape plus the derived
@@ -2337,8 +2690,14 @@ fn penetration_depth_pair(a: &TriMesh, b: &TriMesh) -> Result<Option<f64>, Conta
 mod tests {
     use super::*;
     use crate::engine::command::{AuthoredPlate, evaluate_plate};
+    use crate::engine::member::{
+        AuthoredMember, MemberBody, ProfileInfo, evaluate_member, member_quantities,
+    };
+    use crate::model::command::{CutRecord, KeepSide, MemberKind};
+    use crate::model::section::{ParametricSection, SectionFamily, SectionShape};
     use beamcraft_model::command::Placement;
-    use beamcraft_model::id::ElementId;
+    use beamcraft_model::digest::Sha256;
+    use beamcraft_model::id::{ElementId, OpId};
 
     fn id(n: u8) -> ElementId {
         ElementId::parse(&format!("019a7bf0-0000-7000-8000-0000000000{n:02x}")).unwrap()
@@ -3306,13 +3665,15 @@ mod tests {
             id(record),
             DerivedRequirement {
                 target: id(target),
-                axis,
                 rule: "plate-outline".to_owned(),
                 inputs: ["edge_along=50", "edge_across=250", "pitch=300", "count=4"]
                     .map(str::to_owned)
                     .to_vec(),
                 result: "length_mm".to_owned(),
-                required_mm: required,
+                measure: DerivedMeasure::Extent {
+                    axis,
+                    required_mm: required,
+                },
                 tolerance_mm: tolerance,
                 read_from: "the synthetic plate".to_owned(),
             },
@@ -3471,6 +3832,454 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    // The point measures of the derived rule (contract section 15.5, issue 858): a straight
+    // member of a given profile between two world axis points, its placement the identity,
+    // with the given plane cuts.
+    fn straight_member(
+        n: u8,
+        info: ProfileInfo,
+        axis: [[f64; 3]; 2],
+        cuts: Vec<CutRecord>,
+    ) -> ElementBody {
+        let authored = AuthoredMember {
+            curved: false,
+            id: id(n),
+            kind: MemberKind::Beam,
+            name: format!("Member {n}"),
+            class: 0,
+            axis_points_mm: axis.to_vec(),
+            follow: None,
+            profile: Sha256::digest(b"member-profile").unwrap(),
+            roll_rad: None,
+            section_placement: None,
+            placement: Placement::IDENTITY,
+            material: None,
+            cuts,
+            hole_records: Vec::new(),
+        };
+        let body: MemberBody = evaluate_member(&authored, info).unwrap();
+        let record = MemberRecord {
+            quantities: member_quantities(&body, None).unwrap(),
+            authored,
+            body,
+        };
+        ElementBody::of_member(&record).unwrap()
+    }
+
+    /// A hollow RHS 120x120x10 with a 12 mm corner radius: its axis runs through the void.
+    fn hollow() -> ProfileInfo {
+        ProfileInfo::Section {
+            shape: SectionShape::Parametric(
+                ParametricSection::new(SectionFamily::Rhs, vec![120.0, 120.0, 10.0, 12.0]).unwrap(),
+            ),
+            declared_area_mm2: None,
+        }
+    }
+
+    /// A centred rectangle, as the CLI defines with `--width` and `--height`.
+    fn rectangle(width: f64, height: f64) -> ProfileInfo {
+        ProfileInfo::Rectangle {
+            width_mm: width,
+            height_mm: height,
+            declared_area_mm2: None,
+        }
+    }
+
+    fn plane_cut(point: [f64; 3], normal: [f64; 3]) -> CutRecord {
+        CutRecord {
+            operation_id: OpId::parse("019a7bf0-0000-7000-8000-0000000000c7").unwrap(),
+            ordinal: 0,
+            point_mm: point,
+            normal,
+            keep: KeepSide::Negative,
+        }
+    }
+
+    /// A recorded requirement judging the point `of` the target's body at `point`: the
+    /// derivation is the axis end of the hall chord of the issue.
+    fn derived_point(
+        record: u8,
+        target: u8,
+        of: PointOf,
+        point: [f64; 3],
+        tolerance: f64,
+    ) -> RecordedInputs {
+        RecordedInputs {
+            derived: vec![(
+                id(record),
+                DerivedRequirement {
+                    target: id(target),
+                    rule: "end-cut".to_owned(),
+                    inputs: [
+                        "p1=12000,0,15025",
+                        "p2=0,0,17825",
+                        "h=346",
+                        "cut=square",
+                        "corner=underside",
+                    ]
+                    .map(str::to_owned)
+                    .to_vec(),
+                    result: "axis_end".to_owned(),
+                    measure: DerivedMeasure::Point {
+                        of,
+                        required: point,
+                    },
+                    tolerance_mm: tolerance,
+                    read_from: "the hall drawing".to_owned(),
+                },
+            )],
+            ..RecordedInputs::default()
+        }
+    }
+
+    fn point_findings(inputs: RecordedInputs, body: &ElementBody) -> Vec<ConnectivityFinding> {
+        derived_findings(
+            &inputs,
+            std::slice::from_ref(body),
+            &[body.id],
+            &[body.id],
+            CONTACT_TOLERANCE_MM,
+        )
+    }
+
+    fn near(got: f64, want: f64) -> bool {
+        (got - want).abs() < 1e-9
+    }
+
+    /// Whether an edge of the mesh runs through the point, strictly between its ends.
+    fn on_an_edge(mesh: &TriMesh, point: [f64; 3]) -> bool {
+        let (vertices, triangles) = (mesh.vertices(), mesh.triangles());
+        triangles.iter().any(|triangle| {
+            (0..3).any(|corner| {
+                let pair = (
+                    usize::try_from(triangle[corner]).unwrap(),
+                    usize::try_from(triangle[(corner + 1) % 3]).unwrap(),
+                );
+                let [a, b] = [vertices[pair.0], vertices[pair.1]];
+                let along = offset(b, a);
+                let t = dot(offset(point, a), along) / dot(along, along);
+                t > 0.0 && t < 1.0 && length(offset(point, moved(a, along, t))) < 1e-9
+            })
+        })
+    }
+
+    #[test]
+    fn an_axis_end_is_read_on_the_body_through_a_void_and_across_a_cut() {
+        let [start, end] = [[0.0, 0.0, 0.0], [1000.0, 0.0, 0.0]];
+        // The axis of the hollow section crosses no material: the end is where the axis
+        // meets the end face, read on the body.
+        let tube = straight_member(1, hollow(), [start, end], Vec::new());
+        for of in [PointOf::AxisStart, PointOf::AxisEnd] {
+            let want = match of {
+                PointOf::AxisStart => start,
+                _ => end,
+            };
+            let read = body_point(&tube, of, [0.0; 3]).unwrap();
+            assert!(
+                offset(read, want).iter().all(|d| d.abs() < 1e-9),
+                "{of:?}: {read:?}"
+            );
+            let findings = point_findings(derived_point(0xf0, 1, of, want, 1.0), &tube);
+            assert!(findings.is_empty(), "{of:?}: {findings:?}");
+        }
+        // Trimmed by an oblique plane cut, the member ends where the cut is: the plane keeps
+        // x + z <= 900, which the axis meets 100 mm short of the authored end.
+        let trimmed = straight_member(
+            2,
+            hollow(),
+            [start, end],
+            vec![plane_cut([900.0, 0.0, 0.0], [1.0, 0.0, 1.0])],
+        );
+        let read = body_point(&trimmed, PointOf::AxisEnd, [0.0; 3]).unwrap();
+        assert!(
+            offset(read, [900.0, 0.0, 0.0])
+                .iter()
+                .all(|d| d.abs() < 1e-9),
+            "{read:?}"
+        );
+        let met = point_findings(
+            derived_point(0xf0, 2, PointOf::AxisEnd, [900.0, 0.0, 0.0], 1.0),
+            &trimmed,
+        );
+        assert!(met.is_empty(), "{met:?}");
+        let findings = point_findings(derived_point(0xf0, 2, PointOf::AxisEnd, end, 1.0), &trimmed);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].status, "fail");
+        assert!(near(findings[0].measured_mm.unwrap(), 100.0));
+        // The other end is untouched by the cut.
+        assert!(
+            point_findings(
+                derived_point(0xf0, 2, PointOf::AxisStart, start, 1.0),
+                &trimmed
+            )
+            .is_empty()
+        );
+        // Two cuts that both cross the axis line: the axis ends at the first plane it meets,
+        // x - z = 850. The other plane, x + z = 900, lies beyond the body's end and never answers.
+        let second = plane_cut([850.0, 0.0, 0.0], [1.0, 0.0, -1.0]);
+        let twice = straight_member(
+            3,
+            hollow(),
+            [start, end],
+            vec![
+                plane_cut([900.0, 0.0, 0.0], [1.0, 0.0, 1.0]),
+                CutRecord {
+                    ordinal: 1,
+                    ..second
+                },
+            ],
+        );
+        let read = body_point(&twice, PointOf::AxisEnd, [0.0; 3]).unwrap();
+        assert!(
+            offset(read, [850.0, 0.0, 0.0])
+                .iter()
+                .all(|d| d.abs() < 1e-9),
+            "{read:?}"
+        );
+        let findings = point_findings(
+            derived_point(0xf0, 3, PointOf::AxisEnd, [900.0, 0.0, 0.0], 1.0),
+            &twice,
+        );
+        assert_eq!(findings.len(), 1);
+        assert!(near(findings[0].measured_mm.unwrap(), 50.0), "{findings:?}");
+    }
+
+    /// A prism along world Y, 100 deep, over a polygon of the X-Z plane listed counter-clockwise
+    /// seen from -Y: a body with an end no plane cut of a member gives. The triangles are wound
+    /// counter-clockwise seen from outside, as the kernel winds them.
+    fn prism(n: u8, polygon: [[f64; 3]; 4]) -> ElementBody {
+        // Corner k of the polygon is a vertex at y = -50 (index 2k) and one at y = 50 (2k + 1).
+        let vertices: Vec<[f64; 3]> = polygon
+            .iter()
+            .flat_map(|[x, _, z]| [[*x, -50.0, *z], [*x, 50.0, *z]])
+            .collect();
+        let (low, high) = (|k: usize| (2 * k) as u32, |k: usize| (2 * k + 1) as u32);
+        let mut triangles = Vec::new();
+        // The caps: fans over the polygon.
+        for k in 1..3 {
+            triangles.push([low(0), low(k), low(k + 1)]);
+            triangles.push([high(0), high(k + 1), high(k)]);
+        }
+        // The sides: a face per edge of the polygon, two triangles each.
+        for edge in 0..4 {
+            let (i, j) = (edge, (edge + 1) % 4);
+            triangles.push([low(i), high(i), high(j)]);
+            triangles.push([low(i), high(j), low(j)]);
+        }
+        let mesh = TriMesh::from_buffers(&vertices, &triangles).unwrap();
+        ElementBody {
+            id: id(n),
+            name: format!("Prism {n}"),
+            kind: "beam",
+            bounds: ElementBody::extent(&mesh),
+            mesh_bound_mm: 0.0,
+            axis: Some([[0.0, 0.0, 0.0], [1000.0, 0.0, 0.0]]),
+            mesh,
+        }
+    }
+
+    #[test]
+    fn an_end_that_is_not_one_plane_is_unknown() {
+        // One oblique end face from (1000, -60) to (940, 60): the axis meets it at x = 970.
+        let one = prism(
+            1,
+            [
+                [0.0, 0.0, -60.0],
+                [1000.0, 0.0, -60.0],
+                [940.0, 0.0, 60.0],
+                [0.0, 0.0, 60.0],
+            ],
+        );
+        let read = body_point(&one, PointOf::AxisEnd, [0.0; 3]).unwrap();
+        assert!(
+            offset(read, [970.0, 0.0, 0.0])
+                .iter()
+                .all(|d| d.abs() < 1e-9),
+            "{read:?}"
+        );
+        // Two faces meeting off the axis, at x = 1000, z = -20: their planes cross the axis
+        // at 985 and at 990, both inside the body's length. No choice is made.
+        let two = prism(
+            2,
+            [
+                [0.0, 0.0, -60.0],
+                [1020.0, 0.0, -60.0],
+                [1000.0, 0.0, -20.0],
+                [940.0, 0.0, 60.0],
+            ],
+        );
+        assert_eq!(
+            body_point(&two, PointOf::AxisEnd, [0.0; 3]).unwrap_err(),
+            NO_END_FACE
+        );
+        let findings = point_findings(
+            derived_point(0xf0, 2, PointOf::AxisEnd, [980.0, 0.0, 0.0], 1.0),
+            &two,
+        );
+        assert_eq!(findings.len(), 1);
+        assert_eq!(
+            (findings[0].status, findings[0].missing_inputs.clone()),
+            ("unknown", vec!["measure_unresolved"])
+        );
+        assert!(
+            findings[0].message.contains("no single plane"),
+            "{}",
+            findings[0].message
+        );
+    }
+
+    #[test]
+    fn a_surface_is_read_on_the_vertical_line_through_the_recorded_point() {
+        // The slope of the hall chord, as a 60x200 rectangle.
+        let chord = straight_member(
+            1,
+            rectangle(60.0, 200.0),
+            [[12000.0, 0.0, 15025.0], [0.0, 0.0, 17825.0]],
+            Vec::new(),
+        );
+        // Closed form: the axis at a station; the top and the underside of a sloped member sit
+        // half its depth over the cosine of the slope, straight above and below it.
+        let (sine, cosine) = (
+            2800.0 / 2800.0_f64.hypot(12000.0),
+            12000.0 / 2800.0_f64.hypot(12000.0),
+        );
+        let axis_z = |x: f64| 15025.0 + (12000.0 - x) * 2800.0 / 12000.0;
+        let lift = 100.0 / cosine;
+        for (of, sign) in [(PointOf::Top, 1.0), (PointOf::Underside, -1.0)] {
+            // Two stations: above the mid-station of the axis, and above the centre of the
+            // face, which lies half the depth along the sloping height axis off it. The
+            // vertical line through the centre of the face runs along the diagonal the two
+            // triangles of the face share.
+            for x in [6000.0, 6000.0 + sign * 100.0 * sine] {
+                let want = [x, 0.0, axis_z(x) + sign * lift];
+                let centred = (x - 6000.0 - sign * 100.0 * sine).abs() < 1e-9;
+                assert_eq!(
+                    on_an_edge(&chord.mesh, want),
+                    centred,
+                    "{of:?} {x}: {want:?}"
+                );
+                let read = body_point(&chord, of, want).unwrap();
+                assert!(
+                    offset(read, want).iter().all(|d| d.abs() < 1e-9),
+                    "{of:?}: {read:?}"
+                );
+                let findings = point_findings(derived_point(0xf0, 1, of, want, 1.0), &chord);
+                assert!(findings.is_empty(), "{of:?} {x}: {findings:?}");
+                // The hand-made offset of the issue, half the depth times the cosine, misses.
+                let hand_made = [x, 0.0, axis_z(x) + sign * 100.0 * cosine];
+                let findings = point_findings(derived_point(0xf0, 1, of, hand_made, 1.0), &chord);
+                assert_eq!(findings.len(), 1, "{of:?} {x}");
+                let finding = &findings[0];
+                assert_eq!((finding.rule, finding.status), ("DERIVED_MISMATCH", "fail"));
+                assert!(near(finding.measured_mm.unwrap(), lift - 100.0 * cosine));
+                assert_eq!(
+                    (finding.required_mm, finding.tolerance_mm, finding.delta_mm),
+                    (Some(0.0), Some(1.0), Some(0.25))
+                );
+                // The finding names the rule, the inputs, where they were read from, the record,
+                // the measured point and the recorded one.
+                let (shown, hand, record) = (place(read), place(hand_made), id(0xf0).to_string());
+                let text = format!("{} {}", finding.message, finding.basis);
+                for part in [
+                    shown.as_str(),
+                    hand.as_str(),
+                    "calc rule end-cut",
+                    "result axis_end",
+                    "p1=12000,0,15025; p2=0,0,17825; h=346; cut=square; corner=underside",
+                    "read from: the hall drawing",
+                    record.as_str(),
+                    "mm from the recorded point",
+                ] {
+                    assert!(text.contains(part), "{part} is missing from {text}");
+                }
+                assert_eq!(
+                    finding
+                        .bounds
+                        .iter()
+                        .map(|b| (b.name, b.source))
+                        .collect::<Vec<_>>(),
+                    vec![("required", "derived"), ("distance", "measured")]
+                );
+            }
+        }
+        // A point met exactly with no tolerance straddles the band edge.
+        let top = [6000.0, 0.0, axis_z(6000.0) + lift];
+        let findings = point_findings(derived_point(0xf0, 1, PointOf::Top, top, 0.0), &chord);
+        assert_eq!(
+            (findings.len(), findings[0].missing_inputs.clone()),
+            (1, vec!["indeterminate"])
+        );
+        // Through the void of a hollow section the line crosses four surfaces: the top is the
+        // first it leaves and the underside the last.
+        let [start, end] = [[0.0, 0.0, 0.0], [1000.0, 0.0, 0.0]];
+        let tube = straight_member(2, hollow(), [start, end], Vec::new());
+        for (of, z) in [(PointOf::Top, 60.0), (PointOf::Underside, -60.0)] {
+            let read = body_point(&tube, of, [500.0, 0.0, 0.0]).unwrap();
+            assert!(
+                offset(read, [500.0, 0.0, z]).iter().all(|d| d.abs() < 1e-9),
+                "{of:?}: {read:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_point_the_body_does_not_give_is_unknown() {
+        let plate = plate_at(1, 0.0, 0.0, 0.0).unwrap();
+        let [start, end] = [[0.0, 0.0, 0.0], [1000.0, 0.0, 0.0]];
+        let tube = straight_member(2, hollow(), [start, end], Vec::new());
+        for (body, n, of, point, reason) in [
+            // A plate has no axis line.
+            (
+                &plate,
+                1,
+                PointOf::AxisEnd,
+                [0.0; 3],
+                "not a straight member",
+            ),
+            // The triangles alone place a line a rounding outside the edge on the top face;
+            // the exact classification does not, so the line meets no surface.
+            (
+                &plate,
+                1,
+                PointOf::Top,
+                [1000.0000000005, 250.0, 0.0],
+                "meets no surface",
+            ),
+            (
+                &plate,
+                1,
+                PointOf::Underside,
+                [2000.0, 250.0, 0.0],
+                "meets no surface",
+            ),
+            (
+                &tube,
+                2,
+                PointOf::Top,
+                [500.0, 500.0, 0.0],
+                "meets no surface",
+            ),
+        ] {
+            let findings = point_findings(derived_point(0xf0, n, of, point, 1.0), body);
+            assert_eq!(findings.len(), 1, "{of:?} {point:?}");
+            let finding = &findings[0];
+            assert_eq!(
+                (finding.rule, finding.status, finding.missing_inputs.clone()),
+                ("DERIVED_MISMATCH", "unknown", vec!["measure_unresolved"])
+            );
+            assert!(finding.message.contains(reason), "{}", finding.message);
+            assert!(
+                finding.message.contains(&place(point)),
+                "{}",
+                finding.message
+            );
+            assert_eq!(
+                (finding.measured_mm, finding.required_mm),
+                (None, Some(0.0))
+            );
+        }
     }
 
     // The corner-cut fixture (contract section 3): a base plate on the world
