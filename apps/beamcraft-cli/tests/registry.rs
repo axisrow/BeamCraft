@@ -270,6 +270,18 @@ fn names_unknown_options(route: Route) -> bool {
     !matches!(route, Route::Generic | Route::View | Route::Commands)
 }
 
+/// The value a probe gives a listed option: a free `x`, except for the control options. Those
+/// the dispatch seam takes with a valid value before the adapter sees the rest of the line
+/// (`command_control`), so a free `x` would stop the probe at the seam and the adapter would
+/// never parse the options the probe is about.
+fn probe_value(option: &str) -> &'static str {
+    match option {
+        "--timeout-ms" => "60000",
+        "--cancel-after-ms" => "120000",
+        _ => "x",
+    }
+}
+
 #[test]
 fn an_unlisted_option_is_refused_as_unknown() {
     for command in COMMANDS.iter().filter(|c| names_unknown_options(c.route)) {
@@ -309,7 +321,7 @@ fn every_listed_option_is_accepted_by_the_command() {
         for chunk in valued.chunks(6) {
             let mut args = vec![name];
             for (option, _) in chunk {
-                args.extend([*option, "x"]);
+                args.extend([*option, probe_value(option)]);
             }
             let out = probe(&args);
             assert!(
@@ -365,7 +377,7 @@ fn a_full_documented_option_set_is_parsed_in_one_call() {
             .partition(|(_, value)| value.is_empty());
         let mut args = vec![name];
         for (option, _) in &valued {
-            args.extend([*option, "x"]);
+            args.extend([*option, probe_value(option)]);
         }
         let out = probe(&args);
         assert!(

@@ -211,7 +211,14 @@ fn composition_key(request: &OpenRequest) -> Result<ContentDigest, Diagnostic> {
 }
 
 pub(crate) fn open(request: OpenRequest, control: &Control) -> Result<Candidate, Diagnostic> {
-    on_parser_stack(|| open_on_stack(request, control, &MEMO))
+    on_parser_stack(|| open_on_stack(request, control, true, &MEMO))
+}
+
+/// [`open`] with the per-element derived stack composed as it is stored: what a test compares
+/// the folded read with. Over a private [`Memo`], so that it composes.
+#[cfg(test)]
+pub(crate) fn unfolded(request: OpenRequest, control: &Control) -> Result<Candidate, Diagnostic> {
+    on_parser_stack(|| open_on_stack(request, control, false, &Memo::new()))
 }
 
 /// [`open`] over a private [`Memo`]: the seam the reuse is tested through.
@@ -221,12 +228,13 @@ pub(crate) fn open_into(
     control: &Control,
     memo: &Memo,
 ) -> Result<Candidate, Diagnostic> {
-    on_parser_stack(|| open_on_stack(request, control, memo))
+    on_parser_stack(|| open_on_stack(request, control, true, memo))
 }
 
 fn open_on_stack(
     request: OpenRequest,
     control: &Control,
+    fold: bool,
     memo: &Memo,
 ) -> Result<Candidate, Diagnostic> {
     let b = request.budgets;
@@ -343,14 +351,27 @@ fn open_on_stack(
         value_size(&value, &mut metadata_bytes, b.snapshot_bytes)?;
         metadata.insert(key, value);
     }
+    // The per-element derived stack is composed folded (U15): the same opinions, a layer stack
+    // the composer answers in constant time.
+    let fold = if fold {
+        crate::sublayer_fold::Fold::plan(&request, &assets, &parsed, &graph, control)?
+    } else {
+        crate::sublayer_fold::Fold::default()
+    };
+    control.check()?;
     let resolver = Resolver {
         identity: request.manifest.to_string(),
         assets: assets
             .iter()
-            .map(|(n, a)| (n.clone(), Arc::from(a.bytes.as_slice())))
+            .map(|(n, a)| {
+                (
+                    n.clone(),
+                    fold.served(n)
+                        .unwrap_or_else(|| Arc::from(a.bytes.as_slice())),
+                )
+            })
             .collect(),
     };
-    control.check()?;
     let stage = usd::Stage::builder()
         .resolver(resolver)
         .open(&request.root)
@@ -393,27 +414,33 @@ fn open_on_stack(
         let prim = stage.prim(path.as_str()).map_err(|_| corrupt())?;
         let mut sources = Vec::new();
         for site in prim.prim_stack().map_err(|_| corrupt())? {
-            let asset = assets.get(&site.layer).ok_or_else(|| {
-                fail(
-                    ErrorCode::DependencyUnavailable,
-                    "unverified composition provenance",
-                )
-            })?;
             let source_path = site.path.to_string();
-            charge(
-                &mut output_bytes,
-                site.layer
-                    .len()
-                    .saturating_add(source_path.len())
-                    .saturating_add(128),
-                b.snapshot_bytes,
-            )?;
-            sources.push(Provenance {
-                layer: site.layer.clone(),
-                path: source_path,
-                digest: asset.digest,
-                owned: request.owned_layers.contains(&site.layer),
-            });
+            // A site of the folded stack stands for every element layer that authors the spec.
+            let layers = fold
+                .authors(&site.layer, &site.path)
+                .unwrap_or(std::slice::from_ref(&site.layer));
+            for layer in layers {
+                let asset = assets.get(layer).ok_or_else(|| {
+                    fail(
+                        ErrorCode::DependencyUnavailable,
+                        "unverified composition provenance",
+                    )
+                })?;
+                charge(
+                    &mut output_bytes,
+                    layer
+                        .len()
+                        .saturating_add(source_path.len())
+                        .saturating_add(128),
+                    b.snapshot_bytes,
+                )?;
+                sources.push(Provenance {
+                    layer: layer.clone(),
+                    path: source_path.clone(),
+                    digest: asset.digest,
+                    owned: request.owned_layers.contains(layer),
+                });
+            }
         }
         if sources.is_empty() {
             return Err(fail(

@@ -27,7 +27,7 @@ use beamcraft_host::revision::{
     RevisionDraft, RevisionError, RevisionStore, Uuid7,
 };
 use beamcraft_layer_engine::authored::schema_identity;
-use beamcraft_layer_engine::{Asset as LayerAsset, Cancellation, Control, Prim, Reader};
+use beamcraft_layer_engine::{Asset as LayerAsset, Prim, Reader};
 use beamcraft_model::changeset::{
     Access, Asset, Changeset, Dependency, DependencyGroup, DependencyTarget, LayerDelta, LayerRole,
     MAX_CHANGESET_BYTES, MAX_OPERATIONS, Receipt,
@@ -38,10 +38,9 @@ use beamcraft_model::error::ErrorCode;
 use beamcraft_model::id::{ActorId, ElementId, OpId, ProjectId, RevisionId, WorkspaceId};
 use beamcraft_model::limits::MAX_FOOTPRINT_ENTRIES;
 use session::Refusal;
-use session::pipeline::{RevisionSummary, integrity, open_request, summarize};
+use session::pipeline::{RevisionSummary, control, integrity, open_request, summarize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::time::{Duration, Instant};
 
 /// Identities of one [`create_changeset`] call.
 #[derive(Debug, Clone)]
@@ -76,13 +75,6 @@ pub struct Applied {
     /// whose workspace update failed: the revision is published; a retry of the same changeset
     /// replays and repairs the workspace.
     pub workspace_synced: bool,
-}
-
-fn control() -> Control {
-    Control {
-        cancellation: Cancellation::default(),
-        deadline: Instant::now() + Duration::from_secs(60),
-    }
 }
 
 fn host_id(id: &Uuid7) -> Result<beamcraft_model::id::Uuid7, Refusal> {

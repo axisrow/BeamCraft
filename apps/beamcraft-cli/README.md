@@ -68,6 +68,16 @@ unavailable, 4 outcome unknown, 124 deadline, 130 cancelled. `--timeout-ms` acce
 (default 30000) and `--cancel-after-ms` accepts 0..120000 on the blob and revision commands
 below.
 
+Every other command that goes through the command dispatch takes the same two options with the
+same bounds; [`COMMANDS.md`](COMMANDS.md) lists them on the command. There `--timeout-ms` is
+the budget of each layer-engine operation the command runs, 60000 by default: a command runs
+several operations, each under its own deadline, and its work outside the layer engine is not
+bounded. A large model or a slow machine needs a larger budget. A command the deadline
+cancelled answers `CANCELLED` with a message that names the budget and says what to raise, and
+nothing is left half-written; `--cancel-after-ms` stops the command's layer-engine operations
+after the delay. Above 120000 the layer engine refuses the deadline (the U01 request-deadline
+maximum).
+
 `put-blob --store ROOT --file FILE` and `verify-blob --store ROOT --digest SHA256`
 use U05 byte storage. They do not publish a project revision.
 
