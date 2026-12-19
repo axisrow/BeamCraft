@@ -30,6 +30,15 @@ cancellation check. Failed opens leave the previous context intact. Reopen/close
 all earlier contexts/cursors, including across reader instances. Pages read a frozen result;
 they never reopen or recompose it, and the upstream stage is released as soon as the snapshot exists.
 
+An open reuses the previous composition of the process when the request agrees with it on
+everything a composition depends on: the verified bytes, the layers by name (a stage is composed
+from them by name, whatever order the request lists them in), which of them are owned, the root,
+the backend pin and the budgets (#851). A write reads the head, opens it again to author,
+composes the candidate and composes the committed bytes once more, and the reply of a CLI
+command inspects the same head again for its checks summary, so a one-process write composed
+the stage nine times for at most two different results. The bytes are still verified against
+their digests on every open, and only the last composition is kept.
+
 Cancellation is cooperative before/after upstream synchronous calls and during wrapper
 loops. Upstream allocation, panic-abort, stack overflow, and hard deadlines cannot be
 contained in-process. The declared/decompressed preflight and output caps are not an
