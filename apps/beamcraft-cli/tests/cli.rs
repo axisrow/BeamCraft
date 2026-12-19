@@ -25,6 +25,7 @@ mod bolt_groups;
 mod bolt_groups_view;
 mod bom;
 mod brazil_environment;
+mod calc;
 mod canada_environment;
 mod canada_fasteners;
 mod canada_materials;

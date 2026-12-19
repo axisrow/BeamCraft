@@ -1486,6 +1486,17 @@ read.
 annotation-list --store ROOT [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
+## calc
+
+### calc
+
+read.
+
+```text
+calc [--rule ID] [--input NAME=NUMBER|X,Y,Z|TOKEN] [--store ROOT] [--profile NAME]
+    [--timeout-ms MS] [--cancel-after-ms MS]
+```
+
 ## record
 
 ### record-create

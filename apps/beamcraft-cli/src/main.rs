@@ -23,6 +23,7 @@ mod assembly_cmd;
 mod attribute_cmd;
 mod bolt_cmd;
 mod bom_cmd;
+mod calc_cmd;
 mod changeset_cmd;
 mod check_cmd;
 mod command_context;
@@ -222,6 +223,7 @@ fn dispatch_routed(route: Option<Route>, args: &[std::ffi::OsString]) -> (Json, 
         Some(Route::Bolt) => bolt_cmd::execute(args),
         Some(Route::Bom) => bom_cmd::execute(args),
         Some(Route::Check) => check_cmd::execute(args),
+        Some(Route::Calc) => calc_cmd::execute(args),
         Some(Route::Schedule) => schedule_cmd::execute(args),
         Some(Route::Library) => library_cmd::execute(args),
         Some(Route::Fastener) => fastener_cmd::execute(args),
