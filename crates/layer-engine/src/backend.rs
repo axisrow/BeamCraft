@@ -1441,17 +1441,19 @@ mod memo_tests {
         let refused = open_into(lying, &control(), &memo).err().unwrap();
         assert_eq!(refused.code, ErrorCode::IntegrityError);
         assert_eq!(built(&memo), 1);
-        let mut tighter = request(A, "a");
-        tighter.budgets.values /= 2;
-        tighter.manifest = tighter.manifest_digest().unwrap();
-        open_into(tighter, &control(), &memo).unwrap();
-        assert_eq!(built(&memo), 2);
-        // The page size refuses nothing, but the open hands it back and the pages are read by it.
+        // The page size refuses nothing, but the open hands it back and the pages are read by
+        // it. Asked right after the open with the default budgets, only the page size tells
+        // this request apart, so a reused snapshot would answer with the page size of that one.
         let mut paged = request(A, "a");
         paged.budgets.page_items = 3;
         paged.manifest = paged.manifest_digest().unwrap();
         let opened = open_into(paged, &control(), &memo).unwrap();
         assert_eq!(opened.budgets.page_items, 3);
+        assert_eq!(built(&memo), 2);
+        let mut tighter = request(A, "a");
+        tighter.budgets.values /= 2;
+        tighter.manifest = tighter.manifest_digest().unwrap();
+        open_into(tighter, &control(), &memo).unwrap();
         assert_eq!(built(&memo), 3);
     }
 }
