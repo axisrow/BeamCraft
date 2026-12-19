@@ -11,13 +11,18 @@ use openusd::{
     sdf::{self, AbstractData},
     usd,
 };
+use std::sync::PoisonError;
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
-    sync::Arc,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::SystemTime,
 };
 
+#[derive(Clone)]
 pub(crate) struct Candidate {
     pub identity: Identity,
     pub prims: Vec<Prim>,
@@ -112,21 +117,127 @@ fn on_parser_stack<T: Send>(
     })
 }
 
+/// The compositions of the process: the last one built is kept for the next open of the same
+/// stage. A write reads the head, opens it again to author, composes the candidate and composes
+/// the committed bytes once more, and the reply of a CLI command inspects the same head several
+/// times; each of those opens parsed and composed every layer again for an identical result.
+/// The composition is a function of the verified bytes, the layers by name, the owned layers,
+/// the root, the backend pin and the budgets, so an open that agrees with the previous one on
+/// all of them reuses its snapshot. The bytes are still verified against their digests on every
+/// open, and only the last composition is kept.
+static MEMO: Memo = Memo::new();
+
+/// The last composition of a group of opens, and how many were built rather than reused.
+pub(crate) struct Memo {
+    last: Mutex<Option<(ContentDigest, Arc<Candidate>)>>,
+    built: AtomicUsize,
+}
+
+impl Memo {
+    pub(crate) const fn new() -> Self {
+        Self {
+            last: Mutex::new(None),
+            built: AtomicUsize::new(0),
+        }
+    }
+
+    /// The composition remembered for `key`, under the identity of the request that asks now.
+    fn reused(&self, key: &ContentDigest, identity: &Identity) -> Option<Candidate> {
+        let kept = {
+            let last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+            last.as_ref()
+                .filter(|(kept, _)| *kept == *key)
+                .map(|(_, candidate)| Arc::clone(candidate))
+        };
+        kept.map(|candidate| Candidate {
+            identity: identity.clone(),
+            ..candidate.as_ref().clone()
+        })
+    }
+
+    fn remember(&self, key: ContentDigest, candidate: &Candidate) {
+        self.built.fetch_add(1, Ordering::Relaxed);
+        *self.last.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some((key, Arc::new(candidate.clone())));
+    }
+}
+
+/// What a composition depends on besides the bytes (whose digests this commits to): the layers
+/// by name (a stage is composed from them by name, whatever order the request lists them in: the
+/// candidate of an edit appends its new element file after the geometry asset, the manifest of
+/// the committed revision lists it in its place), which are owned, the root, the backend pin
+/// and every budget, the page size included: the open hands the request's budgets back, and
+/// the pages are read by them.
+fn composition_key(request: &OpenRequest) -> Result<ContentDigest, Diagnostic> {
+    let mut h = Sha256::new();
+    let mut add = |bytes: &[u8]| -> Result<(), Diagnostic> {
+        h.update(&(bytes.len() as u64).to_le_bytes())
+            .map_err(|_| limit())?;
+        h.update(bytes).map_err(|_| limit())
+    };
+    let b = request.budgets;
+    add(b"BeamCraft/U01/composition/v1")?;
+    add(request.root.as_bytes())?;
+    add(request.backend.version.as_bytes())?;
+    add(request.backend.archive.as_bytes())?;
+    add(request.backend.features.as_bytes())?;
+    add(request.backend.schema.as_bytes())?;
+    let mut assets: Vec<&Asset> = request.assets.iter().collect();
+    assets.sort_by(|a, other| a.name.cmp(&other.name));
+    add(&(assets.len() as u64).to_le_bytes())?;
+    for asset in assets {
+        add(asset.name.as_bytes())?;
+        add(asset.digest.as_bytes())?;
+        add(&(asset.bytes.len() as u64).to_le_bytes())?;
+    }
+    add(&(request.owned_layers.len() as u64).to_le_bytes())?;
+    for name in &request.owned_layers {
+        add(name.as_bytes())?;
+    }
+    for budget in [
+        b.layer_bytes,
+        b.total_bytes,
+        b.layers,
+        b.depth,
+        b.prims,
+        b.values,
+        b.array_items,
+        b.text_bytes,
+        b.decoded_bytes,
+        b.snapshot_bytes,
+        b.page_items,
+    ] {
+        add(&budget.to_le_bytes())?;
+    }
+    Ok(h.finalize())
+}
+
 pub(crate) fn open(request: OpenRequest, control: &Control) -> Result<Candidate, Diagnostic> {
-    on_parser_stack(|| open_on_stack(request, control, true))
+    on_parser_stack(|| open_on_stack(request, control, true, &MEMO))
 }
 
 /// [`open`] with the per-element derived stack composed as it is stored: what a test compares
-/// the folded read with.
+/// the folded read with. Over a private [`Memo`], so that it composes.
 #[cfg(test)]
 pub(crate) fn unfolded(request: OpenRequest, control: &Control) -> Result<Candidate, Diagnostic> {
-    on_parser_stack(|| open_on_stack(request, control, false))
+    on_parser_stack(|| open_on_stack(request, control, false, &Memo::new()))
+}
+
+/// [`open`] over a private [`Memo`]: the seam the reuse is tested through.
+#[cfg(test)]
+pub(crate) fn open_into(
+    request: OpenRequest,
+    control: &Control,
+    memo: &Memo,
+) -> Result<Candidate, Diagnostic> {
+    on_parser_stack(|| open_on_stack(request, control, true, memo))
 }
 
 fn open_on_stack(
     request: OpenRequest,
     control: &Control,
     fold: bool,
+    memo: &Memo,
 ) -> Result<Candidate, Diagnostic> {
     let b = request.budgets;
     b.validate()?;
@@ -171,6 +282,12 @@ fn open_on_stack(
         || request.owned_layers.iter().any(|s| !assets.contains_key(s))
     {
         return Err(corrupt());
+    }
+    // The bytes are verified: a stage composed from the same ones is this one.
+    let key = composition_key(&request)?;
+    if let Some(candidate) = memo.reused(&key, &request.identity) {
+        control.check()?;
+        return Ok(candidate);
     }
     let mut parsed = BTreeMap::new();
     let mut graph = BTreeMap::new();
@@ -549,7 +666,7 @@ fn open_on_stack(
         });
     }
     control.check()?;
-    Ok(Candidate {
+    let candidate = Candidate {
         identity: request.identity,
         prims,
         budgets: b,
@@ -560,7 +677,9 @@ fn open_on_stack(
             .keys()
             .map(|n| (n.clone(), request.owned_layers.contains(n)))
             .collect(),
-    })
+    };
+    memo.remember(key, &candidate);
+    Ok(candidate)
 }
 
 fn is_external(name: &str) -> bool {
@@ -1215,4 +1334,126 @@ fn inspect_foreign_on_stack(
         up_axis,
         prim_count,
     })
+}
+
+#[cfg(test)]
+mod memo_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use std::time::Duration;
+
+    const A: &str = "#usda 1.0\n(metersPerUnit=0.001\nupAxis=\"Z\")\ndef Xform \"A\" {}\n";
+    const B: &str = "#usda 1.0\n(metersPerUnit=0.001\nupAxis=\"Z\")\ndef Xform \"B\" {}\n";
+    const ROOT: &str =
+        "#usda 1.0\n(\n    metersPerUnit=0.001\n    upAxis=\"Z\"\n    subLayers=[@a.usda@]\n)\n";
+
+    fn control() -> Control {
+        Control {
+            cancellation: Cancellation::default(),
+            deadline: Instant::now() + Duration::from_secs(5),
+        }
+    }
+
+    fn asset(name: &str, text: &str) -> Asset {
+        Asset {
+            name: name.into(),
+            digest: Sha256::digest(text.as_bytes()).unwrap(),
+            bytes: text.as_bytes().to_vec(),
+        }
+    }
+
+    /// A stage of the layers `layers`, every one owned, at the revision identity `tag`.
+    fn stage(layers: Vec<Asset>, tag: &str) -> OpenRequest {
+        let mut request = OpenRequest {
+            identity: Identity {
+                project: "0199e7a0-0000-7000-8000-000000000001".into(),
+                workspace: "0199e7a0-0000-7000-8000-000000000002".into(),
+                revision: Sha256::digest(tag.as_bytes()).unwrap(),
+                generation: 7,
+            },
+            root: "root.usda".into(),
+            owned_layers: layers.iter().map(|a| a.name.clone()).collect(),
+            manifest: Sha256::digest(b"placeholder").unwrap(),
+            backend: BACKEND,
+            profile: Profile::StaticLocal,
+            budgets: Budgets::default(),
+            assets: layers,
+        };
+        request.manifest = request.manifest_digest().unwrap();
+        request
+    }
+
+    /// A one-layer stage with the bytes `text`, at the revision identity `tag`.
+    fn request(text: &str, tag: &str) -> OpenRequest {
+        stage(vec![asset("root.usda", text)], tag)
+    }
+
+    fn built(memo: &Memo) -> usize {
+        memo.built.load(Ordering::Relaxed)
+    }
+
+    #[test]
+    fn the_same_stage_is_composed_once() {
+        let memo = Memo::new();
+        let first = open_into(request(A, "a"), &control(), &memo).unwrap();
+        let again = open_into(request(A, "a"), &control(), &memo).unwrap();
+        assert_eq!(built(&memo), 1);
+        assert_eq!(again.prims, first.prims);
+        assert_eq!(again.identity, first.identity);
+    }
+
+    #[test]
+    fn the_same_layers_in_another_order_are_the_same_stage() {
+        // The candidate of an edit appends its new element file after the geometry asset; the
+        // verifier reads the committed revision, whose manifest lists the layers in their order.
+        let memo = Memo::new();
+        let first = stage(vec![asset("root.usda", ROOT), asset("a.usda", A)], "a");
+        let other = stage(vec![asset("a.usda", A), asset("root.usda", ROOT)], "b");
+        let composed = open_into(first, &control(), &memo).unwrap();
+        let again = open_into(other, &control(), &memo).unwrap();
+        assert_eq!(built(&memo), 1);
+        assert_eq!(again.prims, composed.prims);
+        assert_eq!(again.prims.len(), 1);
+    }
+
+    #[test]
+    fn another_identity_reuses_another_stage_composes_and_only_the_last_is_kept() {
+        let memo = Memo::new();
+        open_into(request(A, "a"), &control(), &memo).unwrap();
+        // The identity of the revision is not part of what a composition resolves.
+        let other = open_into(request(A, "b"), &control(), &memo).unwrap();
+        assert_eq!(built(&memo), 1);
+        assert_eq!(other.identity.revision, Sha256::digest(b"b").unwrap());
+        open_into(request(B, "a"), &control(), &memo).unwrap();
+        assert_eq!(built(&memo), 2);
+        open_into(request(A, "a"), &control(), &memo).unwrap();
+        assert_eq!(built(&memo), 3);
+    }
+
+    #[test]
+    fn reused_bytes_are_verified_and_other_budgets_compose_again() {
+        let memo = Memo::new();
+        open_into(request(A, "a"), &control(), &memo).unwrap();
+        // Bytes that do not match the digest the key commits to are refused, not reused.
+        let mut lying = request(A, "a");
+        lying.assets.first_mut().unwrap().bytes = B.as_bytes().to_vec();
+        let refused = open_into(lying, &control(), &memo).err().unwrap();
+        assert_eq!(refused.code, ErrorCode::IntegrityError);
+        assert_eq!(built(&memo), 1);
+        // The page size refuses nothing, but the open hands it back and the pages are read by
+        // it. Asked right after the open with the default budgets, only the page size tells
+        // this request apart, so a reused snapshot would answer with the page size of that one.
+        let mut paged = request(A, "a");
+        paged.budgets.page_items = 3;
+        paged.manifest = paged.manifest_digest().unwrap();
+        let opened = open_into(paged, &control(), &memo).unwrap();
+        assert_eq!(opened.budgets.page_items, 3);
+        assert_eq!(built(&memo), 2);
+        let mut tighter = request(A, "a");
+        tighter.budgets.values /= 2;
+        tighter.manifest = tighter.manifest_digest().unwrap();
+        open_into(tighter, &control(), &memo).unwrap();
+        assert_eq!(built(&memo), 3);
+    }
 }
