@@ -6,9 +6,9 @@
 use super::*;
 use beamcraft_model::id::ElementId;
 use beamcraft_model::record::{
-    ConnectionKind, CornerCutRequirement, CutPurpose, DeclaredConnection, DerivedRequirement,
-    ExtentAxis, GapRequirement, JointIntent, MAX_CONNECTIONS, MAX_DERIVED_INPUTS, MAX_SCOPE,
-    Record, RecordPayload, UpperBound,
+    ConnectionKind, CornerCutRequirement, CutPurpose, DeclaredConnection, DerivedMeasure,
+    DerivedRequirement, ExtentAxis, GapRequirement, JointIntent, MAX_CONNECTIONS,
+    MAX_DERIVED_INPUTS, MAX_SCOPE, PointOf, Record, RecordPayload, UpperBound,
 };
 use openusd::sdf;
 
@@ -35,6 +35,8 @@ pub const FIELDS: &[(&str, &str)] = &[
     ("bim:record:inputs", "string[]"),
     ("bim:record:result", "string"),
     ("bim:record:readFrom", "string"),
+    ("bim:record:measure", "token"),
+    ("bim:record:requiredPointMm", "double3"),
 ];
 
 pub(super) fn validate_record(r: &Record) -> Result<(), Diagnostic> {
@@ -168,22 +170,82 @@ pub(super) fn author(data: &mut sdf::Data, path: &str, r: &Record) -> Result<(),
                 edit::attr(data, path, name, "double", sdf::Value::Double(value))
             };
             text_attr(data, path, "bim:record:target", &derived.target.to_string())?;
-            edit::attr(
-                data,
-                path,
-                "bim:record:axis",
-                "token",
-                sdf::Value::token(derived.axis.token()),
-            )?;
+            // A size carries its axis and its value; a point, which has no axis, carries the
+            // point of the body it measures and its coordinates.
+            match derived.measure {
+                DerivedMeasure::Extent { axis, required_mm } => {
+                    edit::attr(
+                        data,
+                        path,
+                        "bim:record:axis",
+                        "token",
+                        sdf::Value::token(axis.token()),
+                    )?;
+                    size(data, "bim:record:requiredMm", required_mm)?;
+                }
+                DerivedMeasure::Point {
+                    of,
+                    required: [x, y, z],
+                } => {
+                    edit::attr(
+                        data,
+                        path,
+                        "bim:record:measure",
+                        "token",
+                        sdf::Value::token(of.token()),
+                    )?;
+                    edit::attr(
+                        data,
+                        path,
+                        "bim:record:requiredPointMm",
+                        "double3",
+                        sdf::Value::vec3d(x, y, z),
+                    )?;
+                }
+            }
             text_attr(data, path, "bim:record:rule", &derived.rule)?;
             strings(data, path, "bim:record:inputs", &derived.inputs)?;
             text_attr(data, path, "bim:record:result", &derived.result)?;
-            size(data, "bim:record:requiredMm", derived.required_mm)?;
             size(data, "bim:record:toleranceMm", derived.tolerance_mm)?;
             text_attr(data, path, "bim:record:readFrom", &derived.read_from)?;
         }
     }
     Ok(())
+}
+
+/// The token of an optional `token` attribute: absent when the prim does not carry it.
+fn optional_token<'a>(p: &'a Prim, name: &str) -> Result<Option<&'a str>, Diagnostic> {
+    match p.properties.iter().find(|v| v.name == name) {
+        None => Ok(None),
+        Some(v) => match (&v.type_name, &v.value) {
+            (ty, Some(Value::Text(s))) if ty == "token" => Ok(Some(s)),
+            _ => Err(invalid()),
+        },
+    }
+}
+
+/// A required `double3` attribute as a world point.
+fn point_of(p: &Prim, name: &str) -> Result<[f64; 3], Diagnostic> {
+    let Value::Array(values) = p
+        .properties
+        .iter()
+        .find(|v| v.name == name && v.type_name == "double3")
+        .and_then(|v| v.value.as_ref())
+        .ok_or_else(invalid)?
+    else {
+        return Err(invalid());
+    };
+    let mut out = [0.0; 3];
+    if values.len() != out.len() {
+        return Err(invalid());
+    }
+    for (slot, value) in out.iter_mut().zip(values) {
+        let Value::Number(n) = value else {
+            return Err(invalid());
+        };
+        *slot = *n;
+    }
+    Ok(out)
 }
 
 /// One `string` attribute.
@@ -346,14 +408,24 @@ pub fn read(p: &Prim) -> Result<Record, Diagnostic> {
             if inputs.is_empty() || inputs.len() > MAX_DERIVED_INPUTS {
                 return Err(limit());
             }
+            // A record of the first slice names no measure: it is the size along its axis.
+            let measure = match optional_token(p, "bim:record:measure")? {
+                None => DerivedMeasure::Extent {
+                    axis: ExtentAxis::of_token(text(p, "bim:record:axis", "token")?)
+                        .ok_or_else(invalid)?,
+                    required_mm: number(p, "bim:record:requiredMm")?,
+                },
+                Some(token) => DerivedMeasure::Point {
+                    of: PointOf::of_token(token).ok_or_else(invalid)?,
+                    required: point_of(p, "bim:record:requiredPointMm")?,
+                },
+            };
             RecordPayload::DerivedRequirement(DerivedRequirement {
                 target: element(text(p, "bim:record:target", "string")?)?,
-                axis: ExtentAxis::of_token(text(p, "bim:record:axis", "token")?)
-                    .ok_or_else(invalid)?,
                 rule: text(p, "bim:record:rule", "string")?.to_owned(),
                 inputs,
                 result: text(p, "bim:record:result", "string")?.to_owned(),
-                required_mm: number(p, "bim:record:requiredMm")?,
+                measure,
                 tolerance_mm: number(p, "bim:record:toleranceMm")?,
                 read_from: text(p, "bim:record:readFrom", "string")?.to_owned(),
             })

@@ -930,19 +930,30 @@ note 3), not by the steel grade.
 
 ### 15.5 Recorded derived requirements
 
-Added 2026-12-19 by the next slice of [#858](https://github.com/axisrow/BeamCraft/issues/858).
-A value that a source does not show becomes a requirement once the model must meet it:
+Added 2026-12-19 by the next slice of [#858](https://github.com/axisrow/BeamCraft/issues/858),
+and extended the same day to points by its following slice. A value that a source does not show
+becomes a requirement once the model must meet it. A value is a size — a length of a rule — or a
+point:
 
 ```text
-record-create --store ROOT --name TEXT --kind derived_requirement --target UUID --axis x|y|z
-    --rule ID --input NAME=VALUE [--input NAME=VALUE ...] --result NAME --required-mm MM
+record-create --store ROOT --name TEXT --kind derived_requirement --target UUID
+    [--axis x|y|z | --measure axis-start|axis-end|top|underside]
+    --rule ID --input NAME=VALUE [--input NAME=VALUE ...] --result NAME --required-mm MM|X,Y,Z
     --tolerance-mm MM --read-from TEXT
 ```
 
-**What is recorded.** One size of one element: the target, the world axis, the pinned calculator
+**What is recorded.** One value of one element: the target, the measure, the pinned calculator
 rule, the inputs as `calc` took them, the name of the rule's result, the value, the tolerance on
 the comparison (section 7.3) and what the inputs were read from — the drawing, the catalogue,
-the video, with their places. The record carries the parts of the basis the issue names: the
+the video, with their places. The measure is what the target's final evaluated body must give:
+
+| Form | Measure | What is judged |
+|------|---------|----------------|
+| a size, `--axis x`, `y` or `z` | the extent of the body along that world axis | the recorded size |
+| a point, `--measure axis-start` | where the member's axis meets the end face of its body at its first axis point | the recorded point `X,Y,Z` |
+| a point, `--measure axis-end` | where the member's axis meets the end face of its body at its second axis point | the recorded point `X,Y,Z` |
+| a point, `--measure top` | the top surface of the body on the vertical line through the recorded point | the recorded point `X,Y,Z`; its horizontal position is the station |
+| a point, `--measure underside` | the underside of the body on the vertical line through the recorded point | the recorded point `X,Y,Z`; its horizontal position is the station | The record carries the parts of the basis the issue names: the
 rule, the inputs and their provenance, and the value they derive. `--read-from` is required: a
 derivation rests on inputs that were read somewhere. The record is model data like the other
 requirements (section 4.1): it is created only by this command, removed only by `delete-element`,
@@ -951,37 +962,64 @@ and nothing in the check writes it.
 **Admission re-derives the value.** Before anything is stored, the calculator runs the recorded
 rule over the recorded inputs and takes the recorded result. A rule that is not pinned
 (`NOT_FOUND`), an input the rule does not take or that is missing, a result the rule does not
-give, a result that is not a single length in millimetres (an angle, a ratio, a point) and a
-value the rule does not derive are refused; the last refusal names both values. The agent
-records a size it has already computed, and the product proves it to be the rule's own: a
+give, a result that is neither a length in millimetres nor a world point (an angle, a ratio, a
+direction), a value of the other form (a point recorded as a size, a size recorded as a point)
+and a value the rule does not derive are refused; the last refusal names both values. The agent
+records a value it has already computed, and the product proves it to be the rule's own: a
 number computed by hand, or copied from another calculation, never becomes a requirement. The
 stored value is then the recorded requirement (rule 2 of section 1): `check-model` compares the
 model with it and never recomputes or replaces it.
 
-**The check.** `DERIVED_MISMATCH` measures the extent of the target's final evaluated body
-along the recorded world axis — the difference between its largest and smallest coordinates on
-that axis, the body's world box — and judges it against the recorded size through the recorded
-tolerance and the near-threshold rule (section 7.3), with the body's mesh approximation bound as
-the uncertainty of the measurement. A pass is no finding. A failure carries the rule, the
-inputs, where they were read from and both values, and no fix: whether the geometry or the
-inputs are wrong is not the check's to decide. A target inside the checked scope that is no
-evaluated part, or that the model does not carry at all, is `unknown` (`target_unresolved`); a
-target the model carries but the scope omits is not judged, like any element outside a subtree
-check. With no recorded derived requirement the rule is `not_applicable` for every element, and
-the coverage paragraph says so.
+**The check.** A size: `DERIVED_MISMATCH` measures the extent of the target's final evaluated
+body along the recorded world axis — the difference between its largest and smallest coordinates
+on that axis, the body's world box — and judges it against the recorded size through the
+recorded tolerance and the near-threshold rule (section 7.3), with the body's mesh approximation
+bound as the uncertainty of the measurement. A point: the rule reads the point of the target's
+final evaluated body that the measure names and judges its distance from the recorded point —
+the measured point must lie within the recorded tolerance of the recorded one — through the same
+near-threshold rule and with the same uncertainty. A pass is no finding. A failure carries the
+rule, the inputs, where they were read from and both values — for a point, both points and
+their distance — and no fix: whether the geometry or the inputs are wrong is not the check's to
+decide. A target inside the checked scope that is no evaluated part, or that the model does not
+carry at all, is `unknown` (`target_unresolved`); a target the model carries but the scope omits
+is not judged, like any element outside a subtree check. With no recorded derived requirement
+the rule is `not_applicable` for every element, and the coverage paragraph says so.
+
+**How a point is read.** Both measures read the final evaluated body, never the authored inputs
+alone.
+
+- *The axis end is one plane.* It is the plane of the body that faces the end of the axis, has
+  the whole body on one side, and is crossed by the axis inside the body's length. A member
+  trimmed by a plane cut therefore ends where the cut is, and the axis of a hollow or an open
+  section, which crosses no material, ends where its end face is.
+- *A surface is the last point of the line that is on or in the body.* The crossing of the
+  vertical line with the body is looked for on the mesh's triangles, which are a measurement
+  (section 7.2), and the kernel's exact point classification decides it: the point just beyond
+  must be strictly outside the body, the point just before on or inside it.
+
+A point the body does not give is `unknown` (`measure_unresolved`): the target is not a straight
+member (a plate, a polybeam, a curved member), no plane or several answer for an axis end (an
+end of faces that meet off the axis, as a cutting tool leaves them; a curved cut), the vertical
+line meets no surface of the body, or the classification cannot prove the crossing.
 
 **Recorded ceilings.**
 
-- One measure exists: the extent of a body along a world axis. A size the model meets in
-  another way — an axis end, a surface at a station, the top of a sloped member — has no
-  recorded form yet, and the point results of `calc` cannot be recorded.
+- A point is judged by its distance from the recorded point: an error along a surface, where the
+  measured point slides on the surface the recorded one lies on, counts like an error into it.
+  The world axes are not judged apart.
+- An axis end needs one planar end face, and a surface is read on a vertical line: the corners
+  of an end face, the axis of a member at a station and every other measure (a weld leg, a bolt
+  distance) have no recorded form yet.
 - The uncertainty of the measurement is at least half the contact tolerance (0.25 mm), so a
-  recorded tolerance at or below it can never pass: a body that meets the size exactly stays
+  recorded tolerance at or below it can never pass: a body that meets the value exactly stays
   `unknown` (`indeterminate`).
-- The check reads the world box of the final evaluated body, so a plane cut, a hole or an end
-  treatment that moves no extreme vertex of that axis changes nothing in what it measures.
+- The size measure reads the world box of the final evaluated body, so a plane cut, a hole or an
+  end treatment that moves no extreme vertex of that axis changes nothing in what it measures.
 - `record-create` reads no library: the section size enters as the inputs `h` and `b`, and the
   catalogue is named in `--read-from`.
+- A size is stored as the size slice stored it, with its axis and its value and no measure
+  attribute, and reads as it did. A point is stored with `bim:record:measure` and
+  `bim:record:requiredPointMm`, and no axis.
 - Not delivered: `check-calculations`, the audit that recomputes every derived value against the
   authored geometry and lists a dimension without a basis; the `model` skill; every other
   measure.
