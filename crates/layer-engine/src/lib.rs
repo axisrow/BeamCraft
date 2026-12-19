@@ -7,6 +7,7 @@ pub mod authored;
 mod backend;
 pub mod index;
 mod preflight;
+mod sublayer_fold;
 
 pub use backend::ForeignLayer;
 

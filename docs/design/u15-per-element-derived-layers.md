@@ -49,6 +49,44 @@ pseudo-root of an edit layer (units, schema pin, stack) is engine bookkeeping an
 content. Changesets already list every manifest entry with per-layer base digests and carry blobs
 only for changed layers.
 
+## Reads fold the stack
+
+A stage that sublayers one layer per element is expensive to query. Every element layer nests
+its results under `over` specs of the whole ancestor chain, and for every property the composer
+probes each sublayer of the prim's layer stack and, for every ancestor, each site of its stack:
+a read costs elements × layers, and grew with the square of the element count.
+
+A read therefore composes the stack folded (`layer-engine::sublayer_fold`). The element layers
+that a stack layer sublayers first are merged into that stack layer for this read alone, so the
+composer answers from a root stack of four layers. Nothing is written. The provenance of the
+folded sites is expanded back to the element layers that author them, so a reader gets the
+snapshot the stored stack composes: the same prims, properties, values and sources.
+
+The fold is taken only where that holds. An element layer must sublayer nothing, author no
+internal reference and keep nothing that composes at its pseudo-root. A path it shares with
+other element layers (the ancestor chain) must be, in all but the strongest of them, an `over`
+with child names only. A path it owns must be authored by that layer alone: not by the stack
+layer, not by another element layer, not by a weaker sublayer. Its external references are
+re-anchored from its folder to the stack layer's. Anywhere else the stored stack is composed as
+before, and a single-element stack is not folded at all.
+
+`export-view` of the same store before and after, release profile, median of three runs taken in
+turn on a shared desktop (load 5 to 10). The bundle was byte-identical before and after for
+every store:
+
+| Store | Elements | Before | After |
+|---|---|---|---|
+| synthetic members, one body | 26 | 0.14 s | 0.12 s |
+| synthetic members, one body | 51 | 0.27 s | 0.18 s |
+| synthetic members, one body | 100 | 0.85 s | 0.35 s |
+| synthetic members, one body | 151 | 1.42 s | 0.47 s |
+| synthetic members, one body | 201 | 2.45 s | 0.68 s |
+| a production hall, 50 bodies | 645 | 21.4 s | 2.51 s |
+
+After the fold a read is linear, about 3 ms per element in these builds: what remains is the
+inspection itself (kernel bodies, decoding, the passes over the prims), no longer the layer
+stack.
+
 ## Remaining limits
 
 * `authored.usda` is still one layer per section: an edit that changes authored content
