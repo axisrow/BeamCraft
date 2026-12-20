@@ -582,10 +582,38 @@ fn a_hole_record_of_a_bent_plate_is_a_hole_of_the_developed_blank() {
 /// flat plates it listed and cannot serve a folded one. A fold of a listed plate refuses with
 /// the store unchanged until the group gives its holes up — also for a plate the group listed
 /// without drilling it, whose edge a bearing ring finds while the axes miss its sheet, and for
-/// an instance of that plate.
+/// an instance of that plate. A hole group (hole mode `only`, no fastener) is refused the same
+/// way.
 #[test]
 fn a_fold_refuses_a_plate_whose_holes_a_bolt_group_owns() {
-    let f = support::StoreFixture::new("a10-owned-holes");
+    // A bolt group drills with the clearance of its fastener's definition and gives its holes
+    // up through its hole mode.
+    fold_waits_for_the_group(
+        "a10-owned-holes",
+        &[
+            "--fastener-library",
+            SYNTHETIC,
+            "--designation",
+            "SYN-BOLT-12x50",
+        ],
+        (
+            "update-bolt-group",
+            &["--target", GROUP, "--hole-mode", "none"],
+        ),
+    );
+    // A hole group names no fastener and drills its own diameter; it leaves by deletion.
+    fold_waits_for_the_group(
+        "a10-owned-holes-of-a-hole-group",
+        &["--hole-mode", "only", "--hole-diameter", "26"],
+        ("delete-element", &["--id", GROUP]),
+    );
+}
+
+/// One store with a low plate and a turned one lying on it; the group created with `group`
+/// behind the common arguments lists both. The fold of either plate, and of the turned one
+/// while the group lists an instance of it, refuses until the group is silenced by `silence`.
+fn fold_waits_for_the_group(store: &str, group: &[&str], silence: (&str, &[&str])) {
+    let f = support::StoreFixture::new(store);
     let part = |name: &str, origin: &str| {
         let created = ok(
             &f,
@@ -634,32 +662,26 @@ fn a_fold_refuses_a_plate_whose_holes_a_bolt_group_owns() {
         "element_id",
     );
     let parts = format!("{low},{turned}");
-    ok(
-        &f,
-        "create-bolt-group",
-        &[
-            "--name",
-            "G",
-            "--new-id",
-            GROUP,
-            "--parts",
-            &parts,
-            "--fastener-library",
-            SYNTHETIC,
-            "--designation",
-            "SYN-BOLT-12x50",
-            "--point1",
-            "0,98,0",
-            "--point2",
-            "600,98,0",
-            "--plane-normal",
-            "0,0,1",
-            "--offset-start",
-            "100",
-            "--spacings",
-            "150",
-        ],
-    );
+    let mut drilling: Vec<&str> = vec![
+        "--name",
+        "G",
+        "--new-id",
+        GROUP,
+        "--parts",
+        &parts,
+        "--point1",
+        "0,98,0",
+        "--point2",
+        "600,98,0",
+        "--plane-normal",
+        "0,0,1",
+        "--offset-start",
+        "100",
+        "--spacings",
+        "150",
+    ];
+    drilling.extend_from_slice(group);
+    ok(&f, "create-bolt-group", &drilling);
     assert_eq!(hole_count(&plate_of(&f, &low)), 2);
     assert_eq!(hole_count(&plate_of(&f, &turned)), 0);
     // The right-angle fold of this test, for `plate` under `operation`.
@@ -710,11 +732,7 @@ fn a_fold_refuses_a_plate_whose_holes_a_bolt_group_owns() {
     assert_eq!(code, 2, "{body:?}");
     assert_eq!(text(&body, "code"), "DEPENDENCY_CONFLICT", "{body:?}");
     // The group gives its holes up; the plates then fold, without them.
-    ok(
-        &f,
-        "update-bolt-group",
-        &["--target", GROUP, "--hole-mode", "none"],
-    );
+    ok(&f, silence.0, silence.1);
     assert_eq!(hole_count(&plate_of(&f, &low)), 0);
     ok(&f, "bend-plate", &fold);
     ok(&f, "bend-plate", &fold_turned);

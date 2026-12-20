@@ -272,6 +272,11 @@ impl Discipline for Steel {
             ("steel:bolt:holeMode", "token"),
             ("steel:bolt:holeClearanceMm", "double"),
             ("steel:bolt:rowSpacingsMm", "double[]"),
+            ("steel:bolt:cutDepthMm", "double"),
+            ("steel:bolt:holeDiameterMm", "double"),
+            ("steel:bolt:holeType", "token"),
+            ("steel:bolt:slotLengthMm", "double"),
+            ("steel:bolt:slotAxis", "token"),
         ]
     }
 

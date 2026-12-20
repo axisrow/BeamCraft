@@ -15,7 +15,7 @@
 use crate::engine::command::AuthoredPlate;
 use crate::engine::member::AuthoredMember;
 use crate::model::command::CopyElement;
-use crate::model::command::{CutRecord, HoleRecord};
+use crate::model::command::{CutRecord, HoleRecord, MemberHoleRecord};
 use beamcraft_geom::canonical_f64_bytes;
 use beamcraft_model::command::{CommandError, Placement};
 use beamcraft_model::digest::{ContentDigest, Sha256};
@@ -160,6 +160,7 @@ pub fn copy_plate(
     let hole_records = source
         .hole_records
         .iter()
+        .filter(|r| r.owner.is_none())
         .map(|r| copied_hole(r, &command.new_id))
         .collect::<Result<Vec<_>, _>>()?;
     let mut next = source.clone();
@@ -217,14 +218,89 @@ fn copied_bends(
         .collect()
 }
 
+/// Deterministic fresh identity of a duplicated A04.2 manual member-hole record.
+fn copied_member_hole(
+    record: &MemberHoleRecord,
+    new_id: &ElementId,
+) -> Result<MemberHoleRecord, CommandError> {
+    if record.polygon_mm.len() > beamcraft_model::limits::CONTOUR_POINT_CAP {
+        return Err(CommandError::new(
+            ErrorCode::LimitExceeded,
+            "hole",
+            "copied member hole exceeds the point cap",
+        ));
+    }
+    let mut seed = b"BeamCraft/A04-2/CopyMemberHoleRecord/v1\0".to_vec();
+    seed.extend_from_slice(new_id.as_bytes());
+    seed.extend_from_slice(record.operation_id.as_bytes());
+    seed.extend_from_slice(&(record.ordinal as u64).to_le_bytes());
+    for v in record
+        .axis_point_mm
+        .into_iter()
+        .chain(record.axis_direction)
+        .chain(record.polygon_mm.iter().flatten().copied())
+    {
+        seed.extend_from_slice(&canonical_f64_bytes(v).map_err(|_| {
+            CommandError::new(
+                ErrorCode::NonFiniteNumber,
+                "hole",
+                "copied member hole coordinates must be finite",
+            )
+        })?);
+    }
+    let digest = Sha256::digest(&seed).map_err(|_| {
+        CommandError::new(
+            ErrorCode::LimitExceeded,
+            "hole",
+            "copied member hole identity exceeds the digest limit",
+        )
+    })?;
+    let mut bytes = [0u8; 16];
+    for (out, value) in bytes.iter_mut().zip(digest.as_bytes()) {
+        *out = *value;
+    }
+    if let Some(v) = bytes.get_mut(6) {
+        *v = (*v & 0x0f) | 0x70;
+    }
+    if let Some(v) = bytes.get_mut(8) {
+        *v = (*v & 0x3f) | 0x80;
+    }
+    let operation_id = Uuid7::from_bytes(bytes).map(OpId::from_uuid).map_err(|_| {
+        CommandError::new(
+            ErrorCode::InvalidId,
+            "hole",
+            "copied member hole identity is invalid",
+        )
+    })?;
+    Ok(MemberHoleRecord {
+        operation_id,
+        owner: None,
+        ..record.clone()
+    })
+}
+
 /// The authored member of the copy; see [`copy_plate`].
 pub fn copy_member(
     source: &AuthoredMember,
     command: &CopyElement,
 ) -> Result<AuthoredMember, CommandError> {
     command.validate_arguments()?;
+    if source.hole_records.len() > crate::model::command::MAX_HOLES {
+        return Err(CommandError::new(
+            ErrorCode::LimitExceeded,
+            "hole",
+            "copied member exceeds the hole record cap",
+        ));
+    }
+    let hole_records = source
+        .hole_records
+        .iter()
+        .filter(|r| r.owner.is_none())
+        .map(|r| copied_member_hole(r, &command.new_id))
+        .collect::<Result<Vec<_>, _>>()?;
     let mut next = source.clone();
     next.id = command.new_id;
+    next.hole_records = hole_records;
     if let Some(name) = &command.name {
         next.name.clone_from(name);
     }
@@ -375,27 +451,38 @@ mod tests {
     }
 
     #[test]
-    fn a_copy_of_a_drilled_plate_drops_the_source_groups_ownership() {
+    fn a_copy_of_a_drilled_plate_strips_group_owned_holes_and_keeps_manual_ones() {
         use crate::model::command::HoleKind;
         use beamcraft_model::id::OpId;
         let group = ElementId::parse("019a7bf0-0000-7000-8000-0000000000be").unwrap();
         let mut source = plate();
-        source.hole_records = vec![HoleRecord {
-            operation_id: OpId::parse("019a7bf0-0000-7000-8000-0000000000aa").unwrap(),
-            ordinal: 0,
-            polygon_mm: vec![[10.0, 10.0], [20.0, 10.0], [20.0, 20.0], [10.0, 20.0]],
-            kind: HoleKind::Hole,
-            axis_direction_mm: [0.0, 0.0, 1.0],
-            owner: Some(group),
-        }];
+        source.hole_records = vec![
+            HoleRecord {
+                operation_id: OpId::parse("019a7bf0-0000-7000-8000-0000000000aa").unwrap(),
+                ordinal: 0,
+                polygon_mm: vec![[10.0, 10.0], [20.0, 10.0], [20.0, 20.0], [10.0, 20.0]],
+                kind: HoleKind::Hole,
+                axis_direction_mm: [0.0, 0.0, 1.0],
+                owner: Some(group),
+            },
+            HoleRecord {
+                operation_id: OpId::parse("019a7bf0-0000-7000-8000-0000000000ab").unwrap(),
+                ordinal: 1,
+                polygon_mm: vec![[40.0, 10.0], [50.0, 10.0], [50.0, 20.0], [40.0, 20.0]],
+                kind: HoleKind::Hole,
+                axis_direction_mm: [0.0, 0.0, 1.0],
+                owner: None,
+            },
+        ];
         let copy = copy_plate(&source, &command()).unwrap();
+        // Group-owned holes belong to the bolt group, not an independent duplicate of one part;
+        // manual holes stay with the part under fresh identities.
         assert_eq!(copy.hole_records.len(), 1);
-        assert_eq!(copy.hole_records[0].ordinal, 0);
+        assert_eq!(copy.hole_records[0].ordinal, 1);
         assert_ne!(
             copy.hole_records[0].operation_id,
-            source.hole_records[0].operation_id
+            source.hole_records[1].operation_id
         );
-        // The duplicate is not governed by the source's generating group (A14.4).
         assert_eq!(copy.hole_records[0].owner, None);
     }
 }

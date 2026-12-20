@@ -696,6 +696,7 @@ fn decode_fastener_record(prim: &Prim, designation: &str) -> Result<DefinitionRe
     let head_kind = HeadKind::from_token(&token("headKind")?)
         .ok_or_else(|| invalid("unknown fastener head kind"))?;
     let hole_mode = HoleMode::from_token(&token("holeMode")?)
+        .filter(|m| *m != HoleMode::Only)
         .ok_or_else(|| invalid("unknown fastener hole mode"))?;
     let washer = match (
         double("washerOuterDiameterMm")?,

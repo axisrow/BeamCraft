@@ -8,8 +8,8 @@ use beamcraft_model::{digest::ContentDigest, error::ErrorCode, id::ElementId};
 use serde::{Deserialize, Serialize};
 use session::Refusal;
 use steel::model::{
-    command::{BoltGroupInputs, BoltLength, BoltSpacing},
-    fastener::{FastenerKind, FastenerSpec, HeadKind, HoleMode, WasherSpec},
+    command::{BoltGroupInputs, BoltLength, BoltSpacing, GroupFastener},
+    fastener::{FastenerKind, FastenerSpec, HeadKind, HoleMode, HoleType, SlotAxis, WasherSpec},
 };
 
 fn invalid(message: &'static str) -> Refusal {
@@ -47,13 +47,18 @@ pub fn fastener_by_digest(
     }
 }
 
-/// Reads the full definition a stored group retains across edits.
+/// Reads the full definition a stored group retains across edits; `None` for a hole group,
+/// which pins none.
 pub fn pinned_fastener(
     store: &RevisionStore,
     spec: &GroupSpec,
-) -> Result<DefinitionRecord, Refusal> {
+) -> Result<Option<DefinitionRecord>, Refusal> {
+    let Some(digest) = spec.fastener else {
+        return Ok(None);
+    };
     head_definitions(store)?
-        .remove(&spec.fastener)
+        .remove(&digest)
+        .map(Some)
         .ok_or_else(|| invalid("the pinned definition of the group is not in the head revision"))
 }
 
@@ -120,29 +125,73 @@ pub struct GroupInput {
     pub hole_mode: Option<HoleMode>,
     /// Per-group clearance when explicitly set.
     pub hole_clearance_mm: Option<f64>,
+    /// The hole diameter of a hole group when explicitly set; an edit keeps the stored one.
+    #[serde(default)]
+    pub hole_diameter_mm: Option<f64>,
+    /// Total axial search length centred on the group plane. Absent means automatic.
+    #[serde(default)]
+    pub cut_depth_mm: Option<f64>,
+    /// The hole shape when explicitly set; an edit keeps the stored one, a creation is round.
+    #[serde(default, with = "hole_type_wire")]
+    pub hole_type: Option<HoleType>,
 }
 
 impl GroupInput {
-    /// Binds placement to a pinned definition and retains existing choices on an edit.
-    pub fn bind(self, fastener: PinnedFastener, stored: Option<&GroupSpec>) -> BoltGroupInputs {
-        let hole_mode = self
-            .hole_mode
-            .or_else(|| stored.and_then(|s| HoleMode::from_token(&s.hole_mode)));
-        let hole_clearance_mm = self.hole_clearance_mm.or_else(|| {
-            if hole_mode == Some(HoleMode::Generate) {
-                stored.and_then(|s| s.hole_clearance_mm)
-            } else {
-                None
-            }
-        });
+    /// Binds placement to a pinned definition, or to none for a hole group, and retains
+    /// existing choices on an edit.
+    pub fn bind(
+        self,
+        fastener: Option<PinnedFastener>,
+        stored: Option<&GroupSpec>,
+    ) -> BoltGroupInputs {
+        let hole_group = fastener.is_none();
+        // A hole group's mode is `only`; a bolt group keeps a stored `generate` or `none` and
+        // never inherits the stored `only` of a hole group it becomes.
+        let hole_mode = if hole_group {
+            Some(HoleMode::Only)
+        } else {
+            self.hole_mode
+                .filter(|mode| *mode != HoleMode::Only)
+                .or_else(|| {
+                    stored
+                        .and_then(|s| HoleMode::from_token(&s.hole_mode))
+                        .filter(|mode| *mode != HoleMode::Only)
+                })
+        };
+        let hole_clearance_mm = if hole_group {
+            None
+        } else {
+            self.hole_clearance_mm.or_else(|| {
+                if matches!(hole_mode, Some(HoleMode::Generate)) {
+                    stored.and_then(|s| s.hole_clearance_mm)
+                } else {
+                    None
+                }
+            })
+        };
+        // A hole group keeps its stored diameter when none is given; a bolt group's hole is its
+        // nominal diameter plus the clearance, so a diameter given to one reaches admission,
+        // which refuses it.
+        let hole_diameter_mm = if hole_group {
+            self.hole_diameter_mm
+                .or_else(|| stored.and_then(|s| s.hole_diameter_mm))
+        } else {
+            self.hole_diameter_mm
+        };
+        let hole_type = self
+            .hole_type
+            .or_else(|| stored.map(GroupSpec::hole_type))
+            .unwrap_or(HoleType::Round);
         let length = self.length.unwrap_or_else(|| match stored {
             Some(group) if group.length_mode == "fixed" => BoltLength::Fixed(group.length_mm),
             _ => BoltLength::Auto,
         });
         BoltGroupInputs {
             parts: self.parts,
-            fastener_digest: fastener.digest,
-            fastener: fastener.spec,
+            fastener: fastener.map(|fastener| GroupFastener {
+                digest: fastener.digest,
+                spec: fastener.spec,
+            }),
             point1_mm: self.point1_mm,
             point2_mm: self.point2_mm,
             plane_normal_mm: self.plane_normal_mm,
@@ -155,15 +204,24 @@ impl GroupInput {
                 .row_spacings_mm
                 .or_else(|| stored.map(|s| s.row_spacings_mm.clone()))
                 .unwrap_or_default(),
-            washer_under_head: self
-                .washer_under_head
-                .or_else(|| stored.map(|s| s.washer_under_head)),
-            washer_under_nut: self
-                .washer_under_nut
-                .or_else(|| stored.map(|s| s.washer_under_nut)),
-            length,
+            washer_under_head: if hole_group {
+                None
+            } else {
+                self.washer_under_head
+                    .or_else(|| stored.map(|s| s.washer_under_head))
+            },
+            washer_under_nut: if hole_group {
+                None
+            } else {
+                self.washer_under_nut
+                    .or_else(|| stored.map(|s| s.washer_under_nut))
+            },
+            length: if hole_group { BoltLength::Auto } else { length },
             hole_mode,
             hole_clearance_mm,
+            cut_depth_mm: self.cut_depth_mm,
+            hole_diameter_mm,
+            hole_type,
         }
     }
 }
@@ -244,6 +302,7 @@ enum HeadWire {
 enum ModeWire {
     Generate,
     None,
+    Only,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -302,4 +361,47 @@ struct SpecWire {
     washer_under_nut: bool,
     #[serde(with = "ModeWire")]
     hole_mode: HoleMode,
+}
+
+mod hole_type_wire {
+    use super::{HoleType, SlotAxis};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
+
+    /// The wire form of a hole shape: `round`, or `slotted` with its length and axis token.
+    #[derive(Serialize, Deserialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    enum Wire {
+        Round,
+        Slotted { length_mm: f64, axis: String },
+    }
+
+    pub(super) fn serialize<S: Serializer>(
+        value: &Option<HoleType>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        value
+            .map(|shape| match shape {
+                HoleType::Round => Wire::Round,
+                HoleType::Slotted { length_mm, axis } => Wire::Slotted {
+                    length_mm,
+                    axis: axis.token().to_owned(),
+                },
+            })
+            .serialize(s)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<Option<HoleType>, D::Error> {
+        Option::<Wire>::deserialize(d)?
+            .map(|wire| match wire {
+                Wire::Round => Ok(HoleType::Round),
+                Wire::Slotted { length_mm, axis } => Ok(HoleType::Slotted {
+                    length_mm,
+                    axis: SlotAxis::from_token(&axis)
+                        .ok_or_else(|| D::Error::custom("the slot axis is x or y"))?,
+                }),
+            })
+            .transpose()
+    }
 }

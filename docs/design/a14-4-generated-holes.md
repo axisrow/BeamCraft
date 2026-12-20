@@ -12,9 +12,11 @@ nothing else.
 ## What is implemented
 
 ```text
-beamcraft create-bolt-group ... [--hole-mode generate|none] [--hole-clearance MM]
+beamcraft create-bolt-group ... [--hole-mode generate|only|none] [--hole-clearance MM]
+    [--hole-diameter MM] [--hole-type round|slotted] [--slot-length MM] [--slot-axis x|y]
 beamcraft update-bolt-group ... (the same hole options; absent keeps the stored value)
-beamcraft bolts ...        # groups carry hole_mode/hole_clearance_mm in their records
+beamcraft bolts ...        # groups carry hole_mode, hole_clearance_mm, hole_diameter_mm,
+                           # hole_type, slot_length_mm and slot_axis in their records
 ```
 
 `create-bolt` (A05) is retired: the amendment replaces it, and the replacement now carries the
@@ -24,9 +26,9 @@ upgrades them); no new A05 group can be authored.
 
 | Area | What exists |
 |---|---|
-| `steel::model::command` | `BoltGroupInputs.hole_mode` (`Option<HoleMode>`, the definition's preference as the default: a bolt generates, a screw does not) and `BoltGroupInputs.hole_clearance_mm` (`Option<f64>`, the definition's clearance as the default) with admission and fingerprint input (`BoltGroupInputs/v2`), and `HoleRecord.owner` (`Option<ElementId>`). |
-| `steel::engine::bolt` | `generate_holes`: with `generate`, one round through hole per crossing fastener on every connected plate, of diameter `nominal + clearance`, centred where the shank axis crosses the plate's mid-plane, decided in the plate's own frame (any placement rotation, any `thickness_side`; issue 555); a shank axis more than 60 degrees off the plate normal is `UNSUPPORTED_GEOMETRY`; `none` writes no part. `generate_member_holes`: the member side of the same decision (the F06 member-hole amendment section 3), one owned member-hole record per fastener whose shank crosses the member's material, its range bound to the stack the fastener crosses; a curved member or polybeam, a rolled or skewed member frame and a shank more than 60 degrees off its section-plane projection refuse with `UNSUPPORTED_GEOMETRY`. `update_hole`/`remove_hole` refuse a group-owned record (plate or member) with `DEPENDENCY_CONFLICT` (`DV-REL-009`). |
-| `beamcraft_layer_engine::authored` | `steel:bolt:holeMode` (required token) and `steel:bolt:holeClearanceMm` (present exactly when `generate`) on the group record; `steel:hole:generatedBy` (a plate record attribute, equal length, a full UUIDv7 or the empty string per record) and `steel:mhole:generatedBy` (a member record attribute, same rule), so a drilled definition's instances and members read the records whole. |
+| `steel::model::command` | `BoltGroupInputs.fastener` (`Option<GroupFastener>`: `None` is a hole group, whose mode is `only`), `BoltGroupInputs.hole_mode` (`Option<HoleMode>`, the definition's preference as the default: a bolt generates, a screw does not), `BoltGroupInputs.hole_clearance_mm` (`Option<f64>`, the definition's clearance as the default), `BoltGroupInputs.hole_diameter_mm` (a hole group's own diameter) and `BoltGroupInputs.hole_type` (`HoleType::Round` or `Slotted { length_mm, axis }`) with admission and fingerprint input (`BoltGroupInputs/v3`); `slotted_hole_polygon`, the clockwise stadium a slot cuts; and `HoleRecord.owner` (`Option<ElementId>`). |
+| `steel::engine::bolt` | `generate_holes`: with `generate`, one round through hole per crossing fastener on every connected plate, of diameter `nominal + clearance`, centred where the shank axis crosses the plate's mid-plane, decided in the plate's own frame (any placement rotation, any `thickness_side`; issue 555); a shank axis more than 60 degrees off the plate normal is `UNSUPPORTED_GEOMETRY`; a hole group (`only`, no fastener) cuts the same holes of its own diameter and places no hardware (the scene carries no bolt mesh for it); `none` writes no part; `plate_hole_polygon` is the one polygon both the command and the window's preview use: round, or slotted along the in-plane part of the group axis it names. The member side cuts a slot along the wall's projection of that axis. `generate_member_holes`: the member side of the same decision (the F06 member-hole amendment section 3), one owned member-hole record per fastener whose shank crosses the member's material, its range bound to the stack the fastener crosses; a curved member or polybeam, a rolled or skewed member frame and a shank more than 60 degrees off its section-plane projection refuse with `UNSUPPORTED_GEOMETRY`. `update_hole`/`remove_hole` refuse a group-owned record (plate or member) with `DEPENDENCY_CONFLICT` (`DV-REL-009`). |
+| `beamcraft_layer_engine::authored` | `steel:bolt:holeMode` (required token), `steel:bolt:holeClearanceMm` (present exactly when `generate`), `steel:bolt:holeDiameterMm` (present exactly when `only`), `steel:bolt:holeType` (required, `round` or `slotted`), `steel:bolt:slotLengthMm` and `steel:bolt:slotAxis` (present exactly when `slotted`) on the group record, and `steel:bolt:fastener` absent for a hole group, which the row's start point discriminates from an A05 group; `steel:hole:generatedBy` (a plate record attribute, equal length, a full UUIDv7 or the empty string per record) and `steel:mhole:generatedBy` (a member record attribute, same rule), so a drilled definition's instances and members read the records whole. |
 | `beamcraft_commands::bolt` | `create_bolt_group`/`update_bolt_group` write the hole records of every affected plate and member in the same transaction: the record identities are derived from the operation id (SHA-256 over the pair, version and variant bits forced) over one shared serial, so a retry authors the same identities; the part is replayed before anything is written, so a hole that does not fit refuses the whole command. `update` regenerates the holes and turning `generate` off removes exactly the group's records. `delete-element` of a group removes its records from the plates and members in the same revision. |
 
 ## Decisions
@@ -105,12 +107,13 @@ upgrades them); no new A05 group can be authored.
 - The records cut the connected plates' own bodies, and the placed prototypes (A14.2) are
   drawn by the view snapshot as one merged mesh per group (issue 512); the group itself still
   stores no derived mesh (U11).
-- A folded plate is not drilled (A10): `generate` refuses `UNSUPPORTED_GEOMETRY` (`hole_mode`)
-  for a group that lists one — on create, on edit and on every move of a connected part, also
-  when no fastener's axis crosses it — because the decision reads the plate's box in the flat,
-  which is not where the folded material lies. Its holes are authored on the developed blank by
-  `add-hole` or by the directional pass. The other way round, `bend-plate` refuses
-  `DEPENDENCY_CONFLICT` (`DV-REL-009`) while a group that generates holes lists the plate or an
+- A folded plate is not drilled (A10): `generate`, and a hole group's `only`, refuse
+  `UNSUPPORTED_GEOMETRY` (`hole_mode`) for a group that lists one — on create, on edit and on
+  every move of a connected part, also when no fastener's axis crosses it — because the
+  decision reads the plate's box in the flat, which is not where the folded material lies. Its
+  holes are authored on the developed blank by `add-hole` or by the directional pass. The other
+  way round, `bend-plate` refuses `DEPENDENCY_CONFLICT` (`DV-REL-009`) while a group that
+  generates holes — a bolt group in `generate` or a hole group in `only` — lists the plate or an
   instance of its definition, whether or not it owns a record on it.
 - One group is one straight row (O-B1); no environments (O-B2).
 
@@ -142,4 +145,5 @@ holes; deleting the group removes its records from both plates in one revision. 
 end-to-end suite (`bolts.rs`) retired with the token; the listing and upgrade paths stay
 covered by `bolt_groups.rs`. `apps/beamcraft-cli/tests/bent_plates.rs` (end to end): a fold
 refused while a generating group owns a plate's records, lists a plate without drilling it, or
-lists an instance of its definition, and served once the group gives its holes up.
+lists an instance of its definition, and served once the group gives its holes up — for a bolt
+group and for a hole group (`only`, no fastener), which leaves by deletion.

@@ -140,7 +140,7 @@ pub fn array_elements(
     // source's, byte for byte, exactly as for one copy.
     let copies: Vec<PartRecord> =
         if let Some(source) = PartRecord::find(&plates, &members, command.source_id) {
-            source.arrayed(command)?
+            source.arrayed(command, &materials)?
         } else if crate::weld::is_weld(&base_request, &command.source_id, &control)? {
             return Err(CommandError::new(
                 ErrorCode::DependencyConflict,
