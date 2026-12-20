@@ -15,6 +15,9 @@ cargo run --locked -p beamcraft-test-gate -- check
 cargo run --locked -p beamcraft-test-gate -- check --scope full
 # An independent CLI implementation needs an explicit contract assertion:
 cargo run --locked -p beamcraft-test-gate -- check --scope cli --ui-independent-reason "The independent console command does not change UI-consumed options or JSON"
+# A gate outside the queue, the no-PR sync gate included, refuses to start on a machine over the
+# admission ceilings (see "Memory pressure"):
+cargo run --locked -p beamcraft-test-gate -- check --scope full --staged-merge --guard
 ```
 
 Use `--base REF` for a stacked PR; the default is `origin/master`. The branch must include
@@ -223,10 +226,10 @@ cargo run --locked -p beamcraft-test-gate -- queue --release
   beside the per-user lock, not a system-wide /tmp directory. A short `queue.lock`
   serializes changes. `queue --wait` lets you sync before `check --wait`; a reservation
   preserves arrival order but never blocks ready checks. Stop an active check with Ctrl-C.
-- **Admission.** The oldest ready participant wins. Only one waiter samples load on Linux
-  and macOS: three probes 30 s apart with load1 < 4 and load5 < 5. Windows skips probes;
-  `--no-quiet-window` requires the owner's order. A candidate tries `heavy.lock`, rechecks
-  eligibility and ownership, and yields without losing its place if conditions changed.
+- **Admission.** The oldest ready participant wins. Only one waiter samples the machine on Linux
+  and macOS: three probes 30 s apart under the load and swap ceilings below. Windows skips
+  probes; `--no-quiet-window` requires the owner's order. A candidate tries `heavy.lock`,
+  rechecks eligibility and ownership, and yields without losing its place if conditions changed.
   Nonparticipants still take the same lock but do not follow FIFO. Each stage inherits
   the empty lock file as stdin so runner exit alone does not release a live stage's lock.
 - **Liveness.** An OS lease identifies the live command. Its control loops touch the
@@ -238,3 +241,36 @@ cargo run --locked -p beamcraft-test-gate -- queue --release
   full runs (stage time for old records; 12 min without history). `runs.log` records total
   wait, load wait, occupancy and stage time. Warnings flag tests over 60 s and stage totals
   above 1.5 times the recent median for that scope.
+
+### Memory pressure
+
+Load is what a waiter sees; memory is what kills a run. Every recorded budget death on the
+shared machine had 11 GB or more of swap in use, and the load alone did not predict one of them
+([issue #870](https://github.com/axisrow/BeamCraft/issues/870)). Admission samples both, and a
+failed run is named for what killed it.
+
+- **The probe.** The same three probes 30 s apart are calm only when `load1 < 4`, `load5 < 5`
+  **and** swap in use is below 8 GiB. A hot reading of either resets the streak; the gate keeps
+  its place, and the log names the cause:
+  `gate: memory pressure: swap 10.68G of 11.00G used, over the 8.00G ceiling (load 17.15/15.97), holding; 0 of 3 calm probes`.
+  `queue --list` shows that waiter as `waiting for memory pressure to ease`. Swap comes from
+  `sysctl vm.swapusage` on macOS and `/proc/meminfo` on Linux; where it cannot be read it is no
+  evidence of pressure, as on Windows, which has no probe.
+- **One setting for the ceilings.** `BEAMCRAFT_GATE_ADMISSION="load1=4,load5=5,swap=8G"`. Each
+  pair replaces one default; `swap` is a byte count with an optional `K`, `M`, `G` or `T`. A
+  name or a value the gate does not recognise stops it instead of lifting a ceiling. The 8 GiB
+  default sits below every recorded death by the margin a convoy adds in minutes; the
+  `peak_swap` field of each `runs.log` line shows what green gates actually ran at.
+- **The outcome.** A run that fails with tests killed at their budget (JUnit `test timeout` or
+  `test abort`), none failing on its own, and swap peaked over the ceiling is recorded as
+  `memory_pressure` in its `runs.log` line and answers `memory pressure: 6 test(s) were killed
+  at their budget …` instead of a generic `unsuccessful gate step: tests`. The peak is sampled
+  while the stages run, not after the kills freed the memory. A run with any real failure is
+  still a failed gate, whatever the machine was doing.
+- **Gates outside the queue.** The no-PR sync gate (`check --scope full --staged-merge`) never
+  queues and had no quiet window at all. `--guard` gives it the same ceilings as one reading
+  before the heavy lock: over a ceiling it refuses in seconds with the same verdict and
+  `no stage was started`; below all of them the gate is what it always was. It does not wait.
+
+`BEAMCRAFT_GATE_TEST_SWAP_USED=12G` simulates swap in use for the conformance fixtures. It can
+only add a hold or a refusal, never mask a reading.

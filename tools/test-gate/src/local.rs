@@ -31,6 +31,9 @@ pub struct Options {
     pub wait: bool,
     /// Require the shared quiet window before attempting to take the gate lock.
     pub quiet_window: bool,
+    /// Refuse before any stage while the machine is over an admission ceiling: the guard of a
+    /// gate outside the queue, the no-PR sync gate included.
+    pub guard: bool,
 }
 
 /// Source identity before and after a gate.
@@ -476,6 +479,40 @@ pub fn slow_tests(text: &str, limit: Duration) -> Result<Vec<String>> {
     Ok(slow.into_iter().map(|(_, name)| name).collect())
 }
 
+/// What nextest writes when a test process died of a signal.
+const ABORTED: &[u8] = b"aborted with signal";
+
+/// Counts the cases nextest killed at a budget (`test timeout`, `test abort`) and those that
+/// failed on their own. A gate whose tests were only killed says nothing about the change it
+/// ran (issue #870).
+pub fn budget_kills(text: &str) -> Result<(u64, u64)> {
+    let mut reader = Reader::from_str(text);
+    let (mut killed, mut failed) = (0_u64, 0_u64);
+    loop {
+        match reader.read_event()? {
+            Event::Start(e) | Event::Empty(e) if e.name().as_ref() == b"failure" => {
+                let kill = e
+                    .attributes()
+                    .flatten()
+                    .any(|attr| match attr.key.as_ref() {
+                        b"type" => matches!(attr.value.as_ref(), b"test timeout" | b"test abort"),
+                        b"message" => attr.value.windows(ABORTED.len()).any(|w| w == ABORTED),
+                        _ => false,
+                    });
+                if kill {
+                    killed += 1;
+                } else {
+                    failed += 1;
+                }
+            }
+            Event::Start(e) | Event::Empty(e) if e.name().as_ref() == b"error" => failed += 1,
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    Ok((killed, failed))
+}
+
 fn finish_tests(step: &mut Stage, output: &Path, expected: u64, budget_ms: u64) -> u64 {
     match read(&output.join("junit.xml")).and_then(|text| junit(&text)) {
         Ok(result) => {
@@ -510,6 +547,8 @@ pub fn check(
     ticket_path: Option<PathBuf>,
 ) -> Result<Option<PathBuf>> {
     let jobs = max_jobs(std::env::var_os("BEAMCRAFT_GATE_MAX_JOBS").as_deref())?;
+    let admission = queue::admission(std::env::var_os("BEAMCRAFT_GATE_ADMISSION").as_deref())?;
+    let peak = queue::Peak::default();
     let mut slot = None;
     // The child must finish the same request even if the setting changes after launch.
     if !options.staged_merge && (ticket_path.is_some() || options.wait || queue::automatic(root)?) {
@@ -528,24 +567,38 @@ pub fn check(
             queue::State::Ready
         };
         let ticket = queue::Ticket::claim(&dir, &root.to_string_lossy(), &path, stale, state)?;
-        slot = Some(queue::Holder::start(ticket)?);
+        slot = Some(queue::Holder::start(ticket, admission)?);
+    }
+    if options.guard {
+        queue::refuse_loaded(admission)?;
     }
     let direct;
     let guard = match &slot {
         Some(s) => process::Gate {
             lock: &s.lock,
             ticket: Some(&s.ticket),
+            peak: &peak,
         },
         None => {
             direct = process::lock()?;
             process::Gate {
                 lock: &direct,
                 ticket: None,
+                peak: &peak,
             }
         }
     };
     let (path, report) = stages(root, options, jobs, &guard)?;
     let verdict = report.validate();
+    // Tests killed at their budget with none failing on its own died of the machine when swap
+    // was over its ceiling. That is memory pressure, not a failing change.
+    let (killed, failed) = path
+        .parent()
+        .and_then(|output| read(&output.join("junit.xml")).ok())
+        .and_then(|text| budget_kills(&text).ok())
+        .unwrap_or((0, 0));
+    let swap = peak.get();
+    let pressure = verdict.is_err() && killed > 0 && failed == 0 && swap >= admission.swap;
     if let (Some(slot), Some(output)) = (&mut slot, path.parent()) {
         let gate_ms = report
             .stages
@@ -554,7 +607,14 @@ pub fn check(
         let slow = read(&output.join("junit.xml"))
             .and_then(|text| slow_tests(&text, queue::SLOW_TEST))
             .unwrap_or_default();
-        slot.record(report.scope, gate_ms, slow, verdict.is_ok());
+        slot.record(report.scope, gate_ms, slow, verdict.is_ok(), swap, pressure);
+    }
+    if pressure {
+        return fail(format!(
+            "memory pressure: {killed} test(s) were killed at their budget and none failed on its own, while swap in use peaked at {} over the {} ceiling. The change is untested: record the gate again on a calm machine",
+            queue::size(swap),
+            queue::size(admission.swap)
+        ));
     }
     verdict?;
     Ok(Some(path))

@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering;
 
 fn usage() {
     eprintln!(
-        "beamcraft-test-gate check [--scope auto|full|cli|ui] [--base REF] [--ui-independent-reason TEXT] [--report PATH] [--wait] [--no-quiet-window]\n\
+        "beamcraft-test-gate check [--scope auto|full|cli|ui] [--base REF] [--ui-independent-reason TEXT] [--report PATH] [--wait] [--no-quiet-window] [--guard]\n\
 beamcraft-test-gate queue [--wait|--list|--release]\n\
 beamcraft-test-gate publish --report PATH --pr NUMBER [--repo OWNER/NAME]\n\
 beamcraft-test-gate ci-plan\n\
@@ -47,6 +47,7 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     let mut ticket_path = None;
     let mut wait = false;
     let mut quiet_window = true;
+    let mut guard = false;
     let mut list = false;
     let mut release = false;
     let mut seen = std::collections::BTreeSet::new();
@@ -64,6 +65,10 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         }
         if key == "--no-quiet-window" && action == "check" {
             quiet_window = false;
+            continue;
+        }
+        if key == "--guard" && action == "check" {
+            guard = true;
             continue;
         }
         if key == "--list" && action == "queue" {
@@ -118,6 +123,7 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
                     staged_merge,
                     wait,
                     quiet_window,
+                    guard,
                 },
                 ticket_path,
             )? {

@@ -114,6 +114,20 @@ or automatic for AO workers in a clone opted in with `beamcraft.gateQueue=true`.
 By default a check ignores even an active queue and still takes the system lock.
 The discipline is in `tools/test-gate/README.md`.
 
+Memory is a dimension of admission ([issue #870](https://github.com/axisrow/BeamCraft/issues/870),
+owner order 2026-12-21). Load is what a waiter sees, but every recorded budget death on the
+shared machine ran with 11 GB or more of swap in use, and each of them was recorded as a generic
+budget failure. The quiet window therefore holds a gate while swap in use is over a ceiling,
+next to the two load averages, with the same three spaced probes and without losing its place;
+the log and `queue --list` name memory pressure as the reason. A gate that fails with only
+budget-killed tests while swap peaked over that ceiling is recorded as a `memory-pressure`
+outcome, never as a failing change. A run with any real failure stays a failed gate, whatever
+the machine was doing. The three ceilings live in one setting, `BEAMCRAFT_GATE_ADMISSION`. A
+gate outside the queue, the no-PR sync gate included, opts into the same ceilings with
+`check --guard`, which refuses before any stage. No budget moves, and the runner does not
+stretch one for a pressed machine. The thresholds and the probe are specified in
+`tools/test-gate/README.md`.
+
 Measurement came first, and it moved the blame. The freezes were a leaked system daemon: on
 the shared Mac `fseventsd` held 47 GB with 55 of 56 GB of swap in use, and the machine was
 paging at idle. After its restart the same cold gate took 319 s instead of 574-605 s, its tests
