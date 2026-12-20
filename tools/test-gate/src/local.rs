@@ -150,7 +150,8 @@ pub fn max_jobs(value: Option<&OsStr>) -> Result<Option<u32>> {
 /// Parses a Low Power Mode probe response: `Some(true)` only for an explicit "on".
 /// The sysctl form answers with a bare `0`/`1`; `pmset -g` prints a
 /// `lowpowermode <0|1>` settings line. Anything unreadable means the probe cannot
-/// tell, which never refuses a gate.
+/// tell, which never refuses a gate. The probe sources are macOS-only, so this is too.
+#[cfg(target_os = "macos")]
 fn low_power_on(response: &str) -> Option<bool> {
     match response.trim() {
         "0" => Some(false),
@@ -972,7 +973,9 @@ pub fn ci_test(root: &Path, output: &Path, archive: &Path, partition: &str) -> R
     Ok(())
 }
 
-#[cfg(test)]
+// The parser is macOS-only with its probe, so the CI quality lanes cannot compile
+// these tests; the macOS recorded gate and the platform track exercise them.
+#[cfg(all(test, target_os = "macos"))]
 mod throttle_probe {
     use super::low_power_on;
 
