@@ -2,9 +2,12 @@
 //! Real Cargo/nextest stages, fresh inventories and exact-source verification.
 
 use crate::{
-    Result, capture, capture_quiet, fail, git, process, queue, read,
+    Result, capture, fail, git, process, queue, read,
     report::{self, NEXTEST_VERSION, Os, Report, Scope, Stage, oid},
 };
+// Only the macOS probe answers quietly; elsewhere the import would sit unused.
+#[cfg(target_os = "macos")]
+use crate::capture_quiet;
 use quick_xml::{Reader, events::Event};
 use serde_json::Value;
 use std::ffi::OsStr;
