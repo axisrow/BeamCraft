@@ -358,18 +358,33 @@ fn memory_pressure_holds_a_queued_gate_before_any_stage() {
     cmd.env("BEAMCRAFT_GATE_TEST_SWAP_USED", "12G");
     let mut child = cmd.spawn().unwrap();
     let log = said(&mut child, "memory pressure");
+    let view = queue(&a, "--list");
+    // A waiter held by memory keeps no lock: a gate outside the queue is not stuck behind it.
+    let heavy = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(t.0.join(".beamcraft-test-gate/heavy.lock"))
+        .unwrap();
+    let free = heavy.try_lock().is_ok();
+    if free {
+        heavy.unlock().unwrap();
+    }
+    let untouched = !a.join("target").exists();
+    // Released before any assertion, so a failing one leaves no waiting runner behind.
+    queue(&a, "--release");
+    refused(child.wait_with_output().unwrap(), "request is gone");
     assert!(
         log.contains("12.00G") && log.contains("8.00G ceiling"),
         "{log}"
     );
-    let view = queue(&a, "--list");
     assert!(
         view.contains("waiting for memory pressure to ease"),
         "{view}"
     );
-    assert!(!a.join("target").exists());
-    queue(&a, "--release");
-    refused(child.wait_with_output().unwrap(), "request is gone");
+    assert!(untouched, "a stage started under memory pressure");
+    assert!(free, "a waiter held by memory holds the heavy lock");
     assert!(!t.0.join(DIR).join("runs.log").exists());
     assert_eq!(json_files(&t.0.join(DIR)), 0);
 }
