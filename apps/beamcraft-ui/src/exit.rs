@@ -7,8 +7,13 @@
 //! its message and a non-zero exit status, a signal leaves no line at all, and every scripted
 //! reply (`--screenshot`, `--metrics`, `--perf-run`, `--window-shot`, `--self-test`) is printed
 //! instead of this line.
+//!
+//! The line is printed in the app's `on_exit`, not in `main`: the macOS Cmd+Q teardown
+//! (`applicationWillTerminate:`) ends the process inside winit, and `eframe::run_native` never
+//! returns to `main` — only `on_exit` runs there.
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The reason the interactive window ended, recorded where it is known.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,6 +25,15 @@ pub enum ExitCause {
 }
 
 static CAUSE: Mutex<Option<ExitCause>> = Mutex::new(None);
+static INTERACTIVE: AtomicBool = AtomicBool::new(false);
+static PRINTED: AtomicBool = AtomicBool::new(false);
+
+/// Marks the run as an interactive window whose reply is the exit line itself: the start page
+/// and the plain store or source window. Scripted replies (`--perf-run`, `--window-shot`) stay
+/// non-interactive and keep printing exactly their own lines.
+pub fn set_interactive(interactive: bool) {
+    INTERACTIVE.store(interactive, Ordering::Release);
+}
 
 /// Records why the interactive window ended; the first record wins, so the frame that saw the
 /// close request keeps its cause over the end-of-loop fallback.
@@ -46,4 +60,19 @@ pub fn exit_line() -> String {
         }
         None => "{\"outcome\":\"window_closed\",\"cause\":\"unknown\"}".to_owned(),
     }
+}
+
+/// Prints the exit line once, before the process dies; called in the app's `on_exit`, because
+/// the Cmd+Q teardown never returns to `main`. A non-interactive run never prints here, so a
+/// scripted reply keeps its own line; a second call never prints twice.
+pub fn print_exit_line() {
+    if !INTERACTIVE.load(Ordering::Acquire) || PRINTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    println!("{}", exit_line());
+}
+
+/// Whether the exit line already went to stdout: `main` prints only when `on_exit` did not.
+pub fn printed() -> bool {
+    PRINTED.load(Ordering::Acquire)
 }

@@ -4756,13 +4756,18 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        // This window closes by itself on a close request; its cause is recorded as the frame
-        // sees it (issue 849). A window closed by a scripted reply (`--perf-run`, `--window-shot`)
-        // prints its own reply, so what is recorded here never reaches stdout.
-        if ui.input(|i| i.viewport().close_requested()) {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // This window closes by itself on a close request; the record lives in `logic`, which
+        // runs before every ui and also in the logic-only pass of a minimized or occluded
+        // window, where no ui runs but the close is still accepted (issue 849). A window closed
+        // by a scripted reply (`--perf-run`, `--window-shot`) prints its own reply, so what is
+        // recorded here never reaches stdout.
+        if ctx.input(|i| i.viewport().close_requested()) {
             crate::exit::record(crate::exit::ExitCause::CloseButton);
         }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.picker.show_folder(ui.ctx());
         self.poll_picker();
         let picking = self.picker.pending();
@@ -4900,9 +4905,11 @@ impl eframe::App for App {
 
     /// The window loop ended. A close the app saw already recorded its cause; an end with none
     /// recorded is the quit command (Cmd+Q or a menu quit), which never reaches the app as a
-    /// close request (issue 849).
+    /// close request. The line is printed here, because the Cmd+Q teardown never returns to
+    /// `main` (issue 849).
     fn on_exit(&mut self) {
         crate::exit::record(crate::exit::ExitCause::QuitCommand);
+        crate::exit::print_exit_line();
     }
 }
 
