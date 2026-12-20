@@ -3,9 +3,9 @@
 
 //! Q03 headless commands: `record-create` and `record-list`. They call the engine API
 //! through `beamcraft_commands::record` and print one JSON object with the same error
-//! shape and exit codes as the annotation commands. A derived requirement (issue 858) is
-//! checked by the calculator before it is stored, and the calculator's refusal is the
-//! reply's own message.
+//! shape and exit codes as the annotation commands. A derived requirement (issue 858) — a
+//! size of the target's body, or a point of it — is checked by the calculator before it is
+//! stored, and the calculator's refusal is the reply's own message.
 
 use crate::command_context::{self, CONTEXT_OPTIONS};
 use crate::plate_cmd::{check_project_option, footprint_json, id_error, revision_json};
@@ -19,8 +19,9 @@ use beamcraft_json::Json;
 use beamcraft_model::error::ErrorCode;
 use beamcraft_model::id::{ElementId, OpId};
 use beamcraft_model::record::{
-    ConnectionKind, CornerCutRequirement, CutPurpose, DeclaredConnection, DerivedRequirement,
-    ExtentAxis, GapRequirement, JointIntent, MAX_DERIVED_INPUTS, Record, RecordPayload,
+    ConnectionKind, CornerCutRequirement, CutPurpose, DeclaredConnection, DerivedMeasure,
+    DerivedRequirement, ExtentAxis, GapRequirement, JointIntent, MAX_DERIVED_INPUTS, PointOf,
+    Record, RecordPayload,
 };
 use session::Refusal;
 use std::collections::BTreeMap;
@@ -103,6 +104,7 @@ fn run(args: &[OsString]) -> Result<Json, Step> {
             "--upper-bound-tolerance-mm",
             "--purpose",
             "--axis",
+            "--measure",
             "--rule",
             "--input",
             "--result",
@@ -307,19 +309,56 @@ fn run(args: &[OsString]) -> Result<Json, Step> {
             let text = |key: &'static str, what: &'static str| -> Run<String> {
                 given(key).map(str::to_owned).ok_or_else(|| invalid(what))
             };
+            let required = given("--required-mm").ok_or_else(|| {
+                invalid(
+                    "a derived requirement needs --required-mm, the size or the point the \
+                     calculator gave",
+                )
+            })?;
+            // Without --measure the requirement is a size: the extent of the body along a world
+            // axis. With it the value is a point of the body that --measure names.
+            let measure = match given("--measure") {
+                None => DerivedMeasure::Extent {
+                    axis: ExtentAxis::of_token(&text(
+                        "--axis",
+                        "a derived requirement needs --axis x|y|z, the world axis of the measured extent",
+                    )?)
+                    .ok_or_else(|| {
+                        invalid("--axis is one of x, y or z, the world axis the extent is measured along")
+                    })?,
+                    required_mm: required.parse::<f64>().map_err(|_| {
+                        invalid("--required-mm is a number: the size the calculator gave")
+                    })?,
+                },
+                Some(token) => {
+                    if options.contains_key("--axis") {
+                        return Err(refuse(
+                            "--axis names the world axis of a size; a point measure takes no --axis",
+                        ));
+                    }
+                    let of = PointOf::of_token(token).ok_or_else(|| {
+                        invalid(
+                            "--measure is one of axis-start, axis-end, top or underside, the \
+                             point of the target's final evaluated body that must meet the \
+                             recorded point",
+                        )
+                    })?;
+                    let [x, y, z] = point_of(required).ok_or_else(|| {
+                        invalid("--required-mm is a point X,Y,Z: the point the calculator gave")
+                    })?;
+                    DerivedMeasure::Point {
+                        of,
+                        required: [x, y, z],
+                    }
+                }
+            };
             RecordPayload::DerivedRequirement(DerivedRequirement {
                 target: ElementId::parse(&text(
                     "--target",
-                    "a derived requirement needs --target, the element whose body carries the size",
+                    "a derived requirement needs --target, the element whose body carries the \
+                     derived value",
                 )?)
                 .map_err(id_error)?,
-                axis: ExtentAxis::of_token(&text(
-                    "--axis",
-                    "a derived requirement needs --axis x|y|z, the world axis of the measured extent",
-                )?)
-                .ok_or_else(|| {
-                    invalid("--axis is one of x, y or z, the world axis the extent is measured along")
-                })?,
                 rule: text(
                     "--rule",
                     "a derived requirement needs --rule ID, a pinned calculator rule",
@@ -329,10 +368,7 @@ fn run(args: &[OsString]) -> Result<Json, Step> {
                     "--result",
                     "a derived requirement needs --result NAME, the rule's result that is recorded",
                 )?,
-                required_mm: number(
-                    "--required-mm",
-                    "a derived requirement needs --required-mm, the size the calculator gave",
-                )?,
+                measure,
                 tolerance_mm: number(
                     "--tolerance-mm",
                     "a derived requirement needs --tolerance-mm",
@@ -455,7 +491,6 @@ fn list_json(stored: &[Record]) -> Run<Json> {
                     RecordPayload::DerivedRequirement(derived) => {
                         fields.push(("kind", Json::text("derived_requirement")));
                         fields.push(("target", Json::text(derived.target.to_string())));
-                        fields.push(("axis", Json::text(derived.axis.token())));
                         fields.push(("rule", Json::text(derived.rule.clone())));
                         fields.push((
                             "inputs",
@@ -468,7 +503,28 @@ fn list_json(stored: &[Record]) -> Run<Json> {
                             ),
                         ));
                         fields.push(("result", Json::text(derived.result.clone())));
-                        fields.push(("required_mm", number(derived.required_mm)?));
+                        // A size names its axis and its value; a point, which has no axis,
+                        // its measure and its coordinates.
+                        let (measure, axis, size, point) = match derived.measure {
+                            DerivedMeasure::Extent { axis, required_mm } => (
+                                "extent",
+                                Json::text(axis.token()),
+                                number(required_mm)?,
+                                Json::Null,
+                            ),
+                            DerivedMeasure::Point { of, required } => (
+                                of.token(),
+                                Json::Null,
+                                Json::Null,
+                                Json::Array(
+                                    required.into_iter().map(number).collect::<Run<Vec<_>>>()?,
+                                ),
+                            ),
+                        };
+                        fields.push(("measure", Json::text(measure)));
+                        fields.push(("axis", axis));
+                        fields.push(("required_mm", size));
+                        fields.push(("required_point_mm", point));
                         fields.push(("tolerance_mm", number(derived.tolerance_mm)?));
                         fields.push(("read_from", Json::text(derived.read_from.clone())));
                     }
@@ -484,6 +540,20 @@ fn list_json(stored: &[Record]) -> Run<Json> {
 /// A finite measurement; an unfittable value fails the command rather than a guessed null.
 fn number(value: f64) -> Run<Json> {
     Json::number(value).map_err(|_| invalid("a gap value is not representable"))
+}
+
+/// The point of a `X,Y,Z` text in millimetres; `None` for any other text.
+fn point_of(text: &str) -> Option<[f64; 3]> {
+    let mut coordinates = text.split(',').map(str::parse::<f64>);
+    let [Some(Ok(x)), Some(Ok(y)), Some(Ok(z)), None] = [
+        coordinates.next(),
+        coordinates.next(),
+        coordinates.next(),
+        coordinates.next(),
+    ] else {
+        return None;
+    };
+    Some([x, y, z])
 }
 
 fn change_json(subject: ElementId, op_id: OpId, change: &RecordChange) -> Run<Json> {

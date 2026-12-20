@@ -1508,8 +1508,9 @@ record-create --store ROOT --name TEXT
     --kind joint_intent|gap_requirement|corner_cut|derived_requirement --new-id UUID
     [--scope UUID,UUID,...] [--connection UUID:WELD|CONTACT:UUID] [--gap-a UUID] [--gap-b UUID]
     [--gap-min MM] [--gap-max MM] [--gap-tolerance MM] [--target UUID] [--neighbours UUID,UUID]
-    [--required-mm MM] [--tolerance-mm MM] [--upper-bound-mm MM] [--upper-bound-tolerance-mm MM]
-    [--purpose clearance|access] [--axis x|y|z] [--rule ID] [--input NAME=VALUE] [--result NAME]
+    [--required-mm MM|X,Y,Z] [--tolerance-mm MM] [--upper-bound-mm MM]
+    [--upper-bound-tolerance-mm MM] [--purpose clearance|access] [--axis x|y|z]
+    [--measure axis-start|axis-end|top|underside] [--rule ID] [--input NAME=VALUE] [--result NAME]
     [--read-from TEXT] [--op-id UUID] [--revision-id UUID] [--actor-id UUID] [--project-id UUID]
     [--workspace-id UUID] [--timeout-ms MS] [--cancel-after-ms MS]
 ```

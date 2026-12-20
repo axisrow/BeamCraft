@@ -9,10 +9,10 @@
 //! by document, edition and clause — and a rule that is not pinned here is refused, never
 //! inferred. The member rules place the section in the engine's own member frame
 //! ([`MemberFrame`]), so the answer is the frame the kernel builds, not a second convention. A
-//! number a standard leaves to the design calculation is refused with that named. A size an
-//! agent records as a derived requirement is re-derived here from the recorded rule and inputs
-//! before it is stored ([`verified`]). The design note is `docs/design/calc.md`; the pinned
-//! clauses and their retrieval are in section 15 of
+//! number a standard leaves to the design calculation is refused with that named. A length or
+//! a point an agent records as a derived requirement is re-derived here from the recorded rule
+//! and inputs before it is stored ([`verified`]). The design note is `docs/design/calc.md`;
+//! the pinned clauses and their retrieval are in section 15 of
 //! `docs/contracts/q03-model-checks-draft-v0.1.md`.
 
 use beamcraft_geom::{MemberFrame, Point3, Vec3};
@@ -458,13 +458,36 @@ pub fn calculate(id: &str, given: Vec<(String, Value, Option<String>)>) -> Resul
     })
 }
 
-/// The largest gap between a recorded size and the value its rule derives, in millimetres.
+/// The largest gap between a recorded value and the one its rule derives, in millimetres.
 const RECORDED_VALUE_MM: f64 = 1e-6;
 
-/// The size a pinned rule derives for one named result from inputs given as `NAME=VALUE`
+/// The value a rule derives for one named result, in the form a record stores it (contract
+/// section 15.5).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Derived {
+    /// A length in millimetres.
+    Length(f64),
+    /// A world point in millimetres.
+    Point([f64; 3]),
+}
+
+impl Derived {
+    fn place([x, y, z]: [f64; 3]) -> String {
+        format!("{x},{y},{z}")
+    }
+
+    fn shown(self) -> String {
+        match self {
+            Self::Length(value) => value.to_string(),
+            Self::Point(point) => Self::place(point),
+        }
+    }
+}
+
+/// The value a pinned rule derives for one named result from inputs given as `NAME=VALUE`
 /// texts: the derivation a recorded requirement rests on (contract section 15.5). The result
-/// must be one of the rule's lengths in millimetres, because a recorded requirement is a size.
-pub fn rederive(rule: &str, inputs: &[String], result: &str) -> Result<f64, Refused> {
+/// must be one of the rule's lengths in millimetres or one of its world points.
+pub fn rederive(rule: &str, inputs: &[String], result: &str) -> Result<Derived, Refused> {
     if inputs.len() > MAX_INPUTS {
         return Err(Refused::new(
             ErrorCode::LimitExceeded,
@@ -488,39 +511,65 @@ pub fn rederive(rule: &str, inputs: &[String], result: &str) -> Result<f64, Refu
             names.join(", ")
         )));
     };
-    match &found.value {
-        Value::Scalar(value) if found.unit == "mm" => Ok(*value),
-        Value::Scalar(_) => Err(Refused::invalid(format!(
-            "result {result} of rule {rule} is in {}, not a length in millimetres",
-            found.unit
+    match (&found.value, found.unit) {
+        (Value::Scalar(value), "mm") => Ok(Derived::Length(*value)),
+        (Value::Scalar(_), unit) => Err(Refused::invalid(format!(
+            "result {result} of rule {rule} is in {unit}, not a length in millimetres"
+        ))),
+        (Value::Point(point), "mm") => Ok(Derived::Point(*point)),
+        (Value::Point(_), unit) => Err(Refused::invalid(format!(
+            "result {result} of rule {rule} is a direction in {unit}s, not a world point in \
+             millimetres"
         ))),
         _ => Err(Refused::invalid(format!(
-            "result {result} of rule {rule} is not a single number, so it is not a length in \
-             millimetres"
+            "result {result} of rule {rule} is a token, not a length or a point in millimetres"
         ))),
     }
 }
 
 /// Admits the derivation a recorded requirement rests on (contract section 15.5): the rule is
-/// pinned, the inputs are its own and complete, the result is one of its lengths, and the
-/// recorded size is the value it derives. A size computed by hand, or transcribed from another
-/// calculation, is refused with both values named (issue 858): the product re-checks the number
-/// the agent computed.
+/// pinned, the inputs are its own and complete, the result is one of its lengths or points,
+/// the recorded value has the same form, and it is the value the rule derives. A value
+/// computed by hand, or transcribed from another calculation, is refused with both values
+/// named (issue 858): the product re-checks the number the agent computed.
 pub fn verified(
     rule: &str,
     inputs: &[String],
     result: &str,
-    required_mm: f64,
+    recorded: Derived,
 ) -> Result<(), Refused> {
-    let value = rederive(rule, inputs, result)?;
-    // A size that is no number is unlike every derived value, so it is refused with the rest.
-    if !required_mm.is_finite() || (value - required_mm).abs() > RECORDED_VALUE_MM {
-        return Err(Refused::invalid(format!(
-            "rule {rule} derives {value} for {result} from these inputs, not the recorded \
-             {required_mm}: record the value the calculator gives"
-        )));
+    let derived = rederive(rule, inputs, result)?;
+    let hand_made = |derived: &Derived| {
+        Refused::invalid(format!(
+            "rule {rule} derives {} for {result} from these inputs, not the recorded {}: \
+             record the value the calculator gives",
+            derived.shown(),
+            recorded.shown()
+        ))
+    };
+    match (derived, recorded) {
+        (Derived::Length(a), Derived::Length(b))
+            if b.is_finite() && (a - b).abs() <= RECORDED_VALUE_MM =>
+        {
+            Ok(())
+        }
+        (Derived::Point(a), Derived::Point(b))
+            if b.iter().all(|c| c.is_finite())
+                && sub(a, b).iter().all(|d| d.abs() <= RECORDED_VALUE_MM) =>
+        {
+            Ok(())
+        }
+        (Derived::Length(_), Derived::Length(_)) => Err(hand_made(&derived)),
+        (Derived::Point(_), Derived::Point(_)) => Err(hand_made(&derived)),
+        (Derived::Point(_), Derived::Length(_)) => Err(Refused::invalid(format!(
+            "result {result} of rule {rule} is a point, not a length: record it with --measure \
+             axis-start, axis-end, top or underside and --required-mm X,Y,Z"
+        ))),
+        (Derived::Length(_), Derived::Point(_)) => Err(Refused::invalid(format!(
+            "result {result} of rule {rule} is a length in millimetres, not a point: record it \
+             with --axis and --required-mm MM"
+        ))),
     }
-    Ok(())
 }
 
 fn ids() -> String {
@@ -1148,26 +1197,81 @@ mod tests {
     #[test]
     fn a_recorded_size_is_the_value_its_rule_derives() {
         let inputs = |text: &str| text.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
-        let tube = inputs("p1=0,0,0 p2=0,0,3000 h=180 b=140");
-        assert_eq!(rederive("section-frame", &tube, "x_extent_mm"), Ok(140.0));
-        assert_eq!(verified("section-frame", &tube, "x_extent_mm", 140.0), Ok(()));
-        assert_eq!(verified("section-frame", &tube, "x_extent_mm", 140.0000005), Ok(()));
+        let (size, tube) = (Derived::Length, inputs("p1=0,0,0 p2=0,0,3000 h=180 b=140"));
+        assert_eq!(
+            rederive("section-frame", &tube, "x_extent_mm"),
+            Ok(size(140.0))
+        );
+        assert_eq!(verified("section-frame", &tube, "x_extent_mm", size(140.0)), Ok(()));
+        assert_eq!(verified("section-frame", &tube, "x_extent_mm", size(140.0000005)), Ok(()));
         // The hand-made 180 of the issue: refused with both values named.
-        let hand_made = verified("section-frame", &tube, "x_extent_mm", 180.0).unwrap_err();
+        let hand_made = verified("section-frame", &tube, "x_extent_mm", size(180.0)).unwrap_err();
         assert_eq!(hand_made.code, ErrorCode::InvalidArgument);
         assert!(hand_made.message.contains("140") && hand_made.message.contains("180"));
         assert!(hand_made.missing_inputs.is_empty());
         assert_eq!(
-            verified("section-frame", &tube, "x_extent_mm", f64::NAN)
+            verified("section-frame", &tube, "x_extent_mm", size(f64::NAN))
                 .unwrap_err()
                 .code,
             ErrorCode::InvalidArgument
         );
         // A standard rule records the same way.
         let weld = inputs("t=6 T=10 joint=double");
-        assert_eq!(verified("sp16-2017-fillet-weld", &weld, "min_leg_mm", 4.0), Ok(()));
+        assert_eq!(verified("sp16-2017-fillet-weld", &weld, "min_leg_mm", size(4.0)), Ok(()));
         assert_eq!(
-            verified("sp16-2017-fillet-weld", &weld, "min_lap_mm", 4.0)
+            verified("sp16-2017-fillet-weld", &weld, "min_lap_mm", size(4.0))
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidArgument
+        );
+    }
+
+    #[test]
+    fn a_recorded_point_is_the_one_its_rule_derives() {
+        let inputs = |text: &str| text.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+        let anchored = format!("{CHORD} cut=square corner=underside");
+        for (id, given, name) in [
+            ("member-station", "p1=0,0,15025 p2=12000,0,17825 h=346 station=6000,5000,0", "top"),
+            (
+                "member-intersection",
+                "a1=0,0,15025 b1=12000,0,17825 h=346 a2=6000,0,12000 b2=6000,0,17000 side=underside",
+                "point",
+            ),
+            ("end-cut", anchored.as_str(), "axis_end"),
+        ] {
+            let given = inputs(given);
+            let Ok(Derived::Point(point)) = rederive(id, &given, name) else {
+                panic!("{id} {name} is not a point");
+            };
+            assert_eq!(verified(id, &given, name, Derived::Point(point)), Ok(()));
+            // The point rounded to a millimetre, or moved along Z, is not the rule's own.
+            let moved = add(point, [9.0, 0.0, 0.0]);
+            let hand_made = verified(id, &given, name, Derived::Point(moved)).unwrap_err();
+            assert_eq!(hand_made.code, ErrorCode::InvalidArgument);
+            for shown in [Derived::place(point), Derived::place(moved)] {
+                assert!(hand_made.message.contains(&shown), "{hand_made:?}");
+            }
+            // A point is recorded as a point, never as a size.
+            let as_size = verified(id, &given, name, Derived::Length(point[2])).unwrap_err();
+            assert!(as_size.message.contains("is a point, not a length"), "{as_size:?}");
+        }
+        let tube = inputs("p1=0,0,0 p2=0,0,3000 h=180 b=140");
+        let as_point = verified("section-frame", &tube, "x_extent_mm", Derived::Point([140.0; 3]))
+            .unwrap_err();
+        assert!(
+            as_point.message.contains("is a length in millimetres, not a point"),
+            "{as_point:?}"
+        );
+        // A direction is neither, and a coordinate that is no number is not the rule's own.
+        let direction = rederive("section-frame", &tube, "width_dir").unwrap_err();
+        assert!(direction.message.contains("is a direction"), "{direction:?}");
+        let end = inputs(&anchored);
+        let Ok(Derived::Point(top)) = rederive("end-cut", &end, "top") else {
+            panic!("top is not a point");
+        };
+        let nan = [top[0], f64::NAN, top[2]];
+        assert_eq!(
+            verified("end-cut", &end, "top", Derived::Point(nan))
                 .unwrap_err()
                 .code,
             ErrorCode::InvalidArgument
@@ -1177,8 +1281,9 @@ mod tests {
     #[test]
     fn what_a_rule_does_not_derive_is_refused_with_the_reason() {
         let inputs = |text: &str| text.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+        let size = Derived::Length;
         assert_eq!(
-            verified("stiffener", &inputs("t=10"), "thickness_mm", 10.0)
+            verified("stiffener", &inputs("t=10"), "thickness_mm", size(10.0))
                 .unwrap_err()
                 .code,
             ErrorCode::NotFound
@@ -1187,7 +1292,7 @@ mod tests {
             "member-station",
             &inputs("p1=0,0,15025 p2=12000,0,17825 station=6000,0,0"),
             "offset_mm",
-            177.647,
+            size(177.647),
         )
         .unwrap_err();
         assert_eq!(short.missing_inputs, ["h"]);
@@ -1195,28 +1300,32 @@ mod tests {
             "sp16-2017-fillet-weld",
             &inputs("t=10 T=50 joint=double"),
             "min_leg_mm",
-            10.0,
+            size(10.0),
         )
         .unwrap_err();
         assert_eq!(design.code, ErrorCode::DependencyUnavailable);
         // An angle is no size, and neither is a point.
-        let angle = verified("points", &inputs("p1=0,0,0 p2=1,0,0"), "angle_deg", 0.0).unwrap_err();
+        let angle = verified("points", &inputs("p1=0,0,0 p2=1,0,0"), "angle_deg", size(0.0))
+            .unwrap_err();
         assert!(angle.message.contains("deg, not a length"), "{angle:?}");
         let point = verified(
             "member-station",
             &inputs("p1=0,0,15025 p2=12000,0,17825 h=346 station=6000,0,0"),
             "top",
-            16602.647,
+            size(16602.647),
         )
         .unwrap_err();
-        assert!(point.message.contains("is not a single number"), "{point:?}");
-        let absent = verified("points", &inputs("p1=0,0,0 p2=1,0,0"), "x_extent_mm", 1.0).unwrap_err();
+        assert!(point.message.contains("is a point, not a length"), "{point:?}");
+        let absent = verified("points", &inputs("p1=0,0,0 p2=1,0,0"), "x_extent_mm", size(1.0))
+            .unwrap_err();
         assert!(absent.message.contains("gives no result named x_extent_mm"));
-        let malformed = verified("points", &["p1".to_owned()], "length_mm", 1.0).unwrap_err();
+        let malformed = verified("points", &["p1".to_owned()], "length_mm", size(1.0)).unwrap_err();
         assert_eq!(malformed.message, "an input is NAME=VALUE");
         let many = vec!["p1=0,0,0".to_owned(); MAX_INPUTS + 1];
         assert_eq!(
-            verified("points", &many, "length_mm", 1.0).unwrap_err().code,
+            verified("points", &many, "length_mm", size(1.0))
+                .unwrap_err()
+                .code,
             ErrorCode::LimitExceeded
         );
     }

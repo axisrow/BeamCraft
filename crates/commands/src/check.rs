@@ -13,9 +13,10 @@
 //! `CORNER_NOT_CUT` and `CORNER_OVERCUT` over the recorded corner-cut
 //! requirements — and reports the findings with the whole-scope counts and
 //! coverage. Since the slice of issue 858 the derived rule `DERIVED_MISMATCH`
-//! judges each recorded derived requirement: the extent of its target's final
-//! evaluated body against the size a recorded calculator rule derived (contract
-//! section 15.5). Partial evaluation is explicit: evaluated and unevaluated
+//! judges each recorded derived requirement: what its measure reads of the
+//! target's final evaluated body — the extent along a world axis, or a point of
+//! it — against the value a recorded calculator rule derived (contract section
+//! 15.5). Partial evaluation is explicit: evaluated and unevaluated
 //! elements are collected separately and every element of the scope lands in
 //! exactly one coverage bucket, so a model that cannot be fully evaluated is
 //! never silently green. A model with no recorded requirements still checks
@@ -200,11 +201,13 @@ fn limitations_text(inputs: &check::RecordedInputs) -> String {
               not applicable for any element"
             .to_owned(),
         count => format!(
-            "the derived rule ran over {count} recorded requirement(s), each judging the extent \
-             of its target's final evaluated body along the recorded world axis against the \
-             size its recorded calculator rule derived; a target that does not resolve stays \
-             unknown (target_unresolved), and the recorded size is the requirement, which the \
-             check does not recompute"
+            "the derived rule ran over {count} recorded requirement(s), each judging what its \
+             measure reads of its target's final evaluated body — the extent along a recorded \
+             world axis, or a point of it: the end of a member's axis, or a top or underside \
+             surface on a vertical line — against the value its recorded calculator rule \
+             derived; a target that does not resolve stays unknown (target_unresolved), a \
+             point the body does not give stays unknown (measure_unresolved), and the recorded \
+             value is the requirement, which the check does not recompute"
         ),
     };
     format!(
@@ -474,7 +477,7 @@ pub fn check_model(
 
     // The derived rule over the recorded derived requirements (contract section
     // 15.5). With no recorded requirement it produces nothing — an established absence
-    // the coverage paragraph names. The recorded size is the requirement: a finding
+    // the coverage paragraph names. The recorded value is the requirement: a finding
     // carries the rule, the inputs and both values, and no fix, because whether the
     // geometry or the inputs are wrong is not the check's to decide.
     for finding in check::derived_findings(
@@ -869,11 +872,13 @@ mod tests {
                 ElementId::parse("019a7bf0-0000-7000-8000-0000000000f0").unwrap(),
                 check::DerivedRequirement {
                     target: ElementId::parse("019a7bf0-0000-7000-8000-000000000001").unwrap(),
-                    axis: check::ExtentAxis::X,
                     rule: "section-frame".to_owned(),
                     inputs: vec!["h=180".to_owned()],
                     result: "x_extent_mm".to_owned(),
-                    required_mm: 140.0,
+                    measure: check::DerivedMeasure::Extent {
+                        axis: check::ExtentAxis::X,
+                        required_mm: 140.0,
+                    },
                     tolerance_mm: 1.0,
                     read_from: "catalogue".to_owned(),
                 },
