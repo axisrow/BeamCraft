@@ -870,3 +870,44 @@ fn a_checkout_keeps_the_layout_names_and_a_name_grants_no_authority() {
         "INVALID_ARGUMENT"
     );
 }
+
+#[test]
+fn connect_project_without_the_project_and_workspace_ids_refuses_by_name() {
+    // Issue 855: without the two identities the command once reached the first coordination
+    // commit and failed inside it with `INTEGRITY_ERROR: the project descriptor names another
+    // project` (a generated identity disagreed with the store's own). The admitted call names
+    // both options, and the refusal says so before anything is written.
+    let f = Fixture::new();
+    let revision = f.source_store("km", KM_PROJECT, KM_WORKSPACE, KM_SECTION, "KM");
+    let source = f.shared.root.join("km");
+    let (code, body) = f.run(
+        "coord",
+        "connect-project",
+        &[
+            "--source-store",
+            source.to_str().unwrap(),
+            "--source-project",
+            KM_PROJECT,
+            "--source-revision",
+            &revision,
+            "--connection-id",
+            CONNECTION_KM,
+            "--label",
+            "KM pinned",
+            "--translation",
+            "0,0,0",
+            "--orientation",
+            "0,0,0,1",
+        ],
+    );
+    assert_eq!(code, 2, "{body:?}");
+    assert_eq!(text(&body, "code"), "INVALID_ARGUMENT");
+    let message = text(&body, "message");
+    assert!(message.contains("--project-id"), "{message}");
+    assert!(message.contains("--workspace-id"), "{message}");
+    assert_eq!(
+        f.head("coord"),
+        String::new(),
+        "the refusal wrote a revision"
+    );
+}
