@@ -624,7 +624,13 @@ fn main() -> ExitCode {
             println!("{json}");
             ExitCode::from(code)
         }
-        Ok(None) => ExitCode::SUCCESS,
+        // The interactive window ended normally: its last stdout line tells a launcher whether
+        // the user quit, so a quiet exit (code 0, no line) cannot be mistaken for anything
+        // (issue 849).
+        Ok(None) => {
+            println!("{}", beamcraft_ui::exit::exit_line());
+            ExitCode::SUCCESS
+        }
         // Keep the model's diagnostic in the public screenshot reply.
         Err(Error::Rejected(r)) => {
             let code = json_string(&r.code);

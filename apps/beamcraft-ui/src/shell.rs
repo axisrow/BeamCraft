@@ -153,6 +153,9 @@ impl Shell {
     fn leave(&mut self, ctx: &egui::Context, frame: &eframe::Frame, leave: Leave) {
         match leave {
             Leave::Close => {
+                // Issue 849: the close request is the one known cause of the window's end;
+                // record it here, where `Shell` sees it, before the window closes.
+                crate::exit::record(crate::exit::ExitCause::CloseButton);
                 self.closing = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
@@ -244,6 +247,11 @@ impl eframe::App for Shell {
             }
             return;
         }
+        // The start page has no model whose close `Shell` intercepts: a close request here
+        // closes the window by itself, so its cause is recorded as the frame sees it (issue 849).
+        if ui.input(|i| i.viewport().close_requested()) {
+            crate::exit::record(crate::exit::ExitCause::CloseButton);
+        }
         if let Some(appearance) = &mut self.appearance {
             appearance.titlebar(ui, !self.start.busy(), true);
         }
@@ -324,6 +332,13 @@ impl eframe::App for Shell {
             }
             Err(e) => self.error = Some(format!("the model could not be opened: {e}")),
         }
+    }
+
+    /// The window loop ended. A close the app saw already recorded its cause; an end with none
+    /// recorded is the quit command (Cmd+Q or a menu quit), which never reaches the app as a
+    /// close request (issue 849).
+    fn on_exit(&mut self) {
+        crate::exit::record(crate::exit::ExitCause::QuitCommand);
     }
 }
 
@@ -430,5 +445,83 @@ mod tests {
         assert!(state.renderer.read().texture(&old).is_none());
         // The start page worker may still hold the directory; leftovers are only scratch.
         let _ = std::fs::remove_dir_all(&config);
+    }
+
+    /// One frame whose input carries a close request: what a click on the close button delivers.
+    fn close_frame(app: &mut impl eframe::App, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        let mut viewports = egui::ViewportIdMap::default();
+        viewports.insert(
+            egui::ViewportId::ROOT,
+            egui::ViewportInfo {
+                events: vec![egui::ViewportEvent::Close],
+                ..Default::default()
+            },
+        );
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 800.0),
+                )),
+                viewports,
+                ..Default::default()
+            },
+            |ui| eframe::App::ui(app, ui, frame),
+        );
+        output.drop_without_applying_deltas();
+    }
+
+    /// The window's end prints its cause (issue 849): a close request the app saw is a user
+    /// close, an end of the loop with none recorded is the quit command, and a window whose end
+    /// nothing recorded prints `unknown` rather than a guess. One test: the cause is process
+    /// state, so the sequence is the assertion.
+    #[test]
+    fn a_window_end_prints_its_cause_and_a_quiet_end_prints_unknown() {
+        assert_eq!(
+            crate::exit::exit_line(),
+            "{\"outcome\":\"window_closed\",\"cause\":\"unknown\"}"
+        );
+
+        // The start page: a close request in the frame's input closes the window by itself.
+        let ctx = egui::Context::default();
+        let config = scratch("close-start");
+        let mut start = shell(&ctx, &config);
+        close_frame(&mut start, &ctx, &mut eframe::Frame::_new_kittest());
+        assert_eq!(
+            crate::exit::exit_line(),
+            "{\"outcome\":\"window_closed\",\"by\":\"user\",\"cause\":\"close_button\"}"
+        );
+        let _ = std::fs::remove_dir_all(&config);
+
+        // The end of the loop with nothing recorded: the quit command (Cmd+Q, a menu quit)
+        // never reaches the app as a close request, so `on_exit` names it (issue 849).
+        let ctx = egui::Context::default();
+        let config = scratch("close-quit");
+        let mut quiet = shell(&ctx, &config);
+        eframe::App::on_exit(&mut quiet);
+        assert_eq!(
+            crate::exit::exit_line(),
+            "{\"outcome\":\"window_closed\",\"by\":\"user\",\"cause\":\"quit_command\"}"
+        );
+        let _ = std::fs::remove_dir_all(&config);
+
+        // The model window of `--store` has no `Shell` to intercept its close: the request the
+        // app itself sees records the same cause, and an end without one is still a quit.
+        let Some(mut app) = headless() else {
+            return;
+        };
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        assert!(crate::app::inter(&ctx));
+        close_frame(&mut app, &ctx, &mut eframe::Frame::_new_kittest());
+        assert_eq!(
+            crate::exit::exit_line(),
+            "{\"outcome\":\"window_closed\",\"by\":\"user\",\"cause\":\"close_button\"}"
+        );
+        eframe::App::on_exit(&mut app);
+        assert_eq!(
+            crate::exit::exit_line(),
+            "{\"outcome\":\"window_closed\",\"by\":\"user\",\"cause\":\"quit_command\"}"
+        );
     }
 }

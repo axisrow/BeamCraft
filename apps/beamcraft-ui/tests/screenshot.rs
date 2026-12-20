@@ -1351,6 +1351,9 @@ fn native_offscreen_views_run_without_a_cli_binary() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // A scripted reply never carries the window-closed exit line (issue 849).
+    assert!(!stdout.contains("window_closed"), "{stdout}");
     let metrics = beamcraft_json::decode(&output.stdout, &beamcraft_json::Limits::DEFAULT).unwrap();
     assert_eq!(metrics.get("elements").unwrap().float().unwrap(), 1.0);
 

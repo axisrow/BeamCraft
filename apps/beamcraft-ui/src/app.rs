@@ -4757,6 +4757,12 @@ impl App {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        // This window closes by itself on a close request; its cause is recorded as the frame
+        // sees it (issue 849). A window closed by a scripted reply (`--perf-run`, `--window-shot`)
+        // prints its own reply, so what is recorded here never reaches stdout.
+        if ui.input(|i| i.viewport().close_requested()) {
+            crate::exit::record(crate::exit::ExitCause::CloseButton);
+        }
         self.picker.show_folder(ui.ctx());
         self.poll_picker();
         let picking = self.picker.pending();
@@ -4890,6 +4896,13 @@ impl eframe::App for App {
             self.work_area(ui, zoom_in, zoom_out);
         });
         ui.ctx().request_repaint();
+    }
+
+    /// The window loop ended. A close the app saw already recorded its cause; an end with none
+    /// recorded is the quit command (Cmd+Q or a menu quit), which never reaches the app as a
+    /// close request (issue 849).
+    fn on_exit(&mut self) {
+        crate::exit::record(crate::exit::ExitCause::QuitCommand);
     }
 }
 
