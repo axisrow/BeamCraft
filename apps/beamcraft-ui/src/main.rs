@@ -355,25 +355,27 @@ fn run() -> Result<Option<(String, u8)>, Error> {
         };
         // The project grids ride the screenshot like the window's (issue 543); `--grids false`
         // leaves them out of both the picture and the fit. A source IFC file carries no
-        // project grids: they belong to a store, so only the model is drawn and fitted.
-        let (snapshot, grids) = if let Some(source) = &ifc_source {
+        // project grids: they belong to a store, so only the model is drawn and fitted. The
+        // coordination connections of the head ride the reply (issue 855); a source file has
+        // none.
+        let (snapshot, grids, connections) = if let Some(source) = &ifc_source {
             if map.get("--grids").map(String::as_str) == Some("true") {
                 return Err(usage());
             }
             (
                 source::load_source(source)?,
                 beamcraft_ui::grid::GridScene::default(),
+                Vec::new(),
             )
         } else {
             let store = store.as_deref().ok_or_else(usage)?;
-            match map.get("--grids").map(String::as_str) {
-                None | Some("true") => source::load_with_grids(store)?,
-                Some("false") => (
-                    source::load_store(store)?,
-                    beamcraft_ui::grid::GridScene::default(),
-                ),
+            let with_grids = match map.get("--grids").map(String::as_str) {
+                None | Some("true") => true,
+                Some("false") => false,
                 Some(_) => return Err(usage()),
-            }
+            };
+            let view = source::load_screenshot_view(store, with_grids)?;
+            (view.snapshot, view.grids, view.connections)
         };
         if let Some(expected) = expected_manifest
             && snapshot.pin().revision() != expected
@@ -478,6 +480,7 @@ fn run() -> Result<Option<(String, u8)>, Error> {
             background,
             &annotations,
             &stats,
+            &connections,
         )?
         .to_json();
         return Ok(Some((saved, 0)));

@@ -179,6 +179,17 @@ compose in a documented order; unknown alignment is an explicit unavailable coor
 state, not identity placement. Non-rigid scale/shear or unsupported georeferencing requires a
 separate admitted conversion; no implicit best fit, unit guessing or geometric certification.
 
+Display follows the same rules (delivered with issue 855). A view of a coordination store
+(`export-view`, `screenshot-view`, the window) draws every connection whose placement is
+declared: the pinned source revision is decoded and evaluated by the same read and kernel path
+a source store's own view runs, and each element is composed `connection ∘ element` into the
+parent frame. A connection whose alignment is unknown draws nothing and is listed as `unknown`
+in the view replies — an explicit unavailable state, never invisible geometry and never an
+identity placement. Drawn pinned elements are read-only and selectable: a write aimed at one
+is `FOREIGN_READ_ONLY` (PC-OWN-002), not a local miss. `connect-project` names the project it
+writes into: a call without `--project-id` and `--workspace-id` is refused with
+`INVALID_ARGUMENT` naming both options, never answered with a generated identity.
+
 **PC-STATE-001.** Report resource completeness, compatibility, frame availability and engineering
 validation separately. A loaded viewport alone proves none of the other three. A partially
 available historical coordination revision can be inspected with diagnostics, but cannot be

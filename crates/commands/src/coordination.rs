@@ -110,7 +110,7 @@ struct PinnedLayer {
 }
 
 /// The coordination manifest entry name of one pinned source layer.
-fn entry_name(connection: &ConnectionRecord, source_layer: &str) -> String {
+pub(crate) fn entry_name(connection: &ConnectionRecord, source_layer: &str) -> String {
     format!(
         "{PIN_PREFIX}{}/{source_layer}",
         connection.id.uuid().hex32()

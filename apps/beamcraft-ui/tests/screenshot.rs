@@ -1437,7 +1437,7 @@ fn native_offscreen_views_run_without_a_cli_binary() {
 /// the same; a write aimed at a pinned element is read-only.
 #[test]
 fn connected_revisions_render_at_their_declared_placements() {
-    use beamcraft_json::{Json, Limits, decode};
+    use beamcraft_json::{Limits, decode};
 
     let Some(cli) = support::cli(Path::new(env!("CARGO_BIN_EXE_beamcraft-ui"))) else {
         panic!("the beamcraft CLI is required next to the beamcraft-ui binary");
@@ -1662,7 +1662,7 @@ fn connected_revisions_render_at_their_declared_placements() {
 /// lists it as `unknown` and nothing is drawn for it — the frame stays empty and says so.
 #[test]
 fn a_connection_without_alignment_is_listed_unknown_and_draws_nothing() {
-    use beamcraft_json::{Json, Limits, decode};
+    use beamcraft_json::{Limits, decode};
 
     let Some(cli) = support::cli(Path::new(env!("CARGO_BIN_EXE_beamcraft-ui"))) else {
         panic!("the beamcraft CLI is required next to the beamcraft-ui binary");

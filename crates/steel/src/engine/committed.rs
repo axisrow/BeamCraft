@@ -612,6 +612,33 @@ pub fn ids(records: &[PlateRecord]) -> BTreeSet<ElementId> {
     records.iter().map(|r| r.authored.id).collect()
 }
 
+/// Places scene elements by a declared rigid connection placement (F12 PC-FRAME-001, issue
+/// 855): each element's own placement composes `connection ∘ element` into the parent frame —
+/// rotate by the element first, then by the connection. Refuses instead of guessing when a
+/// composed coordinate is not finite.
+pub fn place_by_connection(
+    mut elements: Vec<SceneElement>,
+    placement: &beamcraft_model::descriptor::ConnectionPlacement,
+) -> Result<Vec<SceneElement>, CommandError> {
+    for element in &mut elements {
+        let element_placement = beamcraft_model::descriptor::ConnectionPlacement {
+            translation_mm: element.placement.offset().components(),
+            orientation_xyzw: element.orientation_xyzw,
+        };
+        let placed = element_placement.compose(placement)?;
+        let [x, y, z] = placed.translation_mm;
+        element.placement = Translation3::new(x, y, z).map_err(|_| {
+            CommandError::new(
+                ErrorCode::NonFiniteNumber,
+                "placement.translation_mm",
+                "a placed connection coordinate is not finite",
+            )
+        })?;
+        element.orientation_xyzw = placed.orientation_xyzw;
+    }
+    Ok(elements)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
