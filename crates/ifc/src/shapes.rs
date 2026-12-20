@@ -20,15 +20,16 @@
 //! Z from `Axis` (default 0,0,1), X from `RefDirection` orthogonalized against Z (default
 //! 1,0,0), Y = Z x X; a degenerate frame is a loss.
 
-use crate::guid;
-use crate::read::{self, Loss, ReadError, UnitsReading, instance_head, raw_string, strip_dots};
+use crate::placement::{
+    Frame, Resolver, arg_spans, first_global_id, parse_real, ref_list, ref_of, span_text,
+};
+use crate::read::{self, Loss, ReadError, UnitsReading, raw_string, strip_dots};
 use beamcraft_model::digest::ContentDigest;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
-/// Largest number of instances indexed for reference resolution. A file under the input cap
-/// cannot hold many more; beyond it the rest is not indexed and shapes are not read,
-/// instead of growing the index without bound.
-pub const MAX_INDEXED_INSTANCES: usize = 1_000_000;
+/// Largest number of instances indexed for reference resolution; shared with the member
+/// reader through [`crate::placement`].
+pub use crate::placement::MAX_INDEXED_INSTANCES;
 
 /// Largest total number of vertices kept over all bodies. A hostile file is stopped instead
 /// of allocating past the budget; the bodies read before the stop are kept.
@@ -46,9 +47,6 @@ pub const MAX_LOSSES: usize = 64;
 
 /// Longest product name kept as a fact; a longer one is omitted as a loss.
 const MAX_NAME_BYTES: usize = 256;
-
-/// Deepest `IfcLocalPlacement` chain resolved; deeper chains are a loss.
-const MAX_PLACEMENT_DEPTH: usize = 64;
 
 /// Why one body or placement was refused; the caller records it as a loss.
 struct Fail {
@@ -123,134 +121,6 @@ pub struct Shapes {
     pub losses: Vec<Loss>,
     /// True when losses beyond the cap were dropped.
     pub losses_truncated: bool,
-}
-
-/// One rigid placement frame: the columns `x`, `y`, `z` and the translation `t`, so
-/// `world = X*vx + Y*vy + Z*vz + t` in file units.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Frame {
-    x: [f64; 3],
-    y: [f64; 3],
-    z: [f64; 3],
-    t: [f64; 3],
-}
-
-impl Frame {
-    fn identity() -> Self {
-        Self {
-            x: [1.0, 0.0, 0.0],
-            y: [0.0, 1.0, 0.0],
-            z: [0.0, 0.0, 1.0],
-            t: [0.0; 3],
-        }
-    }
-
-    /// Maps a local point into this frame's coordinates.
-    fn apply(&self, v: [f64; 3]) -> [f64; 3] {
-        [
-            self.x[0] * v[0] + self.y[0] * v[1] + self.z[0] * v[2] + self.t[0],
-            self.x[1] * v[0] + self.y[1] * v[1] + self.z[1] * v[2] + self.t[1],
-            self.x[2] * v[0] + self.y[2] * v[1] + self.z[2] * v[2] + self.t[2],
-        ]
-    }
-
-    /// The frame of a space placed inside this one: a point in `inner`'s local space lands
-    /// in this frame's coordinates. `self` is the outer frame. The columns are directions,
-    /// so the outer translation never reaches them.
-    fn compose(&self, inner: &Frame) -> Frame {
-        let linear = |v: [f64; 3]| {
-            [
-                self.x[0] * v[0] + self.y[0] * v[1] + self.z[0] * v[2],
-                self.x[1] * v[0] + self.y[1] * v[1] + self.z[1] * v[2],
-                self.x[2] * v[0] + self.y[2] * v[1] + self.z[2] * v[2],
-            ]
-        };
-        Frame {
-            x: linear(inner.x),
-            y: linear(inner.y),
-            z: linear(inner.z),
-            t: self.apply(inner.t),
-        }
-    }
-}
-
-fn normalize(v: [f64; 3]) -> Option<[f64; 3]> {
-    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-    if !len.is_finite() || len <= 0.0 {
-        return None;
-    }
-    Some([v[0] / len, v[1] / len, v[2] / len])
-}
-
-fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
-fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-/// The `IfcAxis2Placement3D` frame of `location`, `axis` and `ref_direction` (each `None`
-/// for `$`). `None` when a direction is degenerate: the frame is then not defined.
-fn axis_frame(
-    location: [f64; 3],
-    axis: Option<[f64; 3]>,
-    ref_direction: Option<[f64; 3]>,
-) -> Option<Frame> {
-    let z = normalize(axis.unwrap_or([0.0, 0.0, 1.0]))?;
-    let x0 = normalize(ref_direction.unwrap_or([1.0, 0.0, 0.0]))?;
-    // X orthogonalized against Z; a RefDirection parallel to Z leaves X undefined.
-    let x = normalize([
-        x0[0] - dot(x0, z) * z[0],
-        x0[1] - dot(x0, z) * z[1],
-        x0[2] - dot(x0, z) * z[2],
-    ])?;
-    let y = cross(z, x);
-    if !y.iter().all(|v| v.is_finite()) {
-        return None;
-    }
-    Some(Frame {
-        x,
-        y,
-        z,
-        t: location,
-    })
-}
-
-/// A STEP REAL: decimal forms like `1.`, `-2.5` and `1.E-5` (a mantissa may end on the
-/// dot). `None` for anything else, including a non-finite value.
-fn parse_real(raw: &str) -> Option<f64> {
-    let text = raw.trim();
-    if text.is_empty() {
-        return None;
-    }
-    let mut normalized = String::with_capacity(text.len() + 1);
-    let mut previous = '\0';
-    for c in text.chars() {
-        if (c == 'e' || c == 'E') && previous == '.' {
-            normalized.push('0');
-        }
-        normalized.push(c);
-        previous = c;
-    }
-    normalized.parse::<f64>().ok().filter(|v| v.is_finite())
-}
-
-/// The exactly three reals of one inner list like `(1.,2.,3.)`.
-fn parse_point(raw: &str) -> Option<[f64; 3]> {
-    let inner = raw.trim().strip_prefix('(')?.strip_suffix(')')?;
-    let mut parts = inner.split(',');
-    let x = parse_real(parts.next()?)?;
-    let y = parse_real(parts.next()?)?;
-    let z = parse_real(parts.next()?)?;
-    if parts.next().is_some() {
-        return None;
-    }
-    Some([x, y, z])
 }
 
 /// Why a list scan stopped.
@@ -367,91 +237,9 @@ fn shift_triangle(triangle: [u32; 3], value: u32) -> [u32; 3] {
     [triangle[1], triangle[2], value]
 }
 
-/// The byte spans of the top-level arguments of an instance body, or `None` when the body
-/// does not split (a multi-line fragment, an unbalanced string). Nothing is copied.
-fn arg_spans(body: &str) -> Option<Vec<(usize, usize)>> {
-    let bytes = body.as_bytes();
-    let mut spans = Vec::new();
-    let mut start = 0usize;
-    let mut depth = 0usize;
-    let mut in_string = false;
-    let mut i = 0usize;
-    while let Some(&b) = bytes.get(i) {
-        if in_string {
-            if b == b'\'' {
-                if bytes.get(i.wrapping_add(1)) == Some(&b'\'') {
-                    i += 1;
-                } else {
-                    in_string = false;
-                }
-            }
-        } else {
-            match b {
-                b'\'' => in_string = true,
-                b'(' => depth = depth.checked_add(1)?,
-                b')' => depth = depth.checked_sub(1)?,
-                b',' if depth == 0 => {
-                    spans.push((start, i));
-                    start = i + 1;
-                }
-                _ => {}
-            }
-        }
-        i += 1;
-    }
-    if in_string || depth != 0 {
-        return None;
-    }
-    spans.push((start, bytes.len()));
-    Some(spans)
-}
-
-/// The text of one argument span within its instance body.
-fn span_text<'a>(body: &'a str, spans: &[(usize, usize)], at: usize) -> &'a str {
-    spans
-        .get(at)
-        .and_then(|(start, end)| body.get(*start..*end))
-        .unwrap_or_default()
-}
-
-/// The `#n` of one reference argument, or `None` for `$` and anything else.
-fn ref_of(text: &str) -> Option<u64> {
-    let digits = text.trim().strip_prefix('#')?;
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    digits.parse().ok()
-}
-
-/// The `#n` list of one reference-list argument like `(#7,#9)`.
-fn ref_list(text: &str) -> Option<Vec<u64>> {
-    let inner = text
-        .trim()
-        .strip_prefix('(')
-        .and_then(|rest| rest.strip_suffix(')'))?;
-    let mut out = Vec::new();
-    for item in inner.split(',') {
-        out.push(ref_of(item)?);
-    }
-    Some(out)
-}
-
-/// The valid 22-character GlobalId of a product's first attribute, when it decodes.
-fn first_global_id(attributes: &str) -> Option<String> {
-    let text = read::first_string(attributes)?;
-    guid::decode(text).ok()?;
-    Some(text.to_owned())
-}
-
 /// The mutable state of one shape scan.
 struct Scan<'a> {
-    text: &'a str,
-    instances: Vec<(u64, String, &'a str)>,
-    index: BTreeMap<u64, usize>,
-    /// Reference resolution is disabled: instance numbers repeat or several DATA sections
-    /// exist, so a `#n` is ambiguous.
-    unique: bool,
-    frames: BTreeMap<u64, Result<Frame, &'static str>>,
+    resolver: Resolver<'a>,
     out: Shapes,
     /// The vertex or triangle budget is exhausted; everything after is skipped.
     stopped: bool,
@@ -476,12 +264,10 @@ pub fn read(bytes: &[u8]) -> Result<Shapes, ReadError> {
     // The study scan accepted the bytes as UTF-8 text, so this conversion cannot fail;
     // the unreachable empty fallback would only skip the (already refused) scan.
     let text = core::str::from_utf8(bytes).unwrap_or("");
+    let mut indexed = Vec::new();
+    let resolver = Resolver::index(text, &mut |code, detail| indexed.push((code, detail)));
     let mut scan = Scan {
-        text,
-        instances: Vec::new(),
-        index: BTreeMap::new(),
-        unique: true,
-        frames: BTreeMap::new(),
+        resolver,
         out: Shapes {
             digest: study.digest,
             bytes: study.bytes,
@@ -500,7 +286,9 @@ pub fn read(bytes: &[u8]) -> Result<Shapes, ReadError> {
         stopped: false,
         sampled: BTreeSet::new(),
     };
-    scan.index_instances();
+    for (code, detail) in indexed {
+        scan.loss(code, detail);
+    }
     scan.resolve();
     Ok(scan.out)
 }
@@ -522,71 +310,8 @@ impl<'a> Scan<'a> {
         }
     }
 
-    /// Walks the DATA sections and indexes every instance head. The framing was already
-    /// accepted by the study scan, so this walk cannot run off the end of the file.
-    fn index_instances(&mut self) {
-        let mut sections = 0usize;
-        let mut in_data = false;
-        for raw in self.text.split('\n') {
-            let line = raw.strip_suffix('\r').unwrap_or(raw);
-            match (in_data, line) {
-                (_, "DATA;") => {
-                    in_data = true;
-                    sections += 1;
-                    if sections > 1 {
-                        self.unique = false;
-                        self.loss(
-                            "MULTIPLE_DATA_SECTIONS",
-                            "instance numbers may repeat across sections; shapes are not \
-                             read"
-                                .to_owned(),
-                        );
-                    }
-                }
-                (true, "ENDSEC;") => in_data = false,
-                (true, line) => {
-                    if line.is_empty() || !line.starts_with('#') {
-                        continue;
-                    }
-                    if let Some((id, name, attributes)) = instance_head(line) {
-                        if self.instances.len() >= MAX_INDEXED_INSTANCES {
-                            self.loss(
-                                "INSTANCE_CAP",
-                                format!(
-                                    "more than {MAX_INDEXED_INSTANCES} instances exist; \
-                                     further instances are not indexed"
-                                ),
-                            );
-                            return;
-                        }
-                        if self.index.contains_key(&id) {
-                            self.unique = false;
-                            self.loss(
-                                "REPEATED_INSTANCE_NUMBER",
-                                format!("#{id} occurs more than once; shapes are not read"),
-                            );
-                        } else {
-                            self.index.insert(id, self.instances.len());
-                        }
-                        self.instances.push((id, name, attributes));
-                    }
-                }
-                (false, _) => {}
-            }
-        }
-    }
-
-    /// The (entity name, attribute text) of an indexed instance, copied out so no borrow
-    /// of the scan crosses a mutation.
-    fn lookup(&self, id: u64) -> Option<(String, &'a str)> {
-        self.index
-            .get(&id)
-            .and_then(|at| self.instances.get(*at))
-            .map(|(_, name, body)| (name.clone(), *body))
-    }
-
     fn resolve(&mut self) {
-        if !self.unique {
+        if !self.resolver.unique() {
             self.loss(
                 "REFERENCE_RESOLUTION_DISABLED",
                 "instance numbers or DATA sections are not unique enough to resolve \
@@ -603,14 +328,16 @@ impl<'a> Scan<'a> {
                     .to_owned(),
             );
         }
-        for pos in 0..self.instances.len() {
+        let indexed: Vec<(u64, &'a str)> = self
+            .resolver
+            .instances()
+            .iter()
+            .map(|(id, _, body)| (*id, *body))
+            .collect();
+        for (id, body) in indexed {
             if self.stopped {
                 break;
             }
-            let Some((id, _, body)) = self.instances.get(pos) else {
-                continue;
-            };
-            let (id, body) = (*id, *body);
             let Some(spans) = arg_spans(body) else {
                 self.loss(
                     "INSTANCE_ARGS_UNREADABLE",
@@ -628,7 +355,7 @@ impl<'a> Scan<'a> {
             let Some(shape_ref) = ref_of(span_text(body, &spans, 6).trim()) else {
                 continue;
             };
-            let Some((shape_name, shape_body)) = self.lookup(shape_ref) else {
+            let Some((shape_name, shape_body)) = self.resolver.lookup(shape_ref) else {
                 continue;
             };
             if shape_name != "IFCPRODUCTDEFINITIONSHAPE" {
@@ -638,7 +365,7 @@ impl<'a> Scan<'a> {
             if self.out.length_unit.is_none() {
                 continue;
             }
-            let Some((entity, _)) = self.lookup(id) else {
+            let Some((entity, _)) = self.resolver.lookup(id) else {
                 continue;
             };
             let global_id = first_global_id(span_text(body, &spans, 0).trim());
@@ -652,7 +379,7 @@ impl<'a> Scan<'a> {
             }
             let placement = match span_text(body, &spans, 5).trim() {
                 "$" => Frame::identity(),
-                text => match ref_of(text).map(|at| self.frame_of(at, &mut Vec::new())) {
+                text => match ref_of(text).map(|at| self.resolver.frame_of(at, &mut Vec::new())) {
                     Some(Ok(frame)) => frame,
                     Some(Err(why)) => {
                         self.loss("PLACEMENT_UNRESOLVED", format!("#{id}: {why}"));
@@ -709,7 +436,7 @@ impl<'a> Scan<'a> {
             if self.stopped {
                 break;
             }
-            let Some((rep_name, rep_body)) = self.lookup(at) else {
+            let Some((rep_name, rep_body)) = self.resolver.lookup(at) else {
                 self.loss(
                     "SHAPE_REFERENCE_DANGLING",
                     format!("#{at} in the Representations of #{id} refers to a missing instance"),
@@ -755,7 +482,7 @@ impl<'a> Scan<'a> {
                 if self.stopped {
                     break;
                 }
-                let Some((item_name, item_body)) = self.lookup(item) else {
+                let Some((item_name, item_body)) = self.resolver.lookup(item) else {
                     self.loss(
                         "SHAPE_REFERENCE_DANGLING",
                         format!("#{item} in the Items of #{at} refers to a missing instance"),
@@ -841,7 +568,7 @@ impl<'a> Scan<'a> {
                 "the Coordinates attribute of a face set is not one instance reference".to_owned(),
             ));
         };
-        let Some((list_name, list_body)) = self.lookup(coordinates) else {
+        let Some((list_name, list_body)) = self.resolver.lookup(coordinates) else {
             return Err(fail(
                 "SHAPE_COORDINATES_DANGLING",
                 format!("#{coordinates} in a face set refers to a missing instance"),
@@ -1009,132 +736,6 @@ impl<'a> Scan<'a> {
             triangles: raw.triangles,
             bounds_mm: bounds,
         })
-    }
-
-    /// The composed world frame of the `IfcLocalPlacement` at `#at`, memoized.
-    fn frame_of(&mut self, at: u64, stack: &mut Vec<u64>) -> Result<Frame, &'static str> {
-        if let Some(cached) = self.frames.get(&at) {
-            return *cached;
-        }
-        let computed = if stack.contains(&at) {
-            Err("the placement chain loops")
-        } else if stack.len() >= MAX_PLACEMENT_DEPTH {
-            Err("the placement chain is deeper than 64 steps")
-        } else {
-            stack.push(at);
-            let computed = self.compute_frame(at, stack);
-            stack.pop();
-            computed
-        };
-        self.frames.insert(at, computed);
-        computed
-    }
-
-    /// The frame of one `IfcLocalPlacement(PlacementRelTo, RelativePlacement)`.
-    fn compute_frame(&mut self, at: u64, stack: &mut Vec<u64>) -> Result<Frame, &'static str> {
-        let Some((name, body)) = self.lookup(at) else {
-            return Err("the placement refers to a missing instance");
-        };
-        if name != "IFCLOCALPLACEMENT" {
-            return Err("the placement is not an IfcLocalPlacement");
-        }
-        let Some(spans) = arg_spans(body) else {
-            return Err("the arguments of the placement do not split");
-        };
-        let local = match ref_of(span_text(body, &spans, 1).trim()) {
-            Some(axes) => self.axes_frame(axes)?,
-            None => return Err("the relative placement is not one instance reference"),
-        };
-        match span_text(body, &spans, 0).trim() {
-            "$" => Ok(local),
-            text => match ref_of(text) {
-                Some(rel) => Ok(self.frame_of(rel, stack)?.compose(&local)),
-                None => Err("the PlacementRelTo is neither $ nor one instance reference"),
-            },
-        }
-    }
-
-    /// The frame of one `IfcAxis2Placement3D(Location, Axis, RefDirection)`.
-    fn axes_frame(&mut self, at: u64) -> Result<Frame, &'static str> {
-        let Some((name, body)) = self.lookup(at) else {
-            return Err("the relative placement refers to a missing instance");
-        };
-        if name != "IFCAXIS2PLACEMENT3D" {
-            return Err("the relative placement is not an IfcAxis2Placement3D");
-        }
-        let Some(spans) = arg_spans(body) else {
-            return Err("the arguments of the relative placement do not split");
-        };
-        let location = match ref_of(span_text(body, &spans, 0).trim()) {
-            Some(point) => self.point_of(point)?,
-            None => return Err("the location is not one instance reference"),
-        };
-        let direction = |scan: &mut Self, text: &str| -> Result<Option<[f64; 3]>, &'static str> {
-            match text.trim() {
-                "$" | "*" => Ok(None),
-                text => match ref_of(text) {
-                    Some(at) => Ok(Some(scan.direction_of(at)?)),
-                    None => Err("a direction attribute is not one instance reference"),
-                },
-            }
-        };
-        let axis = direction(self, span_text(body, &spans, 1))?;
-        let ref_direction = direction(self, span_text(body, &spans, 2))?;
-        axis_frame(location, axis, ref_direction).ok_or("the axis frame is degenerate")
-    }
-
-    /// The three reals of an `IfcCartesianPoint` at `#at`.
-    fn point_of(&self, at: u64) -> Result<[f64; 3], &'static str> {
-        let Some((name, body)) = self.lookup(at) else {
-            return Err("the location refers to a missing instance");
-        };
-        if name != "IFCCARTESIANPOINT" {
-            return Err("the location is not an IfcCartesianPoint");
-        }
-        let Some(spans) = arg_spans(body) else {
-            return Err("the arguments of the location do not split");
-        };
-        parse_point(span_text(body, &spans, 0))
-            .filter(|p| p.iter().all(|v| v.is_finite()))
-            .ok_or("the location is not three real numbers")
-    }
-
-    /// The two or three reals of an `IfcDirection` at `#at`; a missing third is 0.
-    fn direction_of(&self, at: u64) -> Result<[f64; 3], &'static str> {
-        let Some((name, body)) = self.lookup(at) else {
-            return Err("a direction refers to a missing instance");
-        };
-        if name != "IFCDIRECTION" {
-            return Err("a direction is not an IfcDirection");
-        }
-        let Some(spans) = arg_spans(body) else {
-            return Err("the arguments of a direction do not split");
-        };
-        let raw = span_text(body, &spans, 0);
-        let inner = raw
-            .trim()
-            .strip_prefix('(')
-            .and_then(|rest| rest.strip_suffix(')'))
-            .ok_or("a direction is not a list of real numbers")?;
-        let mut parts = inner.split(',');
-        let x = parse_real(parts.next().ok_or("a direction holds no real number")?)
-            .ok_or("a direction is not a list of real numbers")?;
-        let y = parse_real(
-            parts
-                .next()
-                .ok_or("a direction holds fewer than two reals")?,
-        )
-        .ok_or("a direction is not a list of real numbers")?;
-        let z = match parts.next() {
-            None => 0.0,
-            Some(text) => {
-                if parts.next().is_some() {
-                    return Err("a direction holds more than three real numbers");
-                }
-                parse_real(text).ok_or("a direction is not a list of real numbers")?
-            }
-        };
-        Ok([x, y, z])
     }
 }
 

@@ -14,9 +14,16 @@
 //! * [`write_ifc`]: the fixed entity templates in the order of section 11.2.
 //! * [`read`]: a bounded scanner of a received IFC file (the E04 study input contract). It
 //!   inventories and pins what the bytes declare; it builds no elements and converts nothing.
+//! * [`placement`]: the instance index and the placement frames the readers share; it
+//!   interprets structure only.
 //! * [`shapes`]: a bounded reader of the placed triangle bodies of a received file: products,
 //!   placement chains, tessellations, units — in millimetres, with explicit losses. It also
 //!   builds no elements; what a converter admits stays an owner decision.
+//! * [`members`]: a bounded reader of the steel members of a received file (issue #857): the
+//!   `IfcBeam`/`IfcColumn` products whose body is an `IfcExtrudedAreaSolid` over an admitted
+//!   profile definition, with their placement chains, profile dimensions and designations, in
+//!   millimetres and with explicit losses. It reads candidates only; the mapping into an
+//!   editable project is the importer's decision above this crate.
 //! * [`convert`]: the read-only IFC4 reference conversion (E04/X05 slice 1): the admitted
 //!   IFClite exporter turns one IFC4 delivery into one read-only USD layer and a report of
 //!   the loaded and skipped content, under the workflow's 500 MiB caps. Nothing becomes a
@@ -27,7 +34,9 @@
 pub mod convert;
 mod emit;
 pub mod guid;
+pub mod members;
 pub mod model;
+pub mod placement;
 pub mod read;
 pub mod shapes;
 pub mod step;
