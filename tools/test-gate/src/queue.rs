@@ -1218,6 +1218,7 @@ mod tests {
     }
 
     // The libtest subprocess answers with scripted load and no swap.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn sample() -> Option<Sample> {
         scripted().then(|| Sample {
             load: Some(if seconds() < 4 * 3600 {

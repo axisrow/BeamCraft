@@ -245,7 +245,7 @@ cargo run --locked -p beamcraft-test-gate -- queue --release
 ### Memory pressure
 
 Load is what a waiter sees; memory is what kills a run. Every recorded budget death on the
-shared machine had 11 GB or more of swap in use, and the load alone did not predict one of them
+shared machine ran with 11 GB or more of swap in use, which a calm load average never ruled out
 ([issue #870](https://github.com/axisrow/BeamCraft/issues/870)). Admission samples both, and a
 failed run is named for what killed it.
 
