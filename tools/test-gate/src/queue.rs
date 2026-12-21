@@ -295,7 +295,8 @@ fn pressure() -> Sample {
     if let Some(sample) = tests::sample() {
         return sample;
     }
-    let text = crate::capture(std::process::Command::new("sysctl").args([
+    // An unreadable machine is an answer, not a diagnostic: nothing reaches the gate's output.
+    let text = crate::capture_quiet(std::process::Command::new("sysctl").args([
         "-n",
         "vm.loadavg",
         "vm.swapusage",
