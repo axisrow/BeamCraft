@@ -37,10 +37,20 @@ pub fn read(path: &Path) -> Result<String> {
 
 /// Captures a short command response without allowing unbounded output allocation.
 pub fn capture(command: &mut Command) -> Result<String> {
+    captured(command, Stdio::inherit())
+}
+
+/// The same response with the child's stderr silenced: a probe that fails is an
+/// answer rather than a diagnostic, and its refusal text must not reach the output.
+pub fn capture_quiet(command: &mut Command) -> Result<String> {
+    captured(command, Stdio::null())
+}
+
+fn captured(command: &mut Command, stderr: Stdio) -> Result<String> {
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
+        .stderr(stderr)
         .spawn()?;
     let mut bytes = Vec::new();
     if let Some(stdout) = child.stdout.take() {
