@@ -1506,10 +1506,16 @@ mod tests {
         assert_eq!(admission.held_by(reading(3.0, 4.0, 13 * GIB)), None);
         // The compressor alone holds a gate.
         let compressed = Sample {
-            compressor: Some(8 * GIB),
+            compressor: Some(12 * GIB),
             ..Sample::default()
         };
         assert_eq!(admission.held_by(compressed), Some(Held::Memory));
+        // The band an idle Mac keeps is no evidence of pressure; the recorded deaths overlap it.
+        let idling = Sample {
+            compressor: Some(8 * GIB),
+            ..Sample::default()
+        };
+        assert_eq!(admission.held_by(idling), None);
         // Both over: memory is named, it is what kills a run.
         assert_eq!(
             admission.held_by(reading(9.0, 9.0, 14 * GIB)),
@@ -1546,7 +1552,7 @@ mod tests {
         );
         assert_eq!(
             Held::Memory.verdict(compressed, admission),
-            "memory pressure: compressor 8.00G, over the 6.00G ceiling (load unreadable)"
+            "memory pressure: compressor 12.00G, over the 10.00G ceiling (load unreadable)"
         );
     }
 

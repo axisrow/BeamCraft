@@ -371,7 +371,7 @@ fn memory_pressure_holds_a_queued_gate_before_any_stage() {
     let mut cmd = command(&a, &["check", "--wait", "--base", "HEAD"]);
     // Compressor and swap in use over the default ceilings; the hooks can only add a hold.
     cmd.env("BEAMCRAFT_GATE_TEST_SWAP_USED", "14G");
-    cmd.env("BEAMCRAFT_GATE_TEST_COMPRESSOR_USED", "8G");
+    cmd.env("BEAMCRAFT_GATE_TEST_COMPRESSOR_USED", "12G");
     let mut child = cmd.spawn().unwrap();
     let log = said(&mut child, "memory pressure");
     let view = queue(&a, "--list");
@@ -461,10 +461,10 @@ fn the_compressor_alone_refuses_a_gate() {
     // no swap is forced here, whatever this machine actually keeps.
     let mut cmd = command(&root, CHECK);
     cmd.arg("--guard")
-        .env("BEAMCRAFT_GATE_TEST_COMPRESSOR_USED", "8G");
+        .env("BEAMCRAFT_GATE_TEST_COMPRESSOR_USED", "12G");
     let log = refused(cmd.output().unwrap(), "memory pressure");
     assert!(
-        log.contains("compressor ") && log.contains("over the 6.00G ceiling"),
+        log.contains("compressor ") && log.contains("over the 10.00G ceiling"),
         "{log}"
     );
     assert!(!root.join("target").exists());
