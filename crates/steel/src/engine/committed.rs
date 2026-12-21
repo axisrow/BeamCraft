@@ -679,6 +679,31 @@ mod tests {
     }
 
     #[test]
+    fn a_connection_placement_composes_after_the_element_placement() {
+        // Issue 855 review: the composition is `connection ∘ element` — the source placement
+        // (1000, 0, 0) under a quarter turn about Z lands at (3000, 1000, 0); the reversed
+        // order would give (4000, 0, 0).
+        let plates = evaluate_committed(&[plate(2, 800.0, 1000.0)]).unwrap();
+        let scene = scene_elements(&plates).unwrap();
+        let half = core::f64::consts::FRAC_1_SQRT_2;
+        let quarter = beamcraft_model::descriptor::ConnectionPlacement {
+            translation_mm: [3000.0, 0.0, 0.0],
+            orientation_xyzw: [0.0, 0.0, half, half],
+        };
+        let placed = super::place_by_connection(scene, &quarter).unwrap();
+        let [x, y, z] = placed[0].placement.offset().components();
+        assert!((x - 3000.0).abs() < 1e-9, "x {x}");
+        assert!((y - 1000.0).abs() < 1e-9, "y {y}");
+        assert!(z.abs() < 1e-9, "z {z}");
+        let [qx, qy, qz, qw] = placed[0].orientation_xyzw;
+        assert!(qx.abs() < 1e-12 && qy.abs() < 1e-12, "{qx} {qy}");
+        assert!(
+            (qz - half).abs() < 1e-12 && (qw - half).abs() < 1e-12,
+            "{qz} {qw}"
+        );
+    }
+
+    #[test]
     fn committed_members_join_plates_in_one_id_ordered_scene() {
         use crate::engine::member::ProfileInfo;
         let profile: ContentDigest = Sha256::digest(b"profile").unwrap();

@@ -307,6 +307,7 @@ fn run_store(store: &str, out: &str) -> Result<Output, Refusal> {
                                         "unknown"
                                     }),
                                 ),
+                                ("drawn", Json::Bool(connection.drawn)),
                                 ("elements", Json::uint(connection.elements)),
                             ])
                         })

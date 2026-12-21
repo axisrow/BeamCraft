@@ -2426,7 +2426,12 @@ pub struct ConnectionView {
     /// False is an unknown alignment: an explicit unavailable state that draws nothing,
     /// never an identity placement.
     pub placed: bool,
-    /// Elements drawn from this connection; 0 for an unknown alignment.
+    /// False when none of the connection's elements could join the snapshot because their
+    /// identities are already taken by drawn content (a repeated placement of one source, or
+    /// a local element authored over a pinned id): an explicit not-drawn state, never a
+    /// refusal of the whole view and never an `unknown` alignment.
+    pub drawn: bool,
+    /// Elements drawn from this connection; 0 unless drawn.
     pub elements: u64,
 }
 
@@ -2613,9 +2618,13 @@ fn inspect_manifest_assets_observing(
     };
     // The coordination connections of this revision (issue 855): a declared alignment draws
     // its pinned source revision placed by that alignment; an unknown alignment is an
-    // explicit unavailable state that draws nothing (F12 PC-FRAME-001).
+    // explicit unavailable state that draws nothing (F12 PC-FRAME-001). A connection whose
+    // element identities are already taken by drawn content (a repeated placement of one
+    // source, or a local element authored over a pinned id) is listed as not drawn and never
+    // refuses the view: the store's own and the first drawn occurrence stay inspectable.
     let descriptor = beamcraft_layer_engine::authored::descriptor::descriptor_of(&opened.metadata)?;
     let mut connections = Vec::new();
+    let mut drawn_ids: BTreeSet<ElementId> = scene.iter().map(|element| element.id).collect();
     if let Some(descriptor) = descriptor {
         for record in &descriptor.connections {
             let Some(placement) = record.placement else {
@@ -2623,18 +2632,34 @@ fn inspect_manifest_assets_observing(
                     id: record.id.to_string(),
                     label: record.label.clone(),
                     placed: false,
+                    drawn: false,
                     elements: 0,
                 });
                 continue;
             };
             let placed = pinned_connection_scene(record, placement, &pins)?;
+            let free = placed
+                .iter()
+                .all(|element| !drawn_ids.contains(&element.id));
+            if !free {
+                connections.push(ConnectionView {
+                    id: record.id.to_string(),
+                    label: record.label.clone(),
+                    placed: true,
+                    drawn: false,
+                    elements: 0,
+                });
+                continue;
+            }
             let elements = u64::try_from(placed.len())
                 .map_err(|_| Refusal::new(ErrorCode::LimitExceeded, "a connection is too large"))?;
+            drawn_ids.extend(placed.iter().map(|element| element.id));
             scene.extend(placed);
             connections.push(ConnectionView {
                 id: record.id.to_string(),
                 label: record.label.clone(),
                 placed: true,
+                drawn: true,
                 elements,
             });
         }

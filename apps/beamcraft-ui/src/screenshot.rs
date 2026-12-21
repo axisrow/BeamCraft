@@ -333,7 +333,9 @@ impl Screenshot {
             ""
         };
         // A connection with a declared alignment names the elements drawn for it; an unknown
-        // alignment is listed as `unknown` and draws nothing (issue 855, PC-FRAME-001).
+        // alignment is listed as `unknown` and draws nothing, and a connection whose element
+        // identities are already taken is `drawn: false` with 0 elements (issue 855,
+        // PC-FRAME-001) — never a refusal of the whole frame.
         let connections = String::from_utf8_lossy(
             &Json::Array(
                 self.connections
@@ -350,6 +352,7 @@ impl Screenshot {
                                     "unknown"
                                 }),
                             ),
+                            ("drawn", Json::Bool(connection.drawn)),
                             ("elements", Json::uint(connection.elements)),
                         ])
                     })

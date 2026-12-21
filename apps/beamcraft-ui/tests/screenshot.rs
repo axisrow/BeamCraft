@@ -1507,6 +1507,8 @@ fn connected_revisions_render_at_their_declared_placements() {
         "400",
         "--thickness",
         "8",
+        "--translation",
+        "1000,0,0",
     ]);
     let head = |store: &str| {
         let opened = json(&["open-revision", "--store", store]);
@@ -1574,7 +1576,7 @@ fn connected_revisions_render_at_their_declared_placements() {
         "--translation",
         "3000,0,0",
         "--orientation",
-        "0,0,0,1",
+        "0,0,0.7071067811865476,0.7071067811865476",
     ]);
 
     // The screenshot reports both pinned elements and both connections as drawn.
@@ -1596,6 +1598,7 @@ fn connected_revisions_render_at_their_declared_placements() {
             connection.get("alignment").unwrap().string().unwrap(),
             "known"
         );
+        assert!(connection.get("drawn").unwrap().boolean().unwrap());
         assert_eq!(connection.get("elements").unwrap().unsigned().unwrap(), 1);
     }
     assert!(reply.get("lit_pixels").unwrap().unsigned().unwrap() > 200);
@@ -1618,7 +1621,11 @@ fn connected_revisions_render_at_their_declared_placements() {
     assert!(yellow(0..width / 2) > 1_000, "left placement missing");
     assert!(yellow(width / 2..width) > 1_000, "right placement missing");
 
-    // The export reports the same picture facts from the same inspection.
+    // The export reports the same picture facts from the same inspection, and its bundle
+    // pins the independently computed placements (issue 855 review): the KMD plate's own
+    // placement (1000, 0, 0) under the connection's quarter turn about Z composes to
+    // (3000, 1000, 0) — the reversed order would give (4000, 0, 0) and an ignored
+    // orientation (0, 0, 0).
     let bundle = root.join("view.bundle");
     let reply = json(&[
         "export-view",
@@ -1634,6 +1641,44 @@ fn connected_revisions_render_at_their_declared_placements() {
         connections[1].get("alignment").unwrap().string().unwrap(),
         "known"
     );
+    assert!(connections[1].get("drawn").unwrap().boolean().unwrap());
+    {
+        use beamcraft_engine::{Limits as ViewLimits, ViewSnapshot};
+        use beamcraft_model::id::ElementId;
+        let snapshot =
+            ViewSnapshot::from_bundle(&std::fs::read(&bundle).unwrap(), &ViewLimits::default())
+                .unwrap();
+        let half = core::f64::consts::FRAC_1_SQRT_2;
+        let mut checked = 0;
+        for element in snapshot.elements() {
+            let expected = match element.id {
+                id if id == ElementId::parse(km_plate).unwrap() => {
+                    ([500.0, 250.0, 0.0], [0.0, 0.0, 0.0, 1.0])
+                }
+                id if id == ElementId::parse(kmd_plate).unwrap() => {
+                    ([3000.0, 1000.0, 0.0], [0.0, 0.0, half, half])
+                }
+                _ => continue,
+            };
+            let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
+            for (got, want) in element.placement_mm.iter().zip(expected.0.iter()) {
+                assert!(
+                    near(*got, *want),
+                    "{} placement {got} != {want}",
+                    element.id
+                );
+            }
+            for (got, want) in element.orientation_xyzw.iter().zip(expected.1.iter()) {
+                assert!(
+                    near(*got, *want),
+                    "{} orientation {got} != {want}",
+                    element.id
+                );
+            }
+            checked += 1;
+        }
+        assert_eq!(checked, 2, "both pinned elements must be in the bundle");
+    }
 
     // A pinned element is read-only: the refusal names the coordination ownership, never a
     // local miss.
@@ -1757,5 +1802,125 @@ fn a_connection_without_alignment_is_listed_unknown_and_draws_nothing() {
         0
     );
     assert_eq!(reply.get("lit_pixels").unwrap().unsigned().unwrap(), 0);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A repeated placement of one source is a distinct connection (F12 PC-ID-002) and must not
+/// refuse the view: the first occurrence draws, the second is listed as known-alignment but
+/// `drawn: false` with 0 elements (issue 855 review), and the store stays inspectable.
+#[test]
+fn a_repeated_source_placement_is_listed_not_drawn_and_the_store_stays_inspectable() {
+    use beamcraft_json::{Limits, decode};
+
+    let Some(cli) = support::cli(Path::new(env!("CARGO_BIN_EXE_beamcraft-ui"))) else {
+        panic!("the beamcraft CLI is required next to the beamcraft-ui binary");
+    };
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("screenshot-tests")
+        .join(format!("repeated-{}", support::boot_nonce()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let source = root.join("source");
+    let coord = root.join("coord");
+    for store in [&source, &coord] {
+        std::fs::create_dir_all(store).unwrap();
+    }
+    let (source, coord) = (source.to_str().unwrap(), coord.to_str().unwrap());
+    let source_project = "019a7bf0-0000-7000-8000-00000000d001";
+    let source_workspace = "019a7bf0-0000-7000-8000-00000000d101";
+    let coord_project = "019a7bf0-0000-7000-8000-00000000d003";
+    let coord_workspace = "019a7bf0-0000-7000-8000-00000000d103";
+    let first = "019a7bf0-0000-7000-8000-00000000d401";
+    let second = "019a7bf0-0000-7000-8000-00000000d402";
+
+    let run = |args: &[&str]| run_expect_success(&cli, args);
+    let json = |args: &[&str]| decode(&run(args), &Limits::DEFAULT).unwrap();
+    run(&[
+        "create-plate",
+        "--store",
+        source,
+        "--project-id",
+        source_project,
+        "--workspace-id",
+        source_workspace,
+        "--width",
+        "800",
+        "--length",
+        "400",
+        "--thickness",
+        "8",
+    ]);
+    let opened = json(&["open-revision", "--store", source]);
+    let revision = opened
+        .get("revision_id")
+        .unwrap()
+        .string()
+        .unwrap()
+        .to_owned();
+    for (id, at) in [(first, "0,0,0"), (second, "3000,0,0")] {
+        run(&[
+            "connect-project",
+            "--store",
+            coord,
+            "--project-id",
+            coord_project,
+            "--workspace-id",
+            coord_workspace,
+            "--source-store",
+            source,
+            "--source-project",
+            source_project,
+            "--source-revision",
+            &revision,
+            "--connection-id",
+            id,
+            "--label",
+            "again",
+            "--translation",
+            at,
+            "--orientation",
+            "0,0,0,1",
+        ]);
+    }
+
+    let shot = root.join("repeated.png");
+    let reply = json(&[
+        "screenshot-view",
+        "--store",
+        coord,
+        "--out",
+        shot.to_str().unwrap(),
+    ]);
+    assert_eq!(reply.get("elements").unwrap().unsigned().unwrap(), 1);
+    assert!(reply.get("warning").is_err(), "{reply:?}");
+    let connections = reply.get("connections").unwrap().array().unwrap();
+    assert_eq!(connections.len(), 2);
+    let drawn = |c: &beamcraft_json::Json| {
+        (
+            c.get("drawn").unwrap().boolean().unwrap(),
+            c.get("elements").unwrap().unsigned().unwrap(),
+            c.get("alignment").unwrap().string().unwrap().to_owned(),
+        )
+    };
+    assert_eq!(drawn(&connections[0]), (true, 1, "known".to_owned()));
+    assert_eq!(drawn(&connections[1]), (false, 0, "known".to_owned()));
+    assert!(reply.get("lit_pixels").unwrap().unsigned().unwrap() > 200);
+    // The export reports the same explicit state and the first drawn occurrence.
+    let bundle = root.join("view.bundle");
+    let reply = json(&[
+        "export-view",
+        "--store",
+        coord,
+        "--out",
+        bundle.to_str().unwrap(),
+    ]);
+    assert_eq!(reply.get("elements").unwrap().string().unwrap(), "1");
+    let connections = reply.get("connections").unwrap().array().unwrap();
+    assert!(connections[0].get("drawn").unwrap().boolean().unwrap());
+    assert!(!connections[1].get("drawn").unwrap().boolean().unwrap());
+    assert_eq!(
+        connections[1].get("elements").unwrap().unsigned().unwrap(),
+        0
+    );
     std::fs::remove_dir_all(root).unwrap();
 }

@@ -139,13 +139,16 @@ fn dependency_error(error: RevisionError) -> Refusal {
     }
 }
 
-/// A fresh descriptor of this project with the admitted schema identity; both are known
-/// valid, so only the schema text could fail and that failure is reported, not hidden.
+/// A fresh descriptor of the store's own project — the base identity `load_base` took, not a
+/// caller's generated context identity — with the admitted schema identity. Building it from
+/// the context once refused the first descriptor commit of a store with a head and no
+/// descriptor with `INTEGRITY_ERROR: the project descriptor names another project`, because
+/// the revision is committed under the base identity (issue 855).
 fn fresh_descriptor(
-    context: &LevelContext,
+    project: &ProjectId,
     schema: &SchemaIdentity,
 ) -> Result<ProjectDescriptor, Refusal> {
-    ProjectDescriptor::new(context.project, &schema.digest.to_string()).map_err(model_fail)
+    ProjectDescriptor::new(*project, &schema.digest.to_string()).map_err(model_fail)
 }
 
 /// Reads the descriptor of a base (the verified head, or the empty store's first-revision
@@ -323,14 +326,16 @@ enum PinChange {
 fn commit_descriptor(
     store: &RevisionStore,
     context: &LevelContext,
-    update: impl FnOnce(Option<ProjectDescriptor>) -> Result<ProjectDescriptor, Refusal>,
+    update: impl FnOnce(Option<ProjectDescriptor>, &ProjectId) -> Result<ProjectDescriptor, Refusal>,
     change: PinChange,
     changed_connection: Option<ConnectionId>,
     hook: &mut dyn CommitHook,
 ) -> Result<Applied, Refusal> {
     let schema = schema_identity()?;
     let (head, base) = load_base(store, &context.project, &context.workspace)?;
-    let descriptor = update(descriptor_of_base(&base)?)?;
+    let project = ProjectId::parse(&base.project)
+        .map_err(|_| integrity("the base project is not a UUIDv7"))?;
+    let descriptor = update(descriptor_of_base(&base)?, &project)?;
     // The root layer with the new descriptor; every other base layer is carried unchanged.
     let root_asset = base
         .assets
@@ -486,10 +491,10 @@ pub fn set_metadata(
     commit_descriptor(
         store,
         context,
-        |current| {
+        |current, project| {
             let mut descriptor = match current {
                 Some(descriptor) => descriptor,
-                None => fresh_descriptor(context, &schema)?,
+                None => fresh_descriptor(project, &schema)?,
             };
             descriptor
                 .set_metadata(code, name, organization)
@@ -513,10 +518,10 @@ pub fn define_section(
     commit_descriptor(
         store,
         context,
-        |current| {
+        |current, project| {
             let mut descriptor = match current {
                 Some(descriptor) => descriptor,
-                None => fresh_descriptor(context, &schema)?,
+                None => fresh_descriptor(project, &schema)?,
             };
             descriptor
                 .put_section(section.clone())
@@ -540,10 +545,10 @@ pub fn define_zone(
     commit_descriptor(
         store,
         context,
-        |current| {
+        |current, project| {
             let mut descriptor = match current {
                 Some(descriptor) => descriptor,
-                None => fresh_descriptor(context, &schema)?,
+                None => fresh_descriptor(project, &schema)?,
             };
             descriptor.put_zone(zone.clone()).map_err(model_fail)?;
             Ok(descriptor)
@@ -605,10 +610,10 @@ pub fn connect_project(
     commit_descriptor(
         store,
         context,
-        |current| {
+        |current, project| {
             let mut descriptor = match current {
                 Some(descriptor) => descriptor,
-                None => fresh_descriptor(context, &schema)?,
+                None => fresh_descriptor(project, &schema)?,
             };
             descriptor
                 .put_connection(record.clone())
@@ -678,10 +683,10 @@ pub fn update_connection(
     commit_descriptor(
         store,
         context,
-        |current| {
+        |current, project| {
             let mut descriptor = match current {
                 Some(descriptor) => descriptor,
-                None => fresh_descriptor(context, &schema)?,
+                None => fresh_descriptor(project, &schema)?,
             };
             descriptor
                 .put_connection(record.clone())
@@ -705,7 +710,7 @@ pub fn remove_connection(
     commit_descriptor(
         store,
         context,
-        |current| {
+        |current, _project| {
             let mut descriptor = current.ok_or(Refusal {
                 rule_id: Some("PC-KEEP-001"),
                 code: ErrorCode::NotFound,
