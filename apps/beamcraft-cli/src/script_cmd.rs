@@ -40,7 +40,7 @@ pub fn execute(args: &[OsString]) -> std::process::ExitCode {
     let lease = match crate::history_cmd::script_lease(&lease_args) {
         Ok(lease) => lease,
         Err((json, _)) => {
-            let _ = crate::session_cmd::print_json(&json);
+            let _ = crate::session_cmd::print_json(&json, false);
             return std::process::ExitCode::from(2);
         }
     };
@@ -154,7 +154,9 @@ fn execute_atomic(
 }
 
 fn print_atomic_result(reply: &Json, exit: u8) -> std::process::ExitCode {
-    if crate::session_cmd::print_json(reply).is_err() {
+    // The only success here is `batch-commit`'s: its reply names a landed revision, so an
+    // over-budget reply must say committed, not rejected (issue 865).
+    if crate::session_cmd::print_json(reply, exit == 0).is_err() {
         return std::process::ExitCode::from(3);
     }
     std::process::ExitCode::from(exit)
@@ -328,7 +330,7 @@ fn print_refusal(refusal: &Refusal) -> std::process::ExitCode {
 }
 
 fn print_reply(reply: &Json, exit: u8) -> std::process::ExitCode {
-    if crate::session_cmd::print_json(reply).is_err() {
+    if crate::session_cmd::print_json(reply, false).is_err() {
         return std::process::ExitCode::from(3);
     }
     std::process::ExitCode::from(exit)
