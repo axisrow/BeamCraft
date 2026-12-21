@@ -74,6 +74,14 @@ On the shared machine, run the recorded gate in a quiet window: the recorded evi
 failure to date is a loaded run (#738 R7). Quiet-window discipline applies before
 publishing receipts.
 
+A recorded gate also refuses to read the user's real application configuration ([issue
+#841](https://github.com/axisrow/BeamCraft/issues/841)). Without `BEAMCRAFT_CONFIG_DIR`, test
+children resolve settings to the real profile, where sibling workers' local runs leave recent
+entries that decide test outcomes. The gate requires the variable; a machine without a real
+configuration (CI, a fresh account) is never refused. Workers export `BEAMCRAFT_CONFIG_DIR`
+to a fresh empty directory for any local test iteration, and UI tests fail loudly when they
+would touch the real config.
+
 Timeouts fail, terminate the affected process tree, and retain available diagnostics. Keep the
 per-test and global nextest settings in versioned profiles. Changing budgets requires review;
 the runner must not silently relax them on slow hardware or infer a new budget from failures.

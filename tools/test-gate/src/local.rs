@@ -560,8 +560,43 @@ pub fn check(
     Ok(Some(path))
 }
 
+/// The directory `beamcraft_session::settings::default_dir` resolves to when
+/// `BEAMCRAFT_CONFIG_DIR` is unset, duplicated to keep this tool dependency-free.
+fn real_config_dir() -> Option<PathBuf> {
+    let var = |name: &str| {
+        std::env::var_os(name)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
+    if cfg!(windows) {
+        return var("APPDATA").map(|dir| dir.join("BeamCraft"));
+    }
+    if cfg!(target_os = "macos") {
+        return var("HOME").map(|home| home.join("Library/Application Support/BeamCraft"));
+    }
+    var("XDG_CONFIG_HOME")
+        .map(|dir| dir.join("beamcraft"))
+        .or_else(|| var("HOME").map(|home| home.join(".config/beamcraft")))
+}
+
+/// Refuses a recorded gate that would read the user's real application configuration:
+/// siblings' local runs pollute settings.json, and its recent entries have decided test
+/// outcomes ([issue #841](https://github.com/axisrow/BeamCraft/issues/841)). The gate
+/// requires `BEAMCRAFT_CONFIG_DIR`; a machine without a real configuration (CI, a fresh
+/// account) has nothing to isolate from and is never refused.
+pub(crate) fn refuse_real_config() -> Result<()> {
+    let unset = std::env::var_os("BEAMCRAFT_CONFIG_DIR").is_none_or(|value| value.is_empty());
+    if unset && real_config_dir().is_some_and(|dir| dir.try_exists().unwrap_or(false)) {
+        return fail(
+            "set BEAMCRAFT_CONFIG_DIR to a fresh empty directory: a recorded gate must not read the real application config",
+        );
+    }
+    Ok(())
+}
+
 /// Everything a gate needs before its first stage, asked without taking the lock.
 fn preflight(root: &Path, options: &Options, jobs: Option<u32>) -> Result<()> {
+    refuse_real_config()?;
     source(root, options)?;
     report_file(root, options)?;
     tool_versions(root, jobs)?;
@@ -657,6 +692,7 @@ fn stages(
 ) -> Result<(PathBuf, Report)> {
     let (before, base, scope, why) = source(root, &options)?;
     eprintln!("gate: scope {}: {why}", scope.name());
+    refuse_real_config()?;
     let report_path = report_file(root, &options)?;
     let output = report_path
         .parent()
