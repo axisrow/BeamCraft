@@ -1433,3 +1433,497 @@ fn native_offscreen_views_run_without_a_cli_binary() {
     assert_ne!(with_annotation, render_store("without-annotation.png"));
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// Two section stores connected into a third coordination store: their revisions are drawn
+/// by the coordination view at the declared placements (issue 855). `screenshot-view`
+/// reports the pinned elements and lists both connections as known; `export-view` reports
+/// the same; a write aimed at a pinned element is read-only.
+#[test]
+fn connected_revisions_render_at_their_declared_placements() {
+    use beamcraft_json::{Limits, decode};
+
+    let Some(cli) = support::cli(Path::new(env!("CARGO_BIN_EXE_beamcraft-ui"))) else {
+        panic!("the beamcraft CLI is required next to the beamcraft-ui binary");
+    };
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("screenshot-tests")
+        .join(format!("connected-{}", support::boot_nonce()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let km = root.join("km");
+    let kmd = root.join("kmd");
+    let coord = root.join("coord");
+    for store in [&km, &kmd, &coord] {
+        std::fs::create_dir_all(store).unwrap();
+    }
+    let (km, kmd, coord) = (
+        km.to_str().unwrap(),
+        kmd.to_str().unwrap(),
+        coord.to_str().unwrap(),
+    );
+    let km_project = "019a7bf0-0000-7000-8000-00000000d001";
+    let km_workspace = "019a7bf0-0000-7000-8000-00000000d101";
+    let kmd_project = "019a7bf0-0000-7000-8000-00000000d002";
+    let kmd_workspace = "019a7bf0-0000-7000-8000-00000000d102";
+    let coord_project = "019a7bf0-0000-7000-8000-00000000d003";
+    let coord_workspace = "019a7bf0-0000-7000-8000-00000000d103";
+    let km_plate = "019a7bf0-0000-7000-8000-00000000d201";
+    let kmd_plate = "019a7bf0-0000-7000-8000-00000000d202";
+    let km_connection = "019a7bf0-0000-7000-8000-00000000d401";
+    let kmd_connection = "019a7bf0-0000-7000-8000-00000000d402";
+
+    let run = |args: &[&str]| run_expect_success(&cli, args);
+    let json = |args: &[&str]| decode(&run(args), &Limits::DEFAULT).unwrap();
+    // Two small section stores: a yellow plate each, at different own placements.
+    run(&[
+        "create-plate",
+        "--store",
+        km,
+        "--project-id",
+        km_project,
+        "--workspace-id",
+        km_workspace,
+        "--new-id",
+        km_plate,
+        "--width",
+        "1000",
+        "--length",
+        "500",
+        "--thickness",
+        "10",
+        "--translation",
+        "500,250,0",
+    ]);
+    run(&[
+        "create-plate",
+        "--store",
+        kmd,
+        "--project-id",
+        kmd_project,
+        "--workspace-id",
+        kmd_workspace,
+        "--new-id",
+        kmd_plate,
+        "--width",
+        "800",
+        "--length",
+        "400",
+        "--thickness",
+        "8",
+        "--translation",
+        "1000,0,0",
+    ]);
+    let head = |store: &str| {
+        let opened = json(&["open-revision", "--store", store]);
+        let revision = opened
+            .get("revision_id")
+            .unwrap()
+            .string()
+            .unwrap()
+            .to_owned();
+        (
+            revision,
+            opened
+                .get("project_id")
+                .unwrap()
+                .string()
+                .unwrap()
+                .to_owned(),
+        )
+    };
+    let (km_revision, _) = head(km);
+    let (kmd_revision, _) = head(kmd);
+    // The coordination store connects both pinned revisions with declared alignments, one
+    // translation apart.
+    run(&[
+        "connect-project",
+        "--store",
+        coord,
+        "--project-id",
+        coord_project,
+        "--workspace-id",
+        coord_workspace,
+        "--source-store",
+        km,
+        "--source-project",
+        km_project,
+        "--source-revision",
+        &km_revision,
+        "--connection-id",
+        km_connection,
+        "--label",
+        "KM pinned",
+        "--translation",
+        "0,0,0",
+        "--orientation",
+        "0,0,0,1",
+    ]);
+    run(&[
+        "connect-project",
+        "--store",
+        coord,
+        "--project-id",
+        coord_project,
+        "--workspace-id",
+        coord_workspace,
+        "--source-store",
+        kmd,
+        "--source-project",
+        kmd_project,
+        "--source-revision",
+        &kmd_revision,
+        "--connection-id",
+        kmd_connection,
+        "--label",
+        "KMD pinned",
+        "--translation",
+        "3000,0,0",
+        "--orientation",
+        "0,0,0.7071067811865476,0.7071067811865476",
+    ]);
+
+    // The screenshot reports both pinned elements and both connections as drawn.
+    let shot = root.join("connected.png");
+    let reply = json(&[
+        "screenshot-view",
+        "--store",
+        coord,
+        "--out",
+        shot.to_str().unwrap(),
+    ]);
+    assert_eq!(reply.get("elements").unwrap().unsigned().unwrap(), 2);
+    assert!(reply.get("warning").is_err(), "{reply:?}");
+    let connections = reply.get("connections").unwrap().array().unwrap();
+    assert_eq!(connections.len(), 2);
+    for (connection, id) in connections.iter().zip([km_connection, kmd_connection]) {
+        assert_eq!(connection.get("id").unwrap().string().unwrap(), id);
+        assert_eq!(
+            connection.get("alignment").unwrap().string().unwrap(),
+            "known"
+        );
+        assert!(connection.get("drawn").unwrap().boolean().unwrap());
+        assert_eq!(connection.get("elements").unwrap().unsigned().unwrap(), 1);
+    }
+    assert!(reply.get("lit_pixels").unwrap().unsigned().unwrap() > 200);
+    // The picture shows both declared placements apart: each half of the fitted frame holds
+    // its own plate, so an identity collapse of the second placement cannot pass.
+    let rgba = image::open(&shot).unwrap().to_rgba8();
+    let yellow = |range: std::ops::Range<u32>| {
+        let mut count = 0;
+        for y in 0..rgba.height() {
+            for x in range.clone() {
+                let [r, _, b, _] = rgba.get_pixel(x, y).0;
+                if r > 50 && r > b + 30 {
+                    count += 1;
+                }
+            }
+        }
+        count
+    };
+    let width = rgba.width();
+    assert!(yellow(0..width / 2) > 1_000, "left placement missing");
+    assert!(yellow(width / 2..width) > 1_000, "right placement missing");
+
+    // The export reports the same picture facts from the same inspection, and its bundle
+    // pins the independently computed placements (issue 855 review): the KMD plate's own
+    // placement (1000, 0, 0) under the connection's quarter turn about Z composes to
+    // (3000, 1000, 0) — the reversed order would give (4000, 0, 0) and an ignored
+    // orientation (0, 0, 0).
+    let bundle = root.join("view.bundle");
+    let reply = json(&[
+        "export-view",
+        "--store",
+        coord,
+        "--out",
+        bundle.to_str().unwrap(),
+    ]);
+    assert_eq!(reply.get("elements").unwrap().string().unwrap(), "2");
+    let connections = reply.get("connections").unwrap().array().unwrap();
+    assert_eq!(connections.len(), 2);
+    assert_eq!(
+        connections[1].get("alignment").unwrap().string().unwrap(),
+        "known"
+    );
+    assert!(connections[1].get("drawn").unwrap().boolean().unwrap());
+    {
+        use beamcraft_engine::{Limits as ViewLimits, ViewSnapshot};
+        use beamcraft_model::id::ElementId;
+        let snapshot =
+            ViewSnapshot::from_bundle(&std::fs::read(&bundle).unwrap(), &ViewLimits::default())
+                .unwrap();
+        let half = core::f64::consts::FRAC_1_SQRT_2;
+        let mut checked = 0;
+        for element in snapshot.elements() {
+            let expected = match element.id {
+                id if id == ElementId::parse(km_plate).unwrap() => {
+                    ([500.0, 250.0, 0.0], [0.0, 0.0, 0.0, 1.0])
+                }
+                id if id == ElementId::parse(kmd_plate).unwrap() => {
+                    ([3000.0, 1000.0, 0.0], [0.0, 0.0, half, half])
+                }
+                _ => continue,
+            };
+            let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
+            for (got, want) in element.placement_mm.iter().zip(expected.0.iter()) {
+                assert!(
+                    near(*got, *want),
+                    "{} placement {got} != {want}",
+                    element.id
+                );
+            }
+            for (got, want) in element.orientation_xyzw.iter().zip(expected.1.iter()) {
+                assert!(
+                    near(*got, *want),
+                    "{} orientation {got} != {want}",
+                    element.id
+                );
+            }
+            checked += 1;
+        }
+        assert_eq!(checked, 2, "both pinned elements must be in the bundle");
+    }
+
+    // A pinned element is read-only: the refusal names the coordination ownership, never a
+    // local miss.
+    let output = Command::new(&cli)
+        .args([
+            "update-element",
+            "--store",
+            coord,
+            "--id",
+            kmd_plate,
+            "--translation",
+            "1,1,1",
+        ])
+        .output()
+        .unwrap();
+    let body = decode(&output.stdout, &Limits::DEFAULT).unwrap();
+    assert_eq!(output.status.code(), Some(2), "{body:?}");
+    assert_eq!(
+        body.get("code").unwrap().string().unwrap(),
+        "FOREIGN_READ_ONLY"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A connection without an alignment is an explicit unavailable state (issue 855): the reply
+/// lists it as `unknown` and nothing is drawn for it — the frame stays empty and says so.
+#[test]
+fn a_connection_without_alignment_is_listed_unknown_and_draws_nothing() {
+    use beamcraft_json::{Limits, decode};
+
+    let Some(cli) = support::cli(Path::new(env!("CARGO_BIN_EXE_beamcraft-ui"))) else {
+        panic!("the beamcraft CLI is required next to the beamcraft-ui binary");
+    };
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("screenshot-tests")
+        .join(format!("unknown-{}", support::boot_nonce()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let source = root.join("source");
+    let coord = root.join("coord");
+    for store in [&source, &coord] {
+        std::fs::create_dir_all(store).unwrap();
+    }
+    let (source, coord) = (source.to_str().unwrap(), coord.to_str().unwrap());
+    let source_project = "019a7bf0-0000-7000-8000-00000000d002";
+    let source_workspace = "019a7bf0-0000-7000-8000-00000000d102";
+    let coord_project = "019a7bf0-0000-7000-8000-00000000d003";
+    let coord_workspace = "019a7bf0-0000-7000-8000-00000000d103";
+    let connection = "019a7bf0-0000-7000-8000-00000000d402";
+
+    let run = |args: &[&str]| run_expect_success(&cli, args);
+    let json = |args: &[&str]| decode(&run(args), &Limits::DEFAULT).unwrap();
+    run(&[
+        "create-plate",
+        "--store",
+        source,
+        "--project-id",
+        source_project,
+        "--workspace-id",
+        source_workspace,
+        "--width",
+        "800",
+        "--length",
+        "400",
+        "--thickness",
+        "8",
+    ]);
+    let opened = json(&["open-revision", "--store", source]);
+    let revision = opened
+        .get("revision_id")
+        .unwrap()
+        .string()
+        .unwrap()
+        .to_owned();
+    // No --translation and no --orientation: the alignment is unknown on purpose.
+    run(&[
+        "connect-project",
+        "--store",
+        coord,
+        "--project-id",
+        coord_project,
+        "--workspace-id",
+        coord_workspace,
+        "--source-store",
+        source,
+        "--source-project",
+        source_project,
+        "--source-revision",
+        &revision,
+        "--connection-id",
+        connection,
+        "--label",
+        "Unaligned",
+    ]);
+
+    let shot = root.join("unknown.png");
+    let reply = json(&[
+        "screenshot-view",
+        "--store",
+        coord,
+        "--out",
+        shot.to_str().unwrap(),
+    ]);
+    assert_eq!(reply.get("elements").unwrap().unsigned().unwrap(), 0);
+    assert_eq!(
+        reply.get("warning").unwrap().string().unwrap(),
+        "the frame holds none of the model: every pixel is the background colour"
+    );
+    let connections = reply.get("connections").unwrap().array().unwrap();
+    assert_eq!(connections.len(), 1);
+    assert_eq!(
+        connections[0].get("id").unwrap().string().unwrap(),
+        connection
+    );
+    assert_eq!(
+        connections[0].get("alignment").unwrap().string().unwrap(),
+        "unknown"
+    );
+    assert_eq!(
+        connections[0].get("elements").unwrap().unsigned().unwrap(),
+        0
+    );
+    assert_eq!(reply.get("lit_pixels").unwrap().unsigned().unwrap(), 0);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A repeated placement of one source is a distinct connection (F12 PC-ID-002) and must not
+/// refuse the view: the first occurrence draws, the second is listed as known-alignment but
+/// `drawn: false` with 0 elements (issue 855 review), and the store stays inspectable.
+#[test]
+fn a_repeated_source_placement_is_listed_not_drawn_and_the_store_stays_inspectable() {
+    use beamcraft_json::{Limits, decode};
+
+    let Some(cli) = support::cli(Path::new(env!("CARGO_BIN_EXE_beamcraft-ui"))) else {
+        panic!("the beamcraft CLI is required next to the beamcraft-ui binary");
+    };
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("screenshot-tests")
+        .join(format!("repeated-{}", support::boot_nonce()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let source = root.join("source");
+    let coord = root.join("coord");
+    for store in [&source, &coord] {
+        std::fs::create_dir_all(store).unwrap();
+    }
+    let (source, coord) = (source.to_str().unwrap(), coord.to_str().unwrap());
+    let source_project = "019a7bf0-0000-7000-8000-00000000d001";
+    let source_workspace = "019a7bf0-0000-7000-8000-00000000d101";
+    let coord_project = "019a7bf0-0000-7000-8000-00000000d003";
+    let coord_workspace = "019a7bf0-0000-7000-8000-00000000d103";
+    let first = "019a7bf0-0000-7000-8000-00000000d401";
+    let second = "019a7bf0-0000-7000-8000-00000000d402";
+
+    let run = |args: &[&str]| run_expect_success(&cli, args);
+    let json = |args: &[&str]| decode(&run(args), &Limits::DEFAULT).unwrap();
+    run(&[
+        "create-plate",
+        "--store",
+        source,
+        "--project-id",
+        source_project,
+        "--workspace-id",
+        source_workspace,
+        "--width",
+        "800",
+        "--length",
+        "400",
+        "--thickness",
+        "8",
+    ]);
+    let opened = json(&["open-revision", "--store", source]);
+    let revision = opened
+        .get("revision_id")
+        .unwrap()
+        .string()
+        .unwrap()
+        .to_owned();
+    for (id, at) in [(first, "0,0,0"), (second, "3000,0,0")] {
+        run(&[
+            "connect-project",
+            "--store",
+            coord,
+            "--project-id",
+            coord_project,
+            "--workspace-id",
+            coord_workspace,
+            "--source-store",
+            source,
+            "--source-project",
+            source_project,
+            "--source-revision",
+            &revision,
+            "--connection-id",
+            id,
+            "--label",
+            "again",
+            "--translation",
+            at,
+            "--orientation",
+            "0,0,0,1",
+        ]);
+    }
+
+    let shot = root.join("repeated.png");
+    let reply = json(&[
+        "screenshot-view",
+        "--store",
+        coord,
+        "--out",
+        shot.to_str().unwrap(),
+    ]);
+    assert_eq!(reply.get("elements").unwrap().unsigned().unwrap(), 1);
+    assert!(reply.get("warning").is_err(), "{reply:?}");
+    let connections = reply.get("connections").unwrap().array().unwrap();
+    assert_eq!(connections.len(), 2);
+    let drawn = |c: &beamcraft_json::Json| {
+        (
+            c.get("drawn").unwrap().boolean().unwrap(),
+            c.get("elements").unwrap().unsigned().unwrap(),
+            c.get("alignment").unwrap().string().unwrap().to_owned(),
+        )
+    };
+    assert_eq!(drawn(&connections[0]), (true, 1, "known".to_owned()));
+    assert_eq!(drawn(&connections[1]), (false, 0, "known".to_owned()));
+    assert!(reply.get("lit_pixels").unwrap().unsigned().unwrap() > 200);
+    // The export reports the same explicit state and the first drawn occurrence.
+    let bundle = root.join("view.bundle");
+    let reply = json(&[
+        "export-view",
+        "--store",
+        coord,
+        "--out",
+        bundle.to_str().unwrap(),
+    ]);
+    assert_eq!(reply.get("elements").unwrap().string().unwrap(), "1");
+    let connections = reply.get("connections").unwrap().array().unwrap();
+    assert!(connections[0].get("drawn").unwrap().boolean().unwrap());
+    assert!(!connections[1].get("drawn").unwrap().boolean().unwrap());
+    assert_eq!(
+        connections[1].get("elements").unwrap().unsigned().unwrap(),
+        0
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}

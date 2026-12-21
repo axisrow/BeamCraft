@@ -699,6 +699,8 @@ pub struct StoreViewFacts {
     pub meshes: usize,
     /// Authored plates without supported geometry.
     pub skipped_plates: Vec<String>,
+    /// The coordination connections of the head, with whether each is drawn (issue 855).
+    pub connections: Vec<crate::plate::ConnectionView>,
 }
 
 /// The bundle and facts of one verified store head.
@@ -762,6 +764,7 @@ fn build_store_view(
             .iter()
             .map(|plate| plate.authored.id.to_string())
             .collect(),
+        connections: inspection.connections.clone(),
     };
     let guides = include_guides
         .then(|| crate::view::guides(&inspection))
