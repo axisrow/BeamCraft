@@ -369,8 +369,9 @@ fn memory_pressure_holds_a_queued_gate_before_any_stage() {
     let t = Temp::new();
     let a = repo(&t.0, "alice");
     let mut cmd = command(&a, &["check", "--wait", "--base", "HEAD"]);
-    // Swap in use over the default ceiling; the hook can only add a hold.
+    // Compressor and swap in use over the default ceilings; the hooks can only add a hold.
     cmd.env("BEAMCRAFT_GATE_TEST_SWAP_USED", "14G");
+    cmd.env("BEAMCRAFT_GATE_TEST_COMPRESSOR_USED", "8G");
     let mut child = cmd.spawn().unwrap();
     let log = said(&mut child, "memory pressure");
     let view = queue(&a, "--list");
@@ -390,9 +391,14 @@ fn memory_pressure_holds_a_queued_gate_before_any_stage() {
     // Released before any assertion, so a failing one leaves no waiting runner behind.
     queue(&a, "--release");
     refused(child.wait_with_output().unwrap(), "request is gone");
-    assert!(log.contains("over the 13.50G ceiling"), "{log}");
     assert!(
-        view.contains("waiting for memory pressure to ease"),
+        log.contains("compressor 8.00G, over the 6.00G ceiling")
+            && log.contains("over the 13.50G ceiling"),
+        "{log}"
+    );
+    assert!(
+        view.contains("waiting for memory pressure to ease")
+            && view.contains("compressor 8.00G"),
         "{view}"
     );
     assert!(untouched, "a stage started under memory pressure");
