@@ -127,6 +127,8 @@ fn positioned(child: &mut std::process::Child, n: usize) {
     }
 }
 
+// Reads the runner's stderr until a line says `text`; its one caller waits for the quiet window.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn said(child: &mut std::process::Child, text: &str) -> String {
     use std::io::{BufRead, BufReader};
     let mut stream = BufReader::new(child.stderr.as_mut().unwrap());
