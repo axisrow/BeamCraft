@@ -5,6 +5,9 @@ use crate::{
     Result, capture, fail, git, process, queue, read,
     report::{self, NEXTEST_VERSION, Os, Report, Scope, Stage, oid},
 };
+// Only the macOS probe answers quietly; elsewhere the import would sit unused.
+#[cfg(target_os = "macos")]
+use crate::capture_quiet;
 use quick_xml::{Reader, events::Event};
 use serde_json::Value;
 use std::ffi::OsStr;
@@ -148,6 +151,62 @@ pub fn max_jobs(value: Option<&OsStr>) -> Result<Option<u32>> {
             "BEAMCRAFT_GATE_MAX_JOBS must be a positive integer, not {text:?}"
         )),
     }
+}
+
+/// Parses a Low Power Mode probe response: `Some(true)` only for an explicit "on".
+/// The sysctl form answers with a bare `0`/`1`; `pmset -g` prints a
+/// `lowpowermode <0|1>` settings line. Anything unreadable means the probe cannot
+/// tell, which never refuses a gate. macOS compiles it for its probe; other
+/// platforms compile it only into unit-test builds, where its tests call it.
+#[cfg(any(target_os = "macos", test))]
+fn low_power_on(response: &str) -> Option<bool> {
+    match response.trim() {
+        "0" => Some(false),
+        "1" => Some(true),
+        _ => response.lines().find_map(|line| {
+            let mut parts = line.split_whitespace();
+            (parts.next() == Some("lowpowermode")).then(|| parts.next() == Some("1"))
+        }),
+    }
+}
+
+/// Whether this macOS machine reports Low Power Mode, which roughly doubles test
+/// wall time and kills a run at the global budget with most tests never started.
+/// The sysctl OID exists on older releases; macOS 26 answers only through `pmset`.
+/// A missing OID or an unreadable probe is not evidence of throttling. Both probes
+/// fail quietly: a missing OID is an answer, not a diagnostic for the gate output.
+#[cfg(target_os = "macos")]
+fn throttled() -> bool {
+    if let Ok(value) = capture_quiet(Command::new("sysctl").args(["-n", "kern.lowpowermode"])) {
+        return low_power_on(&value).unwrap_or(false);
+    }
+    if let Ok(settings) = capture_quiet(Command::new("pmset").arg("-g")) {
+        return low_power_on(&settings).unwrap_or(false);
+    }
+    false
+}
+
+/// Other platforms have not shown the throttled-budget failure; follow up only if
+/// it is ever observed there.
+#[cfg(not(target_os = "macos"))]
+fn throttled() -> bool {
+    false
+}
+
+/// Refuses a recorded gate on a machine that cannot meet the fixed execution
+/// budgets, before the first stage runs ([issue #838](https://github.com/axisrow/BeamCraft/issues/838)):
+/// a throttled run used to die at the global budget after ten wasted minutes.
+/// Asked before queueing and again under the lock after a queue wait, so the
+/// verdict always reflects the machine that would actually run the tests.
+/// `BEAMCRAFT_GATE_TEST_THROTTLED` simulates the refusal in the runner's
+/// conformance fixtures; it can only add a refusal, never mask a real probe.
+pub(crate) fn refuse_throttled_machine() -> Result<()> {
+    if throttled() || std::env::var_os("BEAMCRAFT_GATE_TEST_THROTTLED").is_some() {
+        return fail(
+            "machine appears throttled (macOS Low Power Mode is on); record the gate on normal power",
+        );
+    }
+    Ok(())
 }
 
 /// Puts a child below interactive work while it keeps every core. macOS schedules by QoS class
@@ -646,6 +705,7 @@ pub fn check(
 
 /// Everything a gate needs before its first stage, asked without taking the lock.
 fn preflight(root: &Path, options: &Options, jobs: Option<u32>) -> Result<()> {
+    refuse_throttled_machine()?;
     source(root, options)?;
     report_file(root, options)?;
     tool_versions(root, jobs)?;
@@ -741,6 +801,7 @@ fn stages(
 ) -> Result<(PathBuf, Report)> {
     let (before, base, scope, why) = source(root, &options)?;
     eprintln!("gate: scope {}: {why}", scope.name());
+    refuse_throttled_machine()?;
     let report_path = report_file(root, &options)?;
     let output = report_path
         .parent()
@@ -999,4 +1060,27 @@ pub fn ci_test(root: &Path, output: &Path, archive: &Path, partition: &str) -> R
         return fail("CI partition failed or did not produce complete evidence");
     }
     Ok(())
+}
+
+// The parser compiles into unit-test builds on every platform, so these tests run
+// wherever the workspace tests do; plain library builds on other platforms compile
+// it out, which keeps their dead-code check clean.
+#[cfg(test)]
+mod throttle_probe {
+    use super::low_power_on;
+
+    #[test]
+    fn an_explicit_answer_is_parsed_and_noise_stays_unreadable() {
+        assert_eq!(low_power_on("1"), Some(true));
+        assert_eq!(low_power_on("0\n"), Some(false));
+        assert_eq!(low_power_on(" lowpowermode         1"), Some(true));
+        assert_eq!(low_power_on(" lowpowermode         0"), Some(false));
+        assert_eq!(
+            low_power_on("AC Power:\n lowpowermode         0\n"),
+            Some(false)
+        );
+        assert_eq!(low_power_on("unknown oid"), None);
+        assert_eq!(low_power_on(""), None);
+        assert_eq!(low_power_on("lowpowermode"), Some(false));
+    }
 }
