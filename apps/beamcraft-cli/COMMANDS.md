@@ -1736,9 +1736,9 @@ write.
 ```text
 create-drawing --store ROOT --document-dir DIR --op-id UUID --revision-id UUID --actor-id UUID
     --id UUID --drawing-id UUID --view-id UUID --dimension-id UUID --anchor-a FEATURE_ID
-    --anchor-b FEATURE_ID [--name TEXT] [--view-title TEXT] [--subject UUID]
-    [--plane front|top|right] [--scale N] [--origin X,Y] [--offset MM] [--decimals 0..3]
-    [--timeout-ms MS] [--cancel-after-ms MS]
+    --anchor-b FEATURE_ID [--name TEXT] [--view-title TEXT] [--subject UUID] [--views-file FILE]
+    [--view SELECTOR] [--plane front|top|right] [--scale N] [--origin X,Y] [--offset MM]
+    [--decimals 0..3] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### refresh-drawing
@@ -1749,8 +1749,9 @@ write.
 refresh-drawing --store ROOT --document-dir DIR --expected-head UUID --op-id UUID
     --revision-id UUID --actor-id UUID --id UUID --drawing-id UUID --view-id UUID
     --dimension-id UUID --anchor-a FEATURE_ID --anchor-b FEATURE_ID [--name TEXT]
-    [--view-title TEXT] [--subject UUID] [--plane front|top|right] [--scale N] [--origin X,Y]
-    [--offset MM] [--decimals 0..3] [--timeout-ms MS] [--cancel-after-ms MS]
+    [--view-title TEXT] [--subject UUID] [--views-file FILE] [--view SELECTOR]
+    [--plane front|top|right] [--scale N] [--origin X,Y] [--offset MM] [--decimals 0..3]
+    [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### edit-drafting

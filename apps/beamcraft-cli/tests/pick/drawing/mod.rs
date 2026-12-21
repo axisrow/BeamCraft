@@ -11,6 +11,7 @@ mod archive;
 mod derived;
 mod drafting;
 mod export;
+mod from_view;
 mod lifecycle;
 mod print;
 mod projection;

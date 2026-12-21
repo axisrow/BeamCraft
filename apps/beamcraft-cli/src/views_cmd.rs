@@ -108,7 +108,7 @@ fn element_id(text: &str) -> Run<ElementId> {
 /// Reads the session file; a missing or empty file is an empty book when `allow_missing`. The
 /// file is a views layer (W01); a legacy JSON sidecar still reads, and the next save rewrites
 /// it in the layer form.
-fn load(path: &str, allow_missing: bool) -> Run<ViewBook> {
+pub(crate) fn load(path: &str, allow_missing: bool) -> Run<ViewBook> {
     let bytes = match read_file(path, FILE_CAP) {
         Ok(bytes) => bytes,
         Err(ErrorCode::NotFound) if allow_missing => return Ok(ViewBook::new()),
