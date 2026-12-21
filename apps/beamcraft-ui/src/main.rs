@@ -48,7 +48,7 @@ use beamcraft_ui::app::{App, Source, load_icon};
 use beamcraft_ui::scene::Scene;
 use beamcraft_ui::shell::Shell;
 use beamcraft_ui::stats::Stats;
-use beamcraft_ui::{Error, colour_sets, json_string, metrics, perf, screenshot, source};
+use beamcraft_ui::{Error, colour_sets, exit, json_string, metrics, perf, screenshot, source};
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -238,6 +238,7 @@ fn run() -> Result<Option<(String, u8)>, Error> {
                 && !map.contains_key("--screenshot")
                 && !map.contains_key("--actor-id") =>
         {
+            exit::set_interactive(SHOT.get().is_none());
             start_page(config_dir, samples, stats)?;
             return shot_reply();
         }
@@ -355,25 +356,27 @@ fn run() -> Result<Option<(String, u8)>, Error> {
         };
         // The project grids ride the screenshot like the window's (issue 543); `--grids false`
         // leaves them out of both the picture and the fit. A source IFC file carries no
-        // project grids: they belong to a store, so only the model is drawn and fitted.
-        let (snapshot, grids) = if let Some(source) = &ifc_source {
+        // project grids: they belong to a store, so only the model is drawn and fitted. The
+        // coordination connections of the head ride the reply (issue 855); a source file has
+        // none.
+        let (snapshot, grids, connections) = if let Some(source) = &ifc_source {
             if map.get("--grids").map(String::as_str) == Some("true") {
                 return Err(usage());
             }
             (
                 source::load_source(source)?,
                 beamcraft_ui::grid::GridScene::default(),
+                Vec::new(),
             )
         } else {
             let store = store.as_deref().ok_or_else(usage)?;
-            match map.get("--grids").map(String::as_str) {
-                None | Some("true") => source::load_with_grids(store)?,
-                Some("false") => (
-                    source::load_store(store)?,
-                    beamcraft_ui::grid::GridScene::default(),
-                ),
+            let with_grids = match map.get("--grids").map(String::as_str) {
+                None | Some("true") => true,
+                Some("false") => false,
                 Some(_) => return Err(usage()),
-            }
+            };
+            let view = source::load_screenshot_view(store, with_grids)?;
+            (view.snapshot, view.grids, view.connections)
         };
         if let Some(expected) = expected_manifest
             && snapshot.pin().revision() != expected
@@ -478,6 +481,7 @@ fn run() -> Result<Option<(String, u8)>, Error> {
             background,
             &annotations,
             &stats,
+            &connections,
         )?
         .to_json();
         return Ok(Some((saved, 0)));
@@ -499,6 +503,9 @@ fn run() -> Result<Option<(String, u8)>, Error> {
         config_dir,
     };
     let perf_run = plan.is_some();
+    // The exit line is this window's reply only when no scripted reply replaces it: a perf run
+    // prints its report, a `--window-shot` run prints `screenshot_saved` (issue 849).
+    exit::set_interactive(!perf_run && SHOT.get().is_none());
     window(
         egui::ViewportBuilder::default().with_inner_size([1400.0, 900.0]),
         Box::new(move |cc| {
@@ -624,7 +631,15 @@ fn main() -> ExitCode {
             println!("{json}");
             ExitCode::from(code)
         }
-        Ok(None) => ExitCode::SUCCESS,
+        // The interactive window ended normally: its last stdout line tells a launcher whether
+        // the user quit, so a quiet exit (code 0, no line) cannot be mistaken for anything
+        // (issue 849). `on_exit` printed it already when the teardown reached the app.
+        Ok(None) => {
+            if !exit::printed() {
+                println!("{}", exit::exit_line());
+            }
+            ExitCode::SUCCESS
+        }
         // Keep the model's diagnostic in the public screenshot reply.
         Err(Error::Rejected(r)) => {
             let code = json_string(&r.code);
