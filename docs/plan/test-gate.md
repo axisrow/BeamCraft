@@ -74,6 +74,16 @@ On the shared machine, run the recorded gate in a quiet window: the recorded evi
 failure to date is a loaded run (#738 R7). Quiet-window discipline applies before
 publishing receipts.
 
+A machine that cannot meet these budgets is refused up front instead of dying at the global
+budget with most tests never started ([issue #838](https://github.com/axisrow/BeamCraft/issues/838)).
+Before the first stage, and again after a queue wait, the runner probes macOS Low Power Mode
+(`kern.lowpowermode`, falling back to `pmset -g` when the OID is absent on newer releases) and
+fails in seconds with an explicit throttle verdict: "record the gate on normal power".
+Overnight and throttled gates are forbidden by default, and the gate now enforces that itself.
+An unreadable probe is not evidence of throttling and never refuses; the runner's conformance
+fixtures simulate the refusal with `BEAMCRAFT_GATE_TEST_THROTTLED`, which can only add a
+refusal.
+
 Timeouts fail, terminate the affected process tree, and retain available diagnostics. Keep the
 per-test and global nextest settings in versioned profiles. Changing budgets requires review;
 the runner must not silently relax them on slow hardware or infer a new budget from failures.
