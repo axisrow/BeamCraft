@@ -127,6 +127,114 @@ pub(crate) fn report_with(result: Run<Json>, mut diagnostics: Vec<Json>) -> (Jso
 #[cfg(test)]
 mod tests {
     use super::*;
+    use beamcraft_host::storage::BlobStore;
+    use beamcraft_json::Limits;
+    use std::collections::BTreeMap;
+
+    /// A store of this test process under the package's `target` (the pattern of the
+    /// `revision.rs` unit tests), removed when dropped.
+    struct Store(std::path::PathBuf);
+
+    impl Store {
+        fn new(label: &str) -> Self {
+            let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("target")
+                .join("landed-write-unit")
+                .join(format!("{}-{label}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn root(&self) -> String {
+            self.0.to_str().unwrap().to_owned()
+        }
+    }
+
+    impl Drop for Store {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Repeats in place the first `layers` list below `value` — the list a write reply
+    /// carries for its revision, wherever that reply keeps it — often enough to pass the
+    /// reply token budget (9 tokens per layer entry, 65 536 in all). Answers whether a list
+    /// was found.
+    fn grow_layers(value: &mut Json) -> bool {
+        match value {
+            Json::Object(entries) => {
+                if let Some(Json::Array(layers)) = entries.get_mut("layers") {
+                    assert!(!layers.is_empty(), "the revision lists its layers");
+                    let first = layers.clone();
+                    for _ in 0..8_191 {
+                        layers.extend(first.iter().cloned());
+                    }
+                    return true;
+                }
+                entries.values_mut().any(grow_layers)
+            }
+            Json::Array(items) => items.iter_mut().any(grow_layers),
+            _ => false,
+        }
+    }
+
+    /// The one answer of a session line.
+    fn one_answer(answers: &[(Json, u8)]) -> (Json, u8) {
+        match answers {
+            [(reply, exit)] => (reply.clone(), *exit),
+            other => panic!("one answer per line, got {other:?}"),
+        }
+    }
+
+    fn line(tokens: &[&str]) -> Vec<String> {
+        tokens.iter().map(|token| (*token).to_owned()).collect()
+    }
+
+    /// The line that replaces `reply` at the reply wall: the write landed, so the line says
+    /// committed with exit 0, carries the ids of the write it replaces and names an
+    /// operation the store resolves to that write.
+    fn assert_landed_at_the_wall(reply: &Json, landed: bool, blobs: &BlobStore) {
+        assert!(
+            reply.encode(&Limits::DEFAULT).is_ok(),
+            "the small store's reply fits: {reply:?}"
+        );
+        let mut walled = reply.clone();
+        assert!(
+            grow_layers(&mut walled),
+            "a write reply lists the layers of its revision: {reply:?}"
+        );
+        assert!(walled.encode(&Limits::DEFAULT).is_err());
+        let (line, exit) = over_budget_reply(&walled, landed);
+        assert_eq!(exit, 0);
+        let line = beamcraft_json::decode(line.as_bytes(), &Limits::DEFAULT).unwrap();
+        assert_eq!(line.get("outcome").unwrap(), &Json::text("committed"));
+        assert_eq!(line.get("code").unwrap(), &Json::text("LIMIT_EXCEEDED"));
+        let revision = reply.get("revision").unwrap();
+        for (key, expected) in [
+            ("op_id", reply.get("op_id").ok()),
+            ("revision_id", revision.get("revision_id").ok()),
+            ("sequence", revision.get("sequence").ok()),
+        ] {
+            let expected = expected
+                .filter(|expected| **expected != Json::Null)
+                .unwrap_or_else(|| panic!("the real reply carries {key}: {reply:?}"));
+            assert_eq!(line.get(key).unwrap(), expected, "{key}");
+        }
+        let op = line.get("op_id").unwrap().string().unwrap();
+        let resolved = crate::revision::outcome(blobs, &BTreeMap::from([("--op-id", op)])).unwrap();
+        assert_eq!(
+            resolved.get("outcome").unwrap(),
+            &Json::text("outcome_committed")
+        );
+        assert_eq!(
+            resolved.get("revision_id").unwrap(),
+            line.get("revision_id").unwrap()
+        );
+        assert_eq!(
+            resolved.get("sequence").unwrap(),
+            line.get("sequence").unwrap()
+        );
+    }
 
     #[test]
     fn every_error_code_keeps_its_outcome_and_process_status() {
@@ -294,5 +402,66 @@ mod tests {
         assert!(!session_write_landed(Some("inspect-elements"), 0, false));
         assert!(!session_write_landed(Some("batch-commit"), 2, true));
         assert!(!session_write_landed(None, 0, false));
+    }
+
+    /// The landed line against real replies. Three writes of one small store — the
+    /// one-process shape, a session write outside any batch and the commit of a session
+    /// batch — run in-process through the dispatch the CLI and the session use. Each reply
+    /// is grown to the reply wall the way a store grows it (its layer list), and the line
+    /// that replaces it must say committed, carry the ids of the write it replaces and
+    /// name an operation `inspect-revision-outcome` resolves: a client that reads the line
+    /// can tell a landed write from a refused one (issue 865). The tests above pin the
+    /// function on a hand-written shape; this one pins where real replies keep the ids.
+    #[test]
+    fn real_landed_writes_answer_committed_with_resolvable_ids_at_the_wall() {
+        use beamcraft_host::revision::RevisionStore;
+        use std::ffi::OsString;
+
+        steel::layer::install();
+        let store = Store::new("wall");
+        let blobs = BlobStore::new(&store.0).unwrap();
+        let plate = ["--thickness", "10", "--width", "100", "--length", "50"];
+        let at = |x: &str| format!("{x},0,0");
+
+        // The one-process shape, through the dispatch `main` prints for a one-shot command.
+        // Its print site decides `landed` from the registry word and the exit (`main.rs`).
+        let word = OsString::from("create-plate");
+        let mut args = vec![
+            word.clone(),
+            OsString::from("--store"),
+            OsString::from(store.root()),
+        ];
+        args.extend(plate.iter().map(|token| OsString::from(*token)));
+        args.extend([OsString::from("--translation"), OsString::from(at("0"))]);
+        let (reply, exit) = crate::dispatch(registry::route(&word), &args);
+        assert_eq!(exit, 0, "{reply:?}");
+        assert_landed_at_the_wall(&reply, true, &blobs);
+
+        // The session: a write outside any batch, then a batch whose commit lands. A session
+        // line names the session's own store, as every command line does.
+        let revisions = RevisionStore::new(blobs.clone());
+        let mut session = crate::session_cmd::Session::new(&revisions, store.root());
+        let session_plate = |x: &str| {
+            let mut tokens = line(&["create-plate", "--store"]);
+            tokens.push(store.root());
+            tokens.extend(plate.iter().map(|token| (*token).to_owned()));
+            let at = at(x);
+            tokens.extend(line(&["--translation", at.as_str()]));
+            tokens
+        };
+        let (reply, exit) = one_answer(&session.run_line(session_plate("1000")));
+        assert_eq!(exit, 0, "{reply:?}");
+        assert!(session_write_landed(Some("create-plate"), exit, false));
+        assert_landed_at_the_wall(&reply, true, &blobs);
+
+        assert_eq!(one_answer(&session.run_line(line(&["batch-open"]))).1, 0);
+        let (drafted, exit) = one_answer(&session.run_line(session_plate("2000")));
+        assert_eq!(exit, 0, "{drafted:?}");
+        // The drafted write has landed nowhere yet, so its line keeps the rejected wording.
+        assert!(!session_write_landed(Some("create-plate"), exit, true));
+        let (reply, exit) = one_answer(&session.run_line(line(&["batch-commit"])));
+        assert_eq!(exit, 0, "{reply:?}");
+        assert!(session_write_landed(Some("batch-commit"), exit, true));
+        assert_landed_at_the_wall(&reply, true, &blobs);
     }
 }
