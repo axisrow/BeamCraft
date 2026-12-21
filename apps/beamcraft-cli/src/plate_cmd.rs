@@ -172,6 +172,7 @@ const DEFINE_MATERIAL_OPTIONS: &[&str] = &[
     "--library",
     "--environment",
     "--designation",
+    "--op-id",
     "--revision-id",
     "--actor-id",
     "--project-id",
@@ -205,6 +206,7 @@ const DEFINE_PROFILE_OPTIONS: &[&str] = &[
     "--library",
     "--environment",
     "--user-library",
+    "--op-id",
     "--revision-id",
     "--actor-id",
     "--project-id",
@@ -225,6 +227,7 @@ const DEFINE_FASTENER_OPTIONS: &[&str] = &[
     "--fastener-library",
     "--designation",
     "--name",
+    "--op-id",
     "--revision-id",
     "--actor-id",
     "--project-id",
@@ -1076,6 +1079,13 @@ fn define_command(
         Some(text) => RevisionId::parse(text).map_err(crate::plate_cmd::context_id_error)?,
         None => RevisionId::from_uuid(fresh()?),
     };
+    // The operation id is the replay key (#854): a given one makes the definition command
+    // addressable, so a retried script or a session batch answers the same operation with
+    // the same identity instead of a fresh random one.
+    let op_id = match given("--op-id") {
+        Some(text) => OpId::parse(text).map_err(crate::plate_cmd::context_id_error)?,
+        None => OpId::from_uuid(fresh()?),
+    };
     let actor = match given("--actor-id") {
         Some(text) => Uuid7::parse(text).map_err(Refusal::from)?,
         None => Uuid7::parse(&fresh()?.to_string()).map_err(Refusal::from)?,
@@ -1093,7 +1103,7 @@ fn define_command(
         &DefineRequest::new(
             beamcraft_commands::CommandContext {
                 revision_id,
-                op_id: OpId::from_uuid(fresh()?),
+                op_id,
                 actor,
                 project,
                 workspace,

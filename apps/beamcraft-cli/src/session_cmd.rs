@@ -166,6 +166,7 @@ impl<'a> Session<'a> {
     /// abandons an open batch, the abandonment line after it. Callers decide the transport
     /// (the session prints each; `run-script` collects them into its summary).
     pub(crate) fn run_line(&mut self, tokens: Vec<String>) -> Vec<(Json, u8)> {
+        let tokens = expand_equals_tokens(tokens);
         let word = tokens
             .first()
             .map(|token| token.as_str())
@@ -488,6 +489,51 @@ fn option_value<'a>(tokens: &'a [String], name: &str) -> Option<&'a str> {
         .map(|(_, value)| value.as_str())
 }
 
+/// Splits one `--key=value` token into the option and its value, the pair grammar every
+/// adapter parses (`#854`): a value may itself hold `=`, so only the first splits. `None`
+/// for anything else — a bare option, a value that merely contains `=`, a `--` with an
+/// empty name — passes through untouched.
+fn split_equals(token: &str) -> Option<(&str, &str)> {
+    let rest = token.strip_prefix("--")?;
+    let at = rest.find('=')?;
+    if rest[..at].is_empty() {
+        return None;
+    }
+    Some((&token[..2 + at], &rest[at + 1..]))
+}
+
+/// Expands every `--key=value` token of a session or script line into the option and its
+/// value before dispatch, so the natural spelling answers exactly as the separated pairs.
+pub(crate) fn expand_equals_tokens(tokens: Vec<String>) -> Vec<String> {
+    let mut expanded = Vec::with_capacity(tokens.len());
+    for token in tokens {
+        match split_equals(&token) {
+            Some((key, value)) => {
+                expanded.push(key.to_owned());
+                expanded.push(value.to_owned());
+            }
+            None => expanded.push(token),
+        }
+    }
+    expanded
+}
+
+/// The same expansion for the argv of the one-process CLI; a token that is not text is
+/// passed through, for the adapter to refuse with its own message.
+pub(crate) fn expand_equals_args(args: Vec<OsString>) -> Vec<OsString> {
+    let mut expanded = Vec::with_capacity(args.len());
+    for arg in args {
+        match arg.to_str().and_then(split_equals) {
+            Some((key, value)) => {
+                expanded.push(OsString::from(key));
+                expanded.push(OsString::from(value));
+            }
+            None => expanded.push(arg),
+        }
+    }
+    expanded
+}
+
 fn invalid_session(message: &'static str) -> Refusal {
     Refusal::new(ErrorCode::InvalidArgument, message)
 }
@@ -657,5 +703,35 @@ mod tests {
             Some("01900000-0000-7000-8000-00000000000a")
         );
         assert_eq!(option_value(&line, "--revision-id"), None);
+    }
+
+    #[test]
+    fn an_inline_value_expands_into_the_option_and_its_value() {
+        // The natural `--key=value` spelling (`#854`): the first `=` splits, so a value
+        // that itself holds one stays whole.
+        assert_eq!(
+            expand_equals_tokens(vec![
+                "--contour=-250,0,0;-250,400,0".to_owned(),
+                "--name".to_owned(),
+                "a=b plate".to_owned(),
+            ]),
+            vec!["--contour", "-250,0,0;-250,400,0", "--name", "a=b plate"]
+        );
+        // A bare option, a lone `--` with an empty name and a value token pass through.
+        assert_eq!(
+            expand_equals_tokens(vec![
+                "--width".to_owned(),
+                "--=".to_owned(),
+                "300".to_owned()
+            ]),
+            vec!["--width", "--=", "300"]
+        );
+        // The session's own option grammar accepts the spelling too.
+        assert_eq!(
+            expand_equals_tokens(vec![
+                "--op-id=01900000-0000-7000-8000-00000000000a".to_owned()
+            ]),
+            vec!["--op-id", "01900000-0000-7000-8000-00000000000a"]
+        );
     }
 }

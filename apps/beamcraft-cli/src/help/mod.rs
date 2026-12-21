@@ -28,6 +28,7 @@ mod export;
 mod filters;
 mod grid;
 mod history;
+mod ids;
 mod ifc;
 mod level;
 mod library;
@@ -104,6 +105,7 @@ const SECTIONS: &[&str] = &[
     store::HELP,
     drawing::DOCUMENTS,
     session::HELP,
+    ids::HELP,
 ];
 
 /// Write the same help for no arguments, `--help` and `-h`.
@@ -139,6 +141,7 @@ pub(crate) fn for_family(family: &str) -> String {
         "grid" => &[grid::LINES, grid::UPDATE, grid::QUERIES, grid::MAGNETIC],
         "history" => &[history::HELP],
         "ifc" => &[ifc::HELP],
+        "ids" => &[ids::HELP],
         "level" => &[level::HELP],
         "library" => &[library::HELP],
         "member" => &[member::HELP],
