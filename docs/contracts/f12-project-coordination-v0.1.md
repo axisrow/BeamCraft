@@ -180,15 +180,25 @@ state, not identity placement. Non-rigid scale/shear or unsupported georeferenci
 separate admitted conversion; no implicit best fit, unit guessing or geometric certification.
 
 Display follows the same rules (delivered with issue 855). A view of a coordination store
-(`export-view`, `screenshot-view`, the window) draws every connection whose placement is
-declared: the pinned source revision is decoded and evaluated by the same read and kernel path
-a source store's own view runs, and each element is composed `connection ∘ element` into the
-parent frame. A connection whose alignment is unknown draws nothing and is listed as `unknown`
-in the view replies — an explicit unavailable state, never invisible geometry and never an
-identity placement. Drawn pinned elements are read-only and selectable: a write aimed at one
-is `FOREIGN_READ_ONLY` (PC-OWN-002), not a local miss. `connect-project` names the project it
-writes into: a call without `--project-id` and `--workspace-id` is refused with
-`INVALID_ARGUMENT` naming both options, never answered with a generated identity.
+(`export-view`, `screenshot-view`, the window) draws a connection whose placement is declared:
+the pinned source revision is decoded and evaluated by the same read and kernel path a source
+store's own view runs, and each element is composed `connection ∘ element` into the parent
+frame. The view replies list every connection with its alignment (`known` or `unknown`), a
+`drawn` flag and its drawn element count. A connection whose alignment is unknown draws
+nothing and is listed as `unknown` with 0 elements — an explicit unavailable state, never
+invisible geometry and never an identity placement. A connection whose element identities are
+already taken by drawn content also draws nothing and is listed with `alignment: known`,
+`drawn: false` and 0 elements: this arises for a repeated placement of one source
+(PC-ID-002's two occurrences) or a local element authored over a pinned id. The store's own
+content and the first connection in descriptor order stay drawn, and the store stays fully
+inspectable — the state is explicit, never a refusal of the view. Occurrence identities are
+not modelled in the display snapshot yet, so a repeated occurrence cannot carry its own drawn
+identity; a dedicated occurrence identity is future work. Drawn pinned elements are read-only
+and selectable: a write aimed at one is `FOREIGN_READ_ONLY` (PC-OWN-002), not a local miss.
+`connect-project` names the project it writes into: a call without `--project-id` and
+`--workspace-id` is refused with `INVALID_ARGUMENT` naming both options, never answered with
+a generated identity; every other descriptor-writing command records a fresh descriptor under
+the store's own base identity, never under a generated one.
 
 **PC-STATE-001.** Report resource completeness, compatibility, frame availability and engineering
 validation separately. A loaded viewport alone proves none of the other three. A partially
