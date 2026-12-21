@@ -69,9 +69,10 @@ impl State {
 }
 
 /// The machine a gate is admitted into. Load is what a waiter sees; memory is what kills a run
-/// (issue #870). Memory is read twice, because either reading alone misleads on the shared Mac:
-/// the compressor matched every recorded budget death (6–11 GB), while swap in use also sits at
-/// 11–13 GB on an idle machine. One setting, [`admission`], holds the ceilings.
+/// (issue #870). Memory is read twice, because neither reading alone separates a death from an
+/// idle day on the shared Mac: the recorded budget deaths ran at 6–11 GB of compressor and
+/// 11–14 GiB of swap, and an idle machine keeps 8–9 GiB and 11–13 GiB of the same readings.
+/// One setting, [`admission`], holds the ceilings.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Admission {
     /// Ceiling on the one-minute load average.
@@ -85,15 +86,15 @@ pub struct Admission {
 }
 
 impl Admission {
-    /// The load ceilings the queue always had; a compressor below every recorded budget death
-    /// (6–11 GB); and swap above the band an idle machine keeps: on the shared Mac, stale pages
-    /// hold swap at 11–13 GiB while the machine sits unused, and every recorded budget death ran
-    /// at 11–14 GiB. The compressor is the primary ceiling and swap the passive second: swap
-    /// alone cannot tell a death from an idle day, so it stops only real starvation.
+    /// The load ceilings the queue always had, and memory ceilings above what an idle machine
+    /// keeps: on the shared Mac an idle day holds 8–9 GiB of compressor and 11–13 GiB of swap,
+    /// so each ceiling stops only the readings no idle machine reaches and both are calibrated
+    /// per machine through `BEAMCRAFT_GATE_ADMISSION`. The compressor is the primary ceiling
+    /// and swap the passive second.
     pub const DEFAULT: Self = Self {
         load1: 4.0,
         load5: 5.0,
-        compressor: 6 * GIB,
+        compressor: 10 * GIB,
         swap: 13_824 * 1024 * 1024,
     };
 

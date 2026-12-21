@@ -129,16 +129,19 @@ owner order 2026-12-21, recalibrated the same day by
 [#876](https://github.com/axisrow/BeamCraft/issues/876)). Load is what a waiter sees, but every
 recorded budget death on the shared machine ran with the compressor holding 6–11 GB, and none of
 them was distinguishable from an idle machine by the other readings. The quiet window therefore
-holds a gate while the compressor is over its 6 GiB ceiling, read from `vm_stat`, or swap in use
-is over its 13.5 GiB ceiling, next to the two load averages, with the same three spaced probes
-and without losing its place; the log and `queue --list` name memory pressure and the ceiling
-the reading crossed. A gate that fails with only budget-killed tests while either peak crossed
-its ceiling is recorded as a `memory-pressure` outcome, never as a failing change. A run with
-any real failure stays a failed gate, whatever the machine was doing. The ceilings live in one
-setting, `BEAMCRAFT_GATE_ADMISSION`. Neither memory reading alone separates a death from an
-idle day, which is why there are two: swap sits at 11–13 GiB on an idle machine, so its ceiling
-stops only real starvation and stays passive, and the free-memory percentage reported 35% free
-while the machine was killing runs. A gate outside the queue, the no-PR sync gate included,
+holds a gate while the compressor is over its 10 GiB ceiling, read from `vm_stat`, or swap in
+use is over its 13.5 GiB ceiling, next to the two load averages, with the same three spaced
+probes and without losing its place; the log and `queue --list` name memory pressure and the
+ceiling the reading crossed. A gate that fails with only budget-killed tests while either peak
+crossed its ceiling is recorded as a `memory-pressure` outcome, never as a failing change. A run
+with any real failure stays a failed gate, whatever the machine was doing. The ceilings live in
+one setting, `BEAMCRAFT_GATE_ADMISSION`. Neither memory reading alone separates a death from an
+idle day, which is why there are two: on the idle shared Mac swap sits at 11–13 GiB and the
+compressor at 8–9 GiB, and the recorded deaths overlap those bands, so each ceiling stops only
+readings no idle machine reaches and both are calibrated per machine (the owner's calibration of
+2026-12-22 set the compressor default at 10 GiB after a measured idle band of 7.83–9.09 GiB);
+the free-memory percentage reported 35% free while the machine was killing runs. A gate outside
+the queue, the no-PR sync gate included,
 opts into the same ceilings with `check --guard`, which refuses before any stage. No budget
 moves, and the runner does not stretch one for a pressed machine. The thresholds, the probe and
 the failure modes of the readings are specified in `tools/test-gate/README.md`.

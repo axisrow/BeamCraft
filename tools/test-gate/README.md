@@ -261,9 +261,9 @@ averages, the compressor and the swap, and a failed run is named for what killed
   the compressor is below its ceiling **and** swap in use is below its ceiling. A hot reading of
   any of them resets the streak; the gate keeps its place, and the log names every ceiling the
   reading crossed:
-  `gate: memory pressure: compressor 9.15G, over the 6.00G ceiling (load 1.20/2.30), holding; 0 of 3 calm probes`.
-  `queue --list` shows that waiter as `waiting for memory pressure to ease: compressor 9.15G,
-  over the 6.00G ceiling`. The compressor comes
+  `gate: memory pressure: compressor 10.40G, over the 10.00G ceiling (load 1.20/2.30), holding; 0 of 3 calm probes`.
+  `queue --list` shows that waiter as `waiting for memory pressure to ease: compressor 10.40G,
+  over the 10.00G ceiling`. The compressor comes
   from `vm_stat` on macOS (`Pages occupied by compressor` times its page size); swap from
   `sysctl vm.swapusage` on macOS and `/proc/meminfo` on Linux. Where a reading cannot be taken
   it is no evidence of pressure, as on Windows, which has no probe.
@@ -272,15 +272,18 @@ averages, the compressor and the swap, and a failed run is named for what killed
 
   | Reading | What it showed | Failure mode |
   | --- | --- | --- |
-  | Compressor | 6–11 GB in every recorded budget death; 9–10.4 GiB while the machine was killing runs | none observed; high in every death and low on an idle machine |
+  | Compressor | 6–11 GB in every recorded budget death; 8–9 GiB on an idle machine (measured 2026-12-21/22) | barely separates a death from an idle day: the bands overlap, so its ceiling sits above the idle band and only a reading no idle machine reaches holds a gate; calibrate it per machine |
   | Swap in use | 11–13 GiB while the machine sat idle; the recorded deaths ran at 11–14 GiB | cannot tell a death from an idle day: stale pages keep swap high for hours, so a low ceiling holds every gate while nothing is wrong |
   | Free memory (`memory_pressure -Q`) | 35% free while the compressor held 10.4 GiB and the machine was killing runs | lies when the compressor is large: compressed pages stay occupied but the percentage counts them as headroom |
 
-  The compressor at 6 GiB is therefore the primary ceiling. Swap stays as the passive second at
-  13.5 GiB, above the idle band, which only real starvation crosses — such as the run of
-  2026-12-21 that peaked at 14.24 GiB with 16 tests killed and none failing on its own.
+  The compressor is therefore the primary ceiling, at 10 GiB by the owner's calibration of
+  2026-12-22 — the measured idle band of 7.83–9.09 GiB rules out anything lower. Swap stays as
+  the passive second at 13.5 GiB, above the idle band, which only real starvation crosses —
+  such as the run of 2026-12-21 that peaked at 14.24 GiB with 16 tests killed and none failing
+  on its own. Neither ceiling proves what killed a run on its own; judged together with the
+  budget kills, they stop admitting gates into conditions that kill them.
 - **One setting for the ceilings.**
-  `BEAMCRAFT_GATE_ADMISSION="load1=4,load5=5,compressor=6G,swap=13.5G"`. Each pair replaces one
+  `BEAMCRAFT_GATE_ADMISSION="load1=4,load5=5,compressor=10G,swap=13.5G"`. Each pair replaces one
   default; `compressor` and `swap` are byte counts with an optional `K`, `M`, `G` or `T`. A name
   or a value the gate does not recognise stops it instead of lifting a ceiling. The
   `peak_compressor` and `peak_swap` fields of each `runs.log` line show what gates actually
