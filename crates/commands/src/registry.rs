@@ -1635,17 +1635,24 @@ pub const COMMANDS: &[Command] = &[
         "coordination",
         "connect-project",
         Access::Write,
-        Ids::Common,
+        // Issue 855: the project and workspace identities are the command's required
+        // parameters, not optional common ids.
+        Ids::None,
         &[
             req("--store", "ROOT"),
             req("--source-store", "ROOT"),
             req("--source-project", "UUID"),
             req("--source-revision", "UUID"),
             req("--label", "TEXT"),
+            req("--project-id", "UUID"),
+            req("--workspace-id", "UUID"),
             opt("--scope", "whole|CODE"),
             opt("--connection-id", "UUID"),
             opt("--translation", "X,Y,Z"),
             opt("--orientation", "X,Y,Z,W"),
+            opt("--op-id", "UUID"),
+            opt("--revision-id", "UUID"),
+            opt("--actor-id", "UUID"),
         ],
     ),
     entry(

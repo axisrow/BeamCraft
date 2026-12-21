@@ -168,6 +168,13 @@ beamcraft-ui --store ROOT --perf-run PLAN [--samples 1|4]
   follow the same resolved point as the final click. Supported member body previews use the engine.
   Move/Copy/Delete also use direct modelling actions, while their existing verified command
   adapters remain internal. See [the design note](../../docs/design/v06-properties-interactive-creation.md).
+- While the interactive window is up, the process stays silent. When it ends because the user
+  quit, its last stdout line is one JSON object: `{"outcome":"window_closed","by":"user",
+  "cause":"close_button"}` for the close button (or any close request the window saw) and
+  `..."cause":"quit_command"` for Cmd+Q or a menu quit. A cause that could not be established
+  prints `"cause":"unknown"` and never claims `"by":"user"`. A panic keeps its message and a
+  non-zero exit status, a signal leaves no line at all, and `--screenshot`, `--metrics`,
+  `--perf-run` and `--window-shot` print exactly their own replies instead (issue 849).
 - `--metrics` renders offscreen without a window and prints one JSON object (adapter, scene size,
   upload, per-frame median and p95). `--synthetic` measures synthetic kernel plates for scale.
   `--screenshot FILE` renders one fitted frame the same way and writes `FILE` as a PNG (created

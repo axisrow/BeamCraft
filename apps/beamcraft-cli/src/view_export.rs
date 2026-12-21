@@ -289,6 +289,31 @@ fn run_store(store: &str, out: &str) -> Result<Output, Refusal> {
                 "skipped_plates",
                 Json::Array(facts.skipped_plates.into_iter().map(Json::text).collect()),
             ),
+            (
+                "connections",
+                Json::Array(
+                    facts
+                        .connections
+                        .iter()
+                        .map(|connection| {
+                            Json::object([
+                                ("id", Json::text(connection.id.clone())),
+                                ("label", Json::text(connection.label.clone())),
+                                (
+                                    "alignment",
+                                    Json::text(if connection.placed {
+                                        "known"
+                                    } else {
+                                        "unknown"
+                                    }),
+                                ),
+                                ("drawn", Json::Bool(connection.drawn)),
+                                ("elements", Json::uint(connection.elements)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
         ]),
         0,
     ))

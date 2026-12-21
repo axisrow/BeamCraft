@@ -934,9 +934,9 @@ write.
 
 ```text
 connect-project --store ROOT --source-store ROOT --source-project UUID --source-revision UUID
-    --label TEXT [--scope whole|CODE] [--connection-id UUID] [--translation X,Y,Z]
-    [--orientation X,Y,Z,W] [--op-id UUID] [--revision-id UUID] [--actor-id UUID]
-    [--project-id UUID] [--workspace-id UUID] [--timeout-ms MS] [--cancel-after-ms MS]
+    --label TEXT --project-id UUID --workspace-id UUID [--scope whole|CODE] [--connection-id UUID]
+    [--translation X,Y,Z] [--orientation X,Y,Z,W] [--op-id UUID] [--revision-id UUID]
+    [--actor-id UUID] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### update-connection

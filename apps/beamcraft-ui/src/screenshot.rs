@@ -16,7 +16,9 @@ use crate::grid::{GridDisplay, GridScene};
 use crate::render::{Gpu, LIGHT_BACKGROUND, Renderer, Uploaded, wait};
 use crate::scene::Scene;
 use crate::stats::Stats;
+use beamcraft_commands::plate::ConnectionView;
 use beamcraft_engine::RenderMode;
+use beamcraft_json::{Json, Limits};
 use std::io::BufWriter;
 use std::io::Write;
 use std::path::Path;
@@ -38,6 +40,8 @@ pub struct Screenshot {
     pub grid_lines: usize,
     /// Pixels that differ from the background colour.
     pub lit_pixels: u64,
+    /// Coordination connections of the loaded head, with whether each is drawn (issue 855).
+    pub connections: Vec<ConnectionView>,
 }
 
 /// The camera pose over the fitted framing.
@@ -91,6 +95,7 @@ pub fn capture(
     background: Background,
     annotations: &[crate::app::annotation_panel::Row],
     stats: &Stats,
+    connections: &[ConnectionView],
 ) -> Result<Screenshot, Error> {
     let gpu = pollster::block_on(Gpu::headless())?;
     let mut renderer =
@@ -199,6 +204,7 @@ pub fn capture(
         elements: scene.elements,
         grid_lines: grids.lines.len(),
         lit_pixels,
+        connections: connections.to_vec(),
     })
 }
 
@@ -326,10 +332,41 @@ impl Screenshot {
         } else {
             ""
         };
+        // A connection with a declared alignment names the elements drawn for it; an unknown
+        // alignment is listed as `unknown` and draws nothing, and a connection whose element
+        // identities are already taken is `drawn: false` with 0 elements (issue 855,
+        // PC-FRAME-001) — never a refusal of the whole frame.
+        let connections = String::from_utf8_lossy(
+            &Json::Array(
+                self.connections
+                    .iter()
+                    .map(|connection| {
+                        Json::object([
+                            ("id", Json::text(connection.id.clone())),
+                            ("label", Json::text(connection.label.clone())),
+                            (
+                                "alignment",
+                                Json::text(if connection.placed {
+                                    "known"
+                                } else {
+                                    "unknown"
+                                }),
+                            ),
+                            ("drawn", Json::Bool(connection.drawn)),
+                            ("elements", Json::uint(connection.elements)),
+                        ])
+                    })
+                    .collect(),
+            )
+            .encode(&Limits::DEFAULT)
+            .unwrap_or_else(|_| b"[]".to_vec()),
+        )
+        .into_owned();
         format!(
             concat!(
                 "{{\"outcome\":\"screenshot_saved\",\"bytes\":{},\"width\":{},\"height\":{},",
-                "\"samples\":{},\"elements\":{},\"grid_lines\":{},\"lit_pixels\":{}{}}}"
+                "\"samples\":{},\"elements\":{},\"grid_lines\":{},\"lit_pixels\":{},",
+                "\"connections\":{}{}}}"
             ),
             self.bytes,
             self.width,
@@ -338,6 +375,7 @@ impl Screenshot {
             self.elements,
             self.grid_lines,
             self.lit_pixels,
+            connections,
             warning,
         )
     }

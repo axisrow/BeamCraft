@@ -61,6 +61,43 @@ pub fn load_store(store: &Path) -> Result<ViewSnapshot, Error> {
     load_store_at(&worker_executable()?, store)
 }
 
+/// The pinned head, its grid guides and its coordination connections of one screenshot load.
+pub struct ScreenshotView {
+    /// The verified head snapshot.
+    pub snapshot: ViewSnapshot,
+    /// The project grids when asked for, else an empty scene.
+    pub grids: crate::grid::GridScene,
+    /// The coordination connections of the head, with whether each is drawn (issue 855).
+    pub connections: Vec<beamcraft_commands::plate::ConnectionView>,
+}
+
+/// Loads a verified head for one screenshot, with its project grids and coordination
+/// connections from the same worker read.
+pub fn load_screenshot_view(store: &Path, with_grids: bool) -> Result<ScreenshotView, Error> {
+    let view = read_store_view(&worker_executable()?, store, with_grids)?;
+    let snapshot =
+        ViewSnapshot::from_bundle(&view.bundle, &Limits::default()).map_err(Error::View)?;
+    let grids = if with_grids {
+        let guides = view
+            .guides
+            .ok_or(Error::Input("the worker returned no viewport guides"))?;
+        crate::grid::GridScene::from_guides(guides).map_err(|error| {
+            Error::Rejected(crate::Rejection {
+                code: error.code,
+                message: error.message,
+                rule_id: None,
+            })
+        })?
+    } else {
+        crate::grid::GridScene::default()
+    };
+    Ok(ScreenshotView {
+        snapshot,
+        grids,
+        connections: view.facts.connections,
+    })
+}
+
 /// Loads a verified head through a supplied model worker.
 pub fn load_store_at(executable: &Path, store: &Path) -> Result<ViewSnapshot, Error> {
     let view = read_store_view(executable, store, false)?;

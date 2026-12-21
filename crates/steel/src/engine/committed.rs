@@ -612,6 +612,33 @@ pub fn ids(records: &[PlateRecord]) -> BTreeSet<ElementId> {
     records.iter().map(|r| r.authored.id).collect()
 }
 
+/// Places scene elements by a declared rigid connection placement (F12 PC-FRAME-001, issue
+/// 855): each element's own placement composes `connection ∘ element` into the parent frame —
+/// rotate by the element first, then by the connection. Refuses instead of guessing when a
+/// composed coordinate is not finite.
+pub fn place_by_connection(
+    mut elements: Vec<SceneElement>,
+    placement: &beamcraft_model::descriptor::ConnectionPlacement,
+) -> Result<Vec<SceneElement>, CommandError> {
+    for element in &mut elements {
+        let element_placement = beamcraft_model::descriptor::ConnectionPlacement {
+            translation_mm: element.placement.offset().components(),
+            orientation_xyzw: element.orientation_xyzw,
+        };
+        let placed = element_placement.compose(placement)?;
+        let [x, y, z] = placed.translation_mm;
+        element.placement = Translation3::new(x, y, z).map_err(|_| {
+            CommandError::new(
+                ErrorCode::NonFiniteNumber,
+                "placement.translation_mm",
+                "a placed connection coordinate is not finite",
+            )
+        })?;
+        element.orientation_xyzw = placed.orientation_xyzw;
+    }
+    Ok(elements)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -649,6 +676,31 @@ mod tests {
             cuts: Vec::new(),
             bends: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_connection_placement_composes_after_the_element_placement() {
+        // Issue 855 review: the composition is `connection ∘ element` — the source placement
+        // (1000, 0, 0) under a quarter turn about Z lands at (3000, 1000, 0); the reversed
+        // order would give (4000, 0, 0).
+        let plates = evaluate_committed(&[plate(2, 800.0, 1000.0)]).unwrap();
+        let scene = scene_elements(&plates).unwrap();
+        let half = core::f64::consts::FRAC_1_SQRT_2;
+        let quarter = beamcraft_model::descriptor::ConnectionPlacement {
+            translation_mm: [3000.0, 0.0, 0.0],
+            orientation_xyzw: [0.0, 0.0, half, half],
+        };
+        let placed = super::place_by_connection(scene, &quarter).unwrap();
+        let [x, y, z] = placed[0].placement.offset().components();
+        assert!((x - 3000.0).abs() < 1e-9, "x {x}");
+        assert!((y - 1000.0).abs() < 1e-9, "y {y}");
+        assert!(z.abs() < 1e-9, "z {z}");
+        let [qx, qy, qz, qw] = placed[0].orientation_xyzw;
+        assert!(qx.abs() < 1e-12 && qy.abs() < 1e-12, "{qx} {qy}");
+        assert!(
+            (qz - half).abs() < 1e-12 && (qw - half).abs() < 1e-12,
+            "{qz} {qw}"
+        );
     }
 
     #[test]
