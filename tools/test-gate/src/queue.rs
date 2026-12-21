@@ -463,6 +463,9 @@ pub struct Request {
     /// What held the gate at its last sample; absent once a sample was calm.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held: Option<Held>,
+    /// The reading that crossed a memory ceiling, for the peers reading `queue --list`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_reason: Option<String>,
     /// Wall time of admission, present only for a running gate.
     #[serde(default)]
     pub started_ms: Option<u64>,
@@ -778,11 +781,17 @@ pub fn listing(dir: &Path, root: Option<&str>, stale: Duration) -> Result<String
     for (index, entry) in entries.iter().enumerate() {
         let r = &entry.request;
         let wait = r.started_ms.unwrap_or(now).saturating_sub(r.created_ms);
-        // A waiter held by memory says so, where its peers read why nothing starts.
-        let waiting = r
-            .held
-            .filter(|_| r.state == WaitingLoad)
-            .map_or_else(|| r.state.name(), Held::name);
+        // A waiter held by memory says what it saw, where its peers read why nothing starts.
+        let waiting = match r.held.filter(|_| r.state == WaitingLoad) {
+            Some(Held::Memory) => format!(
+                "waiting for memory pressure to ease: {}",
+                r.held_reason
+                    .as_deref()
+                    .unwrap_or("a reading is over its ceiling")
+            ),
+            Some(held) => Held::name(held).to_owned(),
+            None => r.state.name().to_owned(),
+        };
         let mut detail = format!("{waiting}; wait {}", duration(wait));
         if let Some(started) = r.started_ms {
             let elapsed = duration(now.saturating_sub(started));
@@ -979,13 +988,24 @@ impl Ticket {
         })
     }
 
-    fn publish(&mut self, state: State, calm: u8, held: Option<Held>) -> Result<()> {
-        if self.request.state != state || self.request.calm != calm || self.request.held != held {
+    fn publish(
+        &mut self,
+        state: State,
+        calm: u8,
+        held: Option<Held>,
+        reason: Option<String>,
+    ) -> Result<()> {
+        if self.request.state != state
+            || self.request.calm != calm
+            || self.request.held != held
+            || self.request.held_reason != reason
+        {
             let _guard = transaction(&self.dir)?;
             self.position(&scan(&self.dir, Some(self.stale))?)?;
             self.request.state = state;
             self.request.calm = calm;
             self.request.held = held;
+            self.request.held_reason = reason;
             write(&self.path, &self.request)?;
         }
         Ok(())
@@ -1000,7 +1020,7 @@ impl Ticket {
             let (index, entries) = self.observe(&mut said)?;
             let turn = self.turn(&entries, index, quiet);
             if turn && (!quiet || window.sample(clock(), pressure, admission)) {
-                self.publish(Ready, window.calm, None)?;
+                self.publish(Ready, window.calm, None, None)?;
                 if process::try_take(&lock)? {
                     if self.confirm(quiet, &window, admission)? {
                         return Ok((lock, load_ms));
@@ -1012,7 +1032,7 @@ impl Ticket {
                 window = Window::default();
             }
             if quiet {
-                self.publish(WaitingLoad, window.calm, window.held)?;
+                self.publish(WaitingLoad, window.calm, window.held, window.reason.clone())?;
             }
             let start = Instant::now();
             pause()?;
@@ -1224,6 +1244,7 @@ struct Window {
     last: Option<SystemTime>,
     calm: u8,
     held: Option<Held>,
+    reason: Option<String>,
 }
 
 impl Window {
@@ -1250,6 +1271,10 @@ impl Window {
         let sample = read();
         self.last = Some(now);
         self.held = admission.held_by(sample);
+        self.reason = self
+            .held
+            .filter(|held| *held == Held::Memory)
+            .map(|_| exceeded(sample, admission));
         self.calm = if self.held.is_none() {
             self.calm.saturating_add(1)
         } else {

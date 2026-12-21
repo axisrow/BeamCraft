@@ -262,7 +262,8 @@ averages, the compressor and the swap, and a failed run is named for what killed
   any of them resets the streak; the gate keeps its place, and the log names every ceiling the
   reading crossed:
   `gate: memory pressure: compressor 9.15G, over the 6.00G ceiling (load 1.20/2.30), holding; 0 of 3 calm probes`.
-  `queue --list` shows that waiter as `waiting for memory pressure to ease`. The compressor comes
+  `queue --list` shows that waiter as `waiting for memory pressure to ease: compressor 9.15G,
+  over the 6.00G ceiling`. The compressor comes
   from `vm_stat` on macOS (`Pages occupied by compressor` times its page size); swap from
   `sysctl vm.swapusage` on macOS and `/proc/meminfo` on Linux. Where a reading cannot be taken
   it is no evidence of pressure, as on Windows, which has no probe.
