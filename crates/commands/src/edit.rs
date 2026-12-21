@@ -400,6 +400,19 @@ fn update_element_pinned(
     }
 
     // The element after the patch, its body and its quantities.
+    if PartRecord::find(&plates, &members, command.target_id).is_none()
+        // A pinned coordination element is foreign bytes: the refusal precedes the local
+        // miss, because no authority of this store can reach another project's content
+        // (PC-OWN-002, T01.5). Once drawn and selectable it must refuse as read-only, not
+        // as a missing element.
+        && crate::coordination::pinned_owns_element(store, &command.target_id)?
+    {
+        return Err(Refusal {
+            rule_id: Some("PC-OWN-002"),
+            code: ErrorCode::ForeignReadOnly,
+            message: "the element belongs to a pinned coordination project and is read-only",
+        });
+    }
     let head_element = PartRecord::find(&plates, &members, command.target_id).ok_or_else(|| {
         match command.patch.level {
             // A known element that cannot hold a level is an unsupported assignment, not a
