@@ -153,7 +153,7 @@ pub struct ImportOutcome {
     /// Instances per entity name over the whole file: what the delivery carried besides
     /// the members this slice imports.
     pub entity_names: BTreeMap<String, u64>,
-    /// The imported members, capped at [`MAX_MEMBERS_LISTED`] for the reply.
+    /// The imported members, capped at `MAX_MEMBERS_LISTED` for the reply.
     pub members: Vec<ImportedMember>,
     /// True when members beyond the reply cap were imported but not listed.
     pub members_truncated: bool,
