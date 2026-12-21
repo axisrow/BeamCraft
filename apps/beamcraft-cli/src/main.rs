@@ -136,7 +136,7 @@ fn main() -> std::process::ExitCode {
                     ("observed_context", Json::Null),
                     ("diagnostics", Json::Array(vec![])),
                 ]);
-                return print_json(&json, session_cmd::refusal_exit(refusal.code));
+                return print_json(&json, session_cmd::refusal_exit(refusal.code), None);
             }
             let error = HostError::logical(ErrorCode::InvalidArgument);
             let json = Json::object([
@@ -151,13 +151,13 @@ fn main() -> std::process::ExitCode {
                 ("observed_context", Json::Null),
                 ("diagnostics", Json::Array(vec![])),
             ]);
-            return print_json(&json, error.exit_code());
+            return print_json(&json, error.exit_code(), None);
         }
         Some(Route::ExportView) => return export_view(&args),
         Some(Route::ScreenshotView) => {
             let (json, exit) = view_screenshot::execute(&args, None);
             let (json, exit) = check_cmd::with_summary(&args, json, exit);
-            return print_json(&json, exit);
+            return print_json(&json, exit, args.first().and_then(|w| w.to_str()));
         }
         Some(Route::Export) => {
             // The report lists every element, so it can exceed the control-message bounds that
@@ -170,12 +170,12 @@ fn main() -> std::process::ExitCode {
     // under it (U14).
     let _serving = match history_cmd::coordinator_lease(&args) {
         Ok(lease) => lease,
-        Err((json, exit)) => return print_json(&json, exit),
+        Err((json, exit)) => return print_json(&json, exit, None),
     };
     // Dispatch is by registry route only; an unregistered word takes the store-level path, which
     // refuses it.
     let (json, exit) = dispatch(route, &args);
-    print_json(&json, exit)
+    print_json(&json, exit, args.first().and_then(|w| w.to_str()))
 }
 
 /// The one-process dispatch by registry route; the session reuses it per line, so a command
@@ -315,11 +315,14 @@ fn export_view(args: &[std::ffi::OsString]) -> std::process::ExitCode {
         }
         view_export::Output::Json(json, exit) => {
             let (json, exit) = check_cmd::with_summary(args, json, exit);
-            print_json(&json, exit)
+            print_json(&json, exit, args.first().and_then(|w| w.to_str()))
         }
     }
 }
-fn print_json(json: &Json, exit: u8) -> std::process::ExitCode {
+/// Prints one JSON reply, or the effect-aware over-budget line when the encoder refuses it:
+/// `word` is the command the reply answers, so a successful write's line can say the write
+/// landed (issue 865).
+fn print_json(json: &Json, exit: u8, word: Option<&str>) -> std::process::ExitCode {
     match json.encode(&Limits::DEFAULT) {
         Ok(bytes) => {
             use std::io::Write;
@@ -328,8 +331,10 @@ fn print_json(json: &Json, exit: u8) -> std::process::ExitCode {
             }
         }
         Err(_) => {
-            println!("{}", report::REPLY_OVER_BUDGET_LINE);
-            return std::process::ExitCode::from(2);
+            let landed = exit == 0 && report::write_word(word);
+            let (line, exit) = report::over_budget_reply(json, landed);
+            println!("{line}");
+            return std::process::ExitCode::from(exit);
         }
     }
     std::process::ExitCode::from(exit)
@@ -463,7 +468,7 @@ fn read_file(path: &str, cap: usize) -> Result<Vec<u8>, HostError> {
 /// `commands`: the registry, with no store involved. It takes no options.
 fn list_commands(tail: &[std::ffi::OsString]) -> std::process::ExitCode {
     match tail {
-        [] => print_json(&beamcraft_commands::registry::listing(), 0),
+        [] => print_json(&beamcraft_commands::registry::listing(), 0, None),
         _ => {
             let error = invalid();
             let json = Json::object([
@@ -473,7 +478,7 @@ fn list_commands(tail: &[std::ffi::OsString]) -> std::process::ExitCode {
                 ("observed_context", Json::Null),
                 ("diagnostics", Json::Array(vec![])),
             ]);
-            print_json(&json, error.exit_code())
+            print_json(&json, error.exit_code(), None)
         }
     }
 }
