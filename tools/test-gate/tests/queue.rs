@@ -178,6 +178,7 @@ fn order_and_eta_use_occupancy_only_not_historical_load_wait() {
             held_ms,
             gate_ms: Some(600_000),
             slow: vec![],
+            peak_compressor: 0,
             peak_swap: 0,
             memory_pressure: false,
         };
@@ -320,6 +321,7 @@ fn slow_tests_are_listed_slowest_first_and_the_warnings_name_them() {
         held_ms: 1_500_000,
         gate_ms: Some(1_500_000),
         slow: vec!["cli::alpha::runs 118s".into()],
+        peak_compressor: 0,
         peak_swap: 0,
         memory_pressure: false,
     };
@@ -427,7 +429,7 @@ fn the_guard_refuses_a_queue_free_gate_before_any_stage() {
         guarded(
             CHECK,
             "BEAMCRAFT_GATE_ADMISSION",
-            "load1=9999,load5=9999,swap=1T",
+            "load1=9999,load5=9999,swap=1T,compressor=1T",
         )
         .output()
         .unwrap(),
@@ -521,7 +523,7 @@ fn killed_tests_under_high_swap_end_as_memory_pressure_in_the_run_log() {
     let root = dying(&t.0, "pressured", "");
     // The same death under a ceiling no machine reaches is an ordinary failed gate.
     let mut calm = command(&root, WAIT);
-    calm.env("BEAMCRAFT_GATE_ADMISSION", "swap=1T");
+    calm.env("BEAMCRAFT_GATE_ADMISSION", "swap=1T,compressor=1T");
     refused(calm.output().unwrap(), "unsuccessful gate step: tests");
     assert!(last_run(&t.0).contains("\"memory_pressure\":false"));
     // Tests killed at their budget, none failing on its own, swap over the ceiling.
@@ -529,7 +531,7 @@ fn killed_tests_under_high_swap_end_as_memory_pressure_in_the_run_log() {
     pressured.env("BEAMCRAFT_GATE_TEST_SWAP_USED", "14G");
     let log = refused(pressured.output().unwrap(), "memory pressure");
     assert!(
-        log.contains("1 test(s) were killed") && log.contains("over the 13.50G ceiling"),
+        log.contains("1 test(s) were killed") && log.contains("memory peaked at"),
         "{log}"
     );
     let run = last_run(&t.0);

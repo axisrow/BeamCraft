@@ -234,7 +234,7 @@ cargo run --locked -p beamcraft-test-gate -- queue --release
   serializes changes. `queue --wait` lets you sync before `check --wait`; a reservation
   preserves arrival order but never blocks ready checks. Stop an active check with Ctrl-C.
 - **Admission.** The oldest ready participant wins. Only one waiter samples the machine on Linux
-  and macOS: three probes 30 s apart under the load and swap ceilings below. Windows skips
+  and macOS: three probes 30 s apart under the load and memory ceilings below. Windows skips
   probes; `--no-quiet-window` requires the owner's order. A candidate tries `heavy.lock`,
   rechecks eligibility and ownership, and yields without losing its place if conditions changed.
   Nonparticipants still take the same lock but do not follow FIFO. Each stage inherits
@@ -252,42 +252,51 @@ cargo run --locked -p beamcraft-test-gate -- queue --release
 ### Memory pressure
 
 Load is what a waiter sees; memory is what kills a run. Every recorded budget death on the
-shared machine ran with 11 GB or more of swap in use, which a calm load average never ruled out
-([issue #870](https://github.com/axisrow/BeamCraft/issues/870)). Admission samples both, and a
-failed run is named for what killed it.
+shared machine ran with the compressor holding 6–11 GB
+([issue #870](https://github.com/axisrow/BeamCraft/issues/870),
+[issue #876](https://github.com/axisrow/BeamCraft/issues/876)). Admission samples the load
+averages, the compressor and the swap, and a failed run is named for what killed it.
 
-- **The probe.** The same three probes 30 s apart are calm only when `load1 < 4`, `load5 < 5`
-  **and** swap in use is below 13.5 GiB. A hot reading of either resets the streak; the gate keeps
-  its place, and the log names the cause:
-  `gate: memory pressure: swap 14.24G of 14.50G used, over the 13.50G ceiling (load 39.30/47.83), holding; 0 of 3 calm probes`.
-  `queue --list` shows that waiter as `waiting for memory pressure to ease`. Swap comes from
-  `sysctl vm.swapusage` on macOS and `/proc/meminfo` on Linux; where it cannot be read it is no
-  evidence of pressure, as on Windows, which has no probe.
-- **What swap can and cannot tell.** On the shared Mac, swap in use stays at 11–13 GiB on an idle
-  machine: stale pages keep it there while half the memory is free. The recorded deaths ran at
-  11–14 GiB, so swap cannot tell a death from an idle day. A lower ceiling holds every gate for
-  hours while nothing is wrong, which is what the first default of 8 GiB did. 13.5 GiB therefore
-  stops only real starvation, such as the run of 2026-12-21 that peaked at 14.24 GiB with 16
-  tests killed and none failing on its own. The other two readings mislead the other way: the
-  free-memory percentage of `memory_pressure -Q` showed 35% free while the compressor already
-  held 10.4 GiB and the machine was killing runs, and the compressor itself matched every
-  recorded death (6–11 GB). The compressor is the better ceiling and waits for
-  [#876](https://github.com/axisrow/BeamCraft/issues/876).
-- **One setting for the ceilings.** `BEAMCRAFT_GATE_ADMISSION="load1=4,load5=5,swap=13.5G"`. Each
-  pair replaces one default; `swap` is a byte count with an optional `K`, `M`, `G` or `T`. A
-  name or a value the gate does not recognise stops it instead of lifting a ceiling. The
-  `peak_swap` field of each `runs.log` line shows what gates actually ran at.
+- **The probe.** The same three probes 30 s apart are calm only when `load1 < 4`, `load5 < 5`,
+  the compressor is below its ceiling **and** swap in use is below its ceiling. A hot reading of
+  any of them resets the streak; the gate keeps its place, and the log names every ceiling the
+  reading crossed:
+  `gate: memory pressure: compressor 9.15G, over the 6.00G ceiling (load 1.20/2.30), holding; 0 of 3 calm probes`.
+  `queue --list` shows that waiter as `waiting for memory pressure to ease`. The compressor comes
+  from `vm_stat` on macOS (`Pages occupied by compressor` times its page size); swap from
+  `sysctl vm.swapusage` on macOS and `/proc/meminfo` on Linux. Where a reading cannot be taken
+  it is no evidence of pressure, as on Windows, which has no probe.
+- **What each reading can and cannot tell.** On the shared Mac, the three readings mislead in
+  three different directions (measurements of 2026-12-21):
+
+  | Reading | What it showed | Failure mode |
+  | --- | --- | --- |
+  | Compressor | 6–11 GB in every recorded budget death; 9–10.4 GiB while the machine was killing runs | none observed; high in every death and low on an idle machine |
+  | Swap in use | 11–13 GiB while the machine sat idle; the recorded deaths ran at 11–14 GiB | cannot tell a death from an idle day: stale pages keep swap high for hours, so a low ceiling holds every gate while nothing is wrong |
+  | Free memory (`memory_pressure -Q`) | 35% free while the compressor held 10.4 GiB and the machine was killing runs | lies when the compressor is large: compressed pages stay occupied but the percentage counts them as headroom |
+
+  The compressor at 6 GiB is therefore the primary ceiling. Swap stays as the passive second at
+  13.5 GiB, above the idle band, which only real starvation crosses — such as the run of
+  2026-12-21 that peaked at 14.24 GiB with 16 tests killed and none failing on its own.
+- **One setting for the ceilings.**
+  `BEAMCRAFT_GATE_ADMISSION="load1=4,load5=5,compressor=6G,swap=13.5G"`. Each pair replaces one
+  default; `compressor` and `swap` are byte counts with an optional `K`, `M`, `G` or `T`. A name
+  or a value the gate does not recognise stops it instead of lifting a ceiling. The
+  `peak_compressor` and `peak_swap` fields of each `runs.log` line show what gates actually
+  ran at.
 - **The outcome.** A run that fails with its tests stage the only one that failed, every failing
-  case a kill (JUnit `test timeout`, or `test abort` naming SIGTERM or SIGKILL), and swap peaked
-  over the ceiling is recorded as `memory_pressure` in its `runs.log` line and answers
-  `memory pressure: 6 test(s) were killed at their budget …` instead of a generic
-  `unsuccessful gate step: tests`. The peak is sampled while the stages run, not after the kills
-  freed the memory. Anything else stays a failed gate, whatever the machine was doing: a real
-  failure, a crash (`test abort` with another signal), or a failed lint or doc beside the kills.
+  case a kill (JUnit `test timeout`, or `test abort` naming SIGTERM or SIGKILL), and either peak
+  over its ceiling is recorded as `memory_pressure` in its `runs.log` line and answers
+  `memory pressure: 6 test(s) were killed at their budget and none failed on its own, while memory peaked at compressor 9.15G and swap 12.01G`
+  instead of a generic `unsuccessful gate step: tests`. The peaks are sampled while the stages
+  run, not after the kills freed the memory. Anything else stays a failed gate, whatever the
+  machine was doing: a real failure, a crash (`test abort` with another signal), or a failed
+  lint or doc beside the kills.
 - **Gates outside the queue.** The no-PR sync gate (`check --scope full --staged-merge`) never
   queues and had no quiet window at all. `--guard` gives it the same ceilings as one reading
   before the heavy lock: over a ceiling it refuses in seconds with the same verdict and
   `no stage was started`; below all of them the gate is what it always was. It does not wait.
 
-`BEAMCRAFT_GATE_TEST_SWAP_USED=14G` simulates swap in use for the conformance fixtures. It can
-only add a hold or a refusal, never mask a reading.
+`BEAMCRAFT_GATE_TEST_SWAP_USED=14G` and `BEAMCRAFT_GATE_TEST_COMPRESSOR_USED=8G` simulate swap
+in use and the compressor for the conformance fixtures. They can only add a hold or a refusal,
+never mask a reading.
