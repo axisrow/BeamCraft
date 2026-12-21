@@ -93,6 +93,7 @@ fn command(root: &Path, args: &[&str]) -> Command {
         .env_remove("BEAMCRAFT_GATE_QUEUE_STALE_SECS")
         .env_remove("BEAMCRAFT_GATE_ADMISSION")
         .env_remove("BEAMCRAFT_GATE_TEST_SWAP_USED")
+        .env_remove("BEAMCRAFT_GATE_TEST_COMPRESSOR_USED")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     cmd
@@ -173,6 +174,7 @@ fn order_and_eta_use_occupancy_only_not_historical_load_wait() {
             held_ms,
             gate_ms: Some(600_000),
             slow: vec![],
+            peak_compressor: 0,
             peak_swap: 0,
             memory_pressure: false,
         };
@@ -315,6 +317,7 @@ fn slow_tests_are_listed_slowest_first_and_the_warnings_name_them() {
         held_ms: 1_500_000,
         gate_ms: Some(1_500_000),
         slow: vec!["cli::alpha::runs 118s".into()],
+        peak_compressor: 0,
         peak_swap: 0,
         memory_pressure: false,
     };
@@ -363,7 +366,7 @@ fn memory_pressure_holds_a_queued_gate_before_any_stage() {
     let a = repo(&t.0, "alice");
     let mut cmd = command(&a, &["check", "--wait", "--base", "HEAD"]);
     // Swap in use over the default ceiling; the hook can only add a hold.
-    cmd.env("BEAMCRAFT_GATE_TEST_SWAP_USED", "12G");
+    cmd.env("BEAMCRAFT_GATE_TEST_SWAP_USED", "14G");
     let mut child = cmd.spawn().unwrap();
     let log = said(&mut child, "memory pressure");
     let view = queue(&a, "--list");
@@ -383,7 +386,7 @@ fn memory_pressure_holds_a_queued_gate_before_any_stage() {
     // Released before any assertion, so a failing one leaves no waiting runner behind.
     queue(&a, "--release");
     refused(child.wait_with_output().unwrap(), "request is gone");
-    assert!(log.contains("over the 8.00G ceiling"), "{log}");
+    assert!(log.contains("over the 13.50G ceiling"), "{log}");
     assert!(
         view.contains("waiting for memory pressure to ease"),
         "{view}"
@@ -408,7 +411,7 @@ fn the_guard_refuses_a_queue_free_gate_before_any_stage() {
     // Swap in use over the default ceiling, with or without a staged merge.
     for args in [CHECK, &["check", "--staged-merge"]] {
         let log = refused(
-            guarded(args, "BEAMCRAFT_GATE_TEST_SWAP_USED", "12G")
+            guarded(args, "BEAMCRAFT_GATE_TEST_SWAP_USED", "14G")
                 .output()
                 .unwrap(),
             "memory pressure",
@@ -422,7 +425,7 @@ fn the_guard_refuses_a_queue_free_gate_before_any_stage() {
         guarded(
             CHECK,
             "BEAMCRAFT_GATE_ADMISSION",
-            "load1=9999,load5=9999,swap=1T",
+            "load1=9999,load5=9999,swap=1T,compressor=1T",
         )
         .output()
         .unwrap(),
@@ -437,8 +440,23 @@ fn the_guard_refuses_a_queue_free_gate_before_any_stage() {
     );
     // Without the guard a queue-free gate is what it always was.
     let mut plain = command(&root, CHECK);
-    plain.env("BEAMCRAFT_GATE_TEST_SWAP_USED", "12G");
+    plain.env("BEAMCRAFT_GATE_TEST_SWAP_USED", "14G");
     refused(plain.output().unwrap(), REFUSAL);
+}
+
+#[test]
+fn the_compressor_alone_refuses_a_gate() {
+    let t = Temp::new();
+    let root = repo(&t.0, "compressed");
+    let mut cmd = command(&root, CHECK);
+    cmd.arg("--guard")
+        .env("BEAMCRAFT_GATE_TEST_COMPRESSOR_USED", "8G");
+    let log = refused(cmd.output().unwrap(), "memory pressure");
+    assert!(
+        log.contains("compressor ") && log.contains("over the 6.00G ceiling"),
+        "{log}"
+    );
+    assert!(!root.join("target").exists());
 }
 
 /// A package whose gate dies the way a loaded machine kills one: a test hangs until nextest's
@@ -499,15 +517,15 @@ fn killed_tests_under_high_swap_end_as_memory_pressure_in_the_run_log() {
     let root = dying(&t.0, "pressured", "");
     // The same death under a ceiling no machine reaches is an ordinary failed gate.
     let mut calm = command(&root, WAIT);
-    calm.env("BEAMCRAFT_GATE_ADMISSION", "swap=1T");
+    calm.env("BEAMCRAFT_GATE_ADMISSION", "swap=1T,compressor=1T");
     refused(calm.output().unwrap(), "unsuccessful gate step: tests");
     assert!(last_run(&t.0).contains("\"memory_pressure\":false"));
     // Tests killed at their budget, none failing on its own, swap over the ceiling.
     let mut pressured = command(&root, WAIT);
-    pressured.env("BEAMCRAFT_GATE_TEST_SWAP_USED", "12G");
+    pressured.env("BEAMCRAFT_GATE_TEST_SWAP_USED", "14G");
     let log = refused(pressured.output().unwrap(), "memory pressure");
     assert!(
-        log.contains("1 test(s)") && log.contains("over the 8.00G ceiling"),
+        log.contains("1 test(s) were killed") && log.contains("memory peaked at"),
         "{log}"
     );
     let run = last_run(&t.0);
@@ -530,7 +548,7 @@ fn a_real_failure_under_high_swap_is_still_a_failed_gate() {
     let t = Temp::new();
     let root = dying(&t.0, "regression", BROKEN);
     let mut cmd = command(&root, WAIT);
-    cmd.env("BEAMCRAFT_GATE_TEST_SWAP_USED", "12G");
+    cmd.env("BEAMCRAFT_GATE_TEST_SWAP_USED", "14G");
     refused(cmd.output().unwrap(), "unsuccessful gate step: tests");
     assert!(last_run(&t.0).contains("\"memory_pressure\":false"));
 }
@@ -540,7 +558,7 @@ fn a_crashing_test_under_high_swap_is_still_a_failed_gate() {
     let t = Temp::new();
     let root = dying(&t.0, "crashing", CRASH);
     let mut cmd = command(&root, WAIT);
-    cmd.env("BEAMCRAFT_GATE_TEST_SWAP_USED", "12G");
+    cmd.env("BEAMCRAFT_GATE_TEST_SWAP_USED", "14G");
     refused(cmd.output().unwrap(), "unsuccessful gate step: tests");
     assert!(last_run(&t.0).contains("\"memory_pressure\":false"));
 }
@@ -550,7 +568,7 @@ fn a_failed_stage_beside_budget_kills_is_not_memory_pressure() {
     let t = Temp::new();
     let root = dying(&t.0, "linted", LINT);
     let mut cmd = command(&root, WAIT);
-    cmd.env("BEAMCRAFT_GATE_TEST_SWAP_USED", "12G");
+    cmd.env("BEAMCRAFT_GATE_TEST_SWAP_USED", "14G");
     // The kill beside the lint does not turn the lint into memory pressure.
     refused(cmd.output().unwrap(), "unsuccessful gate step: clippy");
     assert!(last_run(&t.0).contains("\"memory_pressure\":false"));

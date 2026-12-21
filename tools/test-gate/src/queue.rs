@@ -68,31 +68,39 @@ impl State {
     }
 }
 
-/// The machine a gate is admitted into. Load is what a waiter sees; memory is what kills a run:
-/// every recorded budget death had swap in use that no load ceiling would have caught
-/// (issue #870). One setting, [`admission`], holds the three ceilings.
+/// The machine a gate is admitted into. Load is what a waiter sees; memory is what kills a run
+/// (issue #870). Memory is read twice, because either reading alone misleads on the shared Mac:
+/// the compressor matched every recorded budget death (6–11 GB), while swap in use also sits at
+/// 11–13 GB on an idle machine. One setting, [`admission`], holds the ceilings.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Admission {
     /// Ceiling on the one-minute load average.
     pub load1: f64,
     /// Ceiling on the five-minute load average.
     pub load5: f64,
+    /// Ceiling on the bytes the compressor occupies.
+    pub compressor: u64,
     /// Ceiling on the swap the machine has in use, in bytes.
     pub swap: u64,
 }
 
 impl Admission {
-    /// The load ceilings the queue always had, and swap below every recorded budget death
-    /// (11 GB and more in use) by the margin a convoy adds in minutes.
+    /// The load ceilings the queue always had; a compressor below every recorded budget death;
+    /// and swap above the band an idle machine keeps, which only real starvation crosses.
     pub const DEFAULT: Self = Self {
         load1: 4.0,
         load5: 5.0,
-        swap: 8 * GIB,
+        compressor: 6 * GIB,
+        swap: 13_824 * 1024 * 1024,
     };
 
     /// What holds a gate out on one reading. Memory is named first: it is what kills a run.
     fn held_by(self, sample: Sample) -> Option<Held> {
-        if sample.swap.is_some_and(|(used, _)| used >= self.swap) {
+        let hot = sample.swap.is_some_and(|(used, _)| used >= self.swap)
+            || sample
+                .compressor
+                .is_some_and(|used| used >= self.compressor);
+        if hot {
             Some(Held::Memory)
         } else if sample
             .load
@@ -111,7 +119,7 @@ impl Admission {
 pub enum Held {
     /// A load average is over its ceiling.
     Load,
-    /// Swap in use is over its ceiling.
+    /// The compressor or the swap in use is over its ceiling.
     Memory,
 }
 
@@ -126,21 +134,44 @@ impl Held {
 
     /// The verdict of one reading, in the probe log and in a refusal alike.
     fn verdict(self, sample: Sample, admission: Admission) -> String {
-        let swap = swap(sample);
         match self {
             Self::Memory => format!(
-                "memory pressure: {swap}, over the {} ceiling (load {})",
-                size(admission.swap),
+                "memory pressure: {} (load {})",
+                exceeded(sample, admission),
                 load(sample.load)
             ),
             Self::Load => format!(
-                "load {} is over {}/{}, {swap}",
+                "load {} is over {}/{}, {}",
                 load(sample.load),
                 admission.load1,
-                admission.load5
+                admission.load5,
+                memory(sample)
             ),
         }
     }
+}
+
+/// Each memory ceiling the reading is over, with the reading that crossed it.
+fn exceeded(sample: Sample, admission: Admission) -> String {
+    let mut exceeded = Vec::new();
+    if let Some(used) = sample
+        .compressor
+        .filter(|used| *used >= admission.compressor)
+    {
+        exceeded.push(format!(
+            "compressor {}, over the {} ceiling",
+            size(used),
+            size(admission.compressor)
+        ));
+    }
+    if let Some((used, _)) = sample.swap.filter(|(used, _)| *used >= admission.swap) {
+        exceeded.push(format!(
+            "swap {}, over the {} ceiling",
+            size(used),
+            size(admission.swap)
+        ));
+    }
+    exceeded.join(" and ")
 }
 
 /// One reading of the machine. What cannot be read is absent, which is never evidence of pressure.
@@ -148,6 +179,8 @@ impl Held {
 pub struct Sample {
     /// The one- and five-minute load averages.
     pub load: Option<(f64, f64)>,
+    /// Bytes the compressor occupies.
+    pub compressor: Option<u64>,
     /// Swap in use, and the size of the swap it was measured against.
     pub swap: Option<(u64, u64)>,
 }
@@ -159,16 +192,20 @@ fn load(load: Option<(f64, f64)>) -> String {
     )
 }
 
-fn swap(sample: Sample) -> String {
-    sample.swap.map_or_else(
-        || "swap unreadable".to_owned(),
-        |(used, total)| format!("swap {} of {} used", size(used), size(total)),
-    )
+fn memory(sample: Sample) -> String {
+    let compressor = sample
+        .compressor
+        .map_or_else(|| "unreadable".to_owned(), size);
+    let swap = sample.swap.map_or_else(
+        || "unreadable".to_owned(),
+        |(used, total)| format!("{} of {} used", size(used), size(total)),
+    );
+    format!("compressor {compressor}, swap {swap}")
 }
 
-/// Parses `BEAMCRAFT_GATE_ADMISSION`: comma-separated `load1`, `load5` and `swap` ceilings that
-/// replace the defaults one by one, for example `swap=10G`. Unset or empty keeps
-/// [`Admission::DEFAULT`]. A name or a value the gate does not know stops it, instead of
+/// Parses `BEAMCRAFT_GATE_ADMISSION`: comma-separated `load1`, `load5`, `compressor` and `swap`
+/// ceilings that replace the defaults one by one, for example `compressor=4G`. Unset or empty
+/// keeps [`Admission::DEFAULT`]. A name or a value the gate does not know stops it, instead of
 /// silently lifting a ceiling.
 pub fn admission(value: Option<&OsStr>) -> Result<Admission> {
     let Some(text) = value.filter(|value| !value.is_empty()) else {
@@ -184,11 +221,14 @@ pub fn admission(value: Option<&OsStr>) -> Result<Admission> {
             ("load1", value) => number(value).ok().map(|load1| Admission { load1, ..admission }),
             ("load5", value) => number(value).ok().map(|load5| Admission { load5, ..admission }),
             ("swap", value) => bytes(value).map(|swap| Admission { swap, ..admission }),
+            ("compressor", value) => {
+                bytes(value).map(|compressor| Admission { compressor, ..admission })
+            }
             _ => None,
         }
         .ok_or_else(|| {
             format!(
-                "BEAMCRAFT_GATE_ADMISSION: {pair:?} is not load1, load5 or swap with a number, or a byte count such as 8G"
+                "BEAMCRAFT_GATE_ADMISSION: {pair:?} is not load1, load5, compressor or swap with a number, or a byte count such as 8G"
             )
         })?;
     }
@@ -262,11 +302,30 @@ pub fn meminfo(text: &str) -> Option<(u64, u64)> {
     Some((total.checked_sub(kb("SwapFree:")?)? * 1024, total * 1024))
 }
 
-// `BEAMCRAFT_GATE_TEST_SWAP_USED` shows the conformance fixtures a machine with swap in use.
-// It can only add a hold or a refusal, never mask a reading.
+/// Bytes the compressor occupies, from `vm_stat`: the page size of its first line and its
+/// `Pages occupied by compressor` line.
+pub fn compressor(text: &str) -> Option<u64> {
+    let number = |line: Option<&str>| {
+        line.and_then(|line| {
+            line.split(|c: char| !c.is_ascii_digit())
+                .find(|field| !field.is_empty())
+        })
+        .and_then(|number| number.parse::<u64>().ok())
+    };
+    let pages = text
+        .lines()
+        .find(|line| line.starts_with("Pages occupied by compressor"));
+    number(text.lines().next())?.checked_mul(number(pages)?)
+}
+
+// `BEAMCRAFT_GATE_TEST_SWAP_USED` and `BEAMCRAFT_GATE_TEST_COMPRESSOR_USED` show the conformance
+// fixtures a machine under memory pressure. They can only add a hold or a refusal, never mask one.
+fn forced(name: &str) -> Option<u64> {
+    std::env::var_os(name).and_then(|value| bytes(&value.to_string_lossy()))
+}
+
 fn pressured(reading: Option<(u64, u64)>) -> Option<(u64, u64)> {
-    let forced = std::env::var_os("BEAMCRAFT_GATE_TEST_SWAP_USED")
-        .and_then(|value| bytes(&value.to_string_lossy()));
+    let forced = forced("BEAMCRAFT_GATE_TEST_SWAP_USED");
     match (reading, forced) {
         (Some((used, total)), Some(forced)) => Some((used.max(forced), total.max(forced))),
         (None, forced) => forced.map(|forced| (forced, forced)),
@@ -274,7 +333,11 @@ fn pressured(reading: Option<(u64, u64)>) -> Option<(u64, u64)> {
     }
 }
 
-/// The machine as it is now, on Linux: `/proc/loadavg` and `/proc/meminfo`.
+fn compressed(reading: Option<u64>) -> Option<u64> {
+    reading.max(forced("BEAMCRAFT_GATE_TEST_COMPRESSOR_USED"))
+}
+
+/// The machine as it is now, on Linux: `/proc/loadavg` and `/proc/meminfo`; it has no compressor.
 #[cfg(target_os = "linux")]
 fn pressure() -> Sample {
     #[cfg(test)]
@@ -284,11 +347,13 @@ fn pressure() -> Sample {
     let file = |path: &str| read(Path::new(path)).ok();
     Sample {
         load: file("/proc/loadavg").and_then(|text| loads(&text).ok()),
+        compressor: compressed(None),
         swap: pressured(file("/proc/meminfo").and_then(|text| meminfo(&text))),
     }
 }
 
-/// The machine as it is now, on macOS: one `sysctl` answers the load averages and the swap.
+/// The machine as it is now, on macOS: `sysctl` answers the load averages and the swap, and
+/// `vm_stat` the compressor.
 #[cfg(target_os = "macos")]
 fn pressure() -> Sample {
     #[cfg(test)]
@@ -296,27 +361,27 @@ fn pressure() -> Sample {
         return sample;
     }
     // An unreadable machine is an answer, not a diagnostic: nothing reaches the gate's output.
-    let text = crate::capture_quiet(std::process::Command::new("sysctl").args([
-        "-n",
-        "vm.loadavg",
-        "vm.swapusage",
-    ]))
-    .ok();
+    let read = |program: &str, args: &[&str]| {
+        crate::capture_quiet(std::process::Command::new(program).args(args)).ok()
+    };
+    let text = read("sysctl", &["-n", "vm.loadavg", "vm.swapusage"]);
     Sample {
         load: text
             .as_deref()
             .and_then(|text| text.lines().next())
             .and_then(|line| loads(line).ok()),
+        compressor: compressed(read("vm_stat", &[]).as_deref().and_then(compressor)),
         swap: pressured(text.as_deref().and_then(swapusage)),
     }
 }
 
-/// The machine as it is now, where neither load nor swap can be read: no reading holds a gate,
-/// and only the fixture hook can.
+/// The machine as it is now, where nothing can be read: no reading holds a gate, and only the
+/// fixture hooks can.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn pressure() -> Sample {
     Sample {
         load: None,
+        compressor: compressed(None),
         swap: pressured(None),
     }
 }
@@ -334,10 +399,11 @@ pub fn refuse_loaded(admission: Admission) -> Result<()> {
     }
 }
 
-/// The most swap a gate's stages saw. The outcome of a failed run is judged on this peak, not on
-/// a reading taken after its kills freed the memory.
+/// The most compressor and the most swap a gate's stages saw. The outcome of a failed run is
+/// judged on these peaks, not on a reading taken after its kills freed the memory.
 #[derive(Default)]
 pub struct Peak {
+    compressor: Cell<u64>,
     swap: Cell<u64>,
     last: Cell<Option<Instant>>,
 }
@@ -351,15 +417,24 @@ impl Peak {
             .is_none_or(|last| last.elapsed() >= HEARTBEAT)
         {
             self.last.set(Some(Instant::now()));
-            if let Some((used, _)) = pressure().swap {
+            let sample = pressure();
+            if let Some(used) = sample.compressor {
+                self.compressor.set(self.compressor.get().max(used));
+            }
+            if let Some((used, _)) = sample.swap {
                 self.swap.set(self.swap.get().max(used));
             }
         }
     }
 
-    /// The most swap in use while the stages ran, in bytes.
-    pub fn get(&self) -> u64 {
-        self.swap.get()
+    /// Whether the compressor or the swap peaked over its ceiling while the stages ran.
+    pub fn over(&self, admission: Admission) -> bool {
+        self.compressor.get() >= admission.compressor || self.swap.get() >= admission.swap
+    }
+
+    /// The peaks of the compressor and of the swap, in bytes.
+    pub fn peaks(&self) -> (u64, u64) {
+        (self.compressor.get(), self.swap.get())
     }
 }
 
@@ -412,12 +487,16 @@ pub struct Run {
     pub gate_ms: Option<u64>,
     /// Tests slower than `SLOW_TEST`, slowest first.
     pub slow: Vec<String>,
+    /// The most compressor in use while the stages ran, in bytes; absent in logs older than
+    /// issue #870.
+    #[serde(default)]
+    pub peak_compressor: u64,
     /// The most swap in use while the stages ran, in bytes; absent in logs older than issue #870.
     #[serde(default)]
     pub peak_swap: u64,
     /// The run failed because the machine ran out of memory, not because of what it verified:
-    /// the tests stage alone failed, every failing case was a budget kill, and swap peaked over
-    /// the ceiling.
+    /// the tests stage alone failed, every failing case was a budget kill, and memory peaked
+    /// over a ceiling.
     #[serde(default)]
     pub memory_pressure: bool,
 }
@@ -1066,6 +1145,7 @@ impl Holder {
             wait_ms: r.started_ms.map(|t| t.saturating_sub(r.created_ms)),
             gate_ms: None,
             slow: vec![],
+            peak_compressor: 0,
             peak_swap: 0,
             memory_pressure: false,
         };
@@ -1080,22 +1160,22 @@ impl Holder {
         })
     }
 
-    /// Closes the run's evidence: `peak_swap` is the most swap its stages saw, and
-    /// `memory_pressure` says the machine, not the change, ended it.
+    /// Closes the run's evidence: the peaks of the compressor and the swap its stages saw, and
+    /// `memory_pressure`, which says the machine, not the change, ended it.
     pub(crate) fn record(
         &mut self,
         scope: Scope,
         gate_ms: u64,
         slow: Vec<String>,
         ok: bool,
-        peak_swap: u64,
+        peak: &Peak,
         memory_pressure: bool,
     ) {
         self.run.scope = scope;
         self.run.ok = ok;
         self.run.gate_ms = Some(gate_ms);
         self.run.slow = slow;
-        self.run.peak_swap = peak_swap;
+        (self.run.peak_compressor, self.run.peak_swap) = peak.peaks();
         self.run.memory_pressure = memory_pressure;
         let baseline = norm(&self.ticket.dir, self.run.scope, |r| r.gate_ms);
         for warning in warnings(&self.run, baseline) {
@@ -1177,7 +1257,7 @@ impl Window {
             "gate: {}",
             match self.held {
                 Some(held) => format!("{}, holding; {probes}", held.verdict(sample, admission)),
-                None => format!("load {}, {}; {probes}", load(sample.load), swap(sample)),
+                None => format!("load {}, {}; {probes}", load(sample.load), memory(sample)),
             }
         );
         self.calm >= PROBES
@@ -1219,7 +1299,7 @@ mod tests {
         std::env::var_os("GATE_TEST_CLOCK").is_some()
     }
 
-    // The libtest subprocess answers with scripted load and no swap.
+    // The libtest subprocess answers with scripted load and no memory readings.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn sample() -> Option<Sample> {
         scripted().then(|| Sample {
@@ -1228,7 +1308,7 @@ mod tests {
             } else {
                 (1.0, 2.0)
             }),
-            swap: None,
+            ..Sample::default()
         })
     }
 
@@ -1371,7 +1451,7 @@ mod tests {
         ] {
             let sample = Sample {
                 load: Some((one, five)),
-                swap: Some((2 * GIB, 11 * GIB)),
+                ..Sample::default()
             };
             let ready = window.sample(
                 UNIX_EPOCH + Duration::from_secs(sec),
@@ -1383,19 +1463,28 @@ mod tests {
     }
 
     #[test]
-    fn hot_swap_resets_the_streak_and_is_named_before_the_load() {
+    fn hot_memory_resets_the_streak_and_is_named_before_the_load() {
         let admission = Admission::DEFAULT;
         let reading = |one, five, used| Sample {
             load: Some((one, five)),
-            swap: Some((used, 11 * GIB)),
+            swap: Some((used, 14 * GIB)),
+            ..Sample::default()
         };
         let calm = reading(3.0, 4.0, 2 * GIB);
-        let hot = reading(3.0, 4.0, 12 * GIB);
+        let hot = reading(3.0, 4.0, 14 * GIB);
         assert_eq!(admission.held_by(calm), None);
         assert_eq!(admission.held_by(hot), Some(Held::Memory));
+        // The compressor alone holds a gate.
+        let compressed = Sample {
+            compressor: Some(8 * GIB),
+            ..Sample::default()
+        };
+        assert_eq!(admission.held_by(compressed), Some(Held::Memory));
+        // Swap in the band an idle machine keeps is no evidence of pressure.
+        assert_eq!(admission.held_by(reading(3.0, 4.0, 13 * GIB)), None);
         // Both over: memory is named, it is what kills a run.
         assert_eq!(
-            admission.held_by(reading(9.0, 9.0, 12 * GIB)),
+            admission.held_by(reading(9.0, 9.0, 14 * GIB)),
             Some(Held::Memory)
         );
         assert_eq!(
@@ -1420,11 +1509,16 @@ mod tests {
                 (n, (n == 0).then_some(Held::Memory), n == 3)
             );
         }
-        let verdict = Held::Memory.verdict(hot, admission);
         assert!(
-            verdict
-                .starts_with("memory pressure: swap 12.00G of 11.00G used, over the 8.00G ceiling"),
-            "{verdict}"
+            Held::Memory
+                .verdict(hot, admission)
+                .starts_with("memory pressure: swap 14.00G, over the 13.50G ceiling"),
+            "{}",
+            Held::Memory.verdict(hot, admission)
+        );
+        assert_eq!(
+            Held::Memory.verdict(compressed, admission),
+            "memory pressure: compressor 8.00G, over the 6.00G ceiling (load unreadable)"
         );
     }
 
@@ -1433,11 +1527,12 @@ mod tests {
         assert_eq!(admission(None).unwrap(), Admission::DEFAULT);
         assert_eq!(admission(Some(OsStr::new(""))).unwrap(), Admission::DEFAULT);
         assert_eq!(
-            admission(Some(OsStr::new("swap=10G, load5 = 6"))).unwrap(),
+            admission(Some(OsStr::new("swap=10G, load5 = 6, compressor=4G"))).unwrap(),
             Admission {
-                load1: 4.0,
                 load5: 6.0,
-                swap: 10 * GIB
+                compressor: 4 * GIB,
+                swap: 10 * GIB,
+                ..Admission::DEFAULT
             }
         );
         for typo in ["swap", "swap=8GB or so", "load1=-1", "memory=8G", "swap="] {
@@ -1468,6 +1563,9 @@ mod tests {
             Some((0, 0))
         );
         assert_eq!(meminfo("MemTotal: 1 kB"), None);
+        let stat = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free:  7866.\nPages occupied by compressor:  681441.\n";
+        assert_eq!(compressor(stat), Some(681_441 * 16_384));
+        assert_eq!(compressor("vm_stat: no statistics"), None);
         assert_eq!(bytes("8G"), Some(8 * GIB));
         assert_eq!(bytes("4096M"), Some(4 * GIB));
         assert_eq!(bytes("4096"), Some(4096));
