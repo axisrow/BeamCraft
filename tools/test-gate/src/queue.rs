@@ -81,13 +81,19 @@ pub struct Admission {
 }
 
 impl Admission {
-    /// The load ceilings the queue always had, and swap above the band an idle machine keeps:
-    /// on the shared Mac, stale pages hold swap at 11–13 GiB while the machine sits unused, and
-    /// every recorded budget death ran at 11–14 GiB. Swap alone cannot tell one from the other,
-    /// so this ceiling stops only real starvation and admits the idle band.
+    /// Load ceilings where a working desktop idles (issue #882), and swap above the band an
+    /// idle machine keeps: on the shared Mac, stale pages hold swap at 11–13 GiB while the
+    /// machine sits unused, and every recorded budget death ran at 11–14 GiB, so this ceiling
+    /// stops only real starvation and admits the idle band. The old load band of 4/5 never
+    /// opened on a working day — the owner's interactive load holds 7–16 — which queued gates
+    /// for hours; 8/10 is safe because the heavy phase runs below interactive priority
+    /// (`taskpolicy -c utility` on macOS), sharing the CPU with foreground apps instead of
+    /// starving them. Both are calibrated per machine through `BEAMCRAFT_GATE_ADMISSION`; an
+    /// operator tightens them on a quiet machine, such as a dedicated build box or a night
+    /// schedule.
     pub const DEFAULT: Self = Self {
-        load1: 4.0,
-        load5: 5.0,
+        load1: 8.0,
+        load5: 10.0,
         swap: 13_824 * 1024 * 1024,
     };
 
@@ -1444,7 +1450,6 @@ mod tests {
             Admission {
                 load1: 8.0,
                 load5: 10.0,
-                compressor: 10 * GIB,
                 swap: 13_824 * 1024 * 1024,
             }
         );
@@ -1453,9 +1458,9 @@ mod tests {
         assert_eq!(
             admission(Some(OsStr::new("swap=10G, load5 = 6"))).unwrap(),
             Admission {
-                load1: 4.0,
                 load5: 6.0,
-                swap: 10 * GIB
+                swap: 10 * GIB,
+                ..Admission::DEFAULT
             }
         );
         for typo in ["swap", "swap=8GB or so", "load1=-1", "memory=8G", "swap="] {
