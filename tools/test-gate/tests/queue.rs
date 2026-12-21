@@ -93,6 +93,7 @@ fn command(root: &Path, args: &[&str]) -> Command {
         .env_remove("BEAMCRAFT_GATE_QUEUE_STALE_SECS")
         .env_remove("BEAMCRAFT_GATE_ADMISSION")
         .env_remove("BEAMCRAFT_GATE_TEST_SWAP_USED")
+        .env_remove("BEAMCRAFT_GATE_TEST_COMPRESSOR_USED")
         // Each fixture builds below its own checkout. Inside a recorded gate the inherited
         // CARGO_TARGET_DIR would make the fixtures share one directory and run each other's
         // test binaries.
@@ -443,6 +444,23 @@ fn the_guard_refuses_a_queue_free_gate_before_any_stage() {
     let mut plain = command(&root, CHECK);
     plain.env("BEAMCRAFT_GATE_TEST_SWAP_USED", "14G");
     refused(plain.output().unwrap(), REFUSAL);
+}
+
+#[test]
+fn the_compressor_alone_refuses_a_gate() {
+    let t = Temp::new();
+    let root = repo(&t.0, "compressed");
+    // The compressor over its default ceiling holds a gate with the swap of an idle machine:
+    // no swap is forced here, whatever this machine actually keeps.
+    let mut cmd = command(&root, CHECK);
+    cmd.arg("--guard")
+        .env("BEAMCRAFT_GATE_TEST_COMPRESSOR_USED", "8G");
+    let log = refused(cmd.output().unwrap(), "memory pressure");
+    assert!(
+        log.contains("compressor ") && log.contains("over the 6.00G ceiling"),
+        "{log}"
+    );
+    assert!(!root.join("target").exists());
 }
 
 /// A package whose gate dies the way a loaded machine kills one: a test hangs until nextest's
