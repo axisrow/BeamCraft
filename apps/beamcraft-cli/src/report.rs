@@ -21,6 +21,16 @@ pub(crate) fn write_word(word: Option<&str>) -> bool {
     })
 }
 
+/// Whether a successful session line's write has landed when its reply exceeds the output
+/// budget: a write outside a batch, or the batch commit itself. A drafted command has
+/// landed nowhere until its batch commits — the session abandons the draft at EOF, so its
+/// over-budget line must keep the rejected wording (a false `committed` here would make a
+/// client trust a revision that is about to vanish). A false answer for the commit itself
+/// would silently revert the fix (issue 865).
+pub(crate) fn session_write_landed(word: Option<&str>, exit: u8, batch_was_open: bool) -> bool {
+    exit == 0 && (!batch_was_open || word == Some("batch-commit")) && write_word(word)
+}
+
 /// What a print site writes instead of a reply that does not fit the shared JSON encoder
 /// budgets (1 MiB of text, 65 536 tokens of scratch): the `code` any other refusal carries
 /// plus one message naming the budget, so the client learns why the reply is empty. One
@@ -248,5 +258,41 @@ mod tests {
             assert_eq!(line, REPLY_OVER_BUDGET_LINE);
             assert_eq!(exit, 2);
         }
+    }
+
+    #[test]
+    fn write_word_answers_by_the_registry_access() {
+        // The truth table the landed decision rests on: one write of each shape, one read,
+        // the session bracket words, and the absent word.
+        for word in ["create-member", "update-element", "batch-commit"] {
+            assert!(write_word(Some(word)), "{word} is a registry write");
+        }
+        for word in [
+            "inspect-elements",
+            "open-revision",
+            "batch-open",
+            "batch-abort",
+        ] {
+            assert!(!write_word(Some(word)), "{word} is not a registry write");
+        }
+        assert!(!write_word(None));
+        assert!(!write_word(Some("no-such-command")));
+    }
+
+    #[test]
+    fn a_session_write_lands_only_outside_a_draft_or_at_the_commit() {
+        // The full table of the session's landed decision: a drafted write (batch open,
+        // the command is not the commit) has landed nowhere and must keep the rejected
+        // line — the session abandons its draft at EOF. The commit itself lands, writes
+        // outside a batch land, refusals and reads never do.
+        assert!(!session_write_landed(Some("create-member"), 0, true));
+        assert!(session_write_landed(Some("batch-commit"), 0, true));
+        assert!(session_write_landed(Some("create-member"), 0, false));
+        assert!(!session_write_landed(Some("create-member"), 2, true));
+        assert!(!session_write_landed(Some("create-member"), 2, false));
+        assert!(!session_write_landed(Some("inspect-elements"), 0, true));
+        assert!(!session_write_landed(Some("inspect-elements"), 0, false));
+        assert!(!session_write_landed(Some("batch-commit"), 2, true));
+        assert!(!session_write_landed(None, 0, false));
     }
 }

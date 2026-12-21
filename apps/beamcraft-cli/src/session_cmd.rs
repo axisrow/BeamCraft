@@ -86,20 +86,15 @@ pub fn execute(args: &[OsString]) -> std::process::ExitCode {
         match tokenize(&line) {
             Ok(tokens) if tokens.is_empty() => continue,
             Ok(tokens) => {
-                // `batch_was_open` decides the drafted case: an admitted batch command has
-                // landed nowhere until `batch-commit` publishes the draft, so only the
-                // commit's own reply (and any write outside a batch) may say committed.
                 let word = tokens
                     .first()
                     .map(String::as_str)
                     .unwrap_or_default()
                     .to_owned();
                 let batch_was_open = session.batch.is_open();
-                let commits = word == "batch-commit";
                 for (json, exit) in session.run_line(tokens) {
-                    let landed = exit == 0
-                        && (!batch_was_open || commits)
-                        && crate::report::write_word(Some(&word));
+                    let landed =
+                        crate::report::session_write_landed(Some(&word), exit, batch_was_open);
                     let _ = print_json(&json, landed);
                 }
             }
