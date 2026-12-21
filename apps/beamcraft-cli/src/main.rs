@@ -38,6 +38,7 @@ mod fastener_cmd;
 mod filters_cmd;
 mod grid_cmd;
 mod history_cmd;
+mod ids_cmd;
 mod ifc_cmd;
 mod import_cmd;
 mod level_cmd;
@@ -65,7 +66,7 @@ fn main() -> std::process::ExitCode {
     // The steel discipline joins the platform registry first, so every command below reads and
     // authors steel parts; a repeated install is kept, never duplicated.
     steel::layer::install();
-    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    let args = session_cmd::expand_equals_args(std::env::args_os().skip(1).collect::<Vec<_>>());
     if args.len() == 1 && (args.first().is_some_and(|s| s == "--version" || s == "-V")) {
         println!("beamcraft {}", env!("CARGO_PKG_VERSION"));
         return std::process::ExitCode::SUCCESS;
@@ -235,6 +236,7 @@ fn dispatch_routed(route: Option<Route>, args: &[std::ffi::OsString]) -> (Json, 
         Some(Route::Coordination) => coordination_cmd::execute(args),
         Some(Route::Attribute) => attribute_cmd::execute(args),
         Some(Route::Numbering) => numbering_cmd::execute(args),
+        Some(Route::Ids) => ids_cmd::execute(args),
         Some(Route::Plate) => plate_cmd::execute(args),
         // The early returns above already took these four.
         Some(

@@ -3,7 +3,9 @@
 Generated from `src/registry.rs`; do not edit. Regenerate it with
 `BEAMCRAFT_BLESS=1 cargo test -p beamcraft-cli --test cli registry::the_reference_is_current`.
 
-A command is `beamcraft COMMAND --option VALUE ...`. In a usage line an option written bare is
+A command is `beamcraft COMMAND --option VALUE ...`; an option may also be written
+`--option=VALUE`, which every transport expands into the same pair before it parses.
+In a usage line an option written bare is
 required, `[--option VALUE]` is optional, and `(--a X | --b Y)` means exactly one of them is
 required. A rule that links optional options (for example `--width` with `--length`) is in
 the family help, `beamcraft --help`, and in the refusal. `read` commands change nothing
@@ -154,7 +156,7 @@ write.
 
 ```text
 define-material --store ROOT [--density N] [--grade TEXT] [--standard TEXT] [--name TEXT]
-    [--library FILE] [--environment FILE] [--designation TEXT] [--revision-id UUID]
+    [--library FILE] [--environment FILE] [--designation TEXT] [--op-id UUID] [--revision-id UUID]
     [--actor-id UUID] [--project-id UUID] [--workspace-id UUID] [--timeout-ms MS]
     [--cancel-after-ms MS]
 ```
@@ -169,9 +171,9 @@ define-profile --store ROOT [--width MM] [--height MM]
     [--h MM] [--b MM] [--tw MM] [--tf MM] [--t MM] [--r MM] [--r1 MM] [--c MM] [--d MM] [--s MM]
     [--k N] [--outer X,Y;X,Y;...] [--cavity X,Y;...|X,Y;...] [--library FILE] [--environment FILE]
     [--user-library FILE] [--designation TEXT] [--standard TEXT] [--area-mm2 N]
-    [--mass-per-meter-kg N] [--surface-per-meter-m2 N] [--name TEXT] [--revision-id UUID]
-    [--actor-id UUID] [--project-id UUID] [--workspace-id UUID] [--timeout-ms MS]
-    [--cancel-after-ms MS]
+    [--mass-per-meter-kg N] [--surface-per-meter-m2 N] [--name TEXT] [--op-id UUID]
+    [--revision-id UUID] [--actor-id UUID] [--project-id UUID] [--workspace-id UUID]
+    [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### define-fastener
@@ -180,8 +182,8 @@ write.
 
 ```text
 define-fastener --store ROOT --fastener-library FILE --designation TEXT [--name TEXT]
-    [--revision-id UUID] [--actor-id UUID] [--project-id UUID] [--workspace-id UUID]
-    [--timeout-ms MS] [--cancel-after-ms MS]
+    [--op-id UUID] [--revision-id UUID] [--actor-id UUID] [--project-id UUID]
+    [--workspace-id UUID] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### definitions
@@ -1899,4 +1901,14 @@ write.
 
 ```text
 run-script --store ROOT --file FILE [--task-screenshot FILE] [--atomic-base SHA256]
+```
+
+## ids
+
+### id-new
+
+read.
+
+```text
+id-new [--count N]
 ```

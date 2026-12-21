@@ -24,7 +24,10 @@ cargo build --offline -p beamcraft-cli --bins
 - **`--op-id` on every write.** Repeat the same id on a retry: the same id with the same
   arguments replays (`member_replayed`, `plate_replayed`, `element_replayed`, no new revision);
   the same id with different arguments is refused (`OP_ID_REUSE`). Without `--new-id` the new
-  element id is derived from `--op-id`, so the verbatim retry replays.
+  element id is derived from `--op-id`, so the verbatim retry replays. `define-material`,
+  `define-profile` and `define-fastener` take `--op-id` too: give it, so a retried script or
+  session batch keeps its operation ids and fingerprint stable.
+- **Options.** Every option takes `--key VALUE`; `--key=VALUE` is the same thing.
 - **Exit codes.** 0 success, 2 input or validation refusal, 3 backend unavailable,
   4 outcome unknown, 124 deadline, 130 cancelled.
 
@@ -32,10 +35,12 @@ cargo build --offline -p beamcraft-cli --bins
 
 Every id (`--op-id`, `--new-id`, `--revision-id`, `--actor-id`, ...) must be a canonical
 lowercase UUIDv7. Anything else is refused with `INVALID_ID` (exit 2) - `uuidgen` alone (v4) is
-not accepted. Generate a fresh id for every use; never reuse one value for two different ids:
+not accepted. Mint them with the CLI itself, one fresh id per use, never one value for two
+different ids:
 
 ```sh
-uuidgen | tr 'A-Z' 'a-z' | awk '{print substr($1,1,14) "7" substr($1,16,4) "b" substr($1,21)}'
+beamcraft id-new            # one id
+beamcraft id-new --count 8  # up to 1000 per call
 ```
 
 Follow the sibling `store.md` reference if no store exists yet. A definition must be published
@@ -182,11 +187,6 @@ captured output: the sibling `store.md` reference. Always prove a modelling chan
 afterwards and reporting element ids, the new `sequence` and the quantities from the real output.
 
 `copy-element` and `delete-element` also exist (see `apps/beamcraft-cli/README.md`, P05/P08).
-
-## Gaps in the CLI today (do not work around)
-
-- No CLI command generates a UUIDv7; callers need the shell recipe above. A future
-  `beamcraft id-new` would remove it.
 
 ## Apply it to the request
 
