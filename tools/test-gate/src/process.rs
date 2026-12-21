@@ -128,6 +128,8 @@ pub fn run(name: &str, command: &mut Command, output: &Path, limit: Duration) ->
 pub(crate) struct Gate<'a> {
     pub lock: &'a File,
     pub ticket: Option<&'a crate::queue::Ticket>,
+    /// Watches swap while the stages run, for the outcome of a failed gate.
+    pub peak: &'a crate::queue::Peak,
 }
 
 pub(crate) fn run_with(
@@ -175,6 +177,9 @@ pub(crate) fn run_with(
             CANCELLED.store(true, Ordering::Relaxed);
             return Err(error);
         }
+        if let Some(peak) = gate.map(|g| g.peak) {
+            peak.note();
+        }
         let interrupted = CANCELLED.load(Ordering::Relaxed);
         if interrupted || started.elapsed() > limit {
             kill_tree(&mut child);
@@ -220,6 +225,7 @@ fn live_stage_keeps_lock_after_runner_death() -> Result<()> {
             let gate = Gate {
                 lock: &lock()?,
                 ticket: None,
+                peak: &crate::queue::Peak::default(),
             };
             child.env(ROLE, "stage");
             run_with("live", &mut child, Path::new("."), timeout, Some(&gate))?;
