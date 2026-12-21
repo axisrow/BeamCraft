@@ -132,7 +132,11 @@ next to the two load averages, with the same three spaced probes and without los
 the log and `queue --list` name memory pressure as the reason. A gate that fails with only
 budget-killed tests while swap peaked over that ceiling is recorded as a `memory-pressure`
 outcome, never as a failing change. A run with any real failure stays a failed gate, whatever
-the machine was doing. The three ceilings live in one setting, `BEAMCRAFT_GATE_ADMISSION`. A
+the machine was doing. The three ceilings live in one setting, `BEAMCRAFT_GATE_ADMISSION`. Swap
+alone cannot tell a death from an idle day on the shared machine, so its ceiling sits above the
+band an idle machine keeps and stops only real starvation; the compressor matched every recorded
+death and is the better ceiling, reserved for
+[#876](https://github.com/axisrow/BeamCraft/issues/876). A
 gate outside the queue, the no-PR sync gate included, opts into the same ceilings with
 `check --guard`, which refuses before any stage. No budget moves, and the runner does not
 stretch one for a pressed machine. The thresholds and the probe are specified in

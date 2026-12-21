@@ -68,9 +68,8 @@ impl State {
     }
 }
 
-/// The machine a gate is admitted into. Load is what a waiter sees; memory is what kills a run:
-/// every recorded budget death had swap in use that no load ceiling would have caught
-/// (issue #870). One setting, [`admission`], holds the three ceilings.
+/// The machine a gate is admitted into. Load is what a waiter sees; memory is what kills a run
+/// (issue #870). One setting, [`admission`], holds the ceilings.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Admission {
     /// Ceiling on the one-minute load average.
@@ -82,12 +81,14 @@ pub struct Admission {
 }
 
 impl Admission {
-    /// The load ceilings the queue always had, and swap below every recorded budget death
-    /// (11 GB and more in use) by the margin a convoy adds in minutes.
+    /// The load ceilings the queue always had, and swap above the band an idle machine keeps:
+    /// on the shared Mac, stale pages hold swap at 11–13 GiB while the machine sits unused, and
+    /// every recorded budget death ran at 11–14 GiB. Swap alone cannot tell one from the other,
+    /// so this ceiling stops only real starvation and admits the idle band.
     pub const DEFAULT: Self = Self {
         load1: 4.0,
         load5: 5.0,
-        swap: 8 * GIB,
+        swap: 13_824 * 1024 * 1024,
     };
 
     /// What holds a gate out on one reading. Memory is named first: it is what kills a run.
@@ -1387,15 +1388,17 @@ mod tests {
         let admission = Admission::DEFAULT;
         let reading = |one, five, used| Sample {
             load: Some((one, five)),
-            swap: Some((used, 11 * GIB)),
+            swap: Some((used, 14 * GIB)),
         };
         let calm = reading(3.0, 4.0, 2 * GIB);
-        let hot = reading(3.0, 4.0, 12 * GIB);
+        let hot = reading(3.0, 4.0, 14 * GIB);
         assert_eq!(admission.held_by(calm), None);
         assert_eq!(admission.held_by(hot), Some(Held::Memory));
+        // Swap in the band an idle machine keeps is no evidence of pressure.
+        assert_eq!(admission.held_by(reading(3.0, 4.0, 13 * GIB)), None);
         // Both over: memory is named, it is what kills a run.
         assert_eq!(
-            admission.held_by(reading(9.0, 9.0, 12 * GIB)),
+            admission.held_by(reading(9.0, 9.0, 14 * GIB)),
             Some(Held::Memory)
         );
         assert_eq!(
@@ -1422,8 +1425,9 @@ mod tests {
         }
         let verdict = Held::Memory.verdict(hot, admission);
         assert!(
-            verdict
-                .starts_with("memory pressure: swap 12.00G of 11.00G used, over the 8.00G ceiling"),
+            verdict.starts_with(
+                "memory pressure: swap 14.00G of 14.00G used, over the 13.50G ceiling"
+            ),
             "{verdict}"
         );
     }
