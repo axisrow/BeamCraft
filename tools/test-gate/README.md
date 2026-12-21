@@ -147,6 +147,13 @@ an apparently successful `SKIP`. Run fixtures under their own isolated cache/tar
 the tool's conformance tests verify real failures, doctests, timeouts, descendant cleanup,
 cross-worktree exclusion and a CLI-only workspace whose UI build intentionally refuses to run.
 
+A machine that cannot meet these budgets is refused before any stage runs: on macOS the runner
+probes Low Power Mode (`kern.lowpowermode`, falling back to `pmset -g`) before queueing and again
+under the lock after a queue wait, and answers "machine appears throttled; record the gate on
+normal power" in seconds instead of killing a half-consumed run at the global budget. An
+unreadable probe never refuses. `BEAMCRAFT_GATE_TEST_THROTTLED` simulates the refusal in the
+conformance fixtures; it can only add a refusal, never mask a real probe.
+
 ## Load on a shared machine
 
 A full gate saturates a desktop for a few minutes. Two runner settings keep an interactive
