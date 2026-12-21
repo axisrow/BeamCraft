@@ -15,13 +15,14 @@ use beamcraft_engine::drawing::projection::{
 };
 use beamcraft_engine::drawing::{
     CutSide, DEFAULT_SCALE_DENOMINATOR, DetailSpec, DimensionSpec, DraftingGeometry, DraftingSpec,
-    Drawing, DrawingFont, DrawingSpec, LayerSpec, LineType, Plane, SectionSpec, SheetFrame,
-    SheetSpec, SourceModelPin, TitleBlock, ViewSpec, print,
+    Drawing, DrawingFont, DrawingSpec, LayerSpec, LineType, MAX_SUBJECTS, Plane, SectionSpec,
+    SheetFrame, SheetSpec, SourceModelPin, TitleBlock, ViewSpec, print,
 };
 use beamcraft_engine::query::feature::FeatureId;
 use beamcraft_host::revision::{ExpectedBase, RevisionStore};
 use beamcraft_host::storage::BlobStore;
 use beamcraft_json::Json;
+use beamcraft_model::digest::ContentDigest;
 use beamcraft_model::error::ErrorCode;
 use beamcraft_model::id::{
     ActorId, DimensionId, DocumentVersionId, DraftingEntityId, DrawingId, DrawingViewId, ElementId,
@@ -31,7 +32,7 @@ use beamcraft_model::sheet::{DEFAULT_FRAME_INSET_MM, Sheet};
 use session::Refusal;
 use session::settings::{Settings, default_dir};
 use std::io::Write;
-use std::{collections::BTreeMap, ffi::OsString};
+use std::{collections::BTreeMap, collections::BTreeSet, ffi::OsString};
 
 type Run<T> = Result<T, Refusal>;
 
@@ -222,6 +223,8 @@ fn document_options(args: &[OsString]) -> Run<DocumentOptions<'_>> {
                     | "--anchor-b"
                     | "--name"
                     | "--view-title"
+                    | "--views-file"
+                    | "--view"
                     | "--plane"
                     | "--scale"
                     | "--origin"
@@ -508,6 +511,82 @@ fn subject_ids(values: &[&str]) -> Run<Vec<ElementId>> {
             })
         })
         .collect()
+}
+
+/// Resolves the drawing's subject set from a model view's filter (fork issue 825, epic 899
+/// item 1). The named view of the views session file admits what the drawn scene shows: kinds
+/// it hides are out, the first override whose filter matches an element decides visibility,
+/// and an element no override matches stays visible. Every override's filter is evaluated over
+/// the store head through the shared filter path — `filter_rule`, `decode_rule`, `Dataset` —
+/// so there is no second evaluation to keep in step. The primary member must be admitted, the
+/// admitted rest must fit the subject cap, and the dataset's manifest digest rides along so
+/// the caller can refuse when the capture pins another head than the filter read.
+fn view_subjects(
+    model_store: &str,
+    views_file: &str,
+    view_selector: &str,
+    primary: &str,
+) -> Run<(Vec<ElementId>, Option<ContentDigest>)> {
+    let primary = ElementId::parse(primary).map_err(|_| Refusal {
+        rule_id: None,
+        code: ErrorCode::InvalidId,
+        message: "the primary member identity must be a full canonical UUIDv7",
+    })?;
+    let book = crate::views_cmd::load(views_file, false)?;
+    let view = book.find(view_selector).ok_or_else(|| {
+        Refusal::new(
+            ErrorCode::NotFound,
+            "no model view of the views file carries that name or identity",
+        )
+    })?;
+    let blobs = BlobStore::new(model_store).map_err(|e| Refusal {
+        rule_id: None,
+        code: e.code(),
+        message: "store root is not usable",
+    })?;
+    let store = RevisionStore::new(blobs);
+    let model = beamcraft_commands::filters::read(&store)?;
+    let mut matched = BTreeMap::new();
+    for override_rule in &view.overrides {
+        let filter = book.filter(&override_rule.filter).ok_or_else(|| {
+            Refusal::new(
+                ErrorCode::NotFound,
+                "an override names a filter the views file does not have",
+            )
+        })?;
+        if matched.contains_key(&filter.name) {
+            continue;
+        }
+        let json = beamcraft_host::views::filter_rule(filter);
+        let rule = beamcraft_commands::filters::decode_rule(&json, &model.schema)?;
+        let ids = beamcraft_commands::filters::query(&model, &rule)?;
+        matched.insert(
+            filter.name.clone(),
+            ids.into_iter().collect::<BTreeSet<_>>(),
+        );
+    }
+    let admitted = beamcraft_engine::views::admitted_by(view, &book, &model.dataset, &matched)
+        .map_err(Refusal::from)?;
+    if admitted.is_empty() {
+        return Err(Refusal::new(
+            ErrorCode::NotFound,
+            "the view admits no element the model carries",
+        ));
+    }
+    if !admitted.contains(&primary) {
+        return Err(Refusal::new(
+            ErrorCode::InvalidArgument,
+            "the primary member is not admitted by the view",
+        ));
+    }
+    let subjects: Vec<ElementId> = admitted.into_iter().filter(|id| *id != primary).collect();
+    if subjects.len() > MAX_SUBJECTS {
+        return Err(Refusal::new(
+            ErrorCode::LimitExceeded,
+            "the view admits more members than a drawing carries beside its primary member",
+        ));
+    }
+    Ok((subjects, model.manifest))
 }
 
 fn document_drawing(
@@ -844,7 +923,30 @@ fn run_document(args: &[OsString]) -> Run<Json> {
                         .map_err(|_| invalid("expected head must be UUIDv7"))?,
                 )
             };
-            let subjects = subject_ids(&parsed.subjects)?;
+            let resolved = match options.get("--view") {
+                Some(selector) => {
+                    if !parsed.subjects.is_empty() {
+                        return Err(invalid(
+                            "choose either --subject or --view as the drawing's subject source",
+                        ));
+                    }
+                    let views_file = options.get("--views-file").ok_or_else(|| {
+                        invalid("--view needs the views file named with --views-file")
+                    })?;
+                    let primary = options
+                        .get("--id")
+                        .ok_or_else(|| invalid("required drawing document option is missing"))?;
+                    Some(view_subjects(model_path, views_file, selector, primary)?)
+                }
+                None if options.contains_key("--views-file") => {
+                    return Err(invalid("--views-file needs the view named with --view"));
+                }
+                None => None,
+            };
+            let subjects = resolved
+                .as_ref()
+                .map_or_else(|| subject_ids(&parsed.subjects), |(ids, _)| Ok(ids.clone()))?;
+            let expected_filter_head = resolved.map(|(_, manifest)| manifest);
             let revised = capture_drawing(
                 std::path::Path::new(document_path),
                 std::path::Path::new(model_path),
@@ -854,7 +956,18 @@ fn run_document(args: &[OsString]) -> Run<Json> {
                     operation: op,
                     actor,
                 },
-                |pin| document_drawing(options, subjects, pin),
+                |pin| {
+                    if let Some(expected) = expected_filter_head
+                        && expected != Some(pin.manifest)
+                    {
+                        return Err(Refusal::new(
+                            ErrorCode::StaleWorkspace,
+                            "the model view's filter was read at another head than the \
+                             captured source",
+                        ));
+                    }
+                    document_drawing(options, subjects, pin)
+                },
             )?;
             document_json(&revised)
         }
