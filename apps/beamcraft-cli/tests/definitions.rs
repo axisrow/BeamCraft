@@ -384,6 +384,43 @@ fn a_definition_is_immutable_and_publishing_it_again_writes_nothing() {
 }
 
 #[test]
+fn a_given_op_id_is_the_replay_key_of_a_definition() {
+    let f = Fixture::new();
+    let op = "019a7bf0-0000-7000-8000-00000000aa01";
+    let first = f.ok("define-material", &["--density", STEEL, "--op-id", op]);
+    assert_eq!(text(&first, "outcome"), "definition_created");
+    // The revision carries the given operation, not a freshly minted one.
+    assert_eq!(text(at(&first, &["revision", "manifest"]), "op_id"), op);
+    // The same call again answers from the head: the definition exists, nothing was
+    // written, and the revision stays the first one.
+    let again = f.ok("define-material", &["--density", STEEL, "--op-id", op]);
+    assert_eq!(text(&again, "outcome"), "definition_exists");
+    assert_eq!(
+        text(at(&again, &["revision", "manifest"]), "op_id"),
+        text(at(&first, &["revision", "manifest"]), "op_id")
+    );
+    assert_eq!(sequence(&again), 1);
+    // The same id under different content is a reuse, as for every modelling command.
+    assert_eq!(
+        f.rejected("define-material", &["--density", "7000", "--op-id", op]),
+        "OP_ID_REUSE"
+    );
+    // The inline spelling reaches the parser too.
+    let other = "019a7bf0-0000-7000-8000-00000000aa02";
+    let inline = f.ok(
+        "define-material",
+        &[
+            "--density",
+            "7000",
+            format!("--op-id={other}").as_str(),
+            "--name=Steel 7000",
+        ],
+    );
+    assert_eq!(text(&inline, "outcome"), "definition_created");
+    assert_eq!(text(at(&inline, &["revision", "manifest"]), "op_id"), other);
+}
+
+#[test]
 fn negative_rectangle_dimensions_are_invalid_before_the_positive_dimension_cap() {
     let f = Fixture::new();
     for width in ["-3000000", "-1e308"] {

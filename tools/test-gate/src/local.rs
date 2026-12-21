@@ -5,6 +5,9 @@ use crate::{
     Result, capture, fail, git, process, queue, read,
     report::{self, NEXTEST_VERSION, Os, Report, Scope, Stage, oid},
 };
+// Only the macOS probe answers quietly; elsewhere the import would sit unused.
+#[cfg(target_os = "macos")]
+use crate::capture_quiet;
 use quick_xml::{Reader, events::Event};
 use serde_json::Value;
 use std::ffi::OsStr;
@@ -31,6 +34,9 @@ pub struct Options {
     pub wait: bool,
     /// Require the shared quiet window before attempting to take the gate lock.
     pub quiet_window: bool,
+    /// Refuse before any stage while the machine is over an admission ceiling: the guard of a
+    /// gate outside the queue, the no-PR sync gate included.
+    pub guard: bool,
 }
 
 /// Source identity before and after a gate.
@@ -145,6 +151,62 @@ pub fn max_jobs(value: Option<&OsStr>) -> Result<Option<u32>> {
             "BEAMCRAFT_GATE_MAX_JOBS must be a positive integer, not {text:?}"
         )),
     }
+}
+
+/// Parses a Low Power Mode probe response: `Some(true)` only for an explicit "on".
+/// The sysctl form answers with a bare `0`/`1`; `pmset -g` prints a
+/// `lowpowermode <0|1>` settings line. Anything unreadable means the probe cannot
+/// tell, which never refuses a gate. macOS compiles it for its probe; other
+/// platforms compile it only into unit-test builds, where its tests call it.
+#[cfg(any(target_os = "macos", test))]
+fn low_power_on(response: &str) -> Option<bool> {
+    match response.trim() {
+        "0" => Some(false),
+        "1" => Some(true),
+        _ => response.lines().find_map(|line| {
+            let mut parts = line.split_whitespace();
+            (parts.next() == Some("lowpowermode")).then(|| parts.next() == Some("1"))
+        }),
+    }
+}
+
+/// Whether this macOS machine reports Low Power Mode, which roughly doubles test
+/// wall time and kills a run at the global budget with most tests never started.
+/// The sysctl OID exists on older releases; macOS 26 answers only through `pmset`.
+/// A missing OID or an unreadable probe is not evidence of throttling. Both probes
+/// fail quietly: a missing OID is an answer, not a diagnostic for the gate output.
+#[cfg(target_os = "macos")]
+fn throttled() -> bool {
+    if let Ok(value) = capture_quiet(Command::new("sysctl").args(["-n", "kern.lowpowermode"])) {
+        return low_power_on(&value).unwrap_or(false);
+    }
+    if let Ok(settings) = capture_quiet(Command::new("pmset").arg("-g")) {
+        return low_power_on(&settings).unwrap_or(false);
+    }
+    false
+}
+
+/// Other platforms have not shown the throttled-budget failure; follow up only if
+/// it is ever observed there.
+#[cfg(not(target_os = "macos"))]
+fn throttled() -> bool {
+    false
+}
+
+/// Refuses a recorded gate on a machine that cannot meet the fixed execution
+/// budgets, before the first stage runs ([issue #838](https://github.com/axisrow/BeamCraft/issues/838)):
+/// a throttled run used to die at the global budget after ten wasted minutes.
+/// Asked before queueing and again under the lock after a queue wait, so the
+/// verdict always reflects the machine that would actually run the tests.
+/// `BEAMCRAFT_GATE_TEST_THROTTLED` simulates the refusal in the runner's
+/// conformance fixtures; it can only add a refusal, never mask a real probe.
+pub(crate) fn refuse_throttled_machine() -> Result<()> {
+    if throttled() || std::env::var_os("BEAMCRAFT_GATE_TEST_THROTTLED").is_some() {
+        return fail(
+            "machine appears throttled (macOS Low Power Mode is on); record the gate on normal power",
+        );
+    }
+    Ok(())
 }
 
 /// Puts a child below interactive work while it keeps every core. macOS schedules by QoS class
@@ -476,6 +538,52 @@ pub fn slow_tests(text: &str, limit: Duration) -> Result<Vec<String>> {
     Ok(slow.into_iter().map(|(_, name)| name).collect())
 }
 
+/// What nextest writes when it, or the kernel for it, ended a test process: the kill at the
+/// global timeout, SIGTERM first and SIGKILL once the grace period is over, and a kill for want
+/// of memory. A crash of the change wears the same `test abort` type with its own signal.
+const ENDED: [&[u8]; 2] = [b"signal 15 (SIGTERM)", b"signal 9 (SIGKILL)"];
+
+/// Counts the cases nextest killed at a budget and those that failed on their own. A kill is
+/// `test timeout`, or `test abort` ending in SIGTERM or SIGKILL. An abort by any other signal,
+/// a panic or a test that could not start is a failure of the change, whatever the machine was
+/// doing. A gate whose tests were only killed says nothing about the change it ran (issue #870).
+pub fn budget_kills(text: &str) -> Result<(u64, u64)> {
+    let mut reader = Reader::from_str(text);
+    let (mut killed, mut failed) = (0_u64, 0_u64);
+    loop {
+        match reader.read_event()? {
+            Event::Start(e) | Event::Empty(e) if e.name().as_ref() == b"failure" => {
+                let (mut kind, mut ended) = (Vec::new(), false);
+                for attr in e.attributes().flatten() {
+                    match attr.key.as_ref() {
+                        b"type" => kind = attr.value.into_owned(),
+                        b"message" => {
+                            ended = ENDED
+                                .iter()
+                                .any(|mark| attr.value.windows(mark.len()).any(|w| w == *mark))
+                        }
+                        _ => {}
+                    }
+                }
+                let kill = match kind.as_slice() {
+                    b"test timeout" => true,
+                    b"test abort" => ended,
+                    _ => false,
+                };
+                if kill {
+                    killed += 1;
+                } else {
+                    failed += 1;
+                }
+            }
+            Event::Start(e) | Event::Empty(e) if e.name().as_ref() == b"error" => failed += 1,
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    Ok((killed, failed))
+}
+
 fn finish_tests(step: &mut Stage, output: &Path, expected: u64, budget_ms: u64) -> u64 {
     match read(&output.join("junit.xml")).and_then(|text| junit(&text)) {
         Ok(result) => {
@@ -510,6 +618,8 @@ pub fn check(
     ticket_path: Option<PathBuf>,
 ) -> Result<Option<PathBuf>> {
     let jobs = max_jobs(std::env::var_os("BEAMCRAFT_GATE_MAX_JOBS").as_deref())?;
+    let admission = queue::admission(std::env::var_os("BEAMCRAFT_GATE_ADMISSION").as_deref())?;
+    let peak = queue::Peak::default();
     let mut slot = None;
     // The child must finish the same request even if the setting changes after launch.
     if !options.staged_merge && (ticket_path.is_some() || options.wait || queue::automatic(root)?) {
@@ -528,24 +638,50 @@ pub fn check(
             queue::State::Ready
         };
         let ticket = queue::Ticket::claim(&dir, &root.to_string_lossy(), &path, stale, state)?;
-        slot = Some(queue::Holder::start(ticket)?);
+        slot = Some(queue::Holder::start(ticket, admission)?);
+    }
+    if options.guard {
+        queue::refuse_loaded(admission)?;
     }
     let direct;
     let guard = match &slot {
         Some(s) => process::Gate {
             lock: &s.lock,
             ticket: Some(&s.ticket),
+            peak: &peak,
         },
         None => {
             direct = process::lock()?;
             process::Gate {
                 lock: &direct,
                 ticket: None,
+                peak: &peak,
             }
         }
     };
     let (path, report) = stages(root, options, jobs, &guard)?;
     let verdict = report.validate();
+    let (killed, failed) = path
+        .parent()
+        .and_then(|output| read(&output.join("junit.xml")).ok())
+        .and_then(|text| budget_kills(&text).ok())
+        .unwrap_or((0, 0));
+    // Tests killed at their budget with none failing on its own died of the machine when swap
+    // was over its ceiling. That is memory pressure, not a failing change, and only while the
+    // tests are the one stage that failed: a lint or a broken doc beside the kills is a real
+    // failure that a re-run would meet again.
+    let failed_stages: Vec<&str> = report
+        .stages
+        .iter()
+        .filter(|stage| stage.exit_code != 0)
+        .map(|stage| stage.name.as_str())
+        .collect();
+    let swap = peak.get();
+    let pressure = verdict.is_err()
+        && failed_stages == ["tests"]
+        && killed > 0
+        && failed == 0
+        && swap >= admission.swap;
     if let (Some(slot), Some(output)) = (&mut slot, path.parent()) {
         let gate_ms = report
             .stages
@@ -554,7 +690,14 @@ pub fn check(
         let slow = read(&output.join("junit.xml"))
             .and_then(|text| slow_tests(&text, queue::SLOW_TEST))
             .unwrap_or_default();
-        slot.record(report.scope, gate_ms, slow, verdict.is_ok());
+        slot.record(report.scope, gate_ms, slow, verdict.is_ok(), swap, pressure);
+    }
+    if pressure {
+        return fail(format!(
+            "memory pressure: {killed} test(s) were killed at their budget and none failed on its own, while swap in use peaked at {} over the {} ceiling. The change is untested: record the gate again on a calm machine",
+            queue::size(swap),
+            queue::size(admission.swap)
+        ));
     }
     verdict?;
     Ok(Some(path))
@@ -597,6 +740,7 @@ pub(crate) fn refuse_real_config() -> Result<()> {
 /// Everything a gate needs before its first stage, asked without taking the lock.
 fn preflight(root: &Path, options: &Options, jobs: Option<u32>) -> Result<()> {
     refuse_real_config()?;
+    refuse_throttled_machine()?;
     source(root, options)?;
     report_file(root, options)?;
     tool_versions(root, jobs)?;
@@ -693,6 +837,7 @@ fn stages(
     let (before, base, scope, why) = source(root, &options)?;
     eprintln!("gate: scope {}: {why}", scope.name());
     refuse_real_config()?;
+    refuse_throttled_machine()?;
     let report_path = report_file(root, &options)?;
     let output = report_path
         .parent()
@@ -951,4 +1096,27 @@ pub fn ci_test(root: &Path, output: &Path, archive: &Path, partition: &str) -> R
         return fail("CI partition failed or did not produce complete evidence");
     }
     Ok(())
+}
+
+// The parser compiles into unit-test builds on every platform, so these tests run
+// wherever the workspace tests do; plain library builds on other platforms compile
+// it out, which keeps their dead-code check clean.
+#[cfg(test)]
+mod throttle_probe {
+    use super::low_power_on;
+
+    #[test]
+    fn an_explicit_answer_is_parsed_and_noise_stays_unreadable() {
+        assert_eq!(low_power_on("1"), Some(true));
+        assert_eq!(low_power_on("0\n"), Some(false));
+        assert_eq!(low_power_on(" lowpowermode         1"), Some(true));
+        assert_eq!(low_power_on(" lowpowermode         0"), Some(false));
+        assert_eq!(
+            low_power_on("AC Power:\n lowpowermode         0\n"),
+            Some(false)
+        );
+        assert_eq!(low_power_on("unknown oid"), None);
+        assert_eq!(low_power_on(""), None);
+        assert_eq!(low_power_on("lowpowermode"), Some(false));
+    }
 }

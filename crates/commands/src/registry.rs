@@ -100,6 +100,8 @@ pub enum Route {
     Batch,
     /// `run-script`, which holds one store and runs one script file to the end.
     Script,
+    /// `id-new`, which mints identities and touches no store.
+    Ids,
 }
 
 /// What a command changes.
@@ -242,7 +244,8 @@ impl Command {
     /// larger budget (`#852`). Not the store-level commands, which list them as ordinary
     /// parameters with the same bounds; not the coordinator and IFC study commands, which run
     /// under their own deadlines; not the modes and words that never reach the seam (`session`,
-    /// `run-script`, the batch words, the exports, `commands`).
+    /// `run-script`, the batch words, the exports, `commands`) and not `id-new`, which runs no
+    /// layer-engine operation at all.
     pub const fn takes_control_options(&self) -> bool {
         !matches!(
             self.route,
@@ -256,6 +259,7 @@ impl Command {
                 | Route::Session
                 | Route::Batch
                 | Route::Script
+                | Route::Ids
         )
     }
 }
@@ -489,6 +493,9 @@ pub const COMMANDS: &[Command] = &[
             opt("--library", "FILE"),
             opt("--environment", "FILE"),
             opt("--designation", "TEXT"),
+            // `--op-id` without the other four defaults: the operation is the replay key of
+            // the definition inside a batch script, so a retried script re-mints nothing.
+            opt("--op-id", "UUID"),
             opt("--revision-id", "UUID"),
             opt("--actor-id", "UUID"),
             opt("--project-id", "UUID"),
@@ -531,6 +538,7 @@ pub const COMMANDS: &[Command] = &[
             opt("--mass-per-meter-kg", "N"),
             opt("--surface-per-meter-m2", "N"),
             opt("--name", "TEXT"),
+            opt("--op-id", "UUID"),
             opt("--revision-id", "UUID"),
             opt("--actor-id", "UUID"),
             opt("--project-id", "UUID"),
@@ -548,6 +556,7 @@ pub const COMMANDS: &[Command] = &[
             req("--fastener-library", "FILE"),
             req("--designation", "TEXT"),
             opt("--name", "TEXT"),
+            opt("--op-id", "UUID"),
             opt("--revision-id", "UUID"),
             opt("--actor-id", "UUID"),
             opt("--project-id", "UUID"),
@@ -2806,6 +2815,8 @@ pub const COMMANDS: &[Command] = &[
             opt("--name", "TEXT"),
             opt("--view-title", "TEXT"),
             opt("--subject", "UUID"),
+            opt("--views-file", "FILE"),
+            opt("--view", "SELECTOR"),
             opt("--plane", "front|top|right"),
             opt("--scale", "N"),
             opt("--origin", "X,Y"),
@@ -2835,6 +2846,8 @@ pub const COMMANDS: &[Command] = &[
             opt("--name", "TEXT"),
             opt("--view-title", "TEXT"),
             opt("--subject", "UUID"),
+            opt("--views-file", "FILE"),
+            opt("--view", "SELECTOR"),
             opt("--plane", "front|top|right"),
             opt("--scale", "N"),
             opt("--origin", "X,Y"),
@@ -3039,6 +3052,14 @@ pub const COMMANDS: &[Command] = &[
             opt("--atomic-base", "SHA256"),
         ],
     ),
+    entry(
+        Route::Ids,
+        "ids",
+        "id-new",
+        Access::Read,
+        Ids::None,
+        &[opt("--count", "N")],
+    ),
 ];
 
 /// The adapter that runs `word`, or `None` when it is not a registered command.
@@ -3135,7 +3156,9 @@ pub fn reference_markdown() -> String {
         "# BeamCraft CLI command reference\n\n\
          Generated from `src/registry.rs`; do not edit. Regenerate it with\n\
          `BEAMCRAFT_BLESS=1 cargo test -p beamcraft-cli --test cli registry::the_reference_is_current`.\n\n\
-         A command is `beamcraft COMMAND --option VALUE ...`. In a usage line an option written bare is\n\
+         A command is `beamcraft COMMAND --option VALUE ...`; an option may also be written\n\
+         `--option=VALUE`, which every transport expands into the same pair before it parses.\n\
+         In a usage line an option written bare is\n\
          required, `[--option VALUE]` is optional, and `(--a X | --b Y)` means exactly one of them is\n\
          required. A rule that links optional options (for example `--width` with `--length`) is in\n\
          the family help, `beamcraft --help`, and in the refusal. `read` commands change nothing\n\

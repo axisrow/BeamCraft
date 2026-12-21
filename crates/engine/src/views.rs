@@ -1055,6 +1055,50 @@ pub fn three_points(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> Result<WorkPlane, 
     WorkPlane::three_points(a, b, c)
 }
 
+/// The elements `view` admits for a drawing: an element of a kind the view hides is out, the
+/// first override whose named filter matches the element decides whether it is drawn, and an
+/// element no override matches stays visible — the same admission the drawn scene follows.
+/// `dataset` carries the model's filter targets, `matched` the evaluated match set of every
+/// named filter, keyed by the book's own filter name. A filter the book lacks, or one whose
+/// match set is missing, refuses: a caller cannot silently draw more members than the view
+/// shows. The result is in stable element-id order (fork issue 825, epic 899 item 1).
+pub fn admitted_by(
+    view: &ModelView,
+    book: &ViewBook,
+    dataset: &crate::filter::Dataset,
+    matched: &std::collections::BTreeMap<String, BTreeSet<ElementId>>,
+) -> Result<Vec<ElementId>, CommandError> {
+    let mut decided = Vec::new();
+    for rule in &view.overrides {
+        let filter = book.filter(&rule.filter).ok_or_else(|| {
+            not_found(
+                "views.overrides",
+                "an override names a filter the model does not have",
+            )
+        })?;
+        let ids = matched
+            .get(&filter.name)
+            .ok_or_else(|| invalid("views.admit", "the view's filter was not evaluated"))?;
+        decided.push((rule.visible, ids));
+    }
+    let mut out: Vec<ElementId> = dataset
+        .records()
+        .filter(|record| {
+            crate::ElementKind::parse(&record.kind)
+                .is_none_or(|kind| view.hidden_kinds.is_visible(kind))
+        })
+        .filter(|record| {
+            decided
+                .iter()
+                .find(|(_, ids)| ids.contains(&record.id))
+                .is_none_or(|(visible, _)| *visible)
+        })
+        .map(|record| record.id)
+        .collect();
+    out.sort_unstable();
+    Ok(out)
+}
+
 fn grid_line_plane(grid: &Grid, line: &grid_query::GridSegment) -> Result<WorkPlane, CommandError> {
     let [ax, ay] = grid_query::local_to_world(grid, line.start);
     let [bx, by] = grid_query::local_to_world(grid, line.end);
@@ -1693,6 +1737,129 @@ mod tests {
                 "beam",
             )],
         )
+    }
+
+    fn record(n: u64, kind: &str, name: Option<&str>) -> crate::filter::Record {
+        crate::filter::Record {
+            id: eid(n),
+            kind: kind.to_owned(),
+            name: name.map(str::to_owned),
+            class: None,
+            attributes: std::collections::BTreeMap::new(),
+        }
+    }
+
+    fn dataset(records: Vec<crate::filter::Record>) -> crate::filter::Dataset {
+        crate::filter::Dataset::new(crate::attribute::Schema::default(), records).unwrap()
+    }
+
+    fn matches(
+        book: &ViewBook,
+        pairs: &[(&str, Vec<u64>)],
+    ) -> std::collections::BTreeMap<String, BTreeSet<ElementId>> {
+        pairs
+            .iter()
+            .map(|(name, ids)| {
+                (
+                    book.filter(name).unwrap().name.clone(),
+                    ids.iter().map(|n| eid(*n)).collect(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn admitted_by_hides_kinds_hides_first_matching_overrides_and_keeps_the_rest_visible() {
+        let mut book = ViewBook::new();
+        book.save_filter(beams(), None).unwrap();
+        let plates = ViewFilter::new(
+            "Plates",
+            vec![FilterCondition::new(
+                FilterField::Type,
+                crate::filter::Operator::Eq,
+                "plate",
+            )],
+        );
+        book.save_filter(plates, None).unwrap();
+        let records = dataset(vec![
+            record(1, "beam", None),
+            record(2, "beam", None),
+            record(3, "column", None),
+            record(4, "plate", None),
+            record(7, "support", None),
+        ]);
+        let mut view = view(10, "Frame");
+        view.hidden_kinds = KindFilter::SHOW_ALL.hiding(crate::ElementKind::Column);
+        view.overrides = vec![FilterOverride::parse_spec("Plates|hide").unwrap()];
+        let matched = matches(&book, &[("Beams", vec![1, 2]), ("Plates", vec![4])]);
+        let admitted = admitted_by(&view, &book, &records, &matched).unwrap();
+        assert_eq!(
+            admitted,
+            vec![eid(1), eid(2), eid(7)],
+            "the plate is hidden by its override, the column by its kind, and the support \
+             matches no override and stays visible"
+        );
+        // A hide override wins over a later show override that names the same element.
+        book.save_filter(
+            ViewFilter::new(
+                "Named",
+                vec![FilterCondition::new(
+                    FilterField::Name,
+                    crate::filter::Operator::Eq,
+                    "first",
+                )],
+            ),
+            None,
+        )
+        .unwrap();
+        let records = dataset(vec![
+            record(1, "beam", None),
+            record(2, "beam", None),
+            record(3, "column", None),
+            record(4, "plate", None),
+            record(7, "support", None),
+            record(5, "beam", Some("first")),
+        ]);
+        view.overrides = vec![
+            FilterOverride::parse_spec("Named|hide").unwrap(),
+            FilterOverride::parse_spec("Beams|show").unwrap(),
+        ];
+        let matched = matches(
+            &book,
+            &[
+                ("Beams", vec![1, 2, 5]),
+                ("Plates", vec![4]),
+                ("Named", vec![5]),
+            ],
+        );
+        let admitted = admitted_by(&view, &book, &records, &matched).unwrap();
+        assert_eq!(
+            admitted,
+            vec![eid(1), eid(2), eid(4), eid(7)],
+            "the first matching override decides, so element 5 stays hidden while the \
+             plate, now matched by no override, is visible again"
+        );
+    }
+
+    #[test]
+    fn admitted_by_refuses_a_dangling_override_and_a_missing_match_set() {
+        let mut book = ViewBook::new();
+        book.save_filter(beams(), None).unwrap();
+        let mut view = view(10, "Frame");
+        view.overrides = vec![FilterOverride::new("Missing")];
+        let matched = matches(&book, &[("Beams", vec![1])]);
+        assert!(admitted_by(&view, &book, &dataset(vec![]), &matched).is_err());
+        view.overrides = vec![FilterOverride::new("Beams")];
+        assert!(
+            admitted_by(
+                &view,
+                &book,
+                &dataset(vec![record(1, "beam", None)]),
+                &std::collections::BTreeMap::new()
+            )
+            .is_err(),
+            "every override's filter needs its evaluated match set"
+        );
     }
 
     #[test]

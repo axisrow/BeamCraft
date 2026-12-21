@@ -193,6 +193,11 @@ impl Dataset {
     pub fn query(&self, rule: &Rule) -> Result<Vec<ElementId>, CommandError> {
         Ok(self.predicate(rule)?.ids())
     }
+    /// The admitted records in element-id order, for readers that evaluate their own
+    /// admission over the whole target set (a view's hidden kinds and overrides).
+    pub fn records(&self) -> impl Iterator<Item = &Record> {
+        self.records.values()
+    }
     fn admit(&self, rule: &Rule, depth: usize, count: &mut usize) -> Result<(), CommandError> {
         *count = count.saturating_add(1);
         if depth >= 8 || *count > 256 {

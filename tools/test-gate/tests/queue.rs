@@ -95,6 +95,12 @@ fn command(root: &Path, args: &[&str]) -> Command {
         .env_remove("AO_SESSION_ID")
         .env_remove("GITHUB_ACTIONS")
         .env_remove("BEAMCRAFT_GATE_QUEUE_STALE_SECS")
+        .env_remove("BEAMCRAFT_GATE_ADMISSION")
+        .env_remove("BEAMCRAFT_GATE_TEST_SWAP_USED")
+        // Each fixture builds below its own checkout. Inside a recorded gate the inherited
+        // CARGO_TARGET_DIR would make the fixtures share one directory and run each other's
+        // test binaries.
+        .env("CARGO_TARGET_DIR", root.join("target"))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     cmd
@@ -127,6 +133,18 @@ fn positioned(child: &mut std::process::Child, n: usize) {
     while !log.contains(&format!("position {n}, eta")) {
         assert_ne!(stream.read_line(&mut log).unwrap(), 0, "{log}");
     }
+}
+
+// Reads the runner's stderr until a line says `text`; its one caller waits for the quiet window.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn said(child: &mut std::process::Child, text: &str) -> String {
+    use std::io::{BufRead, BufReader};
+    let mut stream = BufReader::new(child.stderr.as_mut().unwrap());
+    let mut log = String::new();
+    while !log.contains(text) {
+        assert_ne!(stream.read_line(&mut log).unwrap(), 0, "{log}");
+    }
+    log
 }
 
 fn until(mut check: impl FnMut() -> bool) {
@@ -163,6 +181,8 @@ fn order_and_eta_use_occupancy_only_not_historical_load_wait() {
             held_ms,
             gate_ms: Some(600_000),
             slow: vec![],
+            peak_swap: 0,
+            memory_pressure: false,
         };
         writeln!(log, "{}", serde_json::to_string(&r).unwrap()).unwrap();
     };
@@ -347,6 +367,8 @@ fn slow_tests_are_listed_slowest_first_and_the_warnings_name_them() {
         held_ms: 1_500_000,
         gate_ms: Some(1_500_000),
         slow: vec!["cli::alpha::runs 118s".into()],
+        peak_swap: 0,
+        memory_pressure: false,
     };
     let norm = Some(Duration::from_secs(600));
     let messages = queue::warnings(&run, norm);
@@ -357,6 +379,233 @@ fn slow_tests_are_listed_slowest_first_and_the_warnings_name_them() {
     run.gate_ms = Some(900_000);
     run.slow.clear();
     assert!(queue::warnings(&run, norm).is_empty());
+}
+
+#[test]
+fn only_budget_kills_count_as_killed_and_everything_else_as_a_failure() {
+    // What nextest 0.9.149 writes for a test it killed at its budget.
+    let timeout = r#"<testsuites name="nextest-run" tests="1" skipped="0" failures="1" errors="0"><testsuite name="p" tests="1" skipped="0" errors="0" failures="1"><testcase name="tests::hangs" classname="p" time="2.004"><failure type="test timeout"/><system-out>running 1 test</system-out></testcase></testsuite></testsuites>"#;
+    assert_eq!(local::budget_kills(timeout).unwrap(), (1, 0));
+    // A global timeout kills with SIGKILL when no grace period is left.
+    let kill = r#"<testsuites name="nextest-run" tests="1" skipped="0" failures="1" errors="0"><testsuite name="p"><testcase name="tests::hangs" classname="p" time="1.003"><failure message="process aborted with signal 9 (SIGKILL)" type="test abort">process aborted with signal 9 (SIGKILL)</failure></testcase></testsuite></testsuites>"#;
+    assert_eq!(local::budget_kills(kill).unwrap(), (1, 0));
+    // With the repository's grace period the same kill ends in SIGTERM first.
+    let term = r#"<testsuites name="nextest-run" tests="1" skipped="0" failures="1" errors="0"><testsuite name="p"><testcase name="tests::hangs" classname="p" time="1.004"><failure message="process aborted with signal 15 (SIGTERM)" type="test abort">process aborted with signal 15 (SIGTERM)</failure></testcase></testsuite></testsuites>"#;
+    assert_eq!(local::budget_kills(term).unwrap(), (1, 0));
+    // A crash of the change wears the same type with another signal: an abort, a stack overflow.
+    let abort = r#"<testsuites name="nextest-run" tests="1" skipped="0" failures="1" errors="0"><testsuite name="p"><testcase name="tests::aborts" classname="p" time="0.006"><failure message="process aborted with signal 6 (SIGABRT)" type="test abort">process aborted with signal 6 (SIGABRT)</failure><system-err>fatal runtime error: stack overflow, aborting</system-err></testcase></testsuite></testsuites>"#;
+    assert_eq!(local::budget_kills(abort).unwrap(), (0, 1));
+    // A panic is a failure of the change, whatever the machine was doing.
+    let panic = r#"<testsuites name="nextest-run" tests="1" skipped="0" failures="1" errors="0"><testsuite name="p"><testcase name="tests::fails" classname="p" time="0.014"><failure message="thread &apos;tests::fails&apos; (286462111) panicked at src/lib.rs:12:9" type="test failure with exit code 101">assertion `left == right` failed</failure></testcase></testsuite></testsuites>"#;
+    assert_eq!(local::budget_kills(panic).unwrap(), (0, 1));
+    // A test that could not even start is not a kill either.
+    let error = r#"<testsuites name="nextest-run" tests="1" skipped="0" failures="0" errors="1"><testsuite name="p"><testcase name="tests::gone" classname="p"><error message="no such file" type="test exec failure"/></testcase></testsuite></testsuites>"#;
+    assert_eq!(local::budget_kills(error).unwrap(), (0, 1));
+    assert_eq!(
+        local::budget_kills("<testsuites></testsuites>").unwrap(),
+        (0, 0)
+    );
+    assert!(local::budget_kills("<a></b>").is_err());
+}
+
+#[test]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn memory_pressure_holds_a_queued_gate_before_any_stage() {
+    let t = Temp::new();
+    let a = repo(&t.0, "alice");
+    let mut cmd = command(&a, &["check", "--wait", "--base", "HEAD"]);
+    // Swap in use over the default ceiling; the hook can only add a hold.
+    cmd.env("BEAMCRAFT_GATE_TEST_SWAP_USED", "14G");
+    let mut child = cmd.spawn().unwrap();
+    let log = said(&mut child, "memory pressure");
+    let view = queue(&a, "--list");
+    // A waiter held by memory keeps no lock: a gate outside the queue is not stuck behind it.
+    let heavy = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(t.0.join(".beamcraft-test-gate/heavy.lock"))
+        .unwrap();
+    let free = heavy.try_lock().is_ok();
+    if free {
+        heavy.unlock().unwrap();
+    }
+    let untouched = !a.join("target").exists();
+    // Released before any assertion, so a failing one leaves no waiting runner behind.
+    queue(&a, "--release");
+    refused(child.wait_with_output().unwrap(), "request is gone");
+    assert!(log.contains("over the 13.50G ceiling"), "{log}");
+    assert!(
+        view.contains("waiting for memory pressure to ease"),
+        "{view}"
+    );
+    assert!(untouched, "a stage started under memory pressure");
+    assert!(free, "a waiter held by memory holds the heavy lock");
+    // No gate ran: the log may hold the release of the place, never a finished run.
+    let logged = fs::read_to_string(t.0.join(DIR).join("runs.log")).unwrap_or_default();
+    assert!(!logged.contains("\"ok\""), "{logged}");
+    assert_eq!(json_files(&t.0.join(DIR)), 0);
+}
+
+#[test]
+fn the_guard_refuses_a_queue_free_gate_before_any_stage() {
+    let t = Temp::new();
+    let root = repo(&t.0, "sync");
+    let guarded = |args: &[&str], key: &str, value: &str| {
+        let mut cmd = command(&root, args);
+        cmd.arg("--guard").env(key, value);
+        cmd
+    };
+    // Swap in use over the default ceiling, with or without a staged merge.
+    for args in [CHECK, &["check", "--staged-merge"]] {
+        let log = refused(
+            guarded(args, "BEAMCRAFT_GATE_TEST_SWAP_USED", "14G")
+                .output()
+                .unwrap(),
+            "memory pressure",
+        );
+        assert!(log.contains("no stage was started"), "{log}");
+    }
+    assert!(!root.join("target").exists());
+    assert!(!t.0.join(DIR).exists());
+    // Ceilings no machine reaches admit the gate, which stops at its own refusal.
+    refused(
+        guarded(
+            CHECK,
+            "BEAMCRAFT_GATE_ADMISSION",
+            "load1=9999,load5=9999,swap=1T",
+        )
+        .output()
+        .unwrap(),
+        REFUSAL,
+    );
+    // A mistyped ceiling stops the gate instead of lifting it.
+    refused(
+        guarded(CHECK, "BEAMCRAFT_GATE_ADMISSION", "swap=8GB or so")
+            .output()
+            .unwrap(),
+        "BEAMCRAFT_GATE_ADMISSION",
+    );
+    // Without the guard a queue-free gate is what it always was.
+    let mut plain = command(&root, CHECK);
+    plain.env("BEAMCRAFT_GATE_TEST_SWAP_USED", "14G");
+    refused(plain.output().unwrap(), REFUSAL);
+}
+
+/// A package whose gate dies the way a loaded machine kills one: a test hangs until nextest's
+/// budget kills it. `extra` is appended to its test file.
+fn dying(root: &Path, label: &str, extra: &str) -> PathBuf {
+    let path = root.join(label);
+    fs::create_dir_all(path.join("src")).unwrap();
+    fs::create_dir_all(path.join(".config")).unwrap();
+    fs::write(
+        path.join("Cargo.toml"),
+        "[package]\nname=\"dying\"\nversion=\"0.1.0\"\nedition=\"2024\"\n[workspace]\n",
+    )
+    .unwrap();
+    fs::write(
+        path.join("src/lib.rs"),
+        "/// Answers zero.\npub fn calm() -> u8 {\n    0\n}\n",
+    )
+    .unwrap();
+    let mut tests = String::from(
+        "#[test]\nfn quick() {\n    assert_eq!(dying::calm(), 0);\n}\n\n#[test]\nfn hangs() {\n    loop {\n        std::thread::park();\n    }\n}\n",
+    );
+    tests.push_str(extra);
+    fs::create_dir_all(path.join("tests")).unwrap();
+    fs::write(path.join("tests/suite.rs"), tests).unwrap();
+    fs::write(path.join(".gitignore"), "/target\n").unwrap();
+    fs::write(
+        path.join(".config/nextest.toml"),
+        "[profile.default]\nretries = 0\nslow-timeout = { period = \"1s\", terminate-after = 1, grace-period = \"0s\" }\n\n[profile.gate-full]\nglobal-timeout = \"60s\"\n[profile.gate-full.junit]\npath = \"junit.xml\"\n",
+    )
+    .unwrap();
+    beamcraft_test_gate::capture(
+        Command::new("cargo")
+            .current_dir(&path)
+            .args(["generate-lockfile", "--offline"]),
+    )
+    .unwrap();
+    git(&path, &["init", "-q", "-b", label]);
+    git(&path, &["config", "user.name", "Test"]);
+    git(&path, &["config", "user.email", "test@example.invalid"]);
+    git(&path, &["add", "."]);
+    git(&path, &["commit", "-qm", "fixture"]);
+    path
+}
+
+/// The last finished gate in the run log; a queue-exit line, should the log grow them, is skipped.
+fn last_run(dir: &Path) -> String {
+    let log = fs::read_to_string(dir.join(DIR).join("runs.log")).unwrap();
+    log.lines()
+        .rev()
+        .find(|line| line.contains("\"ok\""))
+        .unwrap()
+        .to_owned()
+}
+
+#[test]
+fn killed_tests_under_high_swap_end_as_memory_pressure_in_the_run_log() {
+    let t = Temp::new();
+    let root = dying(&t.0, "pressured", "");
+    // The same death under a ceiling no machine reaches is an ordinary failed gate.
+    let mut calm = command(&root, WAIT);
+    calm.env("BEAMCRAFT_GATE_ADMISSION", "swap=1T");
+    refused(calm.output().unwrap(), "unsuccessful gate step: tests");
+    assert!(last_run(&t.0).contains("\"memory_pressure\":false"));
+    // Tests killed at their budget, none failing on its own, swap over the ceiling.
+    let mut pressured = command(&root, WAIT);
+    pressured.env("BEAMCRAFT_GATE_TEST_SWAP_USED", "14G");
+    let log = refused(pressured.output().unwrap(), "memory pressure");
+    assert!(
+        log.contains("1 test(s) were killed") && log.contains("over the 13.50G ceiling"),
+        "{log}"
+    );
+    let run = last_run(&t.0);
+    assert!(
+        run.contains("\"ok\":false") && run.contains("\"memory_pressure\":true"),
+        "{run}"
+    );
+}
+
+/// A test that fails on its own.
+const BROKEN: &str =
+    "\n#[test]\nfn broken() {\n    assert_eq!(dying::calm(), 1, \"a real failure\");\n}\n";
+/// A crash of the change. nextest records it like a kill, as `test abort`, with its own signal.
+const CRASH: &str = "\n#[test]\nfn crashes() {\n    std::process::abort();\n}\n";
+/// Code Clippy refuses under warnings denied, so its stage fails beside the kill.
+const LINT: &str = "\nfn never_called() {}\n";
+
+#[test]
+fn a_real_failure_under_high_swap_is_still_a_failed_gate() {
+    let t = Temp::new();
+    let root = dying(&t.0, "regression", BROKEN);
+    let mut cmd = command(&root, WAIT);
+    cmd.env("BEAMCRAFT_GATE_TEST_SWAP_USED", "14G");
+    refused(cmd.output().unwrap(), "unsuccessful gate step: tests");
+    assert!(last_run(&t.0).contains("\"memory_pressure\":false"));
+}
+
+#[test]
+fn a_crashing_test_under_high_swap_is_still_a_failed_gate() {
+    let t = Temp::new();
+    let root = dying(&t.0, "crashing", CRASH);
+    let mut cmd = command(&root, WAIT);
+    cmd.env("BEAMCRAFT_GATE_TEST_SWAP_USED", "14G");
+    refused(cmd.output().unwrap(), "unsuccessful gate step: tests");
+    assert!(last_run(&t.0).contains("\"memory_pressure\":false"));
+}
+
+#[test]
+fn a_failed_stage_beside_budget_kills_is_not_memory_pressure() {
+    let t = Temp::new();
+    let root = dying(&t.0, "linted", LINT);
+    let mut cmd = command(&root, WAIT);
+    cmd.env("BEAMCRAFT_GATE_TEST_SWAP_USED", "14G");
+    // The kill beside the lint does not turn the lint into memory pressure.
+    refused(cmd.output().unwrap(), "unsuccessful gate step: clippy");
+    assert!(last_run(&t.0).contains("\"memory_pressure\":false"));
 }
 
 const CHECK: &[&str] = &["check", "--base", "HEAD"];

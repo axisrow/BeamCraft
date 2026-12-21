@@ -263,6 +263,48 @@ fn a_bin_only_selection_has_no_doctests_to_run() {
 }
 
 #[test]
+fn a_throttled_machine_is_refused_before_any_stage_starts() {
+    let temp = Temp::new();
+    let root = temp.0.join("repo");
+    std::fs::create_dir(&root).unwrap();
+    write(&root, "README.md", "throttle refusal fixture\n");
+    write(&root, ".gitignore", "/target\n");
+    git(&root, &["init", "-b", "master"]);
+    git(&root, &["config", "user.name", "Gate test"]);
+    git(&root, &["config", "user.email", "gate@example.invalid"]);
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-m", "initial fixture"]);
+    let base = git(&root, &["rev-parse", "HEAD"]);
+    let result = gate(&root)
+        .args([
+            "check",
+            "--scope",
+            "full",
+            "--base",
+            &base,
+            "--report",
+            "target/refused/report.json",
+        ])
+        .env("BEAMCRAFT_GATE_TEST_THROTTLED", "1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(!result.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("record the gate on normal power"),
+        "{stderr}"
+    );
+    assert!(
+        !root.join("target/refused").exists(),
+        "a refusal writes no report"
+    );
+    assert!(
+        !root.join("target/test-gate").exists(),
+        "a refusal must not start a build or a nextest run"
+    );
+}
+
+#[test]
 fn nextest_individual_and_global_timeouts_stop_real_descendants() {
     let temp = Temp::new();
     let root = temp.0.join("fixture");
