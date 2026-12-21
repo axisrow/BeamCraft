@@ -39,7 +39,7 @@ use crate::publication::{PublishRequest, publish_revision};
 use beamcraft_engine::footprint::{Entry, Footprint, Group, Target};
 use beamcraft_engine::level::Levels;
 use beamcraft_engine::solid::SolidMesh;
-use beamcraft_engine::{Limits, ViewPin, ViewSnapshot};
+use beamcraft_engine::{Limits, SceneElement, ViewPin, ViewSnapshot};
 use beamcraft_host::ledger::Outcome;
 use beamcraft_host::revision::{
     CommitHook, CommitOutcome, ContentRejection, ContentVerifier, IndexEvidence, LayerRole,
@@ -51,13 +51,15 @@ use beamcraft_layer_engine::authored::{
 };
 use beamcraft_layer_engine::index::Completeness;
 use beamcraft_layer_engine::{Asset, Control, Opened, Prim, Reader, Value};
+use beamcraft_model::descriptor::{ConnectionPlacement, ConnectionRecord};
 use beamcraft_model::digest::{ContentDigest, Sha256};
 use beamcraft_model::error::ErrorCode;
 use beamcraft_model::id::{ElementId, OpId, ProjectId, RevisionId, WorkspaceId};
+use serde::{Deserialize, Serialize};
 use session::Refusal;
 use session::pipeline::{
-    Base, RevisionSummary, base_of, control, digest_of, host_uuid, initial_pin, integrity,
-    load_base, open_base, open_request, summarize, summarize_manifest,
+    Base, ROOT_LAYER, RevisionSummary, base_of, control, digest_of, host_uuid, initial_pin,
+    integrity, load_base, open_base, open_request, summarize, summarize_manifest,
 };
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -2414,6 +2416,25 @@ pub fn create_plate(
     })
 }
 
+/// One coordination connection as the view and its replies report it (F12 PC-FRAME-001).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConnectionView {
+    /// The connection identity.
+    pub id: String,
+    /// The human label of the connection.
+    pub label: String,
+    /// False is an unknown alignment: an explicit unavailable state that draws nothing,
+    /// never an identity placement.
+    pub placed: bool,
+    /// False when none of the connection's elements could join the snapshot because their
+    /// identities are already taken by drawn content (a repeated placement of one source, or
+    /// a local element authored over a pinned id): an explicit not-drawn state, never a
+    /// refusal of the whole view and never an `unknown` alignment.
+    pub drawn: bool,
+    /// Elements drawn from this connection; 0 unless drawn.
+    pub elements: u64,
+}
+
 /// A plate as listed from a committed revision.
 #[derive(Debug, Clone)]
 pub struct Inspection {
@@ -2451,6 +2472,9 @@ pub struct Inspection {
     pub annotations: Vec<beamcraft_model::annotation::Annotation>,
     /// The common facts of every element except levels, by id (E02).
     pub elements: BTreeMap<ElementId, ElementMeta>,
+    /// Every coordination connection of the revision's descriptor, with whether it is drawn
+    /// and how much of it is (issue 855).
+    pub connections: Vec<ConnectionView>,
 }
 
 impl Inspection {
@@ -2541,6 +2565,13 @@ fn inspect_manifest_assets_observing(
         .filter(|e| e.role() == LayerRole::External)
         .map(|e| e.name().to_owned())
         .collect();
+    // The pinned source layers, kept aside before the request consumes the assets: a
+    // coordination connection's scene is evaluated from these verified bytes (issue 855).
+    let pins: Vec<Asset> = assets
+        .iter()
+        .filter(|a| a.name.starts_with(crate::coordination::PIN_PREFIX))
+        .cloned()
+        .collect();
     let request = open_request(
         content.root_layer(),
         content.project().as_str(),
@@ -2585,6 +2616,54 @@ fn inspect_manifest_assets_observing(
         }
         Err(error) => Some(error),
     };
+    // The coordination connections of this revision (issue 855): a declared alignment draws
+    // its pinned source revision placed by that alignment; an unknown alignment is an
+    // explicit unavailable state that draws nothing (F12 PC-FRAME-001). A connection whose
+    // element identities are already taken by drawn content (a repeated placement of one
+    // source, or a local element authored over a pinned id) is listed as not drawn and never
+    // refuses the view: the store's own and the first drawn occurrence stay inspectable.
+    let descriptor = beamcraft_layer_engine::authored::descriptor::descriptor_of(&opened.metadata)?;
+    let mut connections = Vec::new();
+    let mut drawn_ids: BTreeSet<ElementId> = scene.iter().map(|element| element.id).collect();
+    if let Some(descriptor) = descriptor {
+        for record in &descriptor.connections {
+            let Some(placement) = record.placement else {
+                connections.push(ConnectionView {
+                    id: record.id.to_string(),
+                    label: record.label.clone(),
+                    placed: false,
+                    drawn: false,
+                    elements: 0,
+                });
+                continue;
+            };
+            let placed = pinned_connection_scene(record, placement, &pins)?;
+            let free = placed
+                .iter()
+                .all(|element| !drawn_ids.contains(&element.id));
+            if !free {
+                connections.push(ConnectionView {
+                    id: record.id.to_string(),
+                    label: record.label.clone(),
+                    placed: true,
+                    drawn: false,
+                    elements: 0,
+                });
+                continue;
+            }
+            let elements = u64::try_from(placed.len())
+                .map_err(|_| Refusal::new(ErrorCode::LimitExceeded, "a connection is too large"))?;
+            drawn_ids.extend(placed.iter().map(|element| element.id));
+            scene.extend(placed);
+            connections.push(ConnectionView {
+                id: record.id.to_string(),
+                label: record.label.clone(),
+                placed: true,
+                drawn: true,
+                elements,
+            });
+        }
+    }
     let snapshot = ViewSnapshot::build(pin, scene, &Limits::default())
         .map_err(|e| Refusal::new(e.f04_code(), "view snapshot could not be built"))?;
     Ok(Inspection {
@@ -2604,7 +2683,69 @@ fn inspect_manifest_assets_observing(
         constructions: decoded.constructions,
         annotations: decoded.annotations,
         elements: decoded.elements,
+        connections,
     })
+}
+
+/// The scene of one connection's pinned source revision, placed by the connection's declared
+/// rigid transform into this store's frame (issue 855, F12 PC-FRAME-001): the same decode and
+/// kernel evaluation a source store's own view runs, over the verified pinned bytes, then
+/// composed `connection ∘ element` per element. The record must agree with the revision's
+/// pinned entries (PC-REV-001); an unknown alignment never reaches this function. A kernel
+/// result that cannot be evaluated refuses, so the view never draws a connection partially.
+fn pinned_connection_scene(
+    record: &ConnectionRecord,
+    placement: ConnectionPlacement,
+    pins: &[Asset],
+) -> Result<Vec<SceneElement>, Refusal> {
+    let control = control();
+    let mut assets = Vec::with_capacity(record.layers.len());
+    for (source_layer, digest) in &record.layers {
+        let name = crate::coordination::entry_name(record, source_layer);
+        let asset = pins.iter().find(|a| a.name == name).ok_or_else(|| {
+            Refusal::new(
+                ErrorCode::DependencyUnavailable,
+                "a pinned source layer entry is missing",
+            )
+        })?;
+        if asset.digest.to_string() != *digest {
+            return Err(integrity(
+                "a pinned entry disagrees with the connection record",
+            ));
+        }
+        assets.push(Asset {
+            name,
+            digest: asset.digest,
+            bytes: asset.bytes.clone(),
+        });
+    }
+    let request = open_request(
+        &crate::coordination::entry_name(record, ROOT_LAYER),
+        &record.source_project.to_string(),
+        &record.source_workspace.to_string(),
+        record
+            .manifest
+            .parse::<ContentDigest>()
+            .map_err(|_| integrity("the pinned manifest digest is malformed"))?,
+        0,
+        assets,
+        &BTreeSet::new(),
+    )?;
+    let mut reader = Reader::default();
+    let (opened, _) = reader.open_validated(request, schema_identity()?, &control)?;
+    let index = reader.element_index(&opened.context, &control)?;
+    reader.verify_index(&index, &control)?;
+    let decoded = decode(&reader, &opened, &control)?;
+    let (plates, members) = evaluate_decoded(&decoded)?;
+    let mut scene = scene_elements_with_members(&plates, &members)?;
+    for (authored, _) in &decoded.lofted {
+        let body = steel::engine::loft_plate::evaluate_lofted_plate(authored)?;
+        scene.push(steel::engine::loft_plate::scene_element(authored, &body)?);
+    }
+    scene.extend(decoded.bolt_scene);
+    scene.extend(decoded.reference_scene?);
+    let scene = steel::engine::committed::place_by_connection(scene, &placement)?;
+    Ok(scene)
 }
 
 #[cfg(test)]

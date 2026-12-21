@@ -635,12 +635,15 @@ fn a_write_to_a_pinned_coordination_grid_is_foreign_read_only() {
     // The scoped arrangement: the descriptor and its pins live on the parent store (the
     // descriptor changes are the explicit shared commands), and both workspaces fork from it.
     let (store, project_id) = f.project("Scoped", "2402-DEMO", "KM");
+    let workspace_id = text(&f.ok_in(&store, "open-revision", &[]), "workspace_id");
     f.ok_in(
         &store,
         "connect-project",
         &[
             "--project-id",
             &project_id,
+            "--workspace-id",
+            &workspace_id,
             "--source-store",
             &_coord,
             "--source-project",

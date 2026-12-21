@@ -870,3 +870,81 @@ fn a_checkout_keeps_the_layout_names_and_a_name_grants_no_authority() {
         "INVALID_ARGUMENT"
     );
 }
+
+#[test]
+fn connect_project_without_the_project_and_workspace_ids_refuses_by_name() {
+    // Issue 855: without the two identities the command once reached the first coordination
+    // commit and failed inside it with `INTEGRITY_ERROR: the project descriptor names another
+    // project` (a generated identity disagreed with the store's own). The admitted call names
+    // both options, and the refusal says so before anything is written.
+    let f = Fixture::new();
+    let revision = f.source_store("km", KM_PROJECT, KM_WORKSPACE, KM_SECTION, "KM");
+    let source = f.shared.root.join("km");
+    let (code, body) = f.run(
+        "coord",
+        "connect-project",
+        &[
+            "--source-store",
+            source.to_str().unwrap(),
+            "--source-project",
+            KM_PROJECT,
+            "--source-revision",
+            &revision,
+            "--connection-id",
+            CONNECTION_KM,
+            "--label",
+            "KM pinned",
+            "--translation",
+            "0,0,0",
+            "--orientation",
+            "0,0,0,1",
+        ],
+    );
+    assert_eq!(code, 2, "{body:?}");
+    assert_eq!(text(&body, "code"), "INVALID_ARGUMENT");
+    let message = text(&body, "message");
+    assert!(message.contains("--project-id"), "{message}");
+    assert!(message.contains("--workspace-id"), "{message}");
+    assert_eq!(
+        f.head("coord"),
+        String::new(),
+        "the refusal wrote a revision"
+    );
+}
+
+#[test]
+fn a_descriptor_command_without_ids_takes_the_stores_own_project() {
+    // Issue 855 review: the root fix is in the shared descriptor commit — the fresh
+    // descriptor is built from the store's base identity, the one the revision is committed
+    // under, so every shared command records its first descriptor under the project the
+    // store already carries. A store with a head and no descriptor (an ordinary modelling
+    // store) once failed inside the commit with `INTEGRITY_ERROR: the project descriptor
+    // names another project`; `connect-project` keeps its early named refusal above.
+    let f = Fixture::new();
+    f.ok(
+        "km",
+        "create-plate",
+        &["--width", "100", "--length", "50", "--thickness", "5"],
+    );
+    let opened = f.ok("km", "open-revision", &[]);
+    let project = text(&opened, "project_id");
+    f.ok(
+        "km",
+        "set-project-metadata",
+        &["--code", "2401-DEMO", "--name", "No ids"],
+    );
+    let shown = f.ok("km", "show-project", &[]);
+    let descriptor = at(&shown, &["descriptor"]);
+    assert_eq!(text(descriptor, "project"), project);
+    assert_eq!(text(descriptor, "code"), "2401-DEMO");
+    // The registries take the same path.
+    f.ok(
+        "km",
+        "define-section",
+        &["--code", "KM", "--module", "steel"],
+    );
+    let shown = f.ok("km", "show-project", &[]);
+    let sections = list(at(&shown, &["descriptor"]), "sections");
+    assert_eq!(sections.len(), 1);
+    assert_eq!(text(&sections[0], "code"), "KM");
+}
