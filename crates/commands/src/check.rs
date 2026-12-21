@@ -358,81 +358,107 @@ pub fn check_model(
     // PART_CLASH over the evaluated pairs, streamed: the pairs are visited
     // in place and pruned by the cached corner extents, never materialized
     // (a store at the engine's element cap would not fit them in memory).
-    for index in 0..bodies.len() {
-        let Some(a) = bodies.get(index) else {
-            break;
-        };
-        for b in bodies.iter().skip(index + 1) {
-            if !pair_bounds_overlap(a, b) {
-                continue;
-            }
-            let outcome = check::clash_verdict(a, b, CONTACT_TOLERANCE_MM);
-            let Ok(outcome) = outcome else {
-                push(Finding {
-                    rule: "PART_CLASH",
-                    status: "unknown",
-                    elements: vec![(a.id, a.name.clone()), (b.id, b.name.clone())],
-                    message: "the contact decision could not be completed for this pair".into(),
-                    basis: "geometric identity: solid interior overlap".into(),
-                    measured_mm: None,
-                    required_mm: None,
-                    tolerance_mm: Some(CONTACT_TOLERANCE_MM),
-                    bounds: Vec::new(),
-                    mesh_bound_mm: None,
-                    effective_tolerance_mm: None,
-                    missing_inputs: vec!["unresolved contact predicates"],
-                    fix: None,
+    // The bounds prefilter stays on this thread (it costs microseconds over
+    // the whole model); the exact verdicts are the cost that dominates a
+    // write reply at scale (issue 865), so they run on a bounded pool of
+    // scoped threads over fixed chunks. The chunk is small, because a pair
+    // verdict can cost tens of milliseconds on overlapping bodies and the
+    // per-chunk pieces should stay near-balanced across the workers; on a
+    // model whose bounds never overlap the chunk never fills and nothing
+    // spawns. Each verdict lands in a slot of its chunk and the findings
+    // below are pushed back in chunk order, so the report is identical to
+    // the serial walk, element by element.
+    const CLASH_CHUNK: usize = 64;
+    let verdict_threads = std::thread::available_parallelism()
+        .map_or(1usize, std::num::NonZeroUsize::get)
+        .max(1);
+    let mut chunk: Vec<(usize, usize)> = Vec::new();
+    let flush =
+        |chunk: &[(usize, usize)], bodies: &[ElementBody], push: &mut dyn FnMut(Finding)| {
+            let mut verdicts: Vec<Option<check::ClashOutcome>> = Vec::new();
+            if chunk.len() > 1 && verdict_threads > 1 {
+                verdicts.resize(chunk.len(), None);
+                let workers = verdict_threads.min(chunk.len());
+                std::thread::scope(|scope| {
+                    let size = chunk.len().div_ceil(workers);
+                    let mut at = 0usize;
+                    let mut slots: &mut [Option<check::ClashOutcome>] = &mut verdicts;
+                    while at < chunk.len() && !slots.is_empty() {
+                        let take = size.min(chunk.len() - at);
+                        let Some(piece) = chunk.get(at..at + take) else {
+                            break;
+                        };
+                        let (piece_slots, rest_slots) = slots.split_at_mut(take);
+                        slots = rest_slots;
+                        at += take;
+                        scope.spawn(move || {
+                            for (position, (ai, bi)) in piece.iter().enumerate() {
+                                let Some(a) = bodies.get(*ai) else {
+                                    continue;
+                                };
+                                let Some(b) = bodies.get(*bi) else {
+                                    continue;
+                                };
+                                if let Some(slot) = piece_slots.get_mut(position) {
+                                    *slot = check::clash_verdict(a, b, CONTACT_TOLERANCE_MM).ok();
+                                }
+                            }
+                        });
+                    }
                 });
-                continue;
-            };
-            match outcome.state {
-                ClashState::Clear => {}
-                ClashState::Indeterminate => {
-                    let depth_text = outcome.measured_mm.map_or_else(
-                        || "the measured depth is unmeasured".to_owned(),
-                        |m| format!("the measured depth {m:.3} mm sits at the tolerance band edge"),
-                    );
+            } else {
+                verdicts.extend(chunk.iter().map(|(ai, bi)| {
+                    bodies
+                        .get(*ai)
+                        .zip(bodies.get(*bi))
+                        .and_then(|(a, b)| check::clash_verdict(a, b, CONTACT_TOLERANCE_MM).ok())
+                }));
+            }
+            for (position, (ai, bi)) in chunk.iter().enumerate() {
+                let Some(a) = bodies.get(*ai) else {
+                    continue;
+                };
+                let Some(b) = bodies.get(*bi) else {
+                    continue;
+                };
+                let Some(outcome) = verdicts.get(position).and_then(|v| *v) else {
                     push(Finding {
                         rule: "PART_CLASH",
                         status: "unknown",
                         elements: vec![(a.id, a.name.clone()), (b.id, b.name.clone())],
-                        message: format!(
-                            "the parts overlap ({}) but {}, so the pair stays undecidable",
-                            outcome.contact, depth_text,
-                        ),
+                        message: "the contact decision could not be completed for this pair".into(),
                         basis: "geometric identity: solid interior overlap".into(),
-                        measured_mm: outcome.measured_mm,
-                        required_mm: Some(CONTACT_TOLERANCE_MM),
+                        measured_mm: None,
+                        required_mm: None,
                         tolerance_mm: Some(CONTACT_TOLERANCE_MM),
                         bounds: Vec::new(),
-                        mesh_bound_mm: Some(outcome.mesh_bound_mm),
-                        effective_tolerance_mm: Some(outcome.delta_mm),
-                        missing_inputs: vec!["indeterminate"],
+                        mesh_bound_mm: None,
+                        effective_tolerance_mm: None,
+                        missing_inputs: vec!["unresolved contact predicates"],
                         fix: None,
                     });
-                }
-                ClashState::Penetrated => {
-                    push(Finding {
-                        rule: "PART_CLASH",
-                        status: "fail",
-                        elements: vec![(a.id, a.name.clone()), (b.id, b.name.clone())],
-                        message: format!(
-                            "the parts penetrate each other ({}) beyond the contact tolerance",
-                            outcome.contact,
-                        ),
-                        basis: "geometric identity: solid interior overlap".into(),
-                        measured_mm: outcome.measured_mm,
-                        required_mm: Some(CONTACT_TOLERANCE_MM),
-                        tolerance_mm: Some(CONTACT_TOLERANCE_MM),
-                        bounds: Vec::new(),
-                        mesh_bound_mm: Some(outcome.mesh_bound_mm),
-                        effective_tolerance_mm: Some(outcome.delta_mm),
-                        missing_inputs: Vec::new(),
-                        fix: None,
-                    });
-                }
+                    continue;
+                };
+                push_clash_finding(a, b, outcome, push);
+            }
+        };
+    for index in 0..bodies.len() {
+        let Some(a) = bodies.get(index) else {
+            break;
+        };
+        for (offset, b) in bodies.iter().enumerate().skip(index + 1) {
+            if !pair_bounds_overlap(a, b) {
+                continue;
+            }
+            chunk.push((index, offset));
+            if chunk.len() == CLASH_CHUNK {
+                flush(&chunk, &bodies, &mut push);
+                chunk.clear();
             }
         }
+    }
+    if !chunk.is_empty() {
+        flush(&chunk, &bodies, &mut push);
     }
 
     // The connectivity rules over the recorded inputs (contract sections
@@ -667,6 +693,63 @@ pub fn check_model(
         findings_total,
         findings: page,
     })
+}
+
+/// The PART_CLASH finding of one decided pair: the serial walk pushed it right
+/// after the verdict, and the chunked pool pushes it from the same position.
+fn push_clash_finding(
+    a: &ElementBody,
+    b: &ElementBody,
+    outcome: check::ClashOutcome,
+    push: &mut dyn FnMut(Finding),
+) {
+    match outcome.state {
+        ClashState::Clear => {}
+        ClashState::Indeterminate => {
+            let depth_text = outcome.measured_mm.map_or_else(
+                || "the measured depth is unmeasured".to_owned(),
+                |m| format!("the measured depth {m:.3} mm sits at the tolerance band edge"),
+            );
+            push(Finding {
+                rule: "PART_CLASH",
+                status: "unknown",
+                elements: vec![(a.id, a.name.clone()), (b.id, b.name.clone())],
+                message: format!(
+                    "the parts overlap ({}) but {}, so the pair stays undecidable",
+                    outcome.contact, depth_text,
+                ),
+                basis: "geometric identity: solid interior overlap".into(),
+                measured_mm: outcome.measured_mm,
+                required_mm: Some(CONTACT_TOLERANCE_MM),
+                tolerance_mm: Some(CONTACT_TOLERANCE_MM),
+                bounds: Vec::new(),
+                mesh_bound_mm: Some(outcome.mesh_bound_mm),
+                effective_tolerance_mm: Some(outcome.delta_mm),
+                missing_inputs: vec!["indeterminate"],
+                fix: None,
+            });
+        }
+        ClashState::Penetrated => {
+            push(Finding {
+                rule: "PART_CLASH",
+                status: "fail",
+                elements: vec![(a.id, a.name.clone()), (b.id, b.name.clone())],
+                message: format!(
+                    "the parts penetrate each other ({}) beyond the contact tolerance",
+                    outcome.contact,
+                ),
+                basis: "geometric identity: solid interior overlap".into(),
+                measured_mm: outcome.measured_mm,
+                required_mm: Some(CONTACT_TOLERANCE_MM),
+                tolerance_mm: Some(CONTACT_TOLERANCE_MM),
+                bounds: Vec::new(),
+                mesh_bound_mm: Some(outcome.mesh_bound_mm),
+                effective_tolerance_mm: Some(outcome.delta_mm),
+                missing_inputs: Vec::new(),
+                fix: None,
+            });
+        }
+    }
 }
 
 fn material_of(inspection: &Inspection, id: &ElementId) -> bool {
