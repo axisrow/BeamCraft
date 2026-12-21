@@ -1362,13 +1362,14 @@ mod tests {
         for (sec, one, five, n) in [
             (0, 3., 4., 1),
             (20, 3., 4., 1),
-            (30, 4., 1., 0),
+            (30, 9., 1., 0),
             (60, 3., 4., 1),
-            (90, 1., 5., 0),
+            (90, 1., 11., 0),
             (120, 3., 4., 1),
             (180, 3., 4., 1),
             (210, 3., 4., 2),
-            (240, 3.99, 4.99, 3),
+            // The band a working desktop holds all day admits at the boundary (issue #882).
+            (240, 7.99, 9.99, 3),
         ] {
             let sample = Sample {
                 load: Some((one, five)),
@@ -1402,9 +1403,11 @@ mod tests {
             Some(Held::Memory)
         );
         assert_eq!(
-            admission.held_by(reading(4.0, 1.0, 2 * GIB)),
+            admission.held_by(reading(9.0, 1.0, 2 * GIB)),
             Some(Held::Load)
         );
+        // The band a working desktop holds all day is no evidence of pressure (issue #882).
+        assert_eq!(admission.held_by(reading(7.99, 9.99, 13 * GIB)), None);
         // What cannot be read is no evidence of pressure.
         assert_eq!(admission.held_by(Sample::default()), None);
         let mut window = Window::default();
@@ -1434,6 +1437,17 @@ mod tests {
 
     #[test]
     fn the_ceilings_come_from_one_setting_and_a_mistyped_one_stops_the_gate() {
+        // The load ceilings sit where a working desktop idles (issue #882): the owner's
+        // interactive load holds 7–16 during the day, and the old 4/5 band never opened.
+        assert_eq!(
+            Admission::DEFAULT,
+            Admission {
+                load1: 8.0,
+                load5: 10.0,
+                compressor: 10 * GIB,
+                swap: 13_824 * 1024 * 1024,
+            }
+        );
         assert_eq!(admission(None).unwrap(), Admission::DEFAULT);
         assert_eq!(admission(Some(OsStr::new(""))).unwrap(), Admission::DEFAULT);
         assert_eq!(
