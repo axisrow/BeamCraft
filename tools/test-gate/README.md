@@ -256,13 +256,21 @@ shared machine ran with 11 GB or more of swap in use, which a calm load average 
 ([issue #870](https://github.com/axisrow/BeamCraft/issues/870)). Admission samples both, and a
 failed run is named for what killed it.
 
-- **The probe.** The same three probes 30 s apart are calm only when `load1 < 4`, `load5 < 5`
+- **The probe.** The same three probes 30 s apart are calm only when `load1 < 8`, `load5 < 10`
   **and** swap in use is below 13.5 GiB. A hot reading of either resets the streak; the gate keeps
   its place, and the log names the cause:
   `gate: memory pressure: swap 14.24G of 14.50G used, over the 13.50G ceiling (load 39.30/47.83), holding; 0 of 3 calm probes`.
   `queue --list` shows that waiter as `waiting for memory pressure to ease`. Swap comes from
   `sysctl vm.swapusage` on macOS and `/proc/meminfo` on Linux; where it cannot be read it is no
   evidence of pressure, as on Windows, which has no probe.
+- **Why the load band sits at 8/10.** The ceilings are calibrated for a machine that works
+  while it builds ([issue #882](https://github.com/axisrow/BeamCraft/issues/882)): the owner's
+  interactive desktop holds load 7–16 during the workday, and the original band of
+  `load1 < 4`, `load5 < 5` was calibrated for a dedicated build machine, so the calm window
+  never opened and gates queued for hours. It is safe at 8/10 because the heavy phase runs
+  below interactive priority ("Load on a shared machine" above): an admitted gate shares the
+  CPU with foreground apps instead of starving them. On a quiet machine — a dedicated build
+  box, a night schedule — an operator tightens the band back down in `BEAMCRAFT_GATE_ADMISSION`.
 - **What swap can and cannot tell.** On the shared Mac, swap in use stays at 11–13 GiB on an idle
   machine: stale pages keep it there while half the memory is free. The recorded deaths ran at
   11–14 GiB, so swap cannot tell a death from an idle day. A lower ceiling holds every gate for
@@ -273,7 +281,7 @@ failed run is named for what killed it.
   held 10.4 GiB and the machine was killing runs, and the compressor itself matched every
   recorded death (6–11 GB). The compressor is the better ceiling and waits for
   [#876](https://github.com/axisrow/BeamCraft/issues/876).
-- **One setting for the ceilings.** `BEAMCRAFT_GATE_ADMISSION="load1=4,load5=5,swap=13.5G"`. Each
+- **One setting for the ceilings.** `BEAMCRAFT_GATE_ADMISSION="load1=8,load5=10,swap=13.5G"`. Each
   pair replaces one default; `swap` is a byte count with an optional `K`, `M`, `G` or `T`. A
   name or a value the gate does not recognise stops it instead of lifting a ceiling. The
   `peak_swap` field of each `runs.log` line shows what gates actually ran at.
