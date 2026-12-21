@@ -227,7 +227,7 @@ fn the_subject_resolves_from_a_model_views_filter_and_draws_every_admitted_membe
     let (code, refusal) = capture(
         &f,
         "create-drawing",
-        &root.join("unknown-doc").to_str().unwrap().to_owned(),
+        root.join("unknown-doc").to_str().unwrap(),
         OP_CREATE,
         REV_CREATE,
         None,
@@ -346,7 +346,7 @@ fn the_subject_resolves_from_a_model_views_filter_and_draws_every_admitted_membe
     let (code, refusal) = capture(
         &f,
         "create-drawing",
-        &root.join("empty-doc").to_str().unwrap().to_owned(),
+        root.join("empty-doc").to_str().unwrap(),
         OP_CREATE,
         REV_CREATE,
         None,
