@@ -479,26 +479,38 @@ pub fn slow_tests(text: &str, limit: Duration) -> Result<Vec<String>> {
     Ok(slow.into_iter().map(|(_, name)| name).collect())
 }
 
-/// What nextest writes when a test process died of a signal.
-const ABORTED: &[u8] = b"aborted with signal";
+/// What nextest writes when it, or the kernel for it, ended a test process: the kill at the
+/// global timeout, SIGTERM first and SIGKILL once the grace period is over, and a kill for want
+/// of memory. A crash of the change wears the same `test abort` type with its own signal.
+const ENDED: [&[u8]; 2] = [b"signal 15 (SIGTERM)", b"signal 9 (SIGKILL)"];
 
-/// Counts the cases nextest killed at a budget (`test timeout`, `test abort`) and those that
-/// failed on their own. A gate whose tests were only killed says nothing about the change it
-/// ran (issue #870).
+/// Counts the cases nextest killed at a budget and those that failed on their own. A kill is
+/// `test timeout`, or `test abort` ending in SIGTERM or SIGKILL. An abort by any other signal,
+/// a panic or a test that could not start is a failure of the change, whatever the machine was
+/// doing. A gate whose tests were only killed says nothing about the change it ran (issue #870).
 pub fn budget_kills(text: &str) -> Result<(u64, u64)> {
     let mut reader = Reader::from_str(text);
     let (mut killed, mut failed) = (0_u64, 0_u64);
     loop {
         match reader.read_event()? {
             Event::Start(e) | Event::Empty(e) if e.name().as_ref() == b"failure" => {
-                let kill = e
-                    .attributes()
-                    .flatten()
-                    .any(|attr| match attr.key.as_ref() {
-                        b"type" => matches!(attr.value.as_ref(), b"test timeout" | b"test abort"),
-                        b"message" => attr.value.windows(ABORTED.len()).any(|w| w == ABORTED),
-                        _ => false,
-                    });
+                let (mut kind, mut ended) = (Vec::new(), false);
+                for attr in e.attributes().flatten() {
+                    match attr.key.as_ref() {
+                        b"type" => kind = attr.value.into_owned(),
+                        b"message" => {
+                            ended = ENDED
+                                .iter()
+                                .any(|mark| attr.value.windows(mark.len()).any(|w| w == *mark))
+                        }
+                        _ => {}
+                    }
+                }
+                let kill = match kind.as_slice() {
+                    b"test timeout" => true,
+                    b"test abort" => ended,
+                    _ => false,
+                };
                 if kill {
                     killed += 1;
                 } else {
@@ -590,15 +602,27 @@ pub fn check(
     };
     let (path, report) = stages(root, options, jobs, &guard)?;
     let verdict = report.validate();
-    // Tests killed at their budget with none failing on its own died of the machine when swap
-    // was over its ceiling. That is memory pressure, not a failing change.
     let (killed, failed) = path
         .parent()
         .and_then(|output| read(&output.join("junit.xml")).ok())
         .and_then(|text| budget_kills(&text).ok())
         .unwrap_or((0, 0));
+    // Tests killed at their budget with none failing on its own died of the machine when swap
+    // was over its ceiling. That is memory pressure, not a failing change, and only while the
+    // tests are the one stage that failed: a lint or a broken doc beside the kills is a real
+    // failure that a re-run would meet again.
+    let failed_stages: Vec<&str> = report
+        .stages
+        .iter()
+        .filter(|stage| stage.exit_code != 0)
+        .map(|stage| stage.name.as_str())
+        .collect();
     let swap = peak.get();
-    let pressure = verdict.is_err() && killed > 0 && failed == 0 && swap >= admission.swap;
+    let pressure = verdict.is_err()
+        && failed_stages == ["tests"]
+        && killed > 0
+        && failed == 0
+        && swap >= admission.swap;
     if let (Some(slot), Some(output)) = (&mut slot, path.parent()) {
         let gate_ms = report
             .stages

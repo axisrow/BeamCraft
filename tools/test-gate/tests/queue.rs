@@ -334,9 +334,15 @@ fn only_budget_kills_count_as_killed_and_everything_else_as_a_failure() {
     // What nextest 0.9.149 writes for a test it killed at its budget.
     let timeout = r#"<testsuites name="nextest-run" tests="1" skipped="0" failures="1" errors="0"><testsuite name="p" tests="1" skipped="0" errors="0" failures="1"><testcase name="tests::hangs" classname="p" time="2.004"><failure type="test timeout"/><system-out>running 1 test</system-out></testcase></testsuite></testsuites>"#;
     assert_eq!(local::budget_kills(timeout).unwrap(), (1, 0));
-    // A global timeout kills with SIGKILL.
-    let abort = r#"<testsuites name="nextest-run" tests="1" skipped="0" failures="1" errors="0"><testsuite name="p"><testcase name="tests::hangs" classname="p" time="1.003"><failure message="process aborted with signal 9 (SIGKILL)" type="test abort">process aborted with signal 9 (SIGKILL)</failure></testcase></testsuite></testsuites>"#;
-    assert_eq!(local::budget_kills(abort).unwrap(), (1, 0));
+    // A global timeout kills with SIGKILL when no grace period is left.
+    let kill = r#"<testsuites name="nextest-run" tests="1" skipped="0" failures="1" errors="0"><testsuite name="p"><testcase name="tests::hangs" classname="p" time="1.003"><failure message="process aborted with signal 9 (SIGKILL)" type="test abort">process aborted with signal 9 (SIGKILL)</failure></testcase></testsuite></testsuites>"#;
+    assert_eq!(local::budget_kills(kill).unwrap(), (1, 0));
+    // With the repository's grace period the same kill ends in SIGTERM first.
+    let term = r#"<testsuites name="nextest-run" tests="1" skipped="0" failures="1" errors="0"><testsuite name="p"><testcase name="tests::hangs" classname="p" time="1.004"><failure message="process aborted with signal 15 (SIGTERM)" type="test abort">process aborted with signal 15 (SIGTERM)</failure></testcase></testsuite></testsuites>"#;
+    assert_eq!(local::budget_kills(term).unwrap(), (1, 0));
+    // A crash of the change wears the same type with another signal: an abort, a stack overflow.
+    let abort = r#"<testsuites name="nextest-run" tests="1" skipped="0" failures="1" errors="0"><testsuite name="p"><testcase name="tests::aborts" classname="p" time="0.006"><failure message="process aborted with signal 6 (SIGABRT)" type="test abort">process aborted with signal 6 (SIGABRT)</failure><system-err>fatal runtime error: stack overflow, aborting</system-err></testcase></testsuite></testsuites>"#;
+    assert_eq!(local::budget_kills(abort).unwrap(), (0, 1));
     // A panic is a failure of the change, whatever the machine was doing.
     let panic = r#"<testsuites name="nextest-run" tests="1" skipped="0" failures="1" errors="0"><testsuite name="p"><testcase name="tests::fails" classname="p" time="0.014"><failure message="thread &apos;tests::fails&apos; (286462111) panicked at src/lib.rs:12:9" type="test failure with exit code 101">assertion `left == right` failed</failure></testcase></testsuite></testsuites>"#;
     assert_eq!(local::budget_kills(panic).unwrap(), (0, 1));
@@ -377,17 +383,16 @@ fn memory_pressure_holds_a_queued_gate_before_any_stage() {
     // Released before any assertion, so a failing one leaves no waiting runner behind.
     queue(&a, "--release");
     refused(child.wait_with_output().unwrap(), "request is gone");
-    assert!(
-        log.contains("12.00G") && log.contains("8.00G ceiling"),
-        "{log}"
-    );
+    assert!(log.contains("over the 8.00G ceiling"), "{log}");
     assert!(
         view.contains("waiting for memory pressure to ease"),
         "{view}"
     );
     assert!(untouched, "a stage started under memory pressure");
     assert!(free, "a waiter held by memory holds the heavy lock");
-    assert!(!t.0.join(DIR).join("runs.log").exists());
+    // No gate ran: the log may hold the release of the place, never a finished run.
+    let logged = fs::read_to_string(t.0.join(DIR).join("runs.log")).unwrap_or_default();
+    assert!(!logged.contains("\"ok\""), "{logged}");
     assert_eq!(json_files(&t.0.join(DIR)), 0);
 }
 
@@ -437,8 +442,8 @@ fn the_guard_refuses_a_queue_free_gate_before_any_stage() {
 }
 
 /// A package whose gate dies the way a loaded machine kills one: a test hangs until nextest's
-/// budget kills it. `broken` adds a test that fails on its own.
-fn dying(root: &Path, label: &str, broken: bool) -> PathBuf {
+/// budget kills it. `extra` is appended to its test file.
+fn dying(root: &Path, label: &str, extra: &str) -> PathBuf {
     let path = root.join(label);
     fs::create_dir_all(path.join("src")).unwrap();
     fs::create_dir_all(path.join(".config")).unwrap();
@@ -455,11 +460,7 @@ fn dying(root: &Path, label: &str, broken: bool) -> PathBuf {
     let mut tests = String::from(
         "#[test]\nfn quick() {\n    assert_eq!(dying::calm(), 0);\n}\n\n#[test]\nfn hangs() {\n    loop {\n        std::thread::park();\n    }\n}\n",
     );
-    if broken {
-        tests.push_str(
-            "\n#[test]\nfn broken() {\n    assert_eq!(dying::calm(), 1, \"a real failure\");\n}\n",
-        );
-    }
+    tests.push_str(extra);
     fs::create_dir_all(path.join("tests")).unwrap();
     fs::write(path.join("tests/suite.rs"), tests).unwrap();
     fs::write(path.join(".gitignore"), "/target\n").unwrap();
@@ -482,15 +483,20 @@ fn dying(root: &Path, label: &str, broken: bool) -> PathBuf {
     path
 }
 
+/// The last finished gate in the run log; a queue-exit line, should the log grow them, is skipped.
 fn last_run(dir: &Path) -> String {
     let log = fs::read_to_string(dir.join(DIR).join("runs.log")).unwrap();
-    log.lines().last().unwrap().to_owned()
+    log.lines()
+        .rev()
+        .find(|line| line.contains("\"ok\""))
+        .unwrap()
+        .to_owned()
 }
 
 #[test]
 fn killed_tests_under_high_swap_end_as_memory_pressure_in_the_run_log() {
     let t = Temp::new();
-    let root = dying(&t.0, "pressured", false);
+    let root = dying(&t.0, "pressured", "");
     // The same death under a ceiling no machine reaches is an ordinary failed gate.
     let mut calm = command(&root, WAIT);
     calm.env("BEAMCRAFT_GATE_ADMISSION", "swap=1T");
@@ -500,7 +506,10 @@ fn killed_tests_under_high_swap_end_as_memory_pressure_in_the_run_log() {
     let mut pressured = command(&root, WAIT);
     pressured.env("BEAMCRAFT_GATE_TEST_SWAP_USED", "12G");
     let log = refused(pressured.output().unwrap(), "memory pressure");
-    assert!(log.contains("1 test(s)") && log.contains("12.00G"), "{log}");
+    assert!(
+        log.contains("1 test(s)") && log.contains("over the 8.00G ceiling"),
+        "{log}"
+    );
     let run = last_run(&t.0);
     assert!(
         run.contains("\"ok\":false") && run.contains("\"memory_pressure\":true"),
@@ -508,13 +517,42 @@ fn killed_tests_under_high_swap_end_as_memory_pressure_in_the_run_log() {
     );
 }
 
+/// A test that fails on its own.
+const BROKEN: &str =
+    "\n#[test]\nfn broken() {\n    assert_eq!(dying::calm(), 1, \"a real failure\");\n}\n";
+/// A crash of the change. nextest records it like a kill, as `test abort`, with its own signal.
+const CRASH: &str = "\n#[test]\nfn crashes() {\n    std::process::abort();\n}\n";
+/// Code Clippy refuses under warnings denied, so its stage fails beside the kill.
+const LINT: &str = "\nfn never_called() {}\n";
+
 #[test]
 fn a_real_failure_under_high_swap_is_still_a_failed_gate() {
     let t = Temp::new();
-    let root = dying(&t.0, "regression", true);
+    let root = dying(&t.0, "regression", BROKEN);
     let mut cmd = command(&root, WAIT);
     cmd.env("BEAMCRAFT_GATE_TEST_SWAP_USED", "12G");
     refused(cmd.output().unwrap(), "unsuccessful gate step: tests");
+    assert!(last_run(&t.0).contains("\"memory_pressure\":false"));
+}
+
+#[test]
+fn a_crashing_test_under_high_swap_is_still_a_failed_gate() {
+    let t = Temp::new();
+    let root = dying(&t.0, "crashing", CRASH);
+    let mut cmd = command(&root, WAIT);
+    cmd.env("BEAMCRAFT_GATE_TEST_SWAP_USED", "12G");
+    refused(cmd.output().unwrap(), "unsuccessful gate step: tests");
+    assert!(last_run(&t.0).contains("\"memory_pressure\":false"));
+}
+
+#[test]
+fn a_failed_stage_beside_budget_kills_is_not_memory_pressure() {
+    let t = Temp::new();
+    let root = dying(&t.0, "linted", LINT);
+    let mut cmd = command(&root, WAIT);
+    cmd.env("BEAMCRAFT_GATE_TEST_SWAP_USED", "12G");
+    // The kill beside the lint does not turn the lint into memory pressure.
+    refused(cmd.output().unwrap(), "unsuccessful gate step: clippy");
     assert!(last_run(&t.0).contains("\"memory_pressure\":false"));
 }
 

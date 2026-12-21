@@ -415,7 +415,8 @@ pub struct Run {
     #[serde(default)]
     pub peak_swap: u64,
     /// The run failed because the machine ran out of memory, not because of what it verified:
-    /// tests were killed at their budget, none failed on its own, and swap peaked over the ceiling.
+    /// the tests stage alone failed, every failing case was a budget kill, and swap peaked over
+    /// the ceiling.
     #[serde(default)]
     pub memory_pressure: bool,
 }

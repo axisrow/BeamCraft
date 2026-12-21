@@ -261,12 +261,13 @@ failed run is named for what killed it.
   name or a value the gate does not recognise stops it instead of lifting a ceiling. The 8 GiB
   default sits below every recorded death by the margin a convoy adds in minutes; the
   `peak_swap` field of each `runs.log` line shows what green gates actually ran at.
-- **The outcome.** A run that fails with tests killed at their budget (JUnit `test timeout` or
-  `test abort`), none failing on its own, and swap peaked over the ceiling is recorded as
-  `memory_pressure` in its `runs.log` line and answers `memory pressure: 6 test(s) were killed
-  at their budget …` instead of a generic `unsuccessful gate step: tests`. The peak is sampled
-  while the stages run, not after the kills freed the memory. A run with any real failure is
-  still a failed gate, whatever the machine was doing.
+- **The outcome.** A run that fails with its tests stage the only one that failed, every failing
+  case a kill (JUnit `test timeout`, or `test abort` naming SIGTERM or SIGKILL), and swap peaked
+  over the ceiling is recorded as `memory_pressure` in its `runs.log` line and answers
+  `memory pressure: 6 test(s) were killed at their budget …` instead of a generic
+  `unsuccessful gate step: tests`. The peak is sampled while the stages run, not after the kills
+  freed the memory. Anything else stays a failed gate, whatever the machine was doing: a real
+  failure, a crash (`test abort` with another signal), or a failed lint or doc beside the kills.
 - **Gates outside the queue.** The no-PR sync gate (`check --scope full --staged-merge`) never
   queues and had no quiet window at all. `--guard` gives it the same ceilings as one reading
   before the heavy lock: over a ceiling it refuses in seconds with the same verdict and
