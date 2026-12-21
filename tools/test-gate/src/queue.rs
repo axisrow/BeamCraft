@@ -687,20 +687,27 @@ pub fn warnings(run: &Run, norm: Option<Duration>) -> Vec<String> {
     warnings
 }
 
-fn log(dir: &Path, run: &Run) -> Result<()> {
+/// Appends one whole line to the run log in a single write. Concurrent appenders —
+/// a finished gate under the heavy lock, a prune or release under queue.lock — must
+/// never interleave: two glued JSON lines would lose both entries from the evidence.
+fn append_line(dir: &Path, mut line: String) -> std::io::Result<()> {
     use std::io::Write;
-    let mut file = std::fs::OpenOptions::new()
+    line.push('\n');
+    std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(dir.join(RUNS))?;
-    writeln!(file, "{}", serde_json::to_string(run)?)?;
+        .open(dir.join(RUNS))
+        .and_then(|mut file| file.write_all(line.as_bytes()))
+}
+
+fn log(dir: &Path, run: &Run) -> Result<()> {
+    append_line(dir, serde_json::to_string(run)?)?;
     Ok(())
 }
 
 /// Appends a queue exit to the run log, best effort: the departure is evidence for the
 /// other waiters, never a condition any queue command depends on.
 fn depart(dir: &Path, request: &Request, exit: Exit) {
-    use std::io::Write;
     let Ok(ended_ms) = now_ms() else {
         return;
     };
@@ -713,11 +720,7 @@ fn depart(dir: &Path, request: &Request, exit: Exit) {
     let Ok(text) = serde_json::to_string(&line) else {
         return;
     };
-    let _ = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join(RUNS))
-        .and_then(|mut file| writeln!(file, "{text}"));
+    let _ = append_line(dir, text);
 }
 
 /// The most recent queue exits, newest first, up to `limit`.
