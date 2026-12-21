@@ -3156,8 +3156,8 @@ pub fn reference_markdown() -> String {
         "# BeamCraft CLI command reference\n\n\
          Generated from `src/registry.rs`; do not edit. Regenerate it with\n\
          `BEAMCRAFT_BLESS=1 cargo test -p beamcraft-cli --test cli registry::the_reference_is_current`.\n\n\
-         A command is `beamcraft COMMAND --option VALUE ...`; an option may also be written
-         `--option=VALUE`, which every transport expands into the same pair before it parses.
+         A command is `beamcraft COMMAND --option VALUE ...`; an option may also be written\n\
+         `--option=VALUE`, which every transport expands into the same pair before it parses.\n\
          In a usage line an option written bare is\n\
          required, `[--option VALUE]` is optional, and `(--a X | --b Y)` means exactly one of them is\n\
          required. A rule that links optional options (for example `--width` with `--length`) is in\n\

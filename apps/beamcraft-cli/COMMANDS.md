@@ -4,8 +4,8 @@ Generated from `src/registry.rs`; do not edit. Regenerate it with
 `BEAMCRAFT_BLESS=1 cargo test -p beamcraft-cli --test cli registry::the_reference_is_current`.
 
 A command is `beamcraft COMMAND --option VALUE ...`; an option may also be written
-         `--option=VALUE`, which every transport expands into the same pair before it parses.
-         In a usage line an option written bare is
+`--option=VALUE`, which every transport expands into the same pair before it parses.
+In a usage line an option written bare is
 required, `[--option VALUE]` is optional, and `(--a X | --b Y)` means exactly one of them is
 required. A rule that links optional options (for example `--width` with `--length`) is in
 the family help, `beamcraft --help`, and in the refusal. `read` commands change nothing
