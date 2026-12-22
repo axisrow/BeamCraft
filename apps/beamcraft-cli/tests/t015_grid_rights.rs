@@ -169,7 +169,6 @@ impl Fixture {
         self.ok_in(store, "publish-workspace", &["--workspace-dir", dir])
     }
 
-    /// The bytes of one layer of the revision a publish reply carries.
     /// The bytes of one layer of a store's head. The layer list is the `open-revision`
     /// answer; command replies carry only `layer_count` (issue 865).
     fn layer_of(&self, store: &str, _revision: &Json, name: &str) -> Vec<u8> {
@@ -315,6 +314,10 @@ fn an_ordinary_section_edit_leaves_every_grids_layer_byte_equal() {
     );
     let l0_id = text(&l0, "element_id");
     let published_common = f.publish(&store, &wcommon);
+    // The common layer's bytes are captured right after this publication: `layer_of`
+    // reads the head, and the byte-for-byte compares below need the bytes of this
+    // revision, not of a later head (issue 865 replies carry no layer list).
+    let common_bytes = f.layer_of(&store, &published_common, "2401-DEMO_Grids.usda");
 
     let wk1 = f.dir("w-k1");
     f.workspace(&store, &wk1, "2401-DEMO", "KMD", Some("K1"), true);
@@ -329,7 +332,6 @@ fn an_ordinary_section_edit_leaves_every_grids_layer_byte_equal() {
         &["--name", "L1", "--elevation", "6000"],
     );
     let published_k1 = f.publish(&store, &wk1);
-    let common_bytes = f.layer_of(&store, &published_common, "2401-DEMO_Grids.usda");
     let k1_bytes = f.layer_of(&store, &published_k1, "2401-DEMO_K1_Grids.usda");
 
     // The KMD section renames and moves its own part; both shared layers answer byte for byte.
