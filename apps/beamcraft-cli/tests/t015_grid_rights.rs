@@ -170,26 +170,10 @@ impl Fixture {
     }
 
     /// The bytes of one layer of the revision a publish reply carries.
-    fn layer_of(&self, store: &str, revision: &Json, name: &str) -> Vec<u8> {
-        let layers = at(revision, &["revision", "manifest", "layers"])
-            .array()
-            .unwrap();
-        let digest = layers
-            .iter()
-            .find(|l| text(l, "name") == name)
-            .unwrap_or_else(|| panic!("{name} missing from the revision layers"))
-            .get("digest")
-            .unwrap()
-            .string()
-            .unwrap()
-            .to_owned();
-        fs::read(
-            std::path::Path::new(store)
-                .join("blobs")
-                .join(&digest[..2])
-                .join(&digest),
-        )
-        .unwrap()
+    /// The bytes of one layer of a store's head. The layer list is the `open-revision`
+    /// answer; command replies carry only `layer_count` (issue 865).
+    fn layer_of(&self, store: &str, _revision: &Json, name: &str) -> Vec<u8> {
+        support::head_layer(std::path::Path::new(store), name)
     }
 }
 

@@ -205,13 +205,11 @@ fn a_group_whose_fastener_definition_is_missing_refuses_the_export() {
     let (root, store) = store_with_group("damaged");
     // The authored layer of the committed head, mutated in place: the group's fastener digest
     // is replaced with a well-formed digest of nothing, so the record is incomplete and the
-    // export must refuse it rather than draw a group without its fasteners.
-    let inspected = ok(&["inspect-elements", "--store", &store]);
+    // export must refuse it rather than draw a group without its fasteners. The layer list
+    // is the `open-revision` answer; write and inspect replies carry only `layer_count`
+    // (issue 865).
+    let inspected = ok(&["open-revision", "--store", &store]);
     let layer = inspected
-        .get("revision")
-        .unwrap()
-        .get("manifest")
-        .unwrap()
         .get("layers")
         .unwrap()
         .array()

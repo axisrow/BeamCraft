@@ -216,13 +216,12 @@ fn floats(raw: &str) -> Vec<f64> {
 }
 
 /// The saved layers of the head revision, read straight from the store's blob files by their
-/// manifest digests, merged like a stage of sublayers (stronger first).
-fn read_stage(fx: &Fixture, layers: &Json) -> Usda {
+/// manifest digests, merged like a stage of sublayers (stronger first). The layer list is the
+/// `open-revision` answer; command replies carry only `layer_count` (issue 865).
+fn read_stage(fx: &Fixture) -> Usda {
+    let (_, opened) = fx.run(&["open-revision", "--store", &fx.store_arg()]);
     let mut merged = Usda::default();
-    for layer in at(layers, &["revision", "manifest", "layers"])
-        .array()
-        .unwrap()
-    {
+    for layer in at(&opened, &["layers"]).array().unwrap() {
         let digest = text(layer, "digest");
         let path = fx.store().join("blobs").join(&digest[..2]).join(&digest);
         let source = fs::read_to_string(path).unwrap();
@@ -483,7 +482,7 @@ fn two_plates_in_two_commits_are_independent_complete_revisions_readable_without
     );
 
     // The independent reader: the saved text, parsed by code that knows only USDA and UsdGeom.
-    let stage = read_stage(&fx, &inspected);
+    let stage = read_stage(&fx);
     assert_eq!(stage.metadata["metersPerUnit"], "0.001");
     assert_eq!(stage.metadata["upAxis"], "\"Z\"");
     assert_eq!(stage.metadata["defaultPrim"], "\"World\"");
@@ -1102,7 +1101,7 @@ fn the_thickness_side_lays_the_body_off_the_plane_and_numbering_normalises_it_aw
 
     // The saved authored layer carries the token, except on the default plate; the saved
     // derived meshes span their own z bands.
-    let stage = read_stage(&fx, &inspected);
+    let stage = read_stage(&fx);
     let path = |id: &str| format!("/World/Steel/Parts/PRT_{}", id.replace('-', ""));
     assert!(!stage.prims[&path(&top_id)].contains_key("steel:plate:thicknessSide"));
     assert_eq!(
@@ -1141,7 +1140,7 @@ fn the_thickness_side_lays_the_body_off_the_plane_and_numbering_normalises_it_aw
         .unwrap();
     assert_eq!(text(retop, "thickness_side"), "bottom");
     assert!(close(num(retop, &["quantities", "volume", "mm3"]), volume));
-    let restage = read_stage(&fx, &reinspect);
+    let restage = read_stage(&fx);
     assert_eq!(
         restage.prims[&path(&top_id)]["steel:plate:thicknessSide"].as_str(),
         "\"bottom\""

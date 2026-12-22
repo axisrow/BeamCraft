@@ -107,16 +107,10 @@ fn the_reader_composes_the_reference_and_places_the_foreign_points_as_the_engine
         "--rotation-z-deg",
         "90",
     ]);
-    let inspected = run_binary(&["inspect-reference", "--store", store_arg]);
-    let manifest = inspected
-        .get("revision")
-        .unwrap()
-        .get("manifest")
-        .unwrap()
-        .get("layers")
-        .unwrap()
-        .array()
-        .unwrap();
+    // The layer list is the `open-revision` answer; inspect replies carry only
+    // `layer_count` (issue 865).
+    let inspected = run_binary(&["open-revision", "--store", store_arg]);
+    let manifest = inspected.get("layers").unwrap().array().unwrap();
     for entry in manifest {
         let digest = text(entry, "digest");
         let target = layers.join(text(entry, "name"));

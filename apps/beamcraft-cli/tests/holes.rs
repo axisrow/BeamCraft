@@ -15,7 +15,6 @@ use crate::support;
 use support::{at, text};
 
 use beamcraft_json::Json;
-use std::fs;
 
 struct Fixture {
     shared: support::StoreFixture,
@@ -44,23 +43,12 @@ impl Fixture {
         assert_eq!(code, 2, "{extra:?}");
         text(&body, "code")
     }
-    fn authored_text(&self, revision: &Json) -> String {
-        let layers = at(revision, &["revision", "manifest", "layers"])
-            .array()
-            .unwrap();
-        let layer = layers
-            .iter()
-            .find(|l| text(l, "name") == "authored.usda")
-            .unwrap();
-        let digest = text(layer, "digest");
-        let path = self
-            .shared
-            .root
-            .join("store")
-            .join("blobs")
-            .join(&digest[..2])
-            .join(&digest);
-        String::from_utf8(fs::read(path).unwrap()).unwrap()
+    fn authored_text(&self, _revision: &Json) -> String {
+        String::from_utf8(support::head_layer(
+            &self.shared.root.join("store"),
+            "authored.usda",
+        ))
+        .unwrap()
     }
 }
 fn num(json: &Json, path: &[&str]) -> f64 {

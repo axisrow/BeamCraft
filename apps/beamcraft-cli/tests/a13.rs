@@ -82,10 +82,11 @@ impl Fixture {
     fn inspected(&self) -> Json {
         self.ok("inspect-elements", &[])
     }
-    fn authored_text(&self, revision: &Json) -> String {
-        let layers = at(revision, &["revision", "manifest", "layers"])
-            .array()
-            .unwrap();
+    /// The authored layer's text of the head. The layer list is the `open-revision`
+    /// answer; write replies carry only `layer_count` (issue 865).
+    fn authored_text(&self) -> String {
+        let (_, opened) = self.run("open-revision", &[]);
+        let layers = opened.get("layers").unwrap().array().unwrap();
         let layer = layers
             .iter()
             .find(|l| text(l, "name") == "authored.usda")
@@ -340,7 +341,7 @@ fn a_polygon_cut_is_a_cut_record_not_a_hole() {
     let volume = f.volume_of(&cut, "element");
     assert!((volume - 4_900_000.0).abs() <= 1e-6, "{volume}");
     // The record is stored as a through cut of kind polygon_cut, beside the hole vocabulary.
-    let authored = f.authored_text(&cut);
+    let authored = f.authored_text();
     assert!(
         authored.contains("steel:hole:kinds = [\"polygon_cut\"]"),
         "{authored}"
@@ -959,7 +960,7 @@ fn a_polygon_cut_takes_the_persistent_hole_counter_and_refuses_retired_ids() {
     assert_eq!(kind, "DUPLICATE_ID");
     // ...and the polygon cut takes the next ordinal of the persistent hole counter, so no
     // wall id of a removed record ever comes back.
-    let cut = f.ok(
+    f.ok(
         "cut-by-polygon",
         &[
             "--id",
@@ -970,7 +971,7 @@ fn a_polygon_cut_takes_the_persistent_hole_counter_and_refuses_retired_ids() {
             "100,100;100,200;200,200;200,100",
         ],
     );
-    let authored = f.authored_text(&cut);
+    let authored = f.authored_text();
     assert!(authored.contains("steel:hole:ordinals = [1]"), "{authored}");
 }
 
@@ -1054,7 +1055,7 @@ fn a_member_polygon_cut_slots_an_shs_end_to_end() {
 
     // The record is a member polygon cut: the eleventh record attribute carries the kind, and
     // the inspect response names it.
-    let authored = f.authored_text(&cut);
+    let authored = f.authored_text();
     assert!(
         authored.contains("steel:mhole:kinds = [\"polygon_cut\"]"),
         "{authored}"
@@ -1464,7 +1465,7 @@ fn a_part_cut_slots_a_member_at_the_brace_angle_and_refuses_the_axial_tool() {
     let expected = 22_800_000.0 - 32_000.0 * 2.0f64.sqrt();
     assert!((net - expected).abs() <= 1e-6, "{net} vs {expected}");
     // The record rides the member's own hole vocabulary as a part cut.
-    let authored = f.authored_text(&cut);
+    let authored = f.authored_text();
     assert!(
         authored.contains("steel:mhole:kinds = [\"part_cut\"]"),
         "{authored}"
@@ -1577,7 +1578,7 @@ fn an_oblique_part_cut_leans_against_a_plate_and_keeps_the_volume() {
     let expected = 5_000_000.0 - 100_000.0 * 2.0f64.sqrt();
     assert!((net - expected).abs() <= 1e-6, "{net}");
     // The record stores the leaning axis and the part_cut kind.
-    let authored = f.authored_text(&cut);
+    let authored = f.authored_text();
     assert!(
         authored.contains("steel:hole:kinds = [\"part_cut\"]"),
         "{authored}"

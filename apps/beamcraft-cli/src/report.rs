@@ -156,24 +156,28 @@ mod tests {
         }
     }
 
-    /// Repeats in place the first `layers` list below `value` — the list a write reply
-    /// carries for its revision, wherever that reply keeps it — often enough to pass the
-    /// reply token budget (9 tokens per layer entry, 65 536 in all). Answers whether a list
-    /// was found.
-    fn grow_layers(value: &mut Json) -> bool {
+    /// Repeats in place the first non-empty array below `value` often enough to pass the
+    /// reply token budget (65 536 in all). Since the compact write reply (issue 865) a
+    /// revision no longer lists its layers, so the list that overflows a reply is whatever
+    /// the command itself carries (findings, created entries, footprint reads). Answers
+    /// whether a list was found.
+    fn grow_a_list(value: &mut Json) -> bool {
         match value {
             Json::Object(entries) => {
-                if let Some(Json::Array(layers)) = entries.get_mut("layers") {
-                    assert!(!layers.is_empty(), "the revision lists its layers");
-                    let first = layers.clone();
-                    for _ in 0..8_191 {
-                        layers.extend(first.iter().cloned());
+                for value in entries.values_mut() {
+                    if let Json::Array(items) = value
+                        && !items.is_empty()
+                    {
+                        let first = items.clone();
+                        for _ in 0..8_191 {
+                            items.extend(first.iter().cloned());
+                        }
+                        return true;
                     }
-                    return true;
                 }
-                entries.values_mut().any(grow_layers)
+                entries.values_mut().any(grow_a_list)
             }
-            Json::Array(items) => items.iter_mut().any(grow_layers),
+            Json::Array(items) => items.iter_mut().any(grow_a_list),
             _ => false,
         }
     }
@@ -200,8 +204,8 @@ mod tests {
         );
         let mut walled = reply.clone();
         assert!(
-            grow_layers(&mut walled),
-            "a write reply lists the layers of its revision: {reply:?}"
+            grow_a_list(&mut walled),
+            "the reply carries a list that can overflow the budget: {reply:?}"
         );
         assert!(walled.encode(&Limits::DEFAULT).is_err());
         let (line, exit) = over_budget_reply(&walled, landed);
@@ -404,14 +408,30 @@ mod tests {
         assert!(!session_write_landed(None, 0, false));
     }
 
+    /// No reply carries the revision's layer list any more (issue 865): the list lives in
+    /// `open-revision`, a write reply names the count instead.
+    fn assert_no_layer_list(value: &Json) {
+        match value {
+            Json::Object(entries) => {
+                assert!(
+                    entries.get("layers").is_none(),
+                    "the layer list moved to open-revision: {value:?}"
+                );
+                entries.values().for_each(assert_no_layer_list);
+            }
+            Json::Array(items) => items.iter().for_each(assert_no_layer_list),
+            _ => {}
+        }
+    }
+
     /// The landed line against real replies. Three writes of one small store — the
     /// one-process shape, a session write outside any batch and the commit of a session
     /// batch — run in-process through the dispatch the CLI and the session use. Each reply
-    /// is grown to the reply wall the way a store grows it (its layer list), and the line
-    /// that replaces it must say committed, carry the ids of the write it replaces and
-    /// name an operation `inspect-revision-outcome` resolves: a client that reads the line
-    /// can tell a landed write from a refused one (issue 865). The tests above pin the
-    /// function on a hand-written shape; this one pins where real replies keep the ids.
+    /// is grown to the reply wall through one of its own lists, and the line that replaces
+    /// it must say committed, carry the ids of the write it replaces and name an operation
+    /// `inspect-revision-outcome` resolves: a client that reads the line can tell a landed
+    /// write from a refused one (issue 865). The tests above pin the function on a
+    /// hand-written shape; this one pins where real replies keep the ids.
     #[test]
     fn real_landed_writes_answer_committed_with_resolvable_ids_at_the_wall() {
         use beamcraft_host::revision::RevisionStore;
@@ -435,6 +455,7 @@ mod tests {
         args.extend([OsString::from("--translation"), OsString::from(at("0"))]);
         let (reply, exit) = crate::dispatch(registry::route(&word), &args);
         assert_eq!(exit, 0, "{reply:?}");
+        assert_no_layer_list(&reply);
         assert_landed_at_the_wall(&reply, true, &blobs);
 
         // The session: a write outside any batch, then a batch whose commit lands. A session
@@ -452,6 +473,7 @@ mod tests {
         let (reply, exit) = one_answer(&session.run_line(session_plate("1000")));
         assert_eq!(exit, 0, "{reply:?}");
         assert!(session_write_landed(Some("create-plate"), exit, false));
+        assert_no_layer_list(&reply);
         assert_landed_at_the_wall(&reply, true, &blobs);
 
         assert_eq!(one_answer(&session.run_line(line(&["batch-open"]))).1, 0);
@@ -462,6 +484,104 @@ mod tests {
         let (reply, exit) = one_answer(&session.run_line(line(&["batch-commit"])));
         assert_eq!(exit, 0, "{reply:?}");
         assert!(session_write_landed(Some("batch-commit"), exit, true));
-        assert_landed_at_the_wall(&reply, true, &blobs);
+        assert_no_layer_list(&reply);
+        // The compact revision is the reply-wall fix itself (issue 865): a batch commit
+        // over a real store no longer carries a list that grows with the element count,
+        // so its reply fits the budget where the layer list used to push it over.
+        assert!(
+            reply.encode(&Limits::DEFAULT).is_ok(),
+            "the batch commit reply fits the budget: {reply:?}"
+        );
+        assert_eq!(
+            reply.get("revision_id"),
+            reply.get("revision").and_then(|r| r.get("revision_id"))
+        );
+    }
+
+    /// The compact write reply (issue 865, the reply wall): a write names
+    /// `layer_count` in its revision, never the layer list itself — the list of a store
+    /// grows with its element count and used to push every large write over the reply
+    /// budget. The full list stays available as the `open-revision` answer, whose
+    /// `layers` entries match the count the write reported.
+    #[test]
+    fn write_replies_carry_the_layer_count_and_open_revision_carries_the_list() {
+        use beamcraft_host::revision::RevisionStore;
+        use std::ffi::OsString;
+
+        steel::layer::install();
+        let store = Store::new("compact");
+        let blobs = BlobStore::new(&store.0).unwrap();
+        let plate = ["--thickness", "10", "--width", "100", "--length", "50"];
+
+        let word = OsString::from("create-plate");
+        let mut args = vec![
+            word.clone(),
+            OsString::from("--store"),
+            OsString::from(store.root()),
+        ];
+        args.extend(plate.iter().map(|token| OsString::from(*token)));
+        let (reply, exit) = crate::dispatch(registry::route(&word), &args);
+        assert_eq!(exit, 0, "{reply:?}");
+        assert_no_layer_list(&reply);
+        let manifest = reply
+            .get("revision")
+            .and_then(|revision| revision.get("manifest"))
+            .unwrap_or_else(|_| panic!("a write reply nests its revision: {reply:?}"));
+        let count = manifest
+            .get("layer_count")
+            .unwrap_or_else(|_| panic!("the revision names the layer count: {reply:?}"))
+            .string()
+            .expect("the count is a decimal string")
+            .to_owned();
+
+        let word = OsString::from("open-revision");
+        let args = vec![
+            word.clone(),
+            OsString::from("--store"),
+            OsString::from(store.root()),
+        ];
+        let (opened, exit) = crate::dispatch(registry::route(&word), &args);
+        assert_eq!(exit, 0, "{opened:?}");
+        let layers = opened
+            .get("layers")
+            .expect("open-revision answers with the full layer list")
+            .array()
+            .expect("the layer list is an array");
+        assert_eq!(
+            count.parse::<usize>().unwrap(),
+            layers.len(),
+            "the write's layer_count matches the list open-revision carries"
+        );
+        for entry in layers {
+            for key in ["role", "name", "digest", "size"] {
+                assert!(
+                    entry.get(key).is_ok(),
+                    "a layer entry carries {key}: {entry:?}"
+                );
+            }
+        }
+
+        // The session's batch commit nests the revision flat; it is compact the same way.
+        let revisions = RevisionStore::new(blobs.clone());
+        let mut session = crate::session_cmd::Session::new(&revisions, store.root());
+        let mut plate_line = vec![
+            "create-plate".to_owned(),
+            "--store".to_owned(),
+            store.root(),
+        ];
+        plate_line.extend(plate.iter().map(|token| (*token).to_owned()));
+        assert_eq!(one_answer(&session.run_line(plate_line.clone())).1, 0);
+        assert_eq!(one_answer(&session.run_line(line(&["batch-open"]))).1, 0);
+        assert_eq!(one_answer(&session.run_line(plate_line)).1, 0);
+        let (committed, exit) = one_answer(&session.run_line(line(&["batch-commit"])));
+        assert_eq!(exit, 0, "{committed:?}");
+        assert_no_layer_list(&committed);
+        assert!(
+            committed
+                .get("revision")
+                .and_then(|revision| revision.get("layer_count"))
+                .is_ok(),
+            "the committed revision names the layer count: {committed:?}"
+        );
     }
 }

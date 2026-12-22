@@ -4897,22 +4897,10 @@ pub(crate) fn revision_json(revision: &RevisionSummary) -> Json {
                     ])
                 }),
             ),
-            (
-                "layers",
-                Json::Array(
-                    d.layers
-                        .iter()
-                        .map(|l| {
-                            Json::object([
-                                ("role", Json::text(l.role)),
-                                ("name", Json::text(l.name.clone())),
-                                ("digest", Json::text(l.digest.to_string())),
-                                ("size", Json::text(l.size.to_string())),
-                            ])
-                        })
-                        .collect(),
-                ),
-            ),
+            // The compact revision (issue 865): the layer list grows with the element
+            // count and pushed every large write over the reply budget, so a reply names
+            // the count; the full list is the `open-revision` answer.
+            ("layer_count", Json::text(d.layers.len().to_string())),
         ])
     });
     Json::object([

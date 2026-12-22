@@ -50,16 +50,11 @@ fn near(actual: [f64; 3], expected: [f64; 3]) {
     }
 }
 
-fn authored_layer(f: &support::StoreFixture, reply: &Json) -> String {
-    let layers = reply
-        .get("revision")
-        .unwrap()
-        .get("manifest")
-        .unwrap()
-        .get("layers")
-        .unwrap()
-        .array()
-        .unwrap();
+/// The authored layer's text of the head. The layer list is the `open-revision` answer:
+/// write replies carry only `layer_count` (issue 865).
+fn authored_layer(f: &support::StoreFixture) -> String {
+    let (_, opened) = f.run("open-revision", &[]);
+    let layers = opened.get("layers").unwrap().array().unwrap();
     let digest = layers
         .iter()
         .find(|l| text(l, "name") == "authored.usda")
@@ -134,7 +129,7 @@ fn fixture() -> support::StoreFixture {
 #[test]
 fn a_bound_member_follows_the_frame_and_unbinding_materializes_the_world_axis() {
     let f = fixture();
-    let bind_reply = ok(
+    ok(
         &f,
         "bind-grid",
         &[
@@ -146,13 +141,13 @@ fn a_bound_member_follows_the_frame_and_unbinding_materializes_the_world_axis() 
             "01990000-0000-7000-8000-000000000203",
         ],
     );
-    let bound = authored_layer(&f, &bind_reply);
+    let bound = authored_layer(&f);
     assert!(bound.contains("bim:followsGrid"), "{bound}");
     assert!(bound.contains("steel:grid:localAxisMm"), "{bound}");
 
     // Move the grid frame only: origin +1000,+2000 and rotate the frame by 90 degrees.
     // The local points (1000,1000) and (2000,1000) map to world (0,3000) and (0,4000).
-    let move_reply = ok(
+    ok(
         &f,
         "update-grid",
         &[
@@ -166,7 +161,7 @@ fn a_bound_member_follows_the_frame_and_unbinding_materializes_the_world_axis() 
             "01990000-0000-7000-8000-000000000204",
         ],
     );
-    let still_local = authored_layer(&f, &move_reply);
+    let still_local = authored_layer(&f);
     assert!(still_local.contains("steel:grid:localAxisMm"));
     let j = ok(&f, "inspect-elements", &["--element", MEMBER]);
     let world = member_world(&j);
@@ -175,7 +170,7 @@ fn a_bound_member_follows_the_frame_and_unbinding_materializes_the_world_axis() 
     near(world[1], [0.0, 4000.0, 0.0]);
 
     // Unbinding materializes the derived world axis as the plain storage truth.
-    let unbind_reply = ok(
+    ok(
         &f,
         "unbind-grid",
         &[
@@ -185,7 +180,7 @@ fn a_bound_member_follows_the_frame_and_unbinding_materializes_the_world_axis() 
             "01990000-0000-7000-8000-000000000205",
         ],
     );
-    let released = authored_layer(&f, &unbind_reply);
+    let released = authored_layer(&f);
     assert!(released.contains("bim:axisPointsMm"));
     // The binding storage is gone: the local axis attr is erased outright, and the follow
     // relationship spec stays as an explicit empty list (the PartOf detach pattern).

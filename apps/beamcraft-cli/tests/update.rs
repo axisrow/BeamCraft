@@ -103,8 +103,10 @@ impl Fixture {
 fn num(json: &Json, path: &[&str]) -> f64 {
     at(json, path).float().unwrap()
 }
-fn layer_digest(revision: &Json, name: &str) -> String {
-    at(revision, &["revision", "manifest", "layers"])
+/// A head layer's digest, from the `open-revision` answer: write and inspect replies
+/// carry only `layer_count` (issue 865).
+fn layer_digest(fixture: &Fixture, name: &str) -> String {
+    at(&fixture.ok("open-revision", &[]), &["layers"])
         .array()
         .unwrap()
         .iter()
@@ -132,16 +134,14 @@ fn a_rename_touches_the_authored_layer_alone_and_keeps_body_and_quantities() {
     let steel = f.material("7850");
     let created = f.plate(&["--material-digest", &steel]);
     let id = text(at(&created, &["plate"]), "element_id");
-    let before = f.inspected();
+    // The derived layer is byte for byte the same across the rename: the body and its
+    // records were not rebuilt. Both digests come from `open-revision` (issue 865).
+    let derived_before = layer_digest(&f, "derived.usda");
     let renamed = f.ok("update-element", &["--id", &id, "--name", "Renamed plate"]);
     assert_eq!(text(&renamed, "outcome"), "element_updated");
     assert_eq!(layers(&renamed), ["authored.usda"]);
     let after = f.inspected();
-    // The derived layer is byte for byte the same: the body and its records were not rebuilt.
-    assert_eq!(
-        layer_digest(&before, "derived.usda"),
-        layer_digest(&after, "derived.usda")
-    );
+    assert_eq!(derived_before, layer_digest(&f, "derived.usda"));
     let plate = &at(&after, &["plates"]).array().unwrap()[0];
     assert_eq!(text(plate, "name"), "Renamed plate");
     assert_eq!(

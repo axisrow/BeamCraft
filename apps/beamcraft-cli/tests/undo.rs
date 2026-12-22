@@ -104,8 +104,10 @@ impl Fixture {
     fn history(&self, dir: &str) -> Json {
         self.ok(&["inspect-workspace-history", "--workspace-dir", dir])
     }
+    /// The head's layers of a draft store. The layer list is the `open-revision` answer;
+    /// history replies carry only `layer_count` (issue 865).
     fn layers(&self, dir: &str) -> Vec<(String, String)> {
-        at(&self.history(dir), &["draft_head", "manifest", "layers"])
+        at(&self.ok(&["open-revision", "--store", dir]), &["layers"])
             .array()
             .unwrap()
             .iter()

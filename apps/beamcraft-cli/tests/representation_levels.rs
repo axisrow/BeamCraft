@@ -17,7 +17,6 @@ use support::{at, text};
 
 use beamcraft_json::Json;
 use beamcraft_layer_engine::authored::element_layer_id;
-use std::fs;
 
 struct Fixture {
     shared: support::StoreFixture,
@@ -41,45 +40,24 @@ impl Fixture {
         args.extend_from_slice(extra);
         self.ok("create-plate", &args)
     }
-    fn derived_text(&self, revision: &Json) -> String {
+    fn derived_text(&self, _revision: &Json) -> String {
         // U15: the element prims (levels, purposes, quantity records) live in the element's
         // own derived layer; the shared body asset lives in the referenced asset layer. The
-        // level prims are what these checks read.
-        let layers = at(revision, &["revision", "manifest", "layers"])
-            .array()
-            .unwrap();
-        let layer = layers
-            .iter()
-            .find(|l| element_layer_id(text(l, "name").as_str()).is_some())
-            .expect("element layer in manifest");
-        let digest = text(layer, "digest");
-        let path = self
-            .shared
-            .root
-            .join("store")
-            .join("blobs")
-            .join(&digest[..2])
-            .join(&digest);
-        String::from_utf8(fs::read(path).unwrap()).unwrap()
+        // level prims are what these checks read. The layer list is the `open-revision`
+        // answer (issue 865).
+        String::from_utf8(support::head_layer_where(
+            &self.shared.root.join("store"),
+            &|l| element_layer_id(text(l, "name").as_str()).is_some(),
+        ))
+        .unwrap()
     }
     /// The referenced asset layer's text: the shared U11 bodies.
-    fn asset_text(&self, revision: &Json) -> String {
-        let layers = at(revision, &["revision", "manifest", "layers"])
-            .array()
-            .unwrap();
-        let layer = layers
-            .iter()
-            .find(|l| text(l, "name") == "derived/geometry.usda")
-            .expect("asset layer in manifest");
-        let digest = text(layer, "digest");
-        let path = self
-            .shared
-            .root
-            .join("store")
-            .join("blobs")
-            .join(&digest[..2])
-            .join(&digest);
-        String::from_utf8(fs::read(path).unwrap()).unwrap()
+    fn asset_text(&self, _revision: &Json) -> String {
+        String::from_utf8(support::head_layer(
+            &self.shared.root.join("store"),
+            "derived/geometry.usda",
+        ))
+        .unwrap()
     }
 }
 

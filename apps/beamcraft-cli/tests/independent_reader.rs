@@ -92,18 +92,12 @@ impl Drop for Scratch {
     }
 }
 /// Copies the layers of the head revision under their manifest names, where a plain USD reader
-/// finds them next to the root layer.
-fn copy_layers(store: &Path, layers: &Path, inspected: &Json) {
-    for entry in inspected
-        .get("revision")
-        .unwrap()
-        .get("manifest")
-        .unwrap()
-        .get("layers")
-        .unwrap()
-        .array()
-        .unwrap()
-    {
+/// finds them next to the root layer. The layer list is the `open-revision` answer; inspect
+/// replies carry only `layer_count` (issue 865).
+fn copy_layers(store: &Path, layers: &Path) {
+    let store_arg = store.to_str().unwrap();
+    let opened = run_binary(&["open-revision", "--store", store_arg]);
+    for entry in opened.get("layers").unwrap().array().unwrap() {
         let digest = text(entry, "digest");
         let target = layers.join(text(entry, "name"));
         if let Some(parent) = target.parent() {
@@ -153,8 +147,8 @@ fn a_missing_expectation_file_fails_the_reader() {
         "10",
         &["--name", "Oracle A"],
     ));
-    let inspected = run_binary(&["inspect-elements", "--store", store_arg]);
-    copy_layers(Path::new(store_arg), &scratch.layers(), &inspected);
+    run_binary(&["inspect-elements", "--store", store_arg]);
+    copy_layers(Path::new(store_arg), &scratch.layers());
     let absent = scratch.layers().join("absent-expectation.json");
     let output = Command::new(env!("CARGO_BIN_EXE_beamcraft-usd-oracle"))
         .arg("revision")
@@ -188,8 +182,8 @@ fn the_reader_reads_the_committed_revision_and_agrees_with_the_closed_form() {
         "12.5",
         &["--translation", "2000,-150.5,25", "--name", "Oracle B"],
     ));
-    let inspected = run_binary(&["inspect-elements", "--store", store_arg]);
-    copy_layers(Path::new(store_arg), &scratch.layers(), &inspected);
+    run_binary(&["inspect-elements", "--store", store_arg]);
+    copy_layers(Path::new(store_arg), &scratch.layers());
     let expectation = |reply: &Json, name: &str, w: f64, l: f64, t: f64, tr: [f64; 3]| {
         format!(
             r#"{{"id":"{}","name":"{name}","width":{w:?},"length":{l:?},"thickness":{t:?},"translation":[{:?},{:?},{:?}],"cli_volume_mm3":{:?}}}"#,
@@ -253,8 +247,8 @@ fn the_reader_reads_pinned_materials_and_the_mass_agrees_with_the_closed_form() 
         "8",
         &["--name", "Plain"],
     ));
-    let inspected = run_binary(&["inspect-elements", "--store", store_arg]);
-    copy_layers(Path::new(store_arg), &scratch.layers(), &inspected);
+    run_binary(&["inspect-elements", "--store", store_arg]);
+    copy_layers(Path::new(store_arg), &scratch.layers());
     let expectation = |reply: &Json,
                        name: &str,
                        w: f64,
@@ -319,8 +313,8 @@ fn the_reader_reads_a_plate_with_through_holes_against_the_closed_form() {
             "250,250,100",
         ],
     ));
-    let inspected = run_binary(&["inspect-elements", "--store", store_arg]);
-    copy_layers(Path::new(store_arg), &scratch.layers(), &inspected);
+    run_binary(&["inspect-elements", "--store", store_arg]);
+    copy_layers(Path::new(store_arg), &scratch.layers());
     // Closed form: the box minus a 200 x 200 square and the round hole's polygon. Without
     // --hole-segments the round hole follows the chord rule: a 100 mm hole is a 72-gon,
     // (72 / 2) * r^2 * sin(2 pi / 72) in area.
@@ -391,8 +385,8 @@ fn the_reader_reads_a_beam_and_a_column_against_the_closed_form() {
         "--name",
         "Column",
     ]);
-    let inspected = run_binary(&["inspect-elements", "--store", store_arg]);
-    copy_layers(Path::new(store_arg), &scratch.layers(), &inspected);
+    run_binary(&["inspect-elements", "--store", store_arg]);
+    copy_layers(Path::new(store_arg), &scratch.layers());
     let member = |reply: &Json, name: &str, kind: &str, roll: &str, tail: &str| {
         let m = reply.get("member").unwrap();
         let mass = match m
@@ -481,8 +475,8 @@ fn the_reader_reads_the_ordered_3d_plate_frame_and_its_element_local_vertices() 
         "--name",
         "Tilted plate",
     ]);
-    let inspected = run_binary(&["inspect-elements", "--store", store_arg]);
-    copy_layers(Path::new(store_arg), &scratch.layers(), &inspected);
+    run_binary(&["inspect-elements", "--store", store_arg]);
+    copy_layers(Path::new(store_arg), &scratch.layers());
     // Bounds are world bounds: the element-local bounds shifted by the translation.
     let expect = format!(
         r#"[{{"id":"{}","name":"Framed plate","width":1000,"length":500,"thickness":10,
@@ -519,8 +513,8 @@ fn the_reader_sees_valid_unsupported_authored_input_without_any_partial_result()
         "--name",
         "Unsupported original",
     ]);
-    let inspected = run_binary(&["inspect-elements", "--store", store_arg]);
-    copy_layers(Path::new(store_arg), &scratch.layers(), &inspected);
+    run_binary(&["inspect-elements", "--store", store_arg]);
+    copy_layers(Path::new(store_arg), &scratch.layers());
     let expect = format!(
         r#"[{{"id":"{}","name":"Unsupported original","width":0,"length":0,"thickness":10,"unsupported":true,
         "contour":[[999000000,0,0],[999393216,0,0.75],[999393216,524288,0],[999000000,524288,0.75]]}}]"#,
