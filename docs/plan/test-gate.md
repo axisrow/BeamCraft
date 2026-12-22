@@ -146,6 +146,21 @@ opts into the same ceilings with `check --guard`, which refuses before any stage
 moves, and the runner does not stretch one for a pressed machine. The thresholds, the probe and
 the failure modes of the readings are specified in `tools/test-gate/README.md`.
 
+Load is the last admission dimension still calibrated for a machine we do not have
+([issue #882](https://github.com/axisrow/BeamCraft/issues/882)). The original band of
+`load1 < 4`, `load5 < 5` assumed a dedicated build box: the owner's interactive desktop holds
+load 7–16 during the workday, so the calm window never opened on a working day and gate
+tickets stacked for hours while master kept moving. The default band is now `load1 < 8`,
+`load5 < 10` — where a working desktop idles — and it is safe there because the heavy phase
+runs below interactive priority (utility QoS on macOS, the first runner setting above): an
+admitted gate shares the CPU with foreground apps instead of starving them, which is what the
+ceiling protects in the first place. What the ceiling does not protect is the gate's own
+execution budgets; those the priority clamp and the budgets themselves guard, and a gate that
+runs slower under load warns against its norm. The three spaced probes, the refusal verdicts
+and the per-machine override through `BEAMCRAFT_GATE_ADMISSION` are unchanged. An operator on
+a quiet machine — a dedicated build box, a night schedule — tightens the band back down in
+that one setting.
+
 Measurement came first, and it moved the blame. The freezes were a leaked system daemon: on
 the shared Mac `fseventsd` held 47 GB with 55 of 56 GB of swap in use, and the machine was
 paging at idle. After its restart the same cold gate took 319 s instead of 574-605 s, its tests

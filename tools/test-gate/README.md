@@ -257,7 +257,7 @@ shared machine ran with the compressor holding 6–11 GB
 [issue #876](https://github.com/axisrow/BeamCraft/issues/876)). Admission samples the load
 averages, the compressor and the swap, and a failed run is named for what killed it.
 
-- **The probe.** The same three probes 30 s apart are calm only when `load1 < 4`, `load5 < 5`,
+- **The probe.** The same three probes 30 s apart are calm only when `load1 < 8`, `load5 < 10`,
   the compressor is below its ceiling **and** swap in use is below its ceiling. A hot reading of
   any of them resets the streak; the gate keeps its place, and the log names every ceiling the
   reading crossed:
@@ -267,6 +267,14 @@ averages, the compressor and the swap, and a failed run is named for what killed
   from `vm_stat` on macOS (`Pages occupied by compressor` times its page size); swap from
   `sysctl vm.swapusage` on macOS and `/proc/meminfo` on Linux. Where a reading cannot be taken
   it is no evidence of pressure, as on Windows, which has no probe.
+- **Why the load band sits at 8/10.** The ceilings are calibrated for a machine that works
+  while it builds ([issue #882](https://github.com/axisrow/BeamCraft/issues/882)): the owner's
+  interactive desktop holds load 7–16 during the workday, and the original band of
+  `load1 < 4`, `load5 < 5` was calibrated for a dedicated build machine, so the calm window
+  never opened and gates queued for hours. It is safe at 8/10 because the heavy phase runs
+  below interactive priority ("Load on a shared machine" above): an admitted gate shares the
+  CPU with foreground apps instead of starving them. On a quiet machine — a dedicated build
+  box, a night schedule — an operator tightens the band back down in `BEAMCRAFT_GATE_ADMISSION`.
 - **What each reading can and cannot tell.** On the shared Mac, the three readings mislead in
   three different directions (measurements of 2026-12-21):
 
@@ -283,7 +291,7 @@ averages, the compressor and the swap, and a failed run is named for what killed
   on its own. Neither ceiling proves what killed a run on its own; judged together with the
   budget kills, they stop admitting gates into conditions that kill them.
 - **One setting for the ceilings.**
-  `BEAMCRAFT_GATE_ADMISSION="load1=4,load5=5,compressor=10G,swap=13.5G"`. Each pair replaces one
+  `BEAMCRAFT_GATE_ADMISSION="load1=8,load5=10,compressor=10G,swap=13.5G"`. Each pair replaces one
   default; `compressor` and `swap` are byte counts with an optional `K`, `M`, `G` or `T`. A name
   or a value the gate does not recognise stops it instead of lifting a ceiling. The
   `peak_compressor` and `peak_swap` fields of each `runs.log` line show what gates actually
