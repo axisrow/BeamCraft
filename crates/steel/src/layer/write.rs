@@ -74,8 +74,9 @@ pub(super) fn optional_number(
         None => Ok(()),
     }
 }
-/// Authors the connection type and the seventeen bolt-group attributes of an A14.3 group
-/// (bolt amendment sections 4 and 5), replaced as a whole on every write. The `connects`
+/// Authors the connection type and the bolt-group attributes of an A14.3 group (bolt amendment
+/// sections 4 and 5), replaced as a whole on every write: an optional attribute that does not
+/// apply is removed, so an edit never leaves a stale value behind. The `connects`
 /// record is the caller's: it maps identities through the batch.
 pub(super) fn author_bolt_group(
     data: &mut sdf::Data,
@@ -89,13 +90,23 @@ pub(super) fn author_bolt_group(
         "token",
         sdf::Value::Token("bolt_group".into()),
     )?;
-    attr(
-        data,
-        p,
-        "steel:bolt:fastener",
-        "string",
-        sdf::Value::String(b.fastener.to_string()),
-    )?;
+    match b.fastener {
+        Some(fastener) => attr(
+            data,
+            p,
+            "steel:bolt:fastener",
+            "string",
+            sdf::Value::String(fastener.to_string()),
+        )?,
+        None => attribute(
+            data,
+            p,
+            "steel:bolt:fastener",
+            "string",
+            Opinion::Remove,
+            true,
+        )?,
+    }
     let [x1, y1, z1] = b.point1_mm;
     let [x2, y2, z2] = b.point2_mm;
     let [nx, ny, nz] = b.plane_normal_mm;
@@ -175,24 +186,60 @@ pub(super) fn author_bolt_group(
             "token",
             sdf::Value::Token(b.hole_mode.clone().into()),
         ),
+        (
+            "steel:bolt:holeType",
+            "token",
+            sdf::Value::Token(b.hole_type.clone().into()),
+        ),
     ] {
         attr(data, p, name, ty, v)?;
     }
-    // The group's own clearance travels only with a generating group; a quiet group removes
-    // the attribute, so an edit from generate to none never leaves a stale value behind.
-    match b.hole_clearance_mm {
-        Some(clearance) => attr(
+    // The rows across the line travel only with a group of more than one row; a single row
+    // removes the attribute, so an edit back to one row leaves no stale value behind.
+    if b.row_spacings_mm.is_empty() {
+        attribute(
             data,
             p,
-            "steel:bolt:holeClearanceMm",
-            "double",
-            sdf::Value::Double(clearance),
+            "steel:bolt:rowSpacingsMm",
+            "double[]",
+            Opinion::Remove,
+            true,
+        )?;
+    } else {
+        attr(
+            data,
+            p,
+            "steel:bolt:rowSpacingsMm",
+            "double[]",
+            sdf::Value::DoubleVec(b.row_spacings_mm.clone()),
+        )?;
+    }
+    // The clearance travels only with a generating bolt group, the diameter only with a hole
+    // group and the slot only with a slotted hole; the others remove the attribute.
+    for (name, value) in [
+        ("steel:bolt:holeClearanceMm", b.hole_clearance_mm),
+        ("steel:bolt:cutDepthMm", b.cut_depth_mm),
+        ("steel:bolt:holeDiameterMm", b.hole_diameter_mm),
+        ("steel:bolt:slotLengthMm", b.slot_length_mm),
+    ] {
+        match value {
+            Some(value) => attr(data, p, name, "double", sdf::Value::Double(value))?,
+            None => attribute(data, p, name, "double", Opinion::Remove, true)?,
+        }
+    }
+    match &b.slot_axis {
+        Some(axis) => attr(
+            data,
+            p,
+            "steel:bolt:slotAxis",
+            "token",
+            sdf::Value::Token(axis.clone().into()),
         )?,
         None => attribute(
             data,
             p,
-            "steel:bolt:holeClearanceMm",
-            "double",
+            "steel:bolt:slotAxis",
+            "token",
             Opinion::Remove,
             true,
         )?,

@@ -7,20 +7,53 @@ requires an authenticated `gh` CLI. No Python or native GUI dependency is used b
 
 ## Local command
 
-Commit the source first. From any worktree:
+Commit the source and fetch the base first. From any worktree:
 
 ```sh
+cargo run --locked -p beamcraft-test-gate -- check
+# Always run the entire workspace:
 cargo run --locked -p beamcraft-test-gate -- check --scope full
-# Only independent CLI source/tests, with optional ordinary Markdown changes:
+# An independent CLI implementation needs an explicit contract assertion:
 cargo run --locked -p beamcraft-test-gate -- check --scope cli --ui-independent-reason "The independent console command does not change UI-consumed options or JSON"
+# A gate outside the queue, the no-PR sync gate included, refuses to start on a machine over the
+# admission ceilings (see "Memory pressure"):
+cargo run --locked -p beamcraft-test-gate -- check --scope full --staged-merge --guard
 ```
 
-Use `--base REF` for a stacked PR; the default is `origin/master`. Fetch the base beforehand.
-The branch must include its integration base. The gate refuses dirty/untracked source and
-checks the snapshot again at completion. It never formats or commits source on your behalf.
-Shared crates, UI, Cargo manifests/lockfile, workflow/build configuration and shared contracts
-require `full`. The explanation is the developer's assertion about CLI/UI protocol semantics;
-file paths alone cannot prove that a changed command is not used by the UI.
+Use `--base REF` for a stacked PR; the default is `origin/master`. The branch must include
+that base. The gate refuses dirty/untracked source and checks the snapshot again at completion.
+It never formats or commits source on your behalf.
+
+Export `BEAMCRAFT_CONFIG_DIR` to a fresh empty directory for any local test iteration: the
+recorded gate refuses to read the user's real application configuration when one exists, and
+UI tests fail loudly when they would touch it ([issue
+#841](https://github.com/axisrow/BeamCraft/issues/841)). CI and fresh accounts without a real
+configuration are unaffected.
+
+### Automatic scope
+
+`check` (or `check --scope auto`) chooses under the lock, including after a queue wait.
+The runner prints the selection and reason before building. It checks every path from the
+verified base to HEAD, including deletions and both sides of renames. Ordinary accompanying
+Markdown is fine; contracts and agent instructions are not.
+
+| Changes | Selected work |
+| --- | --- |
+| CLI tests or help alone | `cli`: CLI and USD worker, no UI build or tests |
+| UI tests, panels or recognised UI presentation modules alone | `ui`: all UI tests and doctests, no CLI or worker tests |
+| Both apps, shared code, command/reply bridges, manifests, build/CI settings, the gate, or uncertain paths | `full`: entire workspace |
+
+For CLI implementation changes, paths alone cannot prove UI independence. Supply
+`--ui-independent-reason "…"` only when UI-consumed commands, options and JSON are
+unchanged. Without that assertion the automatic choice is full. An assertion cannot
+override a shared path, dispatch entry point or screenshot bridge. Explicit `--scope cli`
+always requires the reason. `--scope ui` checks UI eligibility too; an unsafe forced scope
+fails before a build. Use `--scope full` when in doubt. Staged sync always requires full.
+
+UI acceptance invokes the matching `beamcraft` and `beamcraft-usd-worker` executables.
+The UI gate builds both binaries from this checkout, not their test targets, and records
+a mandatory `ui-binaries` stage. A failed build cannot reuse an old sibling. Leave
+`BEAMCRAFT_THEME` unset for any gate that runs UI tests.
 
 The gate runs format validation, Clippy, a compiled nextest inventory, all selected ordinary
 tests with `--no-fail-fast`, mandatory doctests, and documentation with warnings denied. CLI-only
@@ -60,17 +93,22 @@ cargo run --locked -p beamcraft-test-gate -- publish --report target/test-gate/R
 delimited machine block in the description; it preserves human text and rechecks the current
 PR head/base and local clean snapshot. No publication happens during `check`. A new commit or
 base requires another local gate and publication. A PR edit no longer retriggers CI selection:
-`ci.yml` does not trigger on the `edited` event.
+`ci.yml` does not trigger on the `edited` event. Both publication and CI repeat the scope
+check; `scope_reason`, `cli_tested` and `ui_tested` distinguish testing a suite from merely
+building a binary. The verdict also checks that the live PR still selects the same scope.
 
-In **axisrow/BeamCraft**, `ci.yml` requires Linux and Windows quality checks for every
-valid receipt, including one from a Mac. Ubuntu runs format and documentation checks.
-Both lanes run Clippy, fixture verification and boundary checks. WASM, licences and the
-cold release gate retain their existing triggers. The verdict revalidates the original
-receipt OS separately because the hosted matrix no longer identifies it. Other repositories
-retain the selection of the two systems other than the one tested locally.
+CI selects the quality lanes of `ci.yml`: in **axisrow/BeamCraft** they are Linux and
+Windows for every valid receipt, including one from a Mac; other repositories select the
+two systems other than the one tested locally. Ubuntu runs format and documentation
+checks; both lanes run Clippy, fixture verification and boundary checks, and Clippy and
+docs use the selected packages. WASM, licences and the cold release gate retain their
+existing triggers. The verdict revalidates the original receipt OS separately because the
+hosted matrix no longer identifies it.
 
-The separate `ci-platform.yml` runs the full workspace on all three systems on every
-integration push, nightly and on manual dispatch. The fork runs the Mac archive, six
+The parallel platform workflow (`ci-platform.yml`) uses the same validated selection on
+integration pushes, including the complete push range for narrow receipts. All three OSes
+and all partitions remain required; nightly and manual platform runs are always full, and
+UI archives carry both companion executables. The fork runs the Mac archive, six
 partitions and native quality checks on one Mac. Its failures stay visible in Platform
 tests and can be fixed in a follow-up PR. They do not hold up the main CI verdict.
 Release checks remain unchanged. A local CLI-only receipt deliberately omits UI on that
@@ -173,11 +211,18 @@ watchdog, including compilation of examples after dependencies are prepared. Com
 downloads and archive extraction are outside nextest's runner-only JUnit time/global timeout;
 build commands have a separate 45-minute watchdog. No automatic retries or timeout-as-pass.
 
-Full UI acceptance requires both the matching CLI executable and a native/software adapter.
+UI acceptance requires both the matching CLI executable and a native/software adapter.
 On headless Linux, install Mesa software Vulkan. Missing prerequisites fail instead of returning
 an apparently successful `SKIP`. Run fixtures under their own isolated cache/target directories;
 the tool's conformance tests verify real failures, doctests, timeouts, descendant cleanup,
 cross-worktree exclusion and a CLI-only workspace whose UI build intentionally refuses to run.
+
+A machine that cannot meet these budgets is refused before any stage runs: on macOS the runner
+probes Low Power Mode (`kern.lowpowermode`, falling back to `pmset -g`) before queueing and again
+under the lock after a queue wait, and answers "machine appears throttled; record the gate on
+normal power" in seconds instead of killing a half-consumed run at the global budget. An
+unreadable probe never refuses. `BEAMCRAFT_GATE_TEST_THROTTLED` simulates the refusal in the
+conformance fixtures; it can only add a refusal, never mask a real probe.
 
 ## Load on a shared machine
 
@@ -220,9 +265,121 @@ threads and the clamp then measured 386 s for the stage. Leave roughly a third o
 cores free, for example `BEAMCRAFT_GATE_MAX_JOBS=6` on ten.
 
 ```sh
-BEAMCRAFT_GATE_MAX_JOBS=6 cargo run --locked -p beamcraft-test-gate -- check --scope full
+BEAMCRAFT_GATE_MAX_JOBS=6 cargo run --locked -p beamcraft-test-gate -- check
 ```
 
 These settings cover the runner's children. `cargo run` builds the runner first, a short build
 outside them; to lower that build as well, start the runner under the same policy, for example
-`taskpolicy -c utility cargo run --locked -p beamcraft-test-gate -- check --scope full`.
+`taskpolicy -c utility cargo run --locked -p beamcraft-test-gate -- check`.
+
+## Gate queue
+
+By default `check` ignores all tickets, even in a shared cache, and takes only the existing
+`heavy.lock`. The no-PR `--staged-merge` sync never queues. To opt in all linked worktrees
+of a clone for Agent Orchestrator (AO), the owner can set:
+
+```sh
+git config --local beamcraft.gateQueue true   # false to disable
+```
+
+Only a nonempty `AO_SESSION_ID` and that clone-local setting enable automatic waiting;
+GitHub Actions, a global setting and a plain terminal do not. Use the same launcher and
+cache home across workers. No agent dispatch or per-worker monitor is required.
+
+```sh
+# One run with scheduling, independent of the setting:
+cargo run --locked -p beamcraft-test-gate -- check --wait
+# Reserve a place, wait to prepare a checkout, inspect without joining, cancel:
+cargo run --locked -p beamcraft-test-gate -- queue
+cargo run --locked -p beamcraft-test-gate -- queue --wait
+cargo run --locked -p beamcraft-test-gate -- queue --list
+cargo run --locked -p beamcraft-test-gate -- queue --release
+```
+
+- **Order.** One request per worktree in `<cache home>/.beamcraft-test-gate/queue/`,
+  beside the per-user lock, not a system-wide /tmp directory. A short `queue.lock`
+  serializes changes. `queue --wait` lets you sync before `check --wait`; a reservation
+  preserves arrival order but never blocks ready checks. Stop an active check with Ctrl-C.
+- **Admission.** The oldest ready participant wins. Only one waiter samples the machine on Linux
+  and macOS: three probes 30 s apart under the load and memory ceilings below. Windows skips
+  probes; `--no-quiet-window` requires the owner's order. A candidate tries `heavy.lock`,
+  rechecks eligibility and ownership, and yields without losing its place if conditions changed.
+  Nonparticipants still take the same lock but do not follow FIFO. Each stage inherits
+  the empty lock file as stdin so runner exit alone does not release a live stage's lock.
+- **Liveness.** An OS lease identifies the live command. Its control loops touch the
+  request about every 5 s. After `BEAMCRAFT_GATE_QUEUE_STALE_SECS` of observed silence
+  (default 600, minimum 60), the supervisor stops only its own child tree. Sleep resets
+  the timer. Peers reclaim abandoned leases and expired reservations, never kill by PID.
+  `--list` ends with the recent queue exits (release, expired reservation, lost lease),
+  so a vanished request needs no guesswork, and each request shows its branch, worktree
+  and an optional session label: provenance for people, never an ownership key — the OS
+  lease stays the ownership proof.
+- **Timing.** Read-only `queue --list` shows position, heartbeat, wait reason and separate
+  run time. ETA excludes load wait and uses median occupancy of the last five successful
+  full runs (stage time for old records; 12 min without history). `runs.log` records total
+  wait, load wait, occupancy and stage time. Warnings flag tests over 60 s and stage totals
+  above 1.5 times the recent median for that scope.
+
+### Memory pressure
+
+Load is what a waiter sees; memory is what kills a run. Every recorded budget death on the
+shared machine ran with the compressor holding 6–11 GB
+([issue #870](https://github.com/axisrow/BeamCraft/issues/870),
+[issue #876](https://github.com/axisrow/BeamCraft/issues/876)). Admission samples the load
+averages, the compressor and the swap, and a failed run is named for what killed it.
+
+- **The probe.** The same three probes 30 s apart are calm only when `load1 < 8`, `load5 < 10`,
+  the compressor is below its ceiling **and** swap in use is below its ceiling. A hot reading of
+  any of them resets the streak; the gate keeps its place, and the log names every ceiling the
+  reading crossed:
+  `gate: memory pressure: compressor 10.40G, over the 10.00G ceiling (load 1.20/2.30), holding; 0 of 3 calm probes`.
+  `queue --list` shows that waiter as `waiting for memory pressure to ease: compressor 10.40G,
+  over the 10.00G ceiling`. The compressor comes
+  from `vm_stat` on macOS (`Pages occupied by compressor` times its page size); swap from
+  `sysctl vm.swapusage` on macOS and `/proc/meminfo` on Linux. Where a reading cannot be taken
+  it is no evidence of pressure, as on Windows, which has no probe.
+- **Why the load band sits at 8/10.** The ceilings are calibrated for a machine that works
+  while it builds ([issue #882](https://github.com/axisrow/BeamCraft/issues/882)): the owner's
+  interactive desktop holds load 7–16 during the workday, and the original band of
+  `load1 < 4`, `load5 < 5` was calibrated for a dedicated build machine, so the calm window
+  never opened and gates queued for hours. It is safe at 8/10 because the heavy phase runs
+  below interactive priority ("Load on a shared machine" above): an admitted gate shares the
+  CPU with foreground apps instead of starving them. On a quiet machine — a dedicated build
+  box, a night schedule — an operator tightens the band back down in `BEAMCRAFT_GATE_ADMISSION`.
+- **What each reading can and cannot tell.** On the shared Mac, the three readings mislead in
+  three different directions (measurements of 2026-12-21):
+
+  | Reading | What it showed | Failure mode |
+  | --- | --- | --- |
+  | Compressor | 6–11 GB in every recorded budget death; 8–9 GiB on an idle machine (measured 2026-12-21/22) | barely separates a death from an idle day: the bands overlap, so its ceiling sits above the idle band and only a reading no idle machine reaches holds a gate; calibrate it per machine |
+  | Swap in use | 11–13 GiB while the machine sat idle; the recorded deaths ran at 11–14 GiB | cannot tell a death from an idle day: stale pages keep swap high for hours, so a low ceiling holds every gate while nothing is wrong |
+  | Free memory (`memory_pressure -Q`) | 35% free while the compressor held 10.4 GiB and the machine was killing runs | lies when the compressor is large: compressed pages stay occupied but the percentage counts them as headroom |
+
+  The compressor is therefore the primary ceiling, at 10 GiB by the owner's calibration of
+  2026-12-22 — the measured idle band of 7.83–9.09 GiB rules out anything lower. Swap stays as
+  the passive second at 13.5 GiB, above the idle band, which only real starvation crosses —
+  such as the run of 2026-12-21 that peaked at 14.24 GiB with 16 tests killed and none failing
+  on its own. Neither ceiling proves what killed a run on its own; judged together with the
+  budget kills, they stop admitting gates into conditions that kill them.
+- **One setting for the ceilings.**
+  `BEAMCRAFT_GATE_ADMISSION="load1=8,load5=10,compressor=10G,swap=13.5G"`. Each pair replaces one
+  default; `compressor` and `swap` are byte counts with an optional `K`, `M`, `G` or `T`. A name
+  or a value the gate does not recognise stops it instead of lifting a ceiling. The
+  `peak_compressor` and `peak_swap` fields of each `runs.log` line show what gates actually
+  ran at.
+- **The outcome.** A run that fails with its tests stage the only one that failed, every failing
+  case a kill (JUnit `test timeout`, or `test abort` naming SIGTERM or SIGKILL), and either peak
+  over its ceiling is recorded as `memory_pressure` in its `runs.log` line and answers
+  `memory pressure: 6 test(s) were killed at their budget and none failed on its own, while memory peaked at compressor 9.15G and swap 12.01G`
+  instead of a generic `unsuccessful gate step: tests`. The peaks are sampled while the stages
+  run, not after the kills freed the memory. Anything else stays a failed gate, whatever the
+  machine was doing: a real failure, a crash (`test abort` with another signal), or a failed
+  lint or doc beside the kills.
+- **Gates outside the queue.** The no-PR sync gate (`check --scope full --staged-merge`) never
+  queues and had no quiet window at all. `--guard` gives it the same ceilings as one reading
+  before the heavy lock: over a ceiling it refuses in seconds with the same verdict and
+  `no stage was started`; below all of them the gate is what it always was. It does not wait.
+
+`BEAMCRAFT_GATE_TEST_SWAP_USED=14G` and `BEAMCRAFT_GATE_TEST_COMPRESSOR_USED=8G` simulate swap
+in use and the compressor for the conformance fixtures. They can only add a hold or a refusal,
+never mask a reading.

@@ -647,11 +647,13 @@ pub(super) fn bolt_properties(p: &Prim) -> Result<(), Diagnostic> {
                 | "steel:bolt:planeNormalMm"
                 | "steel:bolt:rotationRad"
                 | "steel:bolt:onPlaneMm"
+                | "steel:bolt:cutDepthMm"
                 | "steel:bolt:depthMm"
                 | "steel:bolt:offsetStartMm"
                 | "steel:bolt:spacingMode"
                 | "steel:bolt:spacingValueMm"
                 | "steel:bolt:spacingsMm"
+                | "steel:bolt:rowSpacingsMm"
                 | "steel:bolt:lengthMode"
                 | "steel:bolt:lengthMm"
                 | "steel:bolt:washerUnderHead"
@@ -716,13 +718,14 @@ fn bolt_f64s(p: &Prim, name: &str) -> Result<Vec<f64>, Diagnostic> {
         .collect()
 }
 
-/// The `connects` identities of an A14.3 group: 2 to 1024 full UUIDv7s, distinct, never the
+/// The `connects` identities of an A14.3 group: 1 to 1024 full UUIDv7s (one is a group placed
+/// in a single part), distinct, never the
 /// group itself (`DV-REL-004`, `DV-REL-006`, `DV-REL-007`).
 pub(super) fn bolt_group_connects(connects: &[String], self_id: &str) -> Result<(), Diagnostic> {
-    if connects.len() < 2 || connects.len() > MAX_RELATIONSHIP_TARGETS {
+    if connects.is_empty() || connects.len() > MAX_RELATIONSHIP_TARGETS {
         return Err(fail(
             ErrorCode::DependencyConflict,
-            "a bolt group connects 2 to 1024 parts",
+            "a bolt group holds 1 to 1024 parts",
         )
         .with_rule("DV-REL-004"));
     }
@@ -780,16 +783,31 @@ pub(super) fn bolt_group_values(b: &BoltGroup) -> Result<(), Diagnostic> {
     }
     finite([b.rotation_rad, b.on_plane_mm, b.depth_mm, b.offset_start_mm])?;
     cap([b.on_plane_mm, b.depth_mm], 1e6)?;
+    if let Some(depth) = b.cut_depth_mm {
+        finite([depth])?;
+        cap([depth], 1e6)?;
+        if depth <= 0.0 {
+            return Err(invalid());
+        }
+    }
     if !(0.0..=1e6).contains(&b.offset_start_mm) || !(0.0..=1e6).contains(&b.length_mm) {
         return Err(invalid());
     }
-    // The authoritative spacings give 2 to 512 fasteners, positive and capped.
-    if b.spacings_mm.is_empty() || b.spacings_mm.len() >= 512 {
+    // The authoritative spacings give 1 to 512 fasteners (none is one), positive and capped.
+    if b.spacings_mm.len() >= 512 {
         return Err(invalid());
     }
     finite(b.spacings_mm.iter().copied())?;
     cap(b.spacings_mm.iter().copied(), 1e6)?;
     if b.spacings_mm.iter().any(|s| *s <= 0.0) {
+        return Err(invalid());
+    }
+    // The rows across the line are positive and capped, and the grid stays within 512.
+    finite(b.row_spacings_mm.iter().copied())?;
+    cap(b.row_spacings_mm.iter().copied(), 1e6)?;
+    if b.row_spacings_mm.iter().any(|s| *s <= 0.0)
+        || (b.spacings_mm.len() + 1).saturating_mul(b.row_spacings_mm.len() + 1) > 512
+    {
         return Err(invalid());
     }
     // The stored pattern agrees with the authoritative list it expanded to: an explicit list
@@ -821,16 +839,54 @@ pub(super) fn bolt_group_values(b: &BoltGroup) -> Result<(), Diagnostic> {
     if !matches!(b.length_mode.as_str(), "auto" | "fixed") {
         return Err(invalid());
     }
-    if !matches!(b.hole_mode.as_str(), "generate" | "none") {
-        return Err(invalid());
-    }
-    // A generating group may carry its own clearance; a quiet one carries none.
-    if matches!(b.hole_mode.as_str(), "none") && b.hole_clearance_mm.is_some() {
+    // A bolt group pins a fastener and generates holes with its clearance or cuts none; a hole
+    // group (`only`) names no fastener, places no washer, has no length and carries its own
+    // hole diameter.
+    let hole_group = match (b.hole_mode.as_str(), b.fastener) {
+        ("generate", Some(_)) => b.hole_clearance_mm.is_some() && b.hole_diameter_mm.is_none(),
+        ("none", Some(_)) => {
+            b.hole_clearance_mm.is_none() && b.hole_diameter_mm.is_none() && b.hole_type == "round"
+        }
+        ("only", None) => {
+            b.hole_clearance_mm.is_none()
+                && b.hole_diameter_mm.is_some()
+                && !b.washer_under_head
+                && !b.washer_under_nut
+                && b.length_mode == "auto"
+                && b.length_mm == 0.0
+        }
+        _ => return Err(invalid()),
+    };
+    if !hole_group {
         return Err(invalid());
     }
     if let Some(clearance) = b.hole_clearance_mm {
         finite([clearance])?;
         cap([clearance], 1e6)?;
+        if clearance < 0.0 {
+            return Err(invalid());
+        }
+    }
+    if let Some(diameter) = b.hole_diameter_mm {
+        finite([diameter])?;
+        if diameter <= 0.0 || diameter > 1e6 {
+            return Err(invalid());
+        }
+    }
+    // A slotted hole carries its overall length and its axis; a round hole carries neither.
+    match (
+        b.hole_type.as_str(),
+        b.slot_length_mm,
+        b.slot_axis.as_deref(),
+    ) {
+        ("round", None, None) => {}
+        ("slotted", Some(length), Some("x" | "y")) => {
+            finite([length])?;
+            if length <= 0.0 || length > 1e6 {
+                return Err(invalid());
+            }
+        }
+        _ => return Err(invalid()),
     }
     Ok(())
 }
@@ -883,10 +939,10 @@ fn pinned_fastener(prims: &[Prim], digest: ContentDigest) -> Result<FastenerSpec
     }
 }
 
-/// The fifteen A14.3 bolt-group attributes of a loaded `connection` (bolt amendment section 4):
-/// every one is authored and never mixed with the five A05 attributes; the points, the normal
-/// and the spacing and length records follow their stored rules; and the digest resolves to a
-/// pinned fastener definition the stored record agrees with. A connection without them is not a
+/// The A14.3 bolt-group attributes of a loaded `connection` (bolt amendment section 4): every
+/// required one is authored and never mixed with the five A05 attributes; the points, the
+/// normal and the spacing, length and hole records follow their stored rules; and a digest, when
+/// the group pins one, resolves to a pinned fastener definition the stored record agrees with. A connection without them is not a
 /// group this slice can read, so it is refused rather than guessed.
 pub(super) fn bolt_group_properties(p: &Prim, prims: &[Prim]) -> Result<(), Diagnostic> {
     // A stray A05 attribute on an A14.3 group is mixed content this version cannot read.
@@ -902,9 +958,15 @@ pub(super) fn bolt_group_properties(p: &Prim, prims: &[Prim]) -> Result<(), Diag
     }) {
         return Err(invalid());
     }
-    let digest = text(p, "steel:bolt:fastener", "string")?
-        .parse::<ContentDigest>()
-        .map_err(|_| invalid())?;
+    let digest = if p.properties.iter().any(|v| v.name == "steel:bolt:fastener") {
+        Some(
+            text(p, "steel:bolt:fastener", "string")?
+                .parse::<ContentDigest>()
+                .map_err(|_| invalid())?,
+        )
+    } else {
+        None
+    };
     let point1 = bolt_vec3(p, "steel:bolt:point1Mm")?;
     let point2 = bolt_vec3(p, "steel:bolt:point2Mm")?;
     let normal = bolt_vec3(p, "steel:bolt:planeNormalMm")?;
@@ -915,6 +977,15 @@ pub(super) fn bolt_group_properties(p: &Prim, prims: &[Prim]) -> Result<(), Diag
     let spacing_mode = text(p, "steel:bolt:spacingMode", "token")?.to_owned();
     let spacing_value = number(p, "steel:bolt:spacingValueMm")?;
     let spacings = bolt_f64s(p, "steel:bolt:spacingsMm")?;
+    let row_spacings = if p
+        .properties
+        .iter()
+        .any(|v| v.name == "steel:bolt:rowSpacingsMm")
+    {
+        bolt_f64s(p, "steel:bolt:rowSpacingsMm")?
+    } else {
+        Vec::new()
+    };
     let length_mode = text(p, "steel:bolt:lengthMode", "token")?.to_owned();
     let length = number(p, "steel:bolt:lengthMm")?;
     let washer_under_head = matches!(
@@ -927,6 +998,14 @@ pub(super) fn bolt_group_properties(p: &Prim, prims: &[Prim]) -> Result<(), Diag
     );
     let hole_mode = text(p, "steel:bolt:holeMode", "token")?.to_owned();
     let hole_clearance_mm = optional_number(p, "steel:bolt:holeClearanceMm")?;
+    let hole_diameter_mm = optional_number(p, "steel:bolt:holeDiameterMm")?;
+    let hole_type = text(p, "steel:bolt:holeType", "token")?.to_owned();
+    let slot_length_mm = optional_number(p, "steel:bolt:slotLengthMm")?;
+    let slot_axis = if p.properties.iter().any(|v| v.name == "steel:bolt:slotAxis") {
+        Some(text(p, "steel:bolt:slotAxis", "token")?.to_owned())
+    } else {
+        None
+    };
     let record = BoltGroup {
         connects: Vec::new(),
         fastener: digest,
@@ -940,15 +1019,24 @@ pub(super) fn bolt_group_properties(p: &Prim, prims: &[Prim]) -> Result<(), Diag
         spacing_mode,
         spacing_value_mm: spacing_value,
         spacings_mm: spacings,
+        row_spacings_mm: row_spacings,
         length_mode,
         length_mm: length,
         washer_under_head,
         washer_under_nut,
         hole_mode,
         hole_clearance_mm,
+        cut_depth_mm: optional_number(p, "steel:bolt:cutDepthMm")?,
+        hole_diameter_mm,
+        hole_type,
+        slot_length_mm,
+        slot_axis,
     };
     bolt_group_values(&record)?;
-    bolt_group_against(&pinned_fastener(prims, digest)?, &record)
+    match digest {
+        Some(digest) => bolt_group_against(&pinned_fastener(prims, digest)?, &record),
+        None => Ok(()),
+    }
 }
 
 /// The authored plane-cut records of a created plate or member (A03): finite and within the
@@ -1230,11 +1318,11 @@ pub(super) fn steel_part(
 pub(super) fn steel_connection(p: &Prim, prims: &[Prim]) -> Result<(), Diagnostic> {
     let connection_type = text(p, "steel:connection:type", "token")?;
     let has = |prefix: &str| p.properties.iter().any(|v| v.name.starts_with(prefix));
-    let placed = has("steel:bolt:fastener");
+    let placed = has("steel:bolt:point1Mm");
     match connection_type {
         "weld" if !has("steel:bolt:") => weld_properties(p)?,
-        // An A05 annotation group and an A14.3 group are discriminated by
-        // the definition digest; a mixed property set is never guessed.
+        // An A05 annotation group and an A14.3 group are discriminated by the row's start
+        // point (a hole group pins no definition); a mixed property set is never guessed.
         "bolt_group" if !has("steel:weld:") && placed => bolt_group_properties(p, prims)?,
         "bolt_group" if !has("steel:weld:") && !has("steel:bolt:point1Mm") => bolt_properties(p)?,
         _ => return Err(invalid().with_rule("DV-ATTR-002")),
@@ -1270,17 +1358,22 @@ pub(super) fn connects(prims: &[Prim]) -> Result<(), Diagnostic> {
             )
             .with_rule("DV-REL-003"));
         }
-        // An A14.3 bolt group carries 2 to 1024 targets (the vocabulary's own range); a weld
-        // and an A05 group carry exactly two.
-        let target_cap = if p.properties.iter().any(|v| v.name == "steel:bolt:fastener") {
-            MAX_RELATIONSHIP_TARGETS
-        } else {
-            2
-        };
-        if r.targets.len() < 2 || r.targets.len() > target_cap {
+        // An A14.3 bolt group carries 1 to 1024 targets (one is a group placed in a single
+        // part); a weld and an A05 group connect exactly two.
+        let (target_floor, target_cap) =
+            if p.properties.iter().any(|v| v.name == "steel:bolt:point1Mm") {
+                (1, MAX_RELATIONSHIP_TARGETS)
+            } else {
+                (2, 2)
+            };
+        if r.targets.len() < target_floor || r.targets.len() > target_cap {
             return Err(fail(
                 ErrorCode::DependencyConflict,
-                "a connection connects exactly two parts",
+                if target_floor == 1 {
+                    "a bolt group holds 1 to 1024 parts"
+                } else {
+                    "a connection connects exactly two parts"
+                },
             )
             .with_rule("DV-REL-004"));
         }

@@ -11,7 +11,8 @@ use beamcraft_engine::drawing::projection::{
     self, MembersDetailProjection, MembersProjection, MembersSectionProjection, Projection,
 };
 use beamcraft_engine::drawing::{
-    DetailSpec, DraftingSpec, Drawing, LayerSpec, SectionSpec, ViewSpec, print, sheet, svg,
+    DetailSpec, DraftingSpec, Drawing, DrawingFont, LayerSpec, SectionSpec, ViewSpec, print, sheet,
+    svg,
 };
 use beamcraft_host::revision::ExpectedBase;
 use beamcraft_model::drawing::{Freshness, LiveSource, SourceModelPin};
@@ -353,8 +354,9 @@ pub fn resolve_published(
 }
 
 impl PublishedDrawing {
-    /// Renders the print-ready page with the same page choice used by PDF export.
-    pub fn pdf(&self, requested: Option<Sheet>) -> Result<Vec<u8>, Refusal> {
+    /// Renders the print-ready page with the same page choice used by PDF export, drawing
+    /// its text from `font`.
+    pub fn pdf(&self, requested: Option<Sheet>, font: DrawingFont) -> Result<Vec<u8>, Refusal> {
         let drawing = &self.revision.drawing;
         if let Some(spec) = drawing.sheet() {
             if requested.is_some_and(|size| size != spec.size) {
@@ -369,6 +371,7 @@ impl PublishedDrawing {
                 &self.section_members,
                 &self.detail_members,
                 &self.marks,
+                font,
             )?)
         } else {
             Ok(print::export(
@@ -376,16 +379,19 @@ impl PublishedDrawing {
                 self.version,
                 &self.projection,
                 requested.unwrap_or(Sheet::A4),
+                font,
             )?)
         }
     }
 
-    /// Renders and writes a file without replacing an existing destination.
+    /// Renders and writes a file without replacing an existing destination, drawing its
+    /// text from `font`.
     pub fn export(
         &self,
         format: Format,
         requested: Option<Sheet>,
         destination: &Path,
+        font: DrawingFont,
     ) -> Result<usize, Refusal> {
         let drawing = &self.revision.drawing;
         let bytes = match format {
@@ -398,9 +404,10 @@ impl PublishedDrawing {
                 &self.section_members,
                 &self.detail_members,
                 &self.marks,
+                font,
             )?,
-            Format::Svg => svg::export(drawing, self.version, &self.projection)?,
-            Format::Pdf => self.pdf(requested)?,
+            Format::Svg => svg::export(drawing, self.version, &self.projection, font)?,
+            Format::Pdf => self.pdf(requested, font)?,
         };
         let mut file = std::fs::OpenOptions::new()
             .write(true)

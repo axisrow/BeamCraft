@@ -1,0 +1,214 @@
+# The dimension calculator (`calc`)
+
+Contributor-original BeamCraft code and documentation, MPL-2.0.
+
+Date 2026-12-18. Status: **experimental slice 1** of [#858](https://github.com/axisrow/BeamCraft/issues/858)
+(fork issue). Branch `feat/dimension-calculator`, from `origin/master` `9fc350bb`. Amended
+2026-12-19 by its next slice, the recorded derived size and `check-model` against it: branch
+`feat/858-derived-requirement`, from `origin/master` `bb4e5ce1`. Amended the same day by the
+slice of the recorded derived point: branch `feat/858-derived-points`, from `origin/master`
+`e38e2938`.
+
+## Problem
+
+"I cannot read it" is not a result. A dimension that a source does not show legibly has to be
+calculated from the dimensions that are legible, and the product, not the agent, has to do that
+calculation: the replica attempt of 2026-12-17 carried four mistakes in hand-made geometry. The
+issue is delivered in slices because the whole of it exceeds the repository's diff limit. Slice 1
+is the calculator; slice 2a adds the derived requirement as a `record-create` kind and
+`check-model` against it (contract section 15.5) for one size; slice 2b extends both to a point,
+with the two measures a point needs; the `check-calculations` audit and the rest of the `model`
+skill remain open.
+
+## What is implemented
+
+```text
+beamcraft calc [--rule ID] [--input NAME=VALUE ...] [--store ROOT] [--profile NAME]
+beamcraft record-create --store ROOT --name TEXT --kind derived_requirement --target UUID
+    [--axis x|y|z | --measure axis-start|axis-end|top|underside]
+    --rule ID --input NAME=VALUE [--input NAME=VALUE ...] --result NAME
+    --required-mm MM|X,Y,Z --tolerance-mm MM --read-from TEXT
+```
+
+| Area | What exists |
+|---|---|
+| `steel::engine::calc` | The rule registry. A rule has an id, a title, a basis (a geometric statement, or the document, edition, clause and retrieval of a standard), its declared inputs and its computation. `calculate` admits the inputs (declared names, finite values inside the coordinate range, bounded tokens), runs the rule and refuses anything else with a code, a message and the missing inputs named. `verified` re-derives a recorded size or point from its rule, inputs and result name, and refuses a value that is not the rule's own or has the other form. |
+| `apps/beamcraft-cli` `calc_cmd` | The read-only command. With no `--rule` it lists the pinned rules. A reply carries `rule`, `basis`, `inputs` and `results`, each result with `value`, `unit` and `formula`. `--profile` resolves a catalogue designation through the project's library chain and enters `h` and `b` with the library and the standard as their source. |
+| `beamcraft_model::record` | `DerivedRequirement`, the fourth payload of a record: the target, the measure (`DerivedMeasure`: the extent along a world axis with its size, or a `PointOf` the body must give with its coordinates), the rule, the inputs, the result name, the tolerance and what the inputs were read from. |
+| `beamcraft_commands::record` | `derivation` is the calculator's verdict on a recorded derivation; `create_record` refuses a derivation the calculator refuses, so the engine API keeps the guarantee without the CLI. |
+| `steel::engine::check` `derived_findings` | The `DERIVED_MISMATCH` rule. A size judges the extent of the target's final evaluated body along the recorded axis against the recorded size. A point is read by `axis_end` or `line_exit` and judged by its distance from the recorded point. Both go through the recorded tolerance and the near-threshold rule. |
+| Registry | `Route::Calc`, family `calc`, and the `derived_requirement` kind of `record-create` (help, `COMMANDS.md`). |
+| Q03 contract | Section 15: the rules, the pinned clauses of SP 16.13330.2017 with their retrieval, and a correction to source S2. Section 15.5: the recorded derived requirement, its size and its point. |
+
+## Decisions
+
+- **One place, pinned.** Every dimension an agent may need is computed here. A rule id that is
+  not pinned is refused (`NOT_FOUND`) with the pinned ids named; it is never inferred. A number
+  a standard leaves to the design calculation is refused (`DEPENDENCY_UNAVAILABLE`) with that
+  named — a missing input, never "unreadable".
+- **The engine's member frame, not a second convention.** The member rules call
+  `geom::MemberFrame`, the frame the kernel sweeps the section in. For a vertical member its
+  width axis is world X and its height axis world Y; on a sloped axis the height axis is the
+  projection of world Z onto the plane normal to the axis.
+- **Values are numbers, points or tokens.** Millimetres and radians in, as everywhere in the
+  CLI; results also give degrees where an agent reads an angle more easily there.
+- **`--profile` reads the library chain only.** A profile defined just in the model's head is
+  not read; the refusal says so and asks for `h` and `b`.
+- **A section is its centred rectangle.** The member rules assume material at +h/2 and −h/2 on
+  the vertical through the axis. For them `--profile` refuses an angle, a Z, an omega section
+  and a custom outline, and says why; `section-frame`, which needs only the box, takes every
+  shape. A zero-length vector between two points is refused: it has no direction.
+- **The standard stays in the id.** Which standard applies is a per-project decision (Q03
+  section 3.2). Nothing is selected by default; a rule of another standard is a new row.
+
+Decisions of the recorded derived size:
+
+- **The product re-checks the number the agent computed.** The agent records a size it has
+  already got from `calc`, and `record-create` runs the recorded rule over the recorded inputs
+  before anything is stored. A size that is not the rule's own value — computed by hand, or
+  copied from another calculation — is refused with both values named. The alternative, letting
+  `record-create` compute the size and take no number from the agent, would drop that check: the
+  number the agent meant to use is exactly what has to be verified.
+- **One measure for a size: the extent of the final evaluated body along a world axis.** It is
+  what the check harness already holds for every checked part (the body's world box, with its
+  mesh approximation bound), it satisfies the contract's rule that checks run on final evaluated
+  bodies, and it is decided by the existing near-threshold rule with no new geometry.
+- **The recorded size is the requirement.** `check-model` compares the model with it and never
+  recomputes it: recomputing every derivation against the authored geometry is the audit the
+  issue calls `check-calculations`, which is not delivered.
+- **Provenance is required.** `--read-from` states what the inputs were read from. A derivation
+  whose inputs came from nowhere would close none of the issue's gap.
+- **The calculator's words at the command, a fixed message at the engine API.** A refusal of the
+  engine API carries a fixed message (the refusal contract), so `create_record` refuses a bad
+  derivation with one of four fixed sentences and keeps the calculator's code; the command
+  adapter reports the calculator's own message and missing inputs the way `calc` does.
+
+Decisions of the recorded derived point:
+
+- **Two measures, named by the record.** `axis-start` and `axis-end` read where the member's
+  axis meets the end face of its final evaluated body, at its first or second axis point;
+  `top` and `underside` read the surface of the body on the vertical line through the recorded
+  point. They are the two the slice plan named, and they carry the three point mistakes of the
+  issue: the ends of the two chords, the end of the post under the chord, and the top of the
+  chord the purlin must rest on. A point record carries no axis: the point itself is the
+  requirement.
+- **The axis end is read on the body, as one plane.** It is the plane that faces the end of the
+  axis, has the whole body on one side, and is crossed by the axis inside the body's length.
+  A crossing of the axis with the material would not do: the axis of a hollow section runs
+  through its void, and that of an angle or a channel beside its material. Reading the body
+  also makes a member trimmed by a plane cut end where the cut is, not where the authored axis
+  point is. No such plane is an end the axis never reaches, and several are an end that is not
+  one plane — faces meeting off the axis, as a cutting tool leaves them; that is `unknown`,
+  never a choice. Two plane cuts that both cross the axis line leave no ambiguity: the plane
+  met first is the one whose crossing lies inside the body's length.
+- **A surface crossing is proved, not trusted.** The crossing of the line with the body is
+  looked for on the mesh's triangles, and the kernel's exact point classification decides it, as
+  it decides contact: the point just beyond must be strictly outside the body and the point
+  just before on or inside it. The triangles alone fail in two ways that models meet. A
+  vertical line through the centre of a face of a symmetric section runs along the diagonal two
+  triangles share. A line a rounding outside an edge is placed on the top face by the triangles
+  and outside the body by the classification.
+- **A point is judged by its distance.** The measured point must lie within the recorded
+  tolerance of the recorded one: one measurement, the distance, through the same near-threshold
+  rule and with the same uncertainty as a size. A slide along a surface therefore counts like
+  an error into it; judging each world axis apart is not delivered.
+- **A size keeps its bytes and its attributes.** The content fingerprint of a size is what it
+  was, so a recorded creation replays under the same operation id, and a size stores no measure
+  attribute: a record of the previous slice reads as it did. A point stores
+  `bim:record:measure` and `bim:record:requiredPointMm`, and no axis.
+
+## The numbers of the issue
+
+The chord is 35Б1 (GOST 26020-83: h 346, b 155) on the 2800/12000 slope of the hall: angle
+13.134022°, cos 0.973841, sin 0.227230. The expected values of the tests come from an
+independent script on the same formulas, not from the calculator.
+
+| Quantity | Rule and result | Derived | Hand-made | What the engine says |
+|---|---|---|---|---|
+| Top of the chord above an axis point | `member-station` `offset_mm` = h / (2 cos a) | 177.647 | 173 cos a = 168.474 | A 60×200 purlin placed with the hand-made offsets sinks 14.47 mm into the chord and `check-model` reports `PART_CLASH`; on the derived ones the roof is green |
+| Vertical depth of the chord | `member-station` `depth_mm` = h / cos a | 355.294 | 346 cos a = 336.949 | |
+| Half-height of a square end face at the axis end | `end-cut` `cut=square` | (h/2) cos a = 168.474 | | The quantity the replica's number belongs to |
+| End of a diagonal at x = 6000 | `member-intersection` `side=underside` against `side=top` | z 16247.353 against 16602.647 | | 355.294 apart: the issue's 355 mm is the depth of the chord |
+| Vertical 180×140×6 tube (GOST 30245-2003) | `section-frame` | x 140, y 180 | 180 along X | `inspect-elements` gives the box −70..70 by −90..90. The size recorded as a derived requirement (140 along X) leaves `check-model` green on that body; the same tube rolled by a quarter turn is `DERIVED_MISMATCH`, measured 180 against the recorded 140 |
+| Two chords at the ridge | `end-cut` `cut=square` `corner=underside` | axis end 39.311 from the ridge in plan and 40.367 back along the axis | both axis ends at (0, 0, 17825) | Green with the derived ends; the common axis point is red with two `PART_CLASH` findings |
+
+A square cut through the common axis point reaches (h/2) sin a = 39.311 mm past the ridge plane
+below the axis point, into the other chord. With the corner anchored, the lower corner of each
+end face lies in the vertical plane through that axis point and the face stays on its own side.
+
+The three point mistakes as recorded points, from the real binary. The roof is the two chords,
+the purlin resting on the right chord between x = 12000 and x = 1000, and a 60×200 post under
+the chord at x = 6000. Each record takes the value of its `calc` reply and a tolerance of 1 mm.
+
+| Recorded point | Record | Derived | Hand-made | `check-model` |
+|---|---|---|---|---|
+| Where the purlin rests on the chord | `member-station` `top` of the chord at x = 6000, `--measure underside` on the purlin | z 16602.647 | 14.475 lower: the purlin's axis at 273 cos a over the chord's axis | `DERIVED_MISMATCH`, 14.475 mm, both points |
+| The end of the post | `member-intersection` `point` at `side=underside`, `--measure axis-end` on the post | z 16247.353 | z 16602.647: the chord's top line | `DERIVED_MISMATCH`, 355.294 mm |
+| The ridge end of each chord | `end-cut` `axis_end` with the lower corner anchored, `--measure axis-end` on each chord | x ±39.311, z 17815.827 | x 0, z 17825: the common axis point | two `DERIVED_MISMATCH`, 40.367 mm each |
+
+On the derived numbers the same four records leave `check-model` green. The post there is
+trimmed flush with the chord's underside by a plane cut through the derived point, which also
+shows the axis end read at a cut: the cut is where the record says the axis ends.
+
+## Not in this slice
+
+- Every measure but the extent along a world axis, the end of a member's axis and a top or
+  underside surface on a vertical line: the corners of an end face, the axis of a member at a
+  station, a weld leg, a bolt distance. A point is judged by its distance, not axis by axis.
+- `check-calculations`, the audit of all the agent's numbers, and the rest of the `model`
+  skill.
+- Every clause of the other standards; the stiffener rules of SP 16.13330.2017 (the thickness
+  formula is an image in the retrieved mirror); the items of Table 40 and 14.1.7 that section
+  15.2 of the Q03 contract lists as not computed.
+- A point at a distance along a line: `resolve-construction-point` already computes it.
+- Structural design and the choice of a section by its loads.
+
+## Verification
+
+- `steel::engine::calc::tests`: one test per rule against the independent numbers above and the
+  values of the retrieved clauses; the refusals (a rule not pinned, a missing input, an
+  undeclared, repeated or unadmitted input, a clearance outside its set, a least leg left to the
+  design calculation, lines that do not meet, a vertical axis); the recorded size (the rule's
+  value admitted, the hand-made 180 refused with both values named); the recorded point (the
+  point of `member-station`, `member-intersection` and `end-cut` admitted; a point moved along X
+  refused with both points named; a point recorded as a size, a size as a point and a direction
+  refused) and every refusal of a derivation (an unpinned rule, a missing input, a design
+  calculation, an angle, a result the rule does not give, a malformed input, too many inputs).
+- `steel::engine::check::tests`: the derived rule on a synthetic plate — a body that meets the
+  size on each axis produces no finding wherever it is placed; a body that misses it is one
+  finding with the rule, the inputs, the provenance and the record; a size at the band edge
+  stays `indeterminate`; an unresolved target is `unknown` and one outside the scope is not
+  judged. The point measures on evaluated bodies: the axis end of a hollow section whose axis
+  runs through its void, at a square end and at an oblique plane cut, against the authored
+  points and the closed form to 1e-9 mm; two plane cuts that both cross the axis line end at
+  the first; a body whose end is two faces meeting off the axis `unknown`; the top
+  and the underside of a sloped 60×200 member at a station above the axis and at a station above
+  the centre of the face — where the line runs along the diagonal two triangles share — and
+  through the void of the hollow section; the hand-made offset a finding with both points and
+  their distance; a plate for an axis end, a line a rounding outside an edge and a line that
+  misses the body `unknown` (`measure_unresolved`).
+- `apps/beamcraft-cli` `tests/calc.rs`, through the real binary: the reply, its basis and the
+  listing; the refusal codes and the `missing_inputs` diagnostic; the catalogue lookup with its
+  source, and its refusal of an angle for the member rules; four catalogue members whose
+  `inspect-elements` boxes equal the `section-frame` box; the roof of the issue, green on the
+  derived numbers and red on the hand-made ones; and the recorded derived size on the tube —
+  the record reads back unchanged and `check-model` is green on the body that meets it, red with
+  one `DERIVED_MISMATCH` finding (180 against 140, with the rule, the inputs and the provenance)
+  on the rolled body, `unknown` (`target_unresolved`) on a target that is no part, and refused
+  at `record-create` for every derivation the calculator refuses. The recorded derived points
+  of the roof, with the numbers of the table above: four records read back with their measure
+  and no axis or size; `check-model` green on the derived roof and red with four
+  `DERIVED_MISMATCH` findings on the hand-made one; `unknown` (`measure_unresolved`) for a point
+  whose station lies beside the tube; refused at `record-create` for a hand-made point, a size
+  recorded as a point, a direction, and every malformation of the point form.
+- Both ways: with the derived rule disabled in the command layer the two negative suites fail
+  (the rolled body stays green, the unresolved target is not reported) and the positive ones
+  pass; with the calculator's verdict disabled the hand-made 180 is recorded and its suite
+  fails. For the point: with the point branch of the rule skipped the four point suites of the
+  engine fail, each on its negative case; with the proof of a surface crossing skipped, a line a
+  rounding outside the edge of the plate reads as a point of the plate and is judged `fail`,
+  where the proof keeps it `unknown`.
+- No USD field, schema version or binary snapshot of an existing element changes: `calc` reads
+  libraries and writes nothing, and a derived requirement is a record payload whose point form
+  carries two attributes no record carried before (`bim:record:measure`,
+  `bim:record:requiredPointMm`); a size carries what it carried.

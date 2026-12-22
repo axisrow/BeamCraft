@@ -8,15 +8,18 @@
 //! and the identity placement. Its payload is either the declared joint intent — the scope
 //! of the joint and the connections the owner declares must join its parts — or the gap
 //! requirement of one declared weld connection: the permitted gap range with the tolerance
-//! on the comparison. Both are check inputs for `check-model`: the engine never infers
-//! them from geometry or from a weld, and only explicit commands create them. A record
-//! never blocks export or publication, and deleting it is an explicit `delete-element`.
+//! on the comparison. A derived requirement is one value the calculator derived by a pinned
+//! rule from stated inputs — the extent of a body along a world axis, or a point of it
+//! (contract section 15.5). All are check inputs for `check-model`:
+//! the engine never infers them from geometry or from a weld, and only explicit commands
+//! create them. A record never blocks export or publication, and deleting it is an explicit
+//! `delete-element`.
 
 use crate::command::{CommandError, label_is_valid};
 use crate::digest::{ContentDigest, Sha256};
 use crate::error::ErrorCode;
 use crate::id::ElementId;
-use crate::limits::DIMENSION_CAP_MM;
+use crate::limits::{COORDINATE_CAP_MM, DIMENSION_CAP_MM};
 
 /// The most records of one project.
 pub const MAX_RECORDS: usize = 4096;
@@ -26,6 +29,18 @@ pub const MAX_SCOPE: usize = 256;
 
 /// The most declared connections of one joint intent.
 pub const MAX_CONNECTIONS: usize = 256;
+
+/// The most inputs of one derived requirement. The calculator takes no more.
+pub const MAX_DERIVED_INPUTS: usize = 24;
+
+/// The longest rule id of one derived requirement, in bytes.
+pub const MAX_RULE_BYTES: usize = 64;
+
+/// The longest `NAME=VALUE` entry of one derived requirement, in bytes.
+pub const MAX_DERIVED_INPUT_BYTES: usize = 128;
+
+/// The longest result name of one derived requirement, in bytes.
+pub const MAX_RESULT_BYTES: usize = 32;
 
 /// The declared kind of one connection (contract section 5). Bolted kinds are refused in
 /// v0.1 and arrive with the fastener slices, so no variant exists for them.
@@ -169,6 +184,122 @@ pub struct GapRequirement {
     pub tolerance_mm: f64,
 }
 
+/// The world axis a derived requirement measures its target along (contract section 15.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtentAxis {
+    /// World X.
+    X,
+    /// World Y,
+    Y,
+    /// World Z.
+    Z,
+}
+
+impl ExtentAxis {
+    /// The stored token of the axis.
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::X => "x",
+            Self::Y => "y",
+            Self::Z => "z",
+        }
+    }
+
+    /// The axis of a stored token, and nothing else.
+    pub fn of_token(token: &str) -> Option<Self> {
+        match token {
+            "x" => Some(Self::X),
+            "y" => Some(Self::Y),
+            "z" => Some(Self::Z),
+            _ => None,
+        }
+    }
+}
+
+/// A point of an element's final evaluated body that a derived requirement measures (contract
+/// section 15.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PointOf {
+    /// Where the member's axis meets the end face of its body at its first axis point.
+    AxisStart,
+    /// Where the member's axis meets the end face of its body at its second axis point.
+    AxisEnd,
+    /// The top surface of the body on the vertical line through the recorded point.
+    Top,
+    /// The underside of the body on the vertical line through the recorded point.
+    Underside,
+}
+
+impl PointOf {
+    /// The stored token of the point.
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::AxisStart => "axis-start",
+            Self::AxisEnd => "axis-end",
+            Self::Top => "top",
+            Self::Underside => "underside",
+        }
+    }
+
+    /// The point of a stored token, and nothing else.
+    pub fn of_token(token: &str) -> Option<Self> {
+        match token {
+            "axis-start" => Some(Self::AxisStart),
+            "axis-end" => Some(Self::AxisEnd),
+            "top" => Some(Self::Top),
+            "underside" => Some(Self::Underside),
+            _ => None,
+        }
+    }
+}
+
+/// What a derived requirement measures on the target's final evaluated body, and the value
+/// it must meet there (contract section 15.5).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DerivedMeasure {
+    /// The extent of the body along a world axis: a size in millimetres.
+    Extent {
+        /// The world axis the body's extent is measured along.
+        axis: ExtentAxis,
+        /// The derived size in millimetres.
+        required_mm: f64,
+    },
+    /// A point of the body in world millimetres, which the measured point must lie within the
+    /// tolerance of.
+    Point {
+        /// The point of the body that is measured.
+        of: PointOf,
+        /// The derived point.
+        required: [f64; 3],
+    },
+}
+
+/// The recorded derived requirement (contract section 15.5): one value the calculator derived
+/// by a pinned rule from stated inputs, which the target's final evaluated body must meet.
+/// The measure says what is measured on that body — the extent along a world axis, or a
+/// point of it — and the value it must meet. The rule, the inputs and the result name are
+/// what the derivation rests on, and the calculator re-derives the value from them when the
+/// requirement is created; it stays the recorded one and is never recomputed or replaced by
+/// a check.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DerivedRequirement {
+    /// The element whose final evaluated body carries the derived value.
+    pub target: ElementId,
+    /// The pinned calculator rule the value was derived by.
+    pub rule: String,
+    /// The rule's inputs as given, each `NAME=VALUE`.
+    pub inputs: Vec<String>,
+    /// The name of the rule's result the value is.
+    pub result: String,
+    /// What the requirement measures on the target's body, and the value it must meet.
+    pub measure: DerivedMeasure,
+    /// The recorded tolerance on the comparison (contract section 7.3).
+    pub tolerance_mm: f64,
+    /// What the inputs were read from: the drawing, the catalogue, the video, with their
+    /// places. A derivation rests on inputs that were read somewhere, so it is never empty.
+    pub read_from: String,
+}
+
 /// What one record stores.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RecordPayload {
@@ -178,6 +309,8 @@ pub enum RecordPayload {
     GapRequirement(GapRequirement),
     /// The corner-cut requirement of one rib corner.
     CornerCut(CornerCutRequirement),
+    /// The derived requirement of one size of one element.
+    DerivedRequirement(DerivedRequirement),
 }
 
 /// One recorded input: an authored element of kind `record`.
@@ -371,6 +504,107 @@ fn admit_gap(gap: &GapRequirement) -> Result<(), CommandError> {
     Ok(())
 }
 
+/// The rule, the inputs and the result of a derived requirement, as its content fingerprint
+/// writes them between the measure and the value.
+fn record_tail(bytes: &mut Vec<u8>, derived: &DerivedRequirement) {
+    bytes.extend_from_slice(derived.rule.as_bytes());
+    bytes.push(b'|');
+    for input in &derived.inputs {
+        bytes.extend_from_slice(input.as_bytes());
+        bytes.push(b',');
+    }
+    bytes.push(b'|');
+    bytes.extend_from_slice(derived.result.as_bytes());
+}
+
+/// The shape of a recorded derivation. The calculator judges its content when the
+/// requirement is created: whether the rule is pinned, whether the inputs are the rule's,
+/// and whether the value is the one it derives.
+fn admit_derived(derived: &DerivedRequirement) -> Result<(), CommandError> {
+    let invalid = |field: &'static str, what: &'static str| {
+        CommandError::new(ErrorCode::InvalidArgument, field, what)
+    };
+    let lower = |text: &str, extra: fn(u8) -> bool| {
+        !text.is_empty()
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || extra(b))
+    };
+    let plain =
+        |text: &str| !text.is_empty() && !text.chars().any(|c| c <= '\u{1f}' || c == '\u{7f}');
+    if derived.rule.len() > MAX_RULE_BYTES || !lower(&derived.rule, |b| b == b'-') {
+        return Err(invalid(
+            "rule",
+            "must be 1 to 64 bytes of lower-case letters, digits and hyphens",
+        ));
+    }
+    if derived.inputs.is_empty() || derived.inputs.len() > MAX_DERIVED_INPUTS {
+        return Err(invalid(
+            "inputs",
+            "a derived requirement carries 1 to 24 inputs",
+        ));
+    }
+    for input in &derived.inputs {
+        // A rule names its inputs itself, `T` among them, so a name is a word of letters and
+        // digits; the calculator judges whether the rule takes it.
+        let admitted = input.split_once('=').is_some_and(|(name, value)| {
+            input.len() <= MAX_DERIVED_INPUT_BYTES
+                && !name.is_empty()
+                && name.bytes().all(|b| b.is_ascii_alphanumeric())
+                && plain(value)
+        });
+        if !admitted {
+            return Err(invalid(
+                "inputs",
+                "an input is a NAME=VALUE of at most 128 bytes, its name letters and digits",
+            ));
+        }
+    }
+    if derived.result.len() > MAX_RESULT_BYTES || !lower(&derived.result, |b| b == b'_') {
+        return Err(invalid(
+            "result",
+            "must be 1 to 32 bytes of lower-case letters, digits and underscores",
+        ));
+    }
+    match derived.measure {
+        DerivedMeasure::Extent { required_mm, .. } => {
+            admit_dimension(
+                required_mm,
+                "required_mm",
+                "must be a bounded millimetre value",
+            )?;
+            if required_mm <= 0.0 {
+                return Err(invalid("required_mm", "a derived size is positive"));
+            }
+        }
+        DerivedMeasure::Point { required, .. } => {
+            // A point is a place, not a size: its coordinates may be zero or negative and
+            // reach the coordinate cap, as any coordinate of the model does.
+            if required
+                .iter()
+                .any(|c| !c.is_finite() || c.abs() > COORDINATE_CAP_MM)
+            {
+                return Err(invalid("required_mm", "must be a bounded millimetre value"));
+            }
+        }
+    }
+    admit_dimension(
+        derived.tolerance_mm,
+        "tolerance_mm",
+        "must be a bounded millimetre value",
+    )?;
+    if derived.tolerance_mm < 0.0 {
+        return Err(invalid("tolerance_mm", "a tolerance is never negative"));
+    }
+    if !label_is_valid(&derived.read_from) {
+        return Err(invalid(
+            "read_from",
+            "must be 1 to 256 bytes without control characters",
+        ));
+    }
+    Ok(())
+}
+
 impl Record {
     /// Admits the label and the payload, in that order.
     pub fn validate(&self) -> Result<(), CommandError> {
@@ -386,6 +620,7 @@ impl Record {
             RecordPayload::JointIntent(intent) => admit_intent(intent),
             RecordPayload::GapRequirement(gap) => admit_gap(gap),
             RecordPayload::CornerCut(corner) => admit_corner_cut(corner),
+            RecordPayload::DerivedRequirement(derived) => admit_derived(derived),
         }
     }
 
@@ -395,6 +630,7 @@ impl Record {
             RecordPayload::JointIntent(_) => "joint_intent",
             RecordPayload::GapRequirement(_) => "gap_requirement",
             RecordPayload::CornerCut(_) => "corner_cut",
+            RecordPayload::DerivedRequirement(_) => "derived_requirement",
         }
     }
 }
@@ -464,6 +700,33 @@ impl CreateRecord {
                     }
                 }
                 bytes.extend_from_slice(corner.purpose.token().as_bytes());
+            }
+            // The bytes of a size are those of its first slice, so a recorded creation replays
+            // under the same operation id; a point carries its own marker.
+            RecordPayload::DerivedRequirement(derived) => {
+                bytes.extend_from_slice(b"derived:");
+                bytes.extend_from_slice(&derived.target.to_string().into_bytes());
+                bytes.push(b'|');
+                match derived.measure {
+                    DerivedMeasure::Extent { axis, required_mm } => {
+                        bytes.extend_from_slice(axis.token().as_bytes());
+                        bytes.push(b'|');
+                        record_tail(&mut bytes, derived);
+                        bytes.extend_from_slice(&required_mm.to_le_bytes());
+                    }
+                    DerivedMeasure::Point { of, required } => {
+                        bytes.extend_from_slice(b"point|");
+                        bytes.extend_from_slice(of.token().as_bytes());
+                        bytes.push(b'|');
+                        record_tail(&mut bytes, derived);
+                        for coordinate in required {
+                            bytes.extend_from_slice(&coordinate.to_le_bytes());
+                        }
+                    }
+                }
+                bytes.extend_from_slice(&derived.tolerance_mm.to_le_bytes());
+                bytes.push(b'|');
+                bytes.extend_from_slice(derived.read_from.as_bytes());
             }
         }
         Sha256::digest(&bytes).map_err(|_| {

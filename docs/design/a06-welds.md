@@ -31,9 +31,14 @@ membership and labels of the model into `Parts`, and the decision returns the wh
 `assembly_id/0`), so a verbatim retry names the same assembly and replays. The footprint composes
 `for_weld` with `for_create`, two `for_part_of` and `for_main_part` (create), or with the attach
 engine's footprint (join), so a concurrent change of a part's membership or of the chain above
-the assembly conflicts as for any attach. The layer engine's same-batch rule now admits a
-`MainPart` change on an assembly created in the same batch; the candidate snapshot re-validates
-the records as a whole.
+the assembly conflicts as for any attach. The join step also unions a membership read of the
+main part, and the weld-only step (both parts already in one assembly, workshop, `auto`) unions
+a membership read of both parts: the decision reads the assemblies it relies on even when it
+writes none, so a concurrent attach or detach of a named part conflicts instead of joining or
+welding a stale state (the amendment's negative case 3). A site weld and `--assemble off` keep
+the bare weld footprint. The layer engine's same-batch rule now admits a `MainPart` change on
+an assembly created in the same batch; the candidate snapshot re-validates the records as a
+whole.
 
 Deleting the weld keeps the assembly; only an explicit detach or explode removes it. A refused
 assembly step refuses the whole command and writes nothing. Welding a finished sub-assembly to a
@@ -144,13 +149,17 @@ used.
 
 - `crates/steel/src/engine/weld.rs` unit tests: each amendment case (create named, join third,
   both in one assembly, site, off, both conflicts, assembly identity), the composed footprint
-  and its reads.
+  and its reads; the join and weld-only steps also assert the membership reads of the named
+  parts and the conflicts against a concurrent membership write of either (the amendment's
+  negative case 3).
 - `apps/beamcraft-cli/tests/welds.rs` end to end through the binary: the created assembly is
   listed with its name, main part and both parts; one `undo-revision` removes the weld, the
   assembly and both memberships and `redo-revision` brings all back; the second weld attaches
   the third part; a weld inside one assembly writes only the weld; deleting welds keeps the
   assembly; a site weld and `--assemble off` build nothing; both conflict cases write no
-  revision, create no assembly and move no part. The older A06 suites pin `--assemble off`.
+  revision, create no assembly and move no part; replaying an operation recorded before the
+  amendment under the default `auto` never adds the assembly. The older A06 suites pin
+  `--assemble off`.
 - Suites whose subject is another behaviour keep the opt-out explicitly: `validation_layer.rs`
   (welds across an assembly boundary on purpose), `rebase.rs` (the plain weld's read
   dependency), `export_ifc.rs` (the scene's membership).

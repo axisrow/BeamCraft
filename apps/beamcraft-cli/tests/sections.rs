@@ -153,7 +153,7 @@ fn an_i_beam_from_a_family_definition_is_built_and_reopened() {
     assert_eq!(num(quantities, &["removed_volume_mm3"]), 0.0);
     assert_eq!(
         text(at(&beam, &["quantities", "volume"]), "algorithm"),
-        "pmass-member-area-x-length/1;section-exact-area;tolerance-policy-3"
+        "pmass-member-area-x-length/1;section-exact-area;tolerance-policy-4"
     );
 
     let inspected = &again_and_rest[2];

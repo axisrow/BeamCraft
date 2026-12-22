@@ -31,16 +31,17 @@ their code or assets. Targets desktop-only use on Windows, Linux and macOS.
 ## Commands
 
 ```sh
-cargo run --locked -p beamcraft-test-gate -- check --scope full
+cargo run --locked -p beamcraft-test-gate -- check
 ```
 
 The recorded gate runs unfiltered nextest 0.9.149 **and mandatory doctests**, format validation,
 Clippy and documentation with warnings denied. It enforces execution budgets, serializes heavy
-checks across worktrees and requires the committed source to stay unchanged. Independent
-CLI-only changes may use `--scope cli --ui-independent-reason "..."` when no shared code,
-dependencies, build settings or UI-consumed commands/options/JSON change. CI validates the
-receipt. In axisrow/BeamCraft Linux and Windows quality checks determine the main verdict.
-Mac quality and all three test suites run on integration pushes, nightly and dispatch. Missing or
+checks across worktrees and requires the committed source to stay unchanged. Let the runner
+choose the scope, or use `--scope full` to force the workspace. CLI implementations can
+narrow with `--ui-independent-reason "..."` when no shared code, dependencies, build settings
+or UI-consumed commands/options/JSON change. CI validates the receipt. In axisrow/BeamCraft
+Linux and Windows quality checks determine the main verdict. Mac quality and all three test
+suites run on integration pushes, nightly and dispatch. Missing or
 stale local evidence fails CI.
 Publish the report explicitly with the runner's `publish --report PATH --pr NUMBER` command.
 New head/base snapshots require a new report. See `tools/test-gate/README.md` and the owner

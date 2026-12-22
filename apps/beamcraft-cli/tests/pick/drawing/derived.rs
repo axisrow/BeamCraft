@@ -308,6 +308,8 @@ fn a_document_at_the_subject_cap_commits_reopens_publishes_and_exports() {
     )
     .unwrap();
     let destination = f.shared.root.join("subject-export.svg");
-    let bytes = published.export(Format::Svg, None, &destination).unwrap();
+    let bytes = published
+        .export(Format::Svg, None, &destination, DrawingFont::Liberation)
+        .unwrap();
     assert!(bytes > 0);
 }

@@ -40,8 +40,8 @@ pub use annotation::{annotations_at, create_annotation_at};
 pub use array::{ArrayParts, array_parts_at};
 pub use assembly::{EditAssembly, assemblies_at, edit_assembly_at};
 pub use bolt::{
-    BoltEdit, BoltGroupListing, EditBoltGroup, LibraryFastener, bolt_groups_at, edit_bolt_group_at,
-    fastener_at, list_fasteners_at,
+    BoltEdit, BoltGroupListing, CatalogueFastener, EditBoltGroup, LibraryFastener, bolt_groups_at,
+    edit_bolt_group_at, fastener_at, fastener_catalogue_at, list_fasteners_at,
 };
 pub use contour::{EditContour, edit_contour_at};
 pub use definition::{NewProfile, define_profile_at};
@@ -50,8 +50,8 @@ pub use drawing::{
     drawing_at, drawing_versions_at, edit_drawing_at, export_drawing_at,
 };
 pub use element::{
-    ChangedElement, CopyPart, DeleteElement, DeleteSelection, copy_part_at, delete_element_at,
-    delete_selection_at,
+    ChangedElement, CopyPart, CopySelection, DeleteElement, DeleteSelection, SelectionCopied,
+    copy_part_at, copy_selection_at, delete_element_at, delete_selection_at,
 };
 pub use fabrication::{
     CuttingPlane, FabricatePart, FabricationEdit, HoleInput, PartFabrication, fabricate_part_at,
@@ -112,6 +112,7 @@ enum Request {
     DeleteElement(DeleteElement),
     DeleteSelection(DeleteSelection),
     CopyPart(CopyPart),
+    CopySelection(CopySelection),
     ArrayParts(ArrayParts),
     CreateWeld(NewWeld),
     FabricatePart(Box<FabricatePart>),
@@ -140,6 +141,9 @@ enum Request {
         library: String,
     },
     LibraryFastener(LibraryFastener),
+    FastenerCatalogue {
+        store: PathBuf,
+    },
     ListBoltGroups {
         store: PathBuf,
     },
@@ -175,7 +179,7 @@ impl Request {
     fn byte_limit(&self) -> usize {
         match self {
             Self::MatchFilter { .. } => MAX_FILTER_REQUEST,
-            Self::DeleteSelection(_) => MAX_SELECTION_REQUEST,
+            Self::DeleteSelection(_) | Self::CopySelection(_) => MAX_SELECTION_REQUEST,
             Self::PropertyBatch(_) => MAX_PROPERTY_REQUEST,
             _ => MAX_REQUEST,
         }
@@ -202,6 +206,7 @@ enum Reply {
     DeletedElement(ChangedElement),
     SelectionDeleted(ChangedElement),
     CopiedPart(ChangedElement),
+    SelectionCopied(SelectionCopied),
     ArrayCreated {
         copies: usize,
     },
@@ -218,6 +223,7 @@ enum Reply {
     NumberingApproved(ApprovalCounts),
     DefinedProfile(#[serde(with = "crate::digest_wire")] beamcraft_model::digest::ContentDigest),
     FastenerNames(Vec<String>),
+    FastenerCatalogue(Vec<CatalogueFastener>),
     PinnedFastener(Box<crate::bolt::PinnedFastener>),
     BoltGroups(bolt::BoltGroupListing),
     BoltGroupChanged(ChangedElement),
@@ -419,6 +425,7 @@ fn exchange(
             | Request::DeleteElement(_)
             | Request::DeleteSelection(_)
             | Request::CopyPart(_)
+            | Request::CopySelection(_)
             | Request::ArrayParts(_)
             | Request::CreateWeld(_)
             | Request::FabricatePart(_)
@@ -692,6 +699,8 @@ pub struct StoreViewFacts {
     pub meshes: usize,
     /// Authored plates without supported geometry.
     pub skipped_plates: Vec<String>,
+    /// The coordination connections of the head, with whether each is drawn (issue 855).
+    pub connections: Vec<crate::plate::ConnectionView>,
 }
 
 /// The bundle and facts of one verified store head.
@@ -755,6 +764,7 @@ fn build_store_view(
             .iter()
             .map(|plate| plate.authored.id.to_string())
             .collect(),
+        connections: inspection.connections.clone(),
     };
     let guides = include_guides
         .then(|| crate::view::guides(&inspection))
@@ -927,6 +937,7 @@ pub fn serve(input: impl Read, mut output: impl Write) -> io::Result<()> {
         Request::DeleteElement(request) => element::delete(&request),
         Request::DeleteSelection(request) => element::delete_selection(&request),
         Request::CopyPart(request) => element::copy_part(&request),
+        Request::CopySelection(request) => element::copy_selection(&request),
         Request::ArrayParts(request) => array::commit(request),
         Request::CreateWeld(request) => weld::commit(request),
         Request::FabricatePart(request) => fabrication::commit(*request),
@@ -945,6 +956,7 @@ pub fn serve(input: impl Read, mut output: impl Write) -> io::Result<()> {
         Request::DefineProfile(request) => definition::commit(request),
         Request::ListFasteners { library } => bolt::list_fasteners(&library),
         Request::LibraryFastener(query) => bolt::read_fastener(&query),
+        Request::FastenerCatalogue { store } => bolt::fastener_catalogue(&store),
         Request::ListBoltGroups { store } => bolt::list_groups(&store),
         Request::EditBoltGroup(request) => bolt::commit(*request),
         Request::CutByPass(request) => pass::commit(*request),

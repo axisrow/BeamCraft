@@ -12,7 +12,11 @@
 //! over the recorded inputs, and since slice 4 the corner-cut rules
 //! `CORNER_NOT_CUT` and `CORNER_OVERCUT` over the recorded corner-cut
 //! requirements — and reports the findings with the whole-scope counts and
-//! coverage. Partial evaluation is explicit: evaluated and unevaluated
+//! coverage. Since the slice of issue 858 the derived rule `DERIVED_MISMATCH`
+//! judges each recorded derived requirement: what its measure reads of the
+//! target's final evaluated body — the extent along a world axis, or a point of
+//! it — against the value a recorded calculator rule derived (contract section
+//! 15.5). Partial evaluation is explicit: evaluated and unevaluated
 //! elements are collected separately and every element of the scope lands in
 //! exactly one coverage bucket, so a model that cannot be fully evaluated is
 //! never silently green. A model with no recorded requirements still checks
@@ -32,13 +36,14 @@ use steel::engine::transform::placement_to_local;
 type Run<T> = Result<T, Refusal>;
 
 /// The supported rule tokens of this slice, in report order.
-pub const RULES: [&str; 9] = [
+pub const RULES: [&str; 10] = [
     "PART_CLASH",
     "PART_UNCONNECTED",
     "WELD_WITHOUT_CONTACT",
     "CONTACT_WITHOUT_CONNECTION",
     "CORNER_NOT_CUT",
     "CORNER_OVERCUT",
+    "DERIVED_MISMATCH",
     "PART_WITHOUT_MATERIAL",
     "PART_DEGENERATE",
     "QUANTITY_STALE",
@@ -191,10 +196,25 @@ fn limitations_text(inputs: &check::RecordedInputs) -> String {
              a requirement when no weld sits between its recorded neighbours"
         ),
     };
+    let derived = match inputs.derived.len() {
+        0 => "no derived requirement is recorded, so the derived rule (DERIVED_MISMATCH) is \
+              not applicable for any element"
+            .to_owned(),
+        count => format!(
+            "the derived rule ran over {count} recorded requirement(s), each judging what its \
+             measure reads of its target's final evaluated body — the extent along a recorded \
+             world axis, or a point of it: the end of a member's axis, or a top or underside \
+             surface on a vertical line — against the value its recorded calculator rule \
+             derived; a target that does not resolve stays unknown (target_unresolved), a \
+             point the body does not give stays unknown (measure_unresolved), and the recorded \
+             value is the requirement, which the check does not recompute"
+        ),
+    };
     format!(
         "the supported set covers the geometric clash rule, the completeness rules, the \
-         connectivity rules under recorded joint intent and the corner-cut rules under \
-         recorded requirements; {connectivity}; {corner}; weld adequacy is not validated, \
+         connectivity rules under recorded joint intent, the corner-cut rules under recorded \
+         requirements and the derived rule under recorded derived requirements; \
+         {connectivity}; {corner}; {derived}; weld adequacy is not validated, \
          welds and bolt groups are not clash subjects yet, lofted plates and bent plates \
          outside the evaluated sets are not re-evaluated here, and the checks decide \
          contact and clearance, not structural adequacy"
@@ -338,81 +358,107 @@ pub fn check_model(
     // PART_CLASH over the evaluated pairs, streamed: the pairs are visited
     // in place and pruned by the cached corner extents, never materialized
     // (a store at the engine's element cap would not fit them in memory).
-    for index in 0..bodies.len() {
-        let Some(a) = bodies.get(index) else {
-            break;
-        };
-        for b in bodies.iter().skip(index + 1) {
-            if !pair_bounds_overlap(a, b) {
-                continue;
-            }
-            let outcome = check::clash_verdict(a, b, CONTACT_TOLERANCE_MM);
-            let Ok(outcome) = outcome else {
-                push(Finding {
-                    rule: "PART_CLASH",
-                    status: "unknown",
-                    elements: vec![(a.id, a.name.clone()), (b.id, b.name.clone())],
-                    message: "the contact decision could not be completed for this pair".into(),
-                    basis: "geometric identity: solid interior overlap".into(),
-                    measured_mm: None,
-                    required_mm: None,
-                    tolerance_mm: Some(CONTACT_TOLERANCE_MM),
-                    bounds: Vec::new(),
-                    mesh_bound_mm: None,
-                    effective_tolerance_mm: None,
-                    missing_inputs: vec!["unresolved contact predicates"],
-                    fix: None,
+    // The bounds prefilter stays on this thread (it costs microseconds over
+    // the whole model); the exact verdicts are the cost that dominates a
+    // write reply at scale (issue 865), so they run on a bounded pool of
+    // scoped threads over fixed chunks. The chunk is small, because a pair
+    // verdict can cost tens of milliseconds on overlapping bodies and the
+    // per-chunk pieces should stay near-balanced across the workers; on a
+    // model whose bounds never overlap the chunk never fills and nothing
+    // spawns. Each verdict lands in a slot of its chunk and the findings
+    // below are pushed back in chunk order, so the report is identical to
+    // the serial walk, element by element.
+    const CLASH_CHUNK: usize = 64;
+    let verdict_threads = std::thread::available_parallelism()
+        .map_or(1usize, std::num::NonZeroUsize::get)
+        .max(1);
+    let mut chunk: Vec<(usize, usize)> = Vec::new();
+    let flush =
+        |chunk: &[(usize, usize)], bodies: &[ElementBody], push: &mut dyn FnMut(Finding)| {
+            let mut verdicts: Vec<Option<check::ClashOutcome>> = Vec::new();
+            if chunk.len() > 1 && verdict_threads > 1 {
+                verdicts.resize(chunk.len(), None);
+                let workers = verdict_threads.min(chunk.len());
+                std::thread::scope(|scope| {
+                    let size = chunk.len().div_ceil(workers);
+                    let mut at = 0usize;
+                    let mut slots: &mut [Option<check::ClashOutcome>] = &mut verdicts;
+                    while at < chunk.len() && !slots.is_empty() {
+                        let take = size.min(chunk.len() - at);
+                        let Some(piece) = chunk.get(at..at + take) else {
+                            break;
+                        };
+                        let (piece_slots, rest_slots) = slots.split_at_mut(take);
+                        slots = rest_slots;
+                        at += take;
+                        scope.spawn(move || {
+                            for (position, (ai, bi)) in piece.iter().enumerate() {
+                                let Some(a) = bodies.get(*ai) else {
+                                    continue;
+                                };
+                                let Some(b) = bodies.get(*bi) else {
+                                    continue;
+                                };
+                                if let Some(slot) = piece_slots.get_mut(position) {
+                                    *slot = check::clash_verdict(a, b, CONTACT_TOLERANCE_MM).ok();
+                                }
+                            }
+                        });
+                    }
                 });
-                continue;
-            };
-            match outcome.state {
-                ClashState::Clear => {}
-                ClashState::Indeterminate => {
-                    let depth_text = outcome.measured_mm.map_or_else(
-                        || "the measured depth is unmeasured".to_owned(),
-                        |m| format!("the measured depth {m:.3} mm sits at the tolerance band edge"),
-                    );
+            } else {
+                verdicts.extend(chunk.iter().map(|(ai, bi)| {
+                    bodies
+                        .get(*ai)
+                        .zip(bodies.get(*bi))
+                        .and_then(|(a, b)| check::clash_verdict(a, b, CONTACT_TOLERANCE_MM).ok())
+                }));
+            }
+            for (position, (ai, bi)) in chunk.iter().enumerate() {
+                let Some(a) = bodies.get(*ai) else {
+                    continue;
+                };
+                let Some(b) = bodies.get(*bi) else {
+                    continue;
+                };
+                let Some(outcome) = verdicts.get(position).and_then(|v| *v) else {
                     push(Finding {
                         rule: "PART_CLASH",
                         status: "unknown",
                         elements: vec![(a.id, a.name.clone()), (b.id, b.name.clone())],
-                        message: format!(
-                            "the parts overlap ({}) but {}, so the pair stays undecidable",
-                            outcome.contact, depth_text,
-                        ),
+                        message: "the contact decision could not be completed for this pair".into(),
                         basis: "geometric identity: solid interior overlap".into(),
-                        measured_mm: outcome.measured_mm,
-                        required_mm: Some(CONTACT_TOLERANCE_MM),
+                        measured_mm: None,
+                        required_mm: None,
                         tolerance_mm: Some(CONTACT_TOLERANCE_MM),
                         bounds: Vec::new(),
-                        mesh_bound_mm: Some(outcome.mesh_bound_mm),
-                        effective_tolerance_mm: Some(outcome.delta_mm),
-                        missing_inputs: vec!["indeterminate"],
+                        mesh_bound_mm: None,
+                        effective_tolerance_mm: None,
+                        missing_inputs: vec!["unresolved contact predicates"],
                         fix: None,
                     });
-                }
-                ClashState::Penetrated => {
-                    push(Finding {
-                        rule: "PART_CLASH",
-                        status: "fail",
-                        elements: vec![(a.id, a.name.clone()), (b.id, b.name.clone())],
-                        message: format!(
-                            "the parts penetrate each other ({}) beyond the contact tolerance",
-                            outcome.contact,
-                        ),
-                        basis: "geometric identity: solid interior overlap".into(),
-                        measured_mm: outcome.measured_mm,
-                        required_mm: Some(CONTACT_TOLERANCE_MM),
-                        tolerance_mm: Some(CONTACT_TOLERANCE_MM),
-                        bounds: Vec::new(),
-                        mesh_bound_mm: Some(outcome.mesh_bound_mm),
-                        effective_tolerance_mm: Some(outcome.delta_mm),
-                        missing_inputs: Vec::new(),
-                        fix: None,
-                    });
-                }
+                    continue;
+                };
+                push_clash_finding(a, b, outcome, push);
+            }
+        };
+    for index in 0..bodies.len() {
+        let Some(a) = bodies.get(index) else {
+            break;
+        };
+        for (offset, b) in bodies.iter().enumerate().skip(index + 1) {
+            if !pair_bounds_overlap(a, b) {
+                continue;
+            }
+            chunk.push((index, offset));
+            if chunk.len() == CLASH_CHUNK {
+                flush(&chunk, &bodies, &mut push);
+                chunk.clear();
             }
         }
+    }
+    if !chunk.is_empty() {
+        flush(&chunk, &bodies, &mut push);
     }
 
     // The connectivity rules over the recorded inputs (contract sections
@@ -432,30 +478,7 @@ pub fn check_model(
         &model_elements,
         CONTACT_TOLERANCE_MM,
     ) {
-        push(Finding {
-            elements: finding
-                .elements
-                .iter()
-                .map(|id| {
-                    (
-                        *id,
-                        id_name(id, inspection).unwrap_or_else(|| id.to_string()),
-                    )
-                })
-                .collect::<Vec<_>>(),
-            rule: finding.rule,
-            status: finding.status,
-            message: finding.message,
-            basis: finding.basis,
-            measured_mm: finding.measured_mm,
-            required_mm: finding.required_mm,
-            tolerance_mm: finding.tolerance_mm,
-            bounds: finding.bounds,
-            mesh_bound_mm: finding.mesh_bound_mm,
-            effective_tolerance_mm: finding.delta_mm,
-            missing_inputs: finding.missing_inputs,
-            fix: None,
-        });
+        push(recorded_finding(finding, inspection));
     }
 
     // The corner-cut rules over the recorded corner-cut requirements (contract
@@ -473,31 +496,24 @@ pub fn check_model(
         CONTACT_TOLERANCE_MM,
     ) {
         let fix = corner_fix(&corner, inspection);
-        push(Finding {
-            elements: corner
-                .finding
-                .elements
-                .iter()
-                .map(|id| {
-                    (
-                        *id,
-                        id_name(id, inspection).unwrap_or_else(|| id.to_string()),
-                    )
-                })
-                .collect::<Vec<_>>(),
-            rule: corner.finding.rule,
-            status: corner.finding.status,
-            message: corner.finding.message,
-            basis: corner.finding.basis,
-            measured_mm: corner.finding.measured_mm,
-            required_mm: corner.finding.required_mm,
-            tolerance_mm: corner.finding.tolerance_mm,
-            bounds: corner.finding.bounds,
-            mesh_bound_mm: corner.finding.mesh_bound_mm,
-            effective_tolerance_mm: corner.finding.delta_mm,
-            missing_inputs: corner.finding.missing_inputs,
-            fix,
-        });
+        let mut finding = recorded_finding(corner.finding, inspection);
+        finding.fix = fix;
+        push(finding);
+    }
+
+    // The derived rule over the recorded derived requirements (contract section
+    // 15.5). With no recorded requirement it produces nothing — an established absence
+    // the coverage paragraph names. The recorded value is the requirement: a finding
+    // carries the rule, the inputs and both values, and no fix, because whether the
+    // geometry or the inputs are wrong is not the check's to decide.
+    for finding in check::derived_findings(
+        inputs,
+        &bodies,
+        &scope,
+        &model_elements,
+        CONTACT_TOLERANCE_MM,
+    ) {
+        push(recorded_finding(finding, inspection));
     }
 
     // PART_DEGENERATE over the established degenerate states, and the
@@ -679,6 +695,63 @@ pub fn check_model(
     })
 }
 
+/// The PART_CLASH finding of one decided pair: the serial walk pushed it right
+/// after the verdict, and the chunked pool pushes it from the same position.
+fn push_clash_finding(
+    a: &ElementBody,
+    b: &ElementBody,
+    outcome: check::ClashOutcome,
+    push: &mut dyn FnMut(Finding),
+) {
+    match outcome.state {
+        ClashState::Clear => {}
+        ClashState::Indeterminate => {
+            let depth_text = outcome.measured_mm.map_or_else(
+                || "the measured depth is unmeasured".to_owned(),
+                |m| format!("the measured depth {m:.3} mm sits at the tolerance band edge"),
+            );
+            push(Finding {
+                rule: "PART_CLASH",
+                status: "unknown",
+                elements: vec![(a.id, a.name.clone()), (b.id, b.name.clone())],
+                message: format!(
+                    "the parts overlap ({}) but {}, so the pair stays undecidable",
+                    outcome.contact, depth_text,
+                ),
+                basis: "geometric identity: solid interior overlap".into(),
+                measured_mm: outcome.measured_mm,
+                required_mm: Some(CONTACT_TOLERANCE_MM),
+                tolerance_mm: Some(CONTACT_TOLERANCE_MM),
+                bounds: Vec::new(),
+                mesh_bound_mm: Some(outcome.mesh_bound_mm),
+                effective_tolerance_mm: Some(outcome.delta_mm),
+                missing_inputs: vec!["indeterminate"],
+                fix: None,
+            });
+        }
+        ClashState::Penetrated => {
+            push(Finding {
+                rule: "PART_CLASH",
+                status: "fail",
+                elements: vec![(a.id, a.name.clone()), (b.id, b.name.clone())],
+                message: format!(
+                    "the parts penetrate each other ({}) beyond the contact tolerance",
+                    outcome.contact,
+                ),
+                basis: "geometric identity: solid interior overlap".into(),
+                measured_mm: outcome.measured_mm,
+                required_mm: Some(CONTACT_TOLERANCE_MM),
+                tolerance_mm: Some(CONTACT_TOLERANCE_MM),
+                bounds: Vec::new(),
+                mesh_bound_mm: Some(outcome.mesh_bound_mm),
+                effective_tolerance_mm: Some(outcome.delta_mm),
+                missing_inputs: Vec::new(),
+                fix: None,
+            });
+        }
+    }
+}
+
 fn material_of(inspection: &Inspection, id: &ElementId) -> bool {
     inspection
         .plates
@@ -688,6 +761,35 @@ fn material_of(inspection: &Inspection, id: &ElementId) -> bool {
             .members
             .iter()
             .any(|r| r.authored.id == *id && r.authored.material.is_some())
+}
+
+/// A finding of the engine's recorded-input rules as the report carries it: the engine's
+/// finding with the element labels of the checked revision, and no fix.
+fn recorded_finding(finding: check::ConnectivityFinding, inspection: &Inspection) -> Finding {
+    Finding {
+        elements: finding
+            .elements
+            .iter()
+            .map(|id| {
+                (
+                    *id,
+                    id_name(id, inspection).unwrap_or_else(|| id.to_string()),
+                )
+            })
+            .collect(),
+        rule: finding.rule,
+        status: finding.status,
+        message: finding.message,
+        basis: finding.basis,
+        measured_mm: finding.measured_mm,
+        required_mm: finding.required_mm,
+        tolerance_mm: finding.tolerance_mm,
+        bounds: finding.bounds,
+        mesh_bound_mm: finding.mesh_bound_mm,
+        effective_tolerance_mm: finding.delta_mm,
+        missing_inputs: finding.missing_inputs,
+        fix: None,
+    }
 }
 
 /// The one unambiguous repair a `CORNER_NOT_CUT` finding may carry (contract section
@@ -828,12 +930,47 @@ mod tests {
 
     #[test]
     fn the_supported_rules_are_the_slice_scope() {
-        assert_eq!(RULES.len(), 9);
+        assert_eq!(RULES.len(), 10);
         assert_eq!(RULES[0], "PART_CLASH");
         assert_eq!(RULES[1], "PART_UNCONNECTED");
         assert_eq!(RULES[2], "WELD_WITHOUT_CONTACT");
         assert_eq!(RULES[3], "CONTACT_WITHOUT_CONNECTION");
         assert_eq!(RULES[4], "CORNER_NOT_CUT");
         assert_eq!(RULES[5], "CORNER_OVERCUT");
+        assert_eq!(RULES[6], "DERIVED_MISMATCH");
+    }
+
+    #[test]
+    fn the_limitations_name_the_derived_rule_in_both_cases() {
+        let none = limitations_text(&check::RecordedInputs::default());
+        assert!(
+            none.contains(
+                "no derived requirement is recorded, so the derived rule \
+                           (DERIVED_MISMATCH) is not applicable"
+            ),
+            "{none}"
+        );
+        let one = limitations_text(&check::RecordedInputs {
+            derived: vec![(
+                ElementId::parse("019a7bf0-0000-7000-8000-0000000000f0").unwrap(),
+                check::DerivedRequirement {
+                    target: ElementId::parse("019a7bf0-0000-7000-8000-000000000001").unwrap(),
+                    rule: "section-frame".to_owned(),
+                    inputs: vec!["h=180".to_owned()],
+                    result: "x_extent_mm".to_owned(),
+                    measure: check::DerivedMeasure::Extent {
+                        axis: check::ExtentAxis::X,
+                        required_mm: 140.0,
+                    },
+                    tolerance_mm: 1.0,
+                    read_from: "catalogue".to_owned(),
+                },
+            )],
+            ..check::RecordedInputs::default()
+        });
+        assert!(
+            one.contains("the derived rule ran over 1 recorded requirement"),
+            "{one}"
+        );
     }
 }

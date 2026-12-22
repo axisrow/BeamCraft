@@ -11,6 +11,23 @@ including KM to KMD. The latter needs its own detailed import contract; it does 
 reference editable or change the reference rules below. This scope approval does not bring all
 F12 coordination/assignment workflows into the MVP. See the [owner decision](../plan/decisions.md#2026-10-27).
 
+### MVP IFC4 reference loading
+
+The [owner decision of 2026-12-12](../plan/decisions.md#2026-12-12) defines the E04/X05
+reference workflow. One IFC4 attachment produces one read-only USD reference and a report
+of the loaded and skipped content. The input IFC and converted USD reference each have a
+500 MiB ceiling. The user manages the original IFC in the project attachments under U23.
+
+After the initial load, the reference refreshes only on explicit user request. Refresh
+reads and converts the current IFC attachment again and uses the result to rebuild the
+reference scene and its report. The MVP stores the attachment locator and conversion
+report. Original IFC fingerprints, per-object source evidence and cross-delivery identity
+mappings are out of scope for this workflow.
+
+This section supersedes the received-byte evidence and lineage requirements in
+XR-SOURCE-001/002, XR-IDENTITY-001 and XR-UPDATE-001 for E04/X05 in the MVP. The
+assignment workflow below retains its exact-source evidence requirements.
+
 ## 1. External references participate in the common workflow
 
 F12 PC-WORK-001 covers companies authoring every section, just one section, or several sections

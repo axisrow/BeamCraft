@@ -40,7 +40,7 @@ pub fn execute(args: &[OsString]) -> std::process::ExitCode {
     let lease = match crate::history_cmd::script_lease(&lease_args) {
         Ok(lease) => lease,
         Err((json, _)) => {
-            let _ = crate::session_cmd::print_json(&json);
+            let _ = crate::session_cmd::print_json(&json, false);
             return std::process::ExitCode::from(2);
         }
     };
@@ -154,7 +154,9 @@ fn execute_atomic(
 }
 
 fn print_atomic_result(reply: &Json, exit: u8) -> std::process::ExitCode {
-    if crate::session_cmd::print_json(reply).is_err() {
+    // The only success here is `batch-commit`'s: its reply names a landed revision, so an
+    // over-budget reply must say committed, not rejected (issue 865).
+    if crate::session_cmd::print_json(reply, exit == 0).is_err() {
         return std::process::ExitCode::from(3);
     }
     std::process::ExitCode::from(exit)
@@ -272,7 +274,9 @@ fn script_options(args: &[OsString]) -> Result<ScriptOptions, Refusal> {
 
 /// Reads and shapes the script: a JSON array of command lines, each an array of the
 /// option tokens the one-process CLI would take (first token the command word). Token
-/// values arrive exactly as authored — there is no quoting layer.
+/// values arrive exactly as authored — there is no quoting layer. A token may be a JSON
+/// string, number or boolean: the number's spelling and the boolean's name are the option
+/// text (`#854`), so an author need not quote every dimension.
 fn read_script(path: &str) -> Result<Vec<Vec<String>>, Refusal> {
     let bytes = beamcraft_commands::source_file::read_file(path, MAX_SCRIPT_BYTES)
         .map_err(|e| Refusal::new(e, "the script file could not be read"))?;
@@ -290,9 +294,12 @@ fn read_script(path: &str) -> Result<Vec<Vec<String>>, Refusal> {
             let mut tokens = Vec::with_capacity(items.len());
             for item in items {
                 tokens.push(
-                    item.string()
-                        .map(str::to_owned)
-                        .map_err(|_| invalid_script("a script entry token is not a string"))?,
+                    scalar_token(item)
+                        .ok_or_else(|| {
+                            invalid_script(
+                                "a script entry token must be a string, number or boolean; null and nested values are not option text",
+                            )
+                        })?,
                 );
             }
             if tokens.is_empty() {
@@ -301,6 +308,17 @@ fn read_script(path: &str) -> Result<Vec<Vec<String>>, Refusal> {
             Ok(tokens)
         })
         .collect()
+}
+
+/// The option text of one script token: a string as it stands, a number by its spelling,
+/// a boolean by its name; nothing else is option text.
+fn scalar_token(item: &Json) -> Option<String> {
+    match item {
+        Json::String(text) => Some(text.clone()),
+        Json::Number(spelling) => Some(spelling.clone()),
+        Json::Bool(value) => Some(value.to_string()),
+        _ => None,
+    }
 }
 
 fn invalid_script(message: &'static str) -> Refusal {
@@ -312,7 +330,7 @@ fn print_refusal(refusal: &Refusal) -> std::process::ExitCode {
 }
 
 fn print_reply(reply: &Json, exit: u8) -> std::process::ExitCode {
-    if crate::session_cmd::print_json(reply).is_err() {
+    if crate::session_cmd::print_json(reply, false).is_err() {
         return std::process::ExitCode::from(3);
     }
     std::process::ExitCode::from(exit)
@@ -360,11 +378,29 @@ mod tests {
                 .message
                 .contains("no command")
         );
+        // A number's spelling and a boolean's name are option text (`#854`); a null or a
+        // nested value is not.
+        assert_eq!(
+            script(r#"[["create-plate","--width",300,"--normalize-winding",true]]"#).unwrap(),
+            vec![vec![
+                "create-plate",
+                "--width",
+                "300",
+                "--normalize-winding",
+                "true"
+            ]]
+        );
         assert!(
-            script(r#"[["a",42]]"#)
+            script(r#"[["a",null]]"#)
                 .unwrap_err()
                 .message
-                .contains("string")
+                .contains("string, number or boolean")
+        );
+        assert!(
+            script(r#"[["a",["b"]]]"#)
+                .unwrap_err()
+                .message
+                .contains("string, number or boolean")
         );
         assert!(script("not json").is_err());
     }

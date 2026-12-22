@@ -15,13 +15,14 @@ use beamcraft_engine::drawing::projection::{
 };
 use beamcraft_engine::drawing::{
     CutSide, DEFAULT_SCALE_DENOMINATOR, DetailSpec, DimensionSpec, DraftingGeometry, DraftingSpec,
-    Drawing, DrawingSpec, LayerSpec, LineType, Plane, SectionSpec, SheetFrame, SheetSpec,
-    SourceModelPin, TitleBlock, ViewSpec, print,
+    Drawing, DrawingFont, DrawingSpec, LayerSpec, LineType, MAX_SUBJECTS, Plane, SectionSpec,
+    SheetFrame, SheetSpec, SourceModelPin, TitleBlock, ViewSpec, print,
 };
 use beamcraft_engine::query::feature::FeatureId;
 use beamcraft_host::revision::{ExpectedBase, RevisionStore};
 use beamcraft_host::storage::BlobStore;
 use beamcraft_json::Json;
+use beamcraft_model::digest::ContentDigest;
 use beamcraft_model::error::ErrorCode;
 use beamcraft_model::id::{
     ActorId, DimensionId, DocumentVersionId, DraftingEntityId, DrawingId, DrawingViewId, ElementId,
@@ -29,8 +30,9 @@ use beamcraft_model::id::{
 };
 use beamcraft_model::sheet::{DEFAULT_FRAME_INSET_MM, Sheet};
 use session::Refusal;
+use session::settings::{Settings, default_dir};
 use std::io::Write;
-use std::{collections::BTreeMap, ffi::OsString};
+use std::{collections::BTreeMap, collections::BTreeSet, ffi::OsString};
 
 type Run<T> = Result<T, Refusal>;
 
@@ -39,6 +41,34 @@ fn invalid(message: &'static str) -> Refusal {
         rule_id: None,
         code: ErrorCode::InvalidArgument,
         message,
+    }
+}
+
+/// Resolves the drawing font of an export or a print: an explicit `--font` wins; otherwise
+/// the settings' choice (the bundled Liberation Sans by default) is read from
+/// `--config-dir` or the user's configuration directory, exactly as `create-project` reads
+/// its settings. An export that names its font never reads the settings, so a damaged
+/// settings file cannot block it.
+fn drawing_font(options: &BTreeMap<&str, &str>) -> Run<DrawingFont> {
+    match options.get("--font").copied() {
+        Some(text) => {
+            DrawingFont::parse(text).map_err(|_| invalid("--font must be liberation or arial"))
+        }
+        None => {
+            let dir = options
+                .get("--config-dir")
+                .map(|dir| std::path::PathBuf::from(*dir))
+                .or_else(default_dir);
+            let path = dir.as_deref().ok_or_else(|| {
+                Refusal::new(
+                    ErrorCode::NotFound,
+                    "no configuration directory is known; name one with --config-dir",
+                )
+            })?;
+            let settings =
+                Settings::load(path).map_err(|error| Refusal::new(error.code, error.message))?;
+            Ok(settings.drawing_font)
+        }
     }
 }
 
@@ -138,7 +168,7 @@ fn geometry_json(result: Projection) -> Run<(Json, Json)> {
 }
 
 /// Single-value options plus the repeatable `--drafting`, `--layer`, `--placed-view`,
-/// `--placed-section` and `--placed-detail` values, in caller order.
+/// `--placed-section`, `--placed-detail` and `--subject` values, in caller order.
 struct DocumentOptions<'a> {
     options: BTreeMap<&'a str, &'a str>,
     drafting: Vec<&'a str>,
@@ -146,6 +176,7 @@ struct DocumentOptions<'a> {
     views: Vec<&'a str>,
     sections: Vec<&'a str>,
     details: Vec<&'a str>,
+    subjects: Vec<&'a str>,
 }
 
 fn document_options(args: &[OsString]) -> Run<DocumentOptions<'_>> {
@@ -170,6 +201,7 @@ fn document_options(args: &[OsString]) -> Run<DocumentOptions<'_>> {
     let mut views = Vec::new();
     let mut sections = Vec::new();
     let mut details = Vec::new();
+    let mut subjects = Vec::new();
     for [key, value] in args.as_chunks::<2>().0 {
         match *key {
             "--drafting" => drafting.push(*value),
@@ -177,6 +209,7 @@ fn document_options(args: &[OsString]) -> Run<DocumentOptions<'_>> {
             "--placed-view" => views.push(*value),
             "--placed-section" => sections.push(*value),
             "--placed-detail" => details.push(*value),
+            "--subject" => subjects.push(*value),
             _ if matches!(
                 *key,
                 "--store"
@@ -190,6 +223,8 @@ fn document_options(args: &[OsString]) -> Run<DocumentOptions<'_>> {
                     | "--anchor-b"
                     | "--name"
                     | "--view-title"
+                    | "--views-file"
+                    | "--view"
                     | "--plane"
                     | "--scale"
                     | "--origin"
@@ -210,6 +245,8 @@ fn document_options(args: &[OsString]) -> Run<DocumentOptions<'_>> {
                     | "--sheet"
                     | "--printer"
                     | "--dry-run"
+                    | "--font"
+                    | "--config-dir"
             ) && options.insert(*key, *value).is_none() => {}
             _ => return Err(invalid("unknown or repeated drawing document option")),
         }
@@ -221,6 +258,7 @@ fn document_options(args: &[OsString]) -> Run<DocumentOptions<'_>> {
         views,
         sections,
         details,
+        subjects,
     })
 }
 
@@ -459,7 +497,103 @@ fn document_sheet(options: &BTreeMap<&str, &str>) -> Run<Option<SheetSpec>> {
     }))
 }
 
-fn document_drawing(options: &BTreeMap<&str, &str>, source: SourceModelPin) -> Run<Drawing> {
+/// Parses repeatable `--subject UUID` values into the document's assembly subjects. A
+/// malformed identity is an `INVALID_ID` refusal at the CLI parse; existence and membership
+/// are the resolution-time contract, and every bound is re-checked by engine admission.
+fn subject_ids(values: &[&str]) -> Run<Vec<ElementId>> {
+    values
+        .iter()
+        .map(|value| {
+            ElementId::parse(value).map_err(|_| Refusal {
+                rule_id: None,
+                code: ErrorCode::InvalidId,
+                message: "subject identities must be full canonical UUIDv7",
+            })
+        })
+        .collect()
+}
+
+/// Resolves the drawing's subject set from a model view's filter (fork issue 825, epic 899
+/// item 1). The named view of the views session file admits what the drawn scene shows: kinds
+/// it hides are out, the first override whose filter matches an element decides visibility,
+/// and an element no override matches stays visible. Every override's filter is evaluated over
+/// the store head through the shared filter path — `filter_rule`, `decode_rule`, `Dataset` —
+/// so there is no second evaluation to keep in step. The primary member must be admitted, the
+/// admitted rest must fit the subject cap, and the dataset's manifest digest rides along so
+/// the caller can refuse when the capture pins another head than the filter read.
+fn view_subjects(
+    model_store: &str,
+    views_file: &str,
+    view_selector: &str,
+    primary: &str,
+) -> Run<(Vec<ElementId>, Option<ContentDigest>)> {
+    let primary = ElementId::parse(primary).map_err(|_| Refusal {
+        rule_id: None,
+        code: ErrorCode::InvalidId,
+        message: "the primary member identity must be a full canonical UUIDv7",
+    })?;
+    let book = crate::views_cmd::load(views_file, false)?;
+    let view = book.find(view_selector).ok_or_else(|| {
+        Refusal::new(
+            ErrorCode::NotFound,
+            "no model view of the views file carries that name or identity",
+        )
+    })?;
+    let blobs = BlobStore::new(model_store).map_err(|e| Refusal {
+        rule_id: None,
+        code: e.code(),
+        message: "store root is not usable",
+    })?;
+    let store = RevisionStore::new(blobs);
+    let model = beamcraft_commands::filters::read(&store)?;
+    let mut matched = BTreeMap::new();
+    for override_rule in &view.overrides {
+        let filter = book.filter(&override_rule.filter).ok_or_else(|| {
+            Refusal::new(
+                ErrorCode::NotFound,
+                "an override names a filter the views file does not have",
+            )
+        })?;
+        if matched.contains_key(&filter.name) {
+            continue;
+        }
+        let json = beamcraft_host::views::filter_rule(filter);
+        let rule = beamcraft_commands::filters::decode_rule(&json, &model.schema)?;
+        let ids = beamcraft_commands::filters::query(&model, &rule)?;
+        matched.insert(
+            filter.name.clone(),
+            ids.into_iter().collect::<BTreeSet<_>>(),
+        );
+    }
+    let admitted = beamcraft_engine::views::admitted_by(view, &book, &model.dataset, &matched)
+        .map_err(Refusal::from)?;
+    if admitted.is_empty() {
+        return Err(Refusal::new(
+            ErrorCode::NotFound,
+            "the view admits no element the model carries",
+        ));
+    }
+    if !admitted.contains(&primary) {
+        return Err(Refusal::new(
+            ErrorCode::InvalidArgument,
+            "the primary member is not admitted by the view",
+        ));
+    }
+    let subjects: Vec<ElementId> = admitted.into_iter().filter(|id| *id != primary).collect();
+    if subjects.len() > MAX_SUBJECTS {
+        return Err(Refusal::new(
+            ErrorCode::LimitExceeded,
+            "the view admits more members than a drawing carries beside its primary member",
+        ));
+    }
+    Ok((subjects, model.manifest))
+}
+
+fn document_drawing(
+    options: &BTreeMap<&str, &str>,
+    subjects: Vec<ElementId>,
+    source: SourceModelPin,
+) -> Run<Drawing> {
     let required = |key| {
         options
             .get(key)
@@ -501,7 +635,7 @@ fn document_drawing(options: &BTreeMap<&str, &str>, source: SourceModelPin) -> R
             .to_owned(),
         source,
         member,
-        subjects: Vec::new(),
+        subjects,
         view: ViewSpec {
             id: view_id,
             plane: Plane::parse(options.get("--plane").copied().unwrap_or("front"))
@@ -550,6 +684,18 @@ fn document_json(revision: &DocumentRevision) -> Run<Json> {
             Json::text(revision.drawing.spec().id.to_string()),
         ),
         ("name", Json::text(revision.drawing.spec().name.clone())),
+        (
+            "subjects",
+            Json::Array(
+                revision
+                    .drawing
+                    .spec()
+                    .subjects
+                    .iter()
+                    .map(|subject| Json::text(subject.to_string()))
+                    .collect(),
+            ),
+        ),
         (
             "view",
             Json::object([
@@ -777,6 +923,30 @@ fn run_document(args: &[OsString]) -> Run<Json> {
                         .map_err(|_| invalid("expected head must be UUIDv7"))?,
                 )
             };
+            let resolved = match options.get("--view") {
+                Some(selector) => {
+                    if !parsed.subjects.is_empty() {
+                        return Err(invalid(
+                            "choose either --subject or --view as the drawing's subject source",
+                        ));
+                    }
+                    let views_file = options.get("--views-file").ok_or_else(|| {
+                        invalid("--view needs the views file named with --views-file")
+                    })?;
+                    let primary = options
+                        .get("--id")
+                        .ok_or_else(|| invalid("required drawing document option is missing"))?;
+                    Some(view_subjects(model_path, views_file, selector, primary)?)
+                }
+                None if options.contains_key("--views-file") => {
+                    return Err(invalid("--views-file needs the view named with --view"));
+                }
+                None => None,
+            };
+            let subjects = resolved
+                .as_ref()
+                .map_or_else(|| subject_ids(&parsed.subjects), |(ids, _)| Ok(ids.clone()))?;
+            let expected_filter_head = resolved.map(|(_, manifest)| manifest);
             let revised = capture_drawing(
                 std::path::Path::new(document_path),
                 std::path::Path::new(model_path),
@@ -786,7 +956,18 @@ fn run_document(args: &[OsString]) -> Run<Json> {
                     operation: op,
                     actor,
                 },
-                |pin| document_drawing(options, pin),
+                |pin| {
+                    if let Some(expected) = expected_filter_head
+                        && expected != Some(pin.manifest)
+                    {
+                        return Err(Refusal::new(
+                            ErrorCode::StaleWorkspace,
+                            "the model view's filter was read at another head than the \
+                             captured source",
+                        ));
+                    }
+                    document_drawing(options, subjects, pin)
+                },
             )?;
             document_json(&revised)
         }
@@ -848,10 +1029,12 @@ fn run_document(args: &[OsString]) -> Run<Json> {
                 "pdf" => (Format::Pdf, requested_sheet(options)?),
                 _ => return Err(invalid("format must be svg or pdf")),
             };
-            let bytes = published.export(format, sheet, std::path::Path::new(destination))?;
+            let font = drawing_font(options)?;
+            let bytes = published.export(format, sheet, std::path::Path::new(destination), font)?;
             Ok(Json::object([
                 ("outcome", Json::text("drawing_export")),
                 ("format", Json::text(format.as_str())),
+                ("font", Json::text(font.as_str())),
                 (
                     "drawing_id",
                     Json::text(published.revision.drawing.spec().id.to_string()),
@@ -879,7 +1062,8 @@ fn run_document(args: &[OsString]) -> Run<Json> {
                 Some(_) => return Err(invalid("--dry-run must be true or false")),
             };
             let published = resolve_published(&documents, version)?;
-            let pdf = published.pdf(requested_sheet(options)?)?;
+            let font = drawing_font(options)?;
+            let pdf = published.pdf(requested_sheet(options)?, font)?;
             let spec = published.revision.drawing.spec();
             let job = print::PrintJob {
                 pdf,
@@ -897,6 +1081,7 @@ fn run_document(args: &[OsString]) -> Run<Json> {
                 ("outcome", Json::text("drawing_print")),
                 ("dry_run", Json::Bool(dry_run)),
                 ("printer", printer_json),
+                ("font", Json::text(font.as_str())),
                 ("drawing_id", Json::text(spec.id.to_string())),
                 ("version_id", Json::text(version.to_string())),
                 (

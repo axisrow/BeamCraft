@@ -79,15 +79,17 @@ pub struct Bolt {
 
 /// The authored inputs of an A14.3 bolt group (bolt amendment section 4): two points, a
 /// reference plane with rotation, the position values, the offsets and the authoritative
-/// spacings over a pinned fastener definition addressed by its digest. Every engine decision
-/// (crossing, length) has already run; this library stores, bounds and re-reads the record.
+/// spacings over a pinned fastener definition addressed by its digest, or, for a hole group,
+/// over a hole diameter of its own. Every engine decision (crossing, length) has already run;
+/// this library stores, bounds and re-reads the record.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BoltGroup {
-    /// Full UUIDv7 of every connected part, main part first: 2 to 1024 distinct plates, beams
+    /// Full UUIDv7 of every connected part, main part first: 1 to 1024 distinct plates, beams
     /// or columns.
     pub connects: Vec<String>,
-    /// Content digest of the pinned fastener definition the group places.
-    pub fastener: ContentDigest,
+    /// Content digest of the pinned fastener definition the group places; `None` for a hole
+    /// group (`hole_mode = only`), which places no hardware.
+    pub fastener: Option<ContentDigest>,
     /// World start of the row in millimetres, each component within the coordinate cap.
     pub point1_mm: [f64; 3],
     /// World end of the row.
@@ -108,20 +110,49 @@ pub struct BoltGroup {
     pub spacing_value_mm: f64,
     /// The authoritative distances between neighbouring fasteners, one to 511 values.
     pub spacings_mm: Vec<f64>,
+    /// The distances between neighbouring rows across the row line; empty is one row, and the
+    /// attribute is then absent.
+    pub row_spacings_mm: Vec<f64>,
     /// `auto` or `fixed`.
     pub length_mode: String,
-    /// The resolved shank length in millimetres, one for the whole group.
+    /// The resolved shank length in millimetres, one for the whole group; zero for a hole group.
     pub length_mm: f64,
     /// Whether a washer sits under the head.
     pub washer_under_head: bool,
     /// Whether a washer sits under the nut.
     pub washer_under_nut: bool,
-    /// `generate` or `none` (bolt amendment section 5): whether the group cuts holes in the
-    /// parts it passes through.
+    /// `generate`, `none` or `only` (bolt amendment section 5): whether a bolt group cuts holes
+    /// in the parts it passes through; `only` is a hole group, which names no fastener.
     pub hole_mode: String,
     /// The clearance the generated holes use beyond the nominal diameter; `Some` exactly when
-    /// `hole_mode` is `generate`, `None` reading as the pinned definition's clearance.
+    /// `hole_mode` is `generate`.
     pub hole_clearance_mm: Option<f64>,
+    /// The hole diameter of a hole group (the width of a slotted hole); `Some` exactly when
+    /// `hole_mode` is `only`.
+    pub hole_diameter_mm: Option<f64>,
+    /// Total axial search length centred on the group plane. Absent means automatic.
+    pub cut_depth_mm: Option<f64>,
+    /// `round` or `slotted`; `round` for a group that cuts no hole.
+    pub hole_type: String,
+    /// The overall length of a slotted hole; `Some` exactly when `hole_type` is `slotted`.
+    pub slot_length_mm: Option<f64>,
+    /// `x` (along the row) or `y` (across it); `Some` exactly when `hole_type` is `slotted`.
+    pub slot_axis: Option<String>,
+}
+
+impl BoltGroup {
+    /// Whether the optional attribute `name` is authored for this record.
+    fn authors(&self, name: &str) -> bool {
+        match name {
+            "steel:bolt:fastener" => self.fastener.is_some(),
+            "steel:bolt:holeClearanceMm" => self.hole_clearance_mm.is_some(),
+            "steel:bolt:cutDepthMm" => self.cut_depth_mm.is_some(),
+            "steel:bolt:holeDiameterMm" => self.hole_diameter_mm.is_some(),
+            "steel:bolt:slotLengthMm" => self.slot_length_mm.is_some(),
+            "steel:bolt:slotAxis" => self.slot_axis.is_some(),
+            _ => true,
+        }
+    }
 }
 
 pub(super) const WELD: &[(&str, &str)] = &[
@@ -141,7 +172,8 @@ pub(super) const BOLT: &[(&str, &str)] = &[
     ("steel:bolt:directionMm", "double3"),
     ("bim:connects", "rel"),
 ];
-/// The seventeen authored attributes of an A14.3 bolt group, replaced as a whole.
+/// The authored attributes of an A14.3 bolt group, replaced as a whole; the fastener digest,
+/// the clearance, the hole diameter and the slot are authored only when they apply.
 pub(super) const BOLT_GROUP: &[(&str, &str)] = &[
     ("steel:bolt:fastener", "string"),
     ("steel:bolt:point1Mm", "double3"),
@@ -160,6 +192,12 @@ pub(super) const BOLT_GROUP: &[(&str, &str)] = &[
     ("steel:bolt:washerUnderNut", "bool"),
     ("steel:bolt:holeMode", "token"),
     ("steel:bolt:holeClearanceMm", "double"),
+    ("steel:bolt:rowSpacingsMm", "double[]"),
+    ("steel:bolt:cutDepthMm", "double"),
+    ("steel:bolt:holeDiameterMm", "double"),
+    ("steel:bolt:holeType", "token"),
+    ("steel:bolt:slotLengthMm", "double"),
+    ("steel:bolt:slotAxis", "token"),
 ];
 
 /// A connection takes no material and sits at the identity pose.
@@ -456,7 +494,7 @@ impl ShapeHook for BoltGroup {
     fn attributes(&self) -> Vec<(&'static str, &'static str)> {
         let mut out = vec![("steel:connection:type", "token"), ("bim:connects", "rel")];
         for &(name, ty) in BOLT_GROUP {
-            if name != "steel:bolt:holeClearanceMm" || self.hole_clearance_mm.is_some() {
+            if self.authors(name) {
                 out.push((name, ty));
             }
         }
@@ -470,18 +508,20 @@ impl ShapeHook for BoltGroup {
         // The pinned definition travels by digest: either this batch pins it as a resource or
         // the model already holds it. Either way the stored record must agree with the
         // definition's own values.
-        let spec = fastener_definition(cx.input, cx.prims, b.fastener)?;
-        bolt_group_against(&spec, b)?;
+        if let Some(fastener) = b.fastener {
+            let spec = fastener_definition(cx.input, cx.prims, fastener)?;
+            bolt_group_against(&spec, b)?;
+            cx.reads.insert(Footprint {
+                identity: fastener.to_string(),
+                group: Group::Relationship,
+            });
+        }
         for part in &b.connects {
             cx.reads.insert(Footprint {
                 identity: part.clone(),
                 group: Group::Lifecycle,
             });
         }
-        cx.reads.insert(Footprint {
-            identity: b.fastener.to_string(),
-            group: Group::Relationship,
-        });
         Ok(())
     }
 
@@ -499,7 +539,12 @@ impl ShapeHook for BoltGroup {
                     self.spacing_value_mm,
                     self.length_mm,
                 ])
-                .chain(self.spacings_mm.iter().copied()),
+                .chain(self.spacings_mm.iter().copied())
+                .chain(self.row_spacings_mm.iter().copied())
+                .chain(self.hole_clearance_mm)
+                .chain(self.cut_depth_mm)
+                .chain(self.hole_diameter_mm)
+                .chain(self.slot_length_mm),
         )
     }
 }
@@ -551,18 +596,20 @@ impl ChangeHook for ReplaceBoltGroup {
         bolt_group_connects(&group.connects, &self.id)?;
         bolt_group_values(group)?;
         // A repin in the same batch or the pinned definition the model already holds.
-        let spec = fastener_definition(cx.input, cx.prims, group.fastener)?;
-        bolt_group_against(&spec, group)?;
+        if let Some(fastener) = group.fastener {
+            let spec = fastener_definition(cx.input, cx.prims, fastener)?;
+            bolt_group_against(&spec, group)?;
+            cx.reads.insert(Footprint {
+                identity: fastener.to_string(),
+                group: Group::Relationship,
+            });
+        }
         for part in &group.connects {
             cx.reads.insert(Footprint {
                 identity: part.clone(),
                 group: Group::Lifecycle,
             });
         }
-        cx.reads.insert(Footprint {
-            identity: group.fastener.to_string(),
-            group: Group::Relationship,
-        });
         Ok(())
     }
 
@@ -595,7 +642,7 @@ impl ChangeHook for ReplaceBoltGroup {
     fn attributes(&self) -> Vec<(&'static str, &'static str)> {
         let mut out = vec![("steel:connection:type", "token"), ("bim:connects", "rel")];
         for &(name, ty) in BOLT_GROUP {
-            if name != "steel:bolt:holeClearanceMm" || self.group.hole_clearance_mm.is_some() {
+            if self.group.authors(name) {
                 out.push((name, ty));
             }
         }

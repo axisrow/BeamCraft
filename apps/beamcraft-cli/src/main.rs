@@ -23,9 +23,11 @@ mod assembly_cmd;
 mod attribute_cmd;
 mod bolt_cmd;
 mod bom_cmd;
+mod calc_cmd;
 mod changeset_cmd;
 mod check_cmd;
 mod command_context;
+mod command_control;
 mod compensate_cmd;
 mod construction_cmd;
 mod coordination_cmd;
@@ -36,7 +38,9 @@ mod fastener_cmd;
 mod filters_cmd;
 mod grid_cmd;
 mod history_cmd;
+mod ids_cmd;
 mod ifc_cmd;
+mod import_cmd;
 mod level_cmd;
 mod library_cmd;
 mod numbering_cmd;
@@ -62,7 +66,7 @@ fn main() -> std::process::ExitCode {
     // The steel discipline joins the platform registry first, so every command below reads and
     // authors steel parts; a repeated install is kept, never duplicated.
     steel::layer::install();
-    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    let args = session_cmd::expand_equals_args(std::env::args_os().skip(1).collect::<Vec<_>>());
     if args.len() == 1 && (args.first().is_some_and(|s| s == "--version" || s == "-V")) {
         println!("beamcraft {}", env!("CARGO_PKG_VERSION"));
         return std::process::ExitCode::SUCCESS;
@@ -132,7 +136,7 @@ fn main() -> std::process::ExitCode {
                     ("observed_context", Json::Null),
                     ("diagnostics", Json::Array(vec![])),
                 ]);
-                return print_json(&json, session_cmd::refusal_exit(refusal.code));
+                return print_json(&json, session_cmd::refusal_exit(refusal.code), None);
             }
             let error = HostError::logical(ErrorCode::InvalidArgument);
             let json = Json::object([
@@ -147,13 +151,13 @@ fn main() -> std::process::ExitCode {
                 ("observed_context", Json::Null),
                 ("diagnostics", Json::Array(vec![])),
             ]);
-            return print_json(&json, error.exit_code());
+            return print_json(&json, error.exit_code(), None);
         }
         Some(Route::ExportView) => return export_view(&args),
         Some(Route::ScreenshotView) => {
             let (json, exit) = view_screenshot::execute(&args, None);
             let (json, exit) = check_cmd::with_summary(&args, json, exit);
-            return print_json(&json, exit);
+            return print_json(&json, exit, args.first().and_then(|w| w.to_str()));
         }
         Some(Route::Export) => {
             // The report lists every element, so it can exceed the control-message bounds that
@@ -166,12 +170,12 @@ fn main() -> std::process::ExitCode {
     // under it (U14).
     let _serving = match history_cmd::coordinator_lease(&args) {
         Ok(lease) => lease,
-        Err((json, exit)) => return print_json(&json, exit),
+        Err((json, exit)) => return print_json(&json, exit, None),
     };
     // Dispatch is by registry route only; an unregistered word takes the store-level path, which
     // refuses it.
     let (json, exit) = dispatch(route, &args);
-    print_json(&json, exit)
+    print_json(&json, exit, args.first().and_then(|w| w.to_str()))
 }
 
 /// The one-process dispatch by registry route; the session reuses it per line, so a command
@@ -179,8 +183,26 @@ fn main() -> std::process::ExitCode {
 /// refuses an unregistered word. The seam is here, not around it: both the one-shot CLI and
 /// the session's ordinary command lines answer through this one tail, so a successful
 /// model-store write carries its `checks` summary in either mode (Q03 slice 5).
+///
+/// The control options (`--timeout-ms`, `--cancel-after-ms`) are taken here as well, before
+/// any adapter sees the line, and a command the deadline cancelled names its deadline.
 fn dispatch(route: Option<Route>, args: &[std::ffi::OsString]) -> (Json, u8) {
-    let (json, exit) = match route {
+    match command_control::CommandControl::take(args) {
+        Ok(control) => {
+            // The budget outlives the command's own reply: its checks summary reads the new
+            // revision through the layer engine too.
+            let _budget = control.install();
+            let (json, exit) = dispatch_routed(route, control.args());
+            check_cmd::with_summary(args, control.name_deadline(json), exit)
+        }
+        // A malformed, out-of-bounds or repeated control option.
+        Err(refusal) => report::report(Err(refusal)),
+    }
+}
+
+/// The routes themselves; the control options are already out of `args`.
+fn dispatch_routed(route: Option<Route>, args: &[std::ffi::OsString]) -> (Json, u8) {
+    match route {
         Some(Route::View) => view::execute(args),
         Some(Route::Views) => views_cmd::execute(args),
         Some(Route::Annotation) => annotation_cmd::execute(args),
@@ -188,6 +210,7 @@ fn dispatch(route: Option<Route>, args: &[std::ffi::OsString]) -> (Json, u8) {
         Some(Route::History) => history_cmd::execute(args),
         Some(Route::Reference) => reference_cmd::execute(args),
         Some(Route::Ifc) => ifc_cmd::execute(args),
+        Some(Route::Import) => import_cmd::execute(args),
         Some(Route::Assembly) => assembly_cmd::execute(args),
         Some(Route::Rebase) => rebase_cmd::execute(args),
         Some(Route::Resolve) => resolve_cmd::execute(args),
@@ -203,6 +226,7 @@ fn dispatch(route: Option<Route>, args: &[std::ffi::OsString]) -> (Json, u8) {
         Some(Route::Bolt) => bolt_cmd::execute(args),
         Some(Route::Bom) => bom_cmd::execute(args),
         Some(Route::Check) => check_cmd::execute(args),
+        Some(Route::Calc) => calc_cmd::execute(args),
         Some(Route::Schedule) => schedule_cmd::execute(args),
         Some(Route::Library) => library_cmd::execute(args),
         Some(Route::Fastener) => fastener_cmd::execute(args),
@@ -212,6 +236,7 @@ fn dispatch(route: Option<Route>, args: &[std::ffi::OsString]) -> (Json, u8) {
         Some(Route::Coordination) => coordination_cmd::execute(args),
         Some(Route::Attribute) => attribute_cmd::execute(args),
         Some(Route::Numbering) => numbering_cmd::execute(args),
+        Some(Route::Ids) => ids_cmd::execute(args),
         Some(Route::Plate) => plate_cmd::execute(args),
         // The early returns above already took these four.
         Some(
@@ -225,8 +250,7 @@ fn dispatch(route: Option<Route>, args: &[std::ffi::OsString]) -> (Json, u8) {
             | Route::Script,
         )
         | None => run_store_command(args.to_vec()),
-    };
-    check_cmd::with_summary(args, json, exit)
+    }
 }
 /// Runs a store-level blob or revision command, or refuses an unregistered word.
 fn run_store_command(args: Vec<std::ffi::OsString>) -> (Json, u8) {
@@ -291,11 +315,14 @@ fn export_view(args: &[std::ffi::OsString]) -> std::process::ExitCode {
         }
         view_export::Output::Json(json, exit) => {
             let (json, exit) = check_cmd::with_summary(args, json, exit);
-            print_json(&json, exit)
+            print_json(&json, exit, args.first().and_then(|w| w.to_str()))
         }
     }
 }
-fn print_json(json: &Json, exit: u8) -> std::process::ExitCode {
+/// Prints one JSON reply, or the effect-aware over-budget line when the encoder refuses it:
+/// `word` is the command the reply answers, so a successful write's line can say the write
+/// landed (issue 865).
+fn print_json(json: &Json, exit: u8, word: Option<&str>) -> std::process::ExitCode {
     match json.encode(&Limits::DEFAULT) {
         Ok(bytes) => {
             use std::io::Write;
@@ -304,8 +331,10 @@ fn print_json(json: &Json, exit: u8) -> std::process::ExitCode {
             }
         }
         Err(_) => {
-            println!("{}", report::REPLY_OVER_BUDGET_LINE);
-            return std::process::ExitCode::from(2);
+            let landed = exit == 0 && report::write_word(word);
+            let (line, exit) = report::over_budget_reply(json, landed);
+            println!("{line}");
+            return std::process::ExitCode::from(exit);
         }
     }
     std::process::ExitCode::from(exit)
@@ -439,7 +468,7 @@ fn read_file(path: &str, cap: usize) -> Result<Vec<u8>, HostError> {
 /// `commands`: the registry, with no store involved. It takes no options.
 fn list_commands(tail: &[std::ffi::OsString]) -> std::process::ExitCode {
     match tail {
-        [] => print_json(&beamcraft_commands::registry::listing(), 0),
+        [] => print_json(&beamcraft_commands::registry::listing(), 0, None),
         _ => {
             let error = invalid();
             let json = Json::object([
@@ -449,7 +478,7 @@ fn list_commands(tail: &[std::ffi::OsString]) -> std::process::ExitCode {
                 ("observed_context", Json::Null),
                 ("diagnostics", Json::Array(vec![])),
             ]);
-            print_json(&json, error.exit_code())
+            print_json(&json, error.exit_code(), None)
         }
     }
 }

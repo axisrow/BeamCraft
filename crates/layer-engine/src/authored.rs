@@ -115,16 +115,20 @@ pub const SCHEMA_DESCRIPTOR: &str = concat!(
     "steel:weld:contour=token(none|flush|concave|convex,optional)\n",
     "steel:bolt:diameterMm=double(>0,<=1000);steel:bolt:count=int(1..=512);steel:bolt:pitchMm=double(>0,<=1e6);",
     "steel:bolt:originMm=double3;steel:bolt:directionMm=double3(unit);\n",
-    "bolt group (A14.3)=steel:bolt:fastener=string(sha256);steel:bolt:point1Mm=double3;steel:bolt:point2Mm=double3;",
+    "bolt group (A14.3)=steel:bolt:fastener=string(sha256,optional,absent when holeMode only);steel:bolt:point1Mm=double3;steel:bolt:point2Mm=double3;",
     "steel:bolt:planeNormalMm=double3(unit);steel:bolt:rotationRad=double;steel:bolt:onPlaneMm=double;steel:bolt:depthMm=double;",
     "steel:bolt:offsetStartMm=double;steel:bolt:spacingMode=token(spacings|pitch|offset_end);steel:bolt:spacingValueMm=double;",
-    "steel:bolt:spacingsMm=double[](>0 each);steel:bolt:lengthMode=token(auto|fixed);steel:bolt:lengthMm=double;",
+    "steel:bolt:spacingsMm=double[](>0 each);steel:bolt:lengthMode=token(auto|fixed);steel:bolt:lengthMm=double(0 when holeMode only);",
     "steel:bolt:washerUnderHead=bool;steel:bolt:washerUnderNut=bool;",
-    "steel:bolt:holeMode=token(generate|none);steel:bolt:holeClearanceMm=double(optional,present when generate);",
+    "steel:bolt:holeMode=token(generate|none|only);steel:bolt:holeClearanceMm=double(optional,present when generate);",
+    "steel:bolt:cutDepthMm=double(optional,>0,<=1000000);",
+    "steel:bolt:holeDiameterMm=double(optional,present when only);steel:bolt:holeType=token(round|slotted);",
+    "steel:bolt:slotLengthMm=double(optional,present when slotted);steel:bolt:slotAxis=token(x|y,optional,present when slotted);",
+    "steel:bolt:rowSpacingsMm=double[](optional,>0 each,present when more than one row;rows centred on the line);",
     "the seventeen steel:bolt:fastener attributes or none,",
-    "never mixed with the five A05 attributes;spacings give 2..=512 fasteners\n",
+    "never mixed with the five A05 attributes;spacings times rows give 2..=512 fasteners\n",
     "bim:connects=rel(2 distinct ordered element targets of kind plate|beam|column, main part first;",
-    "2..=1024 for an A14.3 bolt group;source connection)\n",
+    "1..=1024 for an A14.3 bolt group;source connection)\n",
     "grid=/World/Grids/GRD_<uuid7-32>;bim:discipline=token(steel);bim:grid:u|v:mode=token(regular|drawn);expression=string;spanMm=double[];ids=string[];labels=string[];shapes=token[];pointsMm=double[];no authored Geometry or material\n",
     "level=element;bim:elementKind=level;kind=component;bim:elevationMm=double(finite,abs<=1e9);no material or Geometry;placement=identity\n",
     "construction=/World/Construction/CNS_<uuid7-32>;bim:elementKind=construction;kind=component;bim:discipline=token(steel);",
@@ -244,7 +248,11 @@ pub fn pin_accepted(pin: &str) -> Result<bool, Diagnostic> {
     // The two new attributes default to zero on older layers.
     const BEFORE_CORNER_PROFILES: &str =
         "1adf2e03017362cb58d315db3daec11d67f0b3ed0083b7274f560c89c59e86e1";
-    Ok(pin == BEFORE_CORNER_PROFILES || pin == schema_identity()?.digest.to_string())
+    const BEFORE_CUT_DEPTH: &str =
+        "aa6731f71f8df989a83d6cef31487f6227d6845201c6e84e76d99489ec06c720";
+    Ok(pin == BEFORE_CUT_DEPTH
+        || pin == BEFORE_CORNER_PROFILES
+        || pin == schema_identity()?.digest.to_string())
 }
 
 /// Key of the D1 project record in the root layer's `customLayerData`.

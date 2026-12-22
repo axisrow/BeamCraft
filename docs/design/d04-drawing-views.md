@@ -96,3 +96,36 @@ sections and details in document order beside the primary dimension groups, and 
 titles and title block are laid out on the paper they describe. The UI hand-placement of
 views lives in the sheet editor; a native drafting-tool surface stays outside the delivered
 headless scope and is tracked in issue #333.
+
+## Slice 3: the subject resolved from a model view's filter
+
+Baseline: verified fork `master` `3042e173` (2026-12-21), after the assembly-subject slices
+(#830: the subject in the engine, drawn by every view beside the primary member with its
+position mark; #839: the CLI authoring with repeatable `--subject`). This slice is delivery
+item 1 of the upstream drawings epic (#899) as this issue frames it: create a drawing from a
+model view through its view filter. Fork issue 825.
+
+The subject stays the explicit element set; the view filter is an **authoring path that
+resolves to it** at create/refresh time. The document records the resolved set, never the
+filter: freshness stays the document-level source pin, the filter's name becomes no document
+field, and every edit, publish and export contract is untouched. The view's camera and
+display state (plane, projection, span, depth, work area, representation) stays display
+state — it does not become the drawing's basis, and the drawing view keeps the axis-aligned
+D04 contract.
+
+`create-drawing` and `refresh-drawing` take `--views-file FILE --view SELECTOR` as the
+subject source, alternative to repeatable `--subject` (given together, refused). The named
+view of the views session file admits what the drawn scene shows:
+`views::admitted_by` — kinds the view hides are out, the first override whose named filter
+matches an element decides `visible`, an element no override matches stays visible — over
+the model's filter dataset. Every override's filter is evaluated through the shared filter
+path (`filter_rule`, `decode_rule`, `Dataset`), so there is no second evaluation to keep in
+step; a view naming a filter the book lacks refuses instead of silently drawing more members
+than the view shows. The primary member must be admitted (a hidden member cannot anchor the
+drawing), an empty admission refuses, and more than `MAX_SUBJECTS` admitted members beside
+the primary refuse. The admitted rest becomes the subjects in stable element-id order, and
+the reply reports them like every document response. The filter is read at the store head,
+so the dataset's manifest digest is checked against the captured source pin before the
+document commits: a model that moved between the two reads refuses stale instead of drawing
+a half-view. Headless only: the native **Create drawing from view** entry point stays a
+later slice of the epic.

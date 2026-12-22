@@ -22,6 +22,8 @@ fn success() -> Report {
         os: Os::Linux,
         arch: "x86_64".into(),
         scope: Scope::Full,
+        scope_reason: None,
+        cli_tested: true,
         ui_tested: true,
         ui_independent_reason: None,
         rustc: "rustc 1.99.1".into(),
@@ -152,33 +154,69 @@ fn integration_receipt_matches_content_not_the_merge_method_commit_id() {
 }
 
 #[test]
-fn cli_selection_is_whole_package_and_requires_explicit_ui_independence() {
+fn selection_is_whole_package_and_runtime_cli_requires_explicit_independence() {
     assert_eq!(
         Scope::Cli.cargo_args(),
         &["-p", "beamcraft-cli", "-p", "beamcraft-usd-worker"]
     );
     assert_eq!(Scope::Full.cargo_args(), &["--workspace"]);
-    assert!(report::cli_paths([
-        "apps/beamcraft-cli/src/new_command.rs",
-        "apps/beamcraft-cli/tests/new.rs",
-        "docs/design/new.md"
-    ]));
+    assert_eq!(Scope::Ui.cargo_args(), &["-p", "beamcraft-ui"]);
+    let cli = "apps/beamcraft-cli/tests/new.rs";
+    let runtime = "apps/beamcraft-cli/src/new_command.rs";
+    let reason = Some("Console-only command; no UI options or JSON changed");
+    assert_eq!(report::selection([runtime], None).0, Scope::Full);
+    assert_eq!(report::selection([runtime], Some(" ")).0, Scope::Full);
+    let (automatic, why) = report::selection(
+        [
+            cli,
+            "apps/beamcraft-cli/src/help/member.rs",
+            "docs/design/new.md",
+        ],
+        None,
+    );
+    assert_eq!(automatic, Scope::Cli);
+    assert_eq!(report::selection([runtime], Some(why)).0, Scope::Full);
+    assert_eq!(report::selection([runtime, cli], reason).0, Scope::Cli);
+    let ui = "apps/beamcraft-ui/src/app.rs";
+    assert_eq!(
+        report::selection([ui, "apps/beamcraft-ui/tests/new.rs", "README.md"], None).0,
+        Scope::Ui
+    );
     for shared in [
         "Cargo.lock",
         "Cargo.toml",
         "apps/beamcraft-cli/Cargo.toml",
         "crates/model/src/lib.rs",
-        "apps/beamcraft-ui/src/app.rs",
+        "apps/beamcraft-ui/src/main.rs",
+        "apps/beamcraft-ui/src/command.rs",
+        "apps/beamcraft-ui/src/new.rs",
+        "apps/beamcraft-cli/src/main.rs",
+        "apps/beamcraft-cli/src/view_screenshot.rs",
+        "apps/beamcraft-cli/src/report.rs",
+        "apps/beamcraft-cli/src/options.json",
+        "tools/test-gate/src/main.rs",
+        ".github/workflows/ci.yml",
         ".config/nextest.toml",
         "docs/contracts/protocol.md",
         "CLAUDE.md",
     ] {
-        assert!(
-            !report::cli_paths(["apps/beamcraft-cli/src/new.rs", shared]),
+        assert_eq!(
+            report::selection([cli, shared], reason).0,
+            Scope::Full,
+            "{shared}"
+        );
+        assert_eq!(
+            report::selection([ui, shared], reason).0,
+            Scope::Full,
             "{shared}"
         );
     }
-    assert!(!report::cli_paths(["docs/development.md"]));
+    assert_eq!(report::selection([cli, ui], reason).0, Scope::Full);
+    assert_eq!(
+        report::selection(["docs/development.md"], None).0,
+        Scope::Full
+    );
+    assert_eq!(report::selection([], None).0, Scope::Full);
     let mut r = success();
     r.scope = Scope::Cli;
     r.ui_tested = false;
@@ -187,6 +225,32 @@ fn cli_selection_is_whole_package_and_requires_explicit_ui_independence() {
         Some("Only an independent console command changed; UI replies are unchanged.".into());
     r.validate().unwrap();
     assert!(!github::select(&r, "test/repo").unwrap().local_ui_tested);
+}
+
+#[test]
+fn ui_scope_requires_companions_but_does_not_claim_cli_test_coverage() {
+    let mut r = success();
+    r.scope = Scope::Ui;
+    r.scope_reason = Some("Only UI presentation or tests changed".into());
+    r.cli_tested = false;
+    assert!(r.validate().is_err());
+    let mut stage = r.stages[0].clone();
+    stage.name = "ui-binaries".into();
+    r.stages.push(stage);
+    let plan = github::select(&r, "test/repo").unwrap();
+    assert!(plan.local_ui_tested && !plan.local_cli_tested);
+    assert_eq!(plan.scope, Scope::Ui);
+    r.cli_tested = true;
+    assert!(r.validate().is_err());
+    r.cli_tested = false;
+    r.stages.last_mut().unwrap().exit_code = 1;
+    assert!(r.validate().is_err());
+    let mut legacy = serde_json::to_value(success()).unwrap();
+    legacy.as_object_mut().unwrap().remove("cli_tested");
+    serde_json::from_value::<Report>(legacy)
+        .unwrap()
+        .validate()
+        .unwrap();
 }
 
 #[test]

@@ -7,7 +7,7 @@ use crate::bolt::{
     normalize_group_plane, pinned_fastener, update_bolt_group,
 };
 use crate::definition::DefinitionRecord;
-use crate::library::open_fastener_lookup;
+use crate::library::{open_fastener_lookup, project_library_chain};
 use crate::project::creation::fresh_id;
 use beamcraft_host::{control::Control, revision::NoFault};
 use beamcraft_model::{ErrorCode, id::ElementId};
@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use session::Refusal;
 use std::path::{Path, PathBuf};
 use steel::model::command::{CreateBoltGroup, UpdateBoltGroup};
+use steel::model::fastener::HoleMode;
 
 // Preserve the limits of the native fastener and group selectors.
 const LIST_LIMIT: usize = 200;
@@ -22,17 +23,43 @@ const LIST_LIMIT: usize = 200;
 /// One fastener library entry by its exact designation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LibraryFastener {
-    /// Local library file.
+    /// Local library file; empty resolves the designation through the project's catalogue
+    /// (its environment's fastener libraries, the firm's and the built-in default bolts).
     pub library: String,
     /// Designation as written in the library.
     pub designation: String,
+    /// The project that owns the catalogue an empty `library` resolves through.
+    #[serde(default)]
+    pub store: Option<PathBuf>,
+}
+
+/// One bolt of the project's catalogue, as the bench's standard and size choices list it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CatalogueFastener {
+    /// Library that won the project lookup.
+    #[serde(default)]
+    pub library_id: String,
+    /// Validated dimensions from the same snapshot as the designation.
+    #[serde(default)]
+    pub definition: Option<PinnedFastener>,
+    /// The designation the group is created with.
+    pub designation: String,
+    /// The standard the entry follows, when it names one.
+    pub standard: Option<String>,
+    /// The strength grade, when the entry names one.
+    pub grade: Option<String>,
+    /// The nominal thread diameter in millimetres.
+    pub nominal_diameter_mm: f64,
+    /// The content digest of the definition the entry pins, so a placed group finds its entry.
+    pub digest: Option<String>,
 }
 
 /// Whether to place a group or edit a placed group.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BoltEdit {
-    /// Place a group with a definition from the named library.
-    Create(LibraryFastener),
+    /// Place a group with a definition from the named library, or a hole group (`None`), which
+    /// names no fastener and cuts holes of its own diameter.
+    Create(Option<LibraryFastener>),
     /// Edit a placed group, optionally replacing its pinned definition.
     Update {
         /// Placed group identity.
@@ -66,6 +93,19 @@ pub fn list_fasteners_at(
 ) -> Result<Vec<String>, Failure> {
     match exchange(worker, Request::ListFasteners { library }, Some(control))? {
         (Reply::FastenerNames(names), bundle) if bundle.is_empty() => Ok(names),
+        _ => Err(malformed()),
+    }
+}
+
+/// Lists the bolts of a project's catalogue: its environment's fastener libraries, the firm's
+/// and the built-in default bolts, one entry per designation.
+pub fn fastener_catalogue_at(
+    worker: &Path,
+    store: PathBuf,
+    control: &Control,
+) -> Result<Vec<CatalogueFastener>, Failure> {
+    match exchange(worker, Request::FastenerCatalogue { store }, Some(control))? {
+        (Reply::FastenerCatalogue(entries), bundle) if bundle.is_empty() => Ok(entries),
         _ => Err(malformed()),
     }
 }
@@ -139,7 +179,48 @@ pub(super) fn list_fasteners(library: &str) -> Result<(Reply, Vec<u8>), Refusal>
     Ok((Reply::FastenerNames(names), Vec::new()))
 }
 
-fn library_definition(query: &LibraryFastener) -> Result<DefinitionRecord, Refusal> {
+pub(super) fn fastener_catalogue(store: &Path) -> Result<(Reply, Vec<u8>), Refusal> {
+    steel::layer::install();
+    let chain = project_library_chain(store, None)?;
+    let entries = chain
+        .fastener_lookup
+        .iter()
+        .flat_map(|lookup| lookup.effective())
+        .filter_map(|(source, entry)| match &entry.record {
+            DefinitionRecord::Fastener { spec } => {
+                let definition = PinnedFastener::from_record(&entry.record).ok();
+                Some(CatalogueFastener {
+                    library_id: source.library.info.id.clone(),
+                    digest: definition.as_ref().map(|value| value.digest.to_string()),
+                    definition,
+                    designation: entry.designation.clone(),
+                    standard: spec.standard.clone(),
+                    grade: spec.grade.clone(),
+                    nominal_diameter_mm: spec.nominal_diameter_mm,
+                })
+            }
+            _ => None,
+        })
+        .take(LIST_LIMIT)
+        .collect();
+    Ok((Reply::FastenerCatalogue(entries), Vec::new()))
+}
+
+fn library_definition(
+    query: &LibraryFastener,
+    store: Option<&Path>,
+) -> Result<DefinitionRecord, Refusal> {
+    if query.library.trim().is_empty() {
+        let store = query.store.as_deref().or(store).ok_or_else(|| {
+            Refusal::new(ErrorCode::InvalidArgument, "name a library or a project")
+        })?;
+        let chain = project_library_chain(store, None)?;
+        let lookup = chain.fastener_lookup.ok_or_else(|| {
+            Refusal::new(ErrorCode::NotFound, "the project catalogue lists no bolts")
+        })?;
+        let (_, entry) = lookup.find(&query.designation)?;
+        return Ok(entry.record.clone());
+    }
     let lookup = open_fastener_lookup(&query.library)?;
     let (_, entry) = lookup.find(&query.designation)?;
     Ok(entry.record.clone())
@@ -147,7 +228,7 @@ fn library_definition(query: &LibraryFastener) -> Result<DefinitionRecord, Refus
 
 pub(super) fn read_fastener(query: &LibraryFastener) -> Result<(Reply, Vec<u8>), Refusal> {
     steel::layer::install();
-    let fastener = PinnedFastener::from_record(&library_definition(query)?)?;
+    let fastener = PinnedFastener::from_record(&library_definition(query, None)?)?;
     Ok((Reply::PinnedFastener(Box::new(fastener)), Vec::new()))
 }
 
@@ -168,6 +249,18 @@ pub(super) fn list_groups(store: &Path) -> Result<(Reply, Vec<u8>), Refusal> {
     };
     let revision = stamp(&store)?;
     let mut groups = bolt_groups(&store)?;
+    groups.truncate(LIST_LIMIT);
+    if groups.iter().any(|group| group.spec.fastener.is_some()) {
+        let definitions = crate::definition::head_definitions(&store)?;
+        for group in &mut groups {
+            group.pinned = group
+                .spec
+                .fastener
+                .and_then(|digest| definitions.get(&digest))
+                .map(PinnedFastener::from_record)
+                .transpose()?;
+        }
+    }
     let key = |revision: &Option<crate::catalog::Revision>| {
         revision.as_ref().map(|r| (r.manifest.clone(), r.sequence))
     };
@@ -177,7 +270,6 @@ pub(super) fn list_groups(store: &Path) -> Result<(Reply, Vec<u8>), Refusal> {
             "the model changed; reload the properties",
         ));
     }
-    groups.truncate(LIST_LIMIT);
     Ok((
         Reply::BoltGroups(BoltGroupListing { groups, revision }),
         Vec::new(),
@@ -191,8 +283,13 @@ pub(super) fn commit(mut request: EditBoltGroup) -> Result<(Reply, Vec<u8>), Ref
     request.input.plane_normal_mm = normalize_group_plane(request.input.plane_normal_mm)?;
     let (id, change) = match request.edit {
         BoltEdit::Create(query) => {
-            let definition = library_definition(&query)?;
-            let fastener = PinnedFastener::from_record(&definition)?;
+            let definition = query
+                .map(|query| library_definition(&query, Some(&request.store)))
+                .transpose()?;
+            let fastener = definition
+                .as_ref()
+                .map(PinnedFastener::from_record)
+                .transpose()?;
             let id = ElementId::from_uuid(fresh_id()?);
             let command = CreateBoltGroup {
                 new_id: id,
@@ -201,7 +298,13 @@ pub(super) fn commit(mut request: EditBoltGroup) -> Result<(Reply, Vec<u8>), Ref
             };
             (
                 id,
-                create_bolt_group(&store, &context, &command, &definition, &mut NoFault)?,
+                create_bolt_group(
+                    &store,
+                    &context,
+                    &command,
+                    definition.as_ref(),
+                    &mut NoFault,
+                )?,
             )
         }
         BoltEdit::Update { target, repin } => {
@@ -211,11 +314,16 @@ pub(super) fn commit(mut request: EditBoltGroup) -> Result<(Reply, Vec<u8>), Ref
                 .ok_or_else(|| {
                     Refusal::new(ErrorCode::NotFound, "no bolt group has this identity")
                 })?;
+            // `only` turns the group into a hole group, which pins no definition.
             let definition = match repin {
-                Some(query) => library_definition(&query)?,
+                _ if request.input.hole_mode == Some(HoleMode::Only) => None,
+                Some(query) => Some(library_definition(&query, Some(&request.store))?),
                 None => pinned_fastener(&store, &group.spec)?,
             };
-            let fastener = PinnedFastener::from_record(&definition)?;
+            let fastener = definition
+                .as_ref()
+                .map(PinnedFastener::from_record)
+                .transpose()?;
             let command = UpdateBoltGroup {
                 target_id: target,
                 name: Some(request.name),
@@ -223,7 +331,13 @@ pub(super) fn commit(mut request: EditBoltGroup) -> Result<(Reply, Vec<u8>), Ref
             };
             (
                 target,
-                update_bolt_group(&store, &context, &command, &definition, &mut NoFault)?,
+                update_bolt_group(
+                    &store,
+                    &context,
+                    &command,
+                    definition.as_ref(),
+                    &mut NoFault,
+                )?,
             )
         }
     };

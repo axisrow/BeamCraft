@@ -11,7 +11,8 @@ the source parameters, shape and quantities stay as they were; the IDs are indep
 ## What is implemented
 
 ```text
-beamcraft copy-element --store ROOT --id SOURCE_UUID [--name TEXT] [--offset X,Y,Z] [--new-id UUID]
+beamcraft copy-element --store ROOT --id UUID[,UUID...] [--name TEXT] [--offset X,Y,Z]
+  [--new-id UUID[,UUID...]]
   [--op-id UUID] [--revision-id UUID] [--actor-id UUID] [--project-id UUID] [--workspace-id UUID]
   model::CopyElement --> engine::copy builds the copy's authored state (fresh id, label, placement
   plus offset; every shape input, profile and material by value) --> footprint check --> U06/U07 commit
@@ -22,6 +23,7 @@ beamcraft copy-element --store ROOT --id SOURCE_UUID [--name TEXT] [--offset X,Y
 | `beamcraft_model::command` | `CopyElement { source_id, new_id, name, offset_mm }`: equal identities are `DUPLICATE_ID`, label rule, offset finite and within the coordinate cap; fingerprint. |
 | `beamcraft_engine::copy` | `copy_plate`, `copy_member`: the copy's authored state; the resulting placement is re-validated (`LIMIT_EXCEEDED` out of range). |
 | `beamcraft_engine::footprint` | `Footprint::for_copy`: writes what `CreatePlate` writes for the new id; reads the new id's lifecycle, the source's lifecycle and authored groups, and the pinned profile and material. The source is never written. |
+| `beamcraft_commands::copy` | `copy_selection`: several parts copied at one offset in one revision and one undo step; every A14.3 bolt or hole group whose connected parts are all copied is copied onto the copies, and a part copied without all of its group's parts loses that group's owned holes. Connection identities passed alongside parts are not copied on their own. |
 | `beamcraft_commands::copy` | `copy_element` for plates and members: replay by `op_id`, `OP_ID_REUSE`, `DUPLICATE_ID`, `NOT_FOUND`; the layer engine's observed writes are checked against the footprint; the strict verifier re-checks the copy's mesh and stored records. |
 
 ## Decisions

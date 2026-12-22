@@ -294,7 +294,11 @@ only if the host flags it "not exact"; it never receives engineering quantities.
 
 ## 4. Tolerance and degeneracy policy
 
-All constants carry integer `tolerance_policy` version 3. The algorithm version is 3
+All constants carry integer `tolerance_policy` version 4. Version 4 is the recorded 0.1 mm
+modeling tolerance (the maintainer decision of 2026-12-13 on upstream #769): the default
+chord deviation of a curved member moved from 0.05 mm to 0.1 mm, which changes the
+certified output of identical authored inputs, so the policy is versioned and every shape
+key and measurement key of version 3 reads stale. The algorithm version is 3
 because local-size scaling changes geometry admission; feature and mesh layout versions stay
 1. Changing any constant raises that version and therefore every shape key (section 7).
 
@@ -405,9 +409,12 @@ small bodies, and the relative term grows only with the body's own size inside e
    about `Z`. In exact arithmetic, let `r = sqrt(Z_x^2 + Z_y^2)` and `n = sqrt(1 - Z_y^2)`. Then
    `cos(theta) = -Z_y*Z_z/(r*n)` and `sin(theta) = Z_x/(r*n)`. For tilts from local +Z:
 
-   | Tilt toward | Exact branch rotation | |-------------|-----------------------| | +Y | 180
-   degrees (half turn) | | -Y | 0 degrees (no roll jump on this meridian) | | +X | +90 degrees
-   (quarter turn) | | -X | -90 degrees (quarter turn) |
+   | Tilt toward | Exact branch rotation |
+   |-------------|-----------------------|
+   | +Y | 180 degrees (half turn) |
+   | -Y | 0 degrees |
+   | +X | +90 degrees (quarter turn) |
+   | -X | -90 degrees (quarter turn) |
 
    These angles hold on either side of the threshold and give the one-sided limiting roll
    differences there. Frames on distinct finite axes also differ in axis direction, so their
@@ -417,6 +424,12 @@ small bodies, and the relative term grows only with the body's own size inside e
    orientation. Optional `roll_rad` is the
    explicit section rotation about that default frame's +Z. Other orientation belongs to the element
    placement. No up-vector or hidden roll preset exists.
+
+   For a column from `(0, 0, 0)` to `(1, 0, 3000)` mm, the default section X axis points along
+   global +Y. To align the section in plan as for a plumb column, use
+   `create-member --start 0,0,0 --end 1,0,3000 --kind column --roll -1.5707963267948966` with
+   the store and section options. The roll is −π/2 radians about the inclined member axis.
+   See the [reproduction in #864](https://github.com/Apibim-com/BeamCraft/issues/864#issuecomment-7628764780).
 4. The kernel never snaps, welds or merges vertices, and never heals geometry. Vertices are distinct
    by construction, not by a tolerance test, and every box edge is at least `eps_dim` long after the
    range checks.
@@ -670,7 +683,7 @@ are disjoint from the geometry inputs; their preimage is the viewport's.
    plate, 2 member), then for a plate a u16 point count, each ordered point's three f64 components
    and f64 thickness; for a member the six f64 of `p1, p2`, f64 `roll_rad` (omitted means zero), a
    section kind byte (1 rectangle) and f64 width/height; then four u16 big-endian: `algorithm`,
-   `tolerance_policy`, `feature_id_rule`, `mesh_layout` (3, 3, 1, 1).
+   `tolerance_policy`, `feature_id_rule`, `mesh_layout` (3, 4, 1, 1).
    It excludes placement, density, material, label, appearance, camera, ElementId and the profile
    resource digest (two profiles with the same dimensions give the same geometry; the digest stays
    in the F04 footprint instead). A body with operation records uses a distinct body kind byte and
@@ -679,7 +692,7 @@ are disjoint from the geometry inputs; their preimage is the viewport's.
 2. **World-measurement key**: everything measured in world space. Preimage: `BCGEO-WORLD` + `0x00`,
    the 32 raw bytes of the shape key, the three f64 of `translation_mm`, the four f64 of the
    canonical quaternion (section 4), then u16 `algorithm` and `tolerance_policy`. The version pair
-   is (3, 3). It excludes density, label, appearance and camera.
+   is (3, 4). It excludes density, label, appearance and camera.
 3. **Presentation key**: how an element is shown. Inputs: the resolved display appearance reference
    (digest), visibility and the camera description of the view. It contains no shape, placement or
    physical-material input. It is computed by the presentation layer and

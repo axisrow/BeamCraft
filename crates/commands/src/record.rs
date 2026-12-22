@@ -5,11 +5,14 @@
 //! revision pipeline as the annotation commands.
 //!
 //! A record is an authored element of kind `record` with no engineering body: a declared
-//! joint intent or the gap requirement of one declared weld connection. Nothing in the
-//! check harness writes records; only this explicit command creates them, and only
-//! `delete-element` removes them. The declared scope and connection ids are stored
-//! verbatim and may point at elements that stop existing later — the check reports such a
-//! record as `target_unresolved` (contract section 4.3), and nothing auto-retargets it.
+//! joint intent, the gap requirement of one declared weld connection, the corner-cut
+//! requirement of one rib corner, or a value derived by a pinned calculator rule (contract
+//! section 15.5). Nothing in the check harness writes records; only this explicit command
+//! creates them, and only `delete-element` removes them. The declared scope and connection ids
+//! are stored verbatim and may point at elements that stop existing later — the check reports
+//! such a record as `target_unresolved` (contract section 4.3), and nothing auto-retargets it.
+//! A derived value is admitted by the calculator before it is stored: the product re-checks the
+//! number the agent computed (issue 858).
 use crate::assembly::read_prims;
 use crate::plate::{check_footprint, prior_op_with, replay_summary};
 use crate::publication::{PublishRequest, changed_layers, publish_revision};
@@ -23,12 +26,13 @@ use beamcraft_model::command::CommandError;
 use beamcraft_model::digest::ContentDigest;
 use beamcraft_model::error::ErrorCode;
 use beamcraft_model::id::ElementId;
-use beamcraft_model::record::{CreateRecord, Record};
+use beamcraft_model::record::{CreateRecord, DerivedMeasure, Record, RecordPayload};
 use session::Refusal;
 use session::pipeline::{
     Base, RevisionSummary, base_of, control, host_uuid, integrity, load_base, open_base, summarize,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use steel::engine::calc::Derived;
 use steel::engine::transaction::PriorOp;
 
 /// Trusted context for a record creation, using the same identities as level creation.
@@ -125,9 +129,46 @@ fn replay(
     Ok(None)
 }
 
+/// The calculator's verdict on the derivation a derived requirement rests on (contract section
+/// 15.5): the rule is pinned, the inputs are its own and complete, the result is one of its
+/// lengths or points, the recorded value has that form, and it is the value the rule derives.
+/// Nothing for any other kind of record. The command adapter reports the calculator's own words;
+/// [`create_record`] refuses the same derivation with a fixed message, so the engine API keeps
+/// the guarantee on its own.
+pub fn derivation(record: &Record) -> Result<(), steel::engine::calc::Refused> {
+    match &record.payload {
+        RecordPayload::DerivedRequirement(derived) => steel::engine::calc::verified(
+            &derived.rule,
+            &derived.inputs,
+            &derived.result,
+            match derived.measure {
+                DerivedMeasure::Extent { required_mm, .. } => Derived::Length(required_mm),
+                DerivedMeasure::Point { required, .. } => Derived::Point(required),
+            },
+        ),
+        _ => Ok(()),
+    }
+}
+
+/// What the calculator's refusal of a recorded derivation is at this engine API, where a
+/// refusal carries a fixed message. The command adapter gives the calculator's own words.
+fn derivation_refused(refused: steel::engine::calc::Refused) -> Refusal {
+    let message = match refused.code {
+        ErrorCode::NotFound => {
+            "no calculator rule is pinned under this id, and a derived value rests on a pinned rule"
+        }
+        ErrorCode::LimitExceeded => "a derived value takes at most 24 inputs",
+        ErrorCode::InvalidArgument => {
+            "the calculator refuses the recorded rule, inputs, result or value"
+        }
+        _ => "the pinned rule derives no value from the recorded inputs",
+    };
+    Refusal::new(refused.code, message)
+}
+
 /// Create a record atomically, or replay the exact prior creation under the same operation
 /// id. The declared ids are stored verbatim; their existence is not required here and is
-/// judged at check time.
+/// judged at check time. A derived value is re-derived by its recorded rule and inputs first.
 pub fn create_record(
     store: &RevisionStore,
     context: &RecordContext,
@@ -135,6 +176,7 @@ pub fn create_record(
     hook: &mut dyn CommitHook,
 ) -> Result<RecordChange, Refusal> {
     command.validate_arguments()?;
+    derivation(&command.record).map_err(derivation_refused)?;
     let fingerprint = command.content_fingerprint()?;
     if let Some(replayed) = replay(store, context, fingerprint)? {
         return Ok(replayed);
@@ -214,4 +256,40 @@ pub fn create_record(
         changed_layers,
         records: records(store)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refused_derivation_keeps_its_code_and_a_fixed_message() {
+        for (code, message) in [
+            (
+                ErrorCode::NotFound,
+                "no calculator rule is pinned under this id",
+            ),
+            (
+                ErrorCode::LimitExceeded,
+                "a derived value takes at most 24 inputs",
+            ),
+            (
+                ErrorCode::InvalidArgument,
+                "the calculator refuses the recorded rule, inputs",
+            ),
+            (
+                ErrorCode::DependencyUnavailable,
+                "the pinned rule derives no value from the recorded inputs",
+            ),
+        ] {
+            let refusal = derivation_refused(steel::engine::calc::Refused {
+                code,
+                message: "the calculator's own words".to_owned(),
+                missing_inputs: vec!["h".to_owned()],
+            });
+            assert_eq!(refusal.code, code);
+            assert!(refusal.message.starts_with(message), "{}", refusal.message);
+            assert!(refusal.rule_id.is_none());
+        }
+    }
 }

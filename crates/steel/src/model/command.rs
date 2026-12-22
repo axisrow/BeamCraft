@@ -1756,6 +1756,77 @@ impl HoleSpec {
     }
 }
 
+/// The authoritative clockwise polygon of a slotted hole (bolt amendment section 5): two half
+/// circles of `width_mm` whose centres lie `length_mm - width_mm` apart on the line through
+/// `centre_mm` along the unit `direction`, joined by straight sides. Each half circle carries
+/// half the segments of the round hole of the same width ([`HoleSpec::polygon`]), so a slot is
+/// as fine as its round hole. A non-finite value, a width outside the round table, a direction
+/// that is not a unit vector or a length not longer than the width is refused.
+pub fn slotted_hole_polygon(
+    centre_mm: [f64; 2],
+    direction: [f64; 2],
+    width_mm: f64,
+    length_mm: f64,
+) -> Result<Vec<[f64; 2]>, CommandError> {
+    let values = [
+        centre_mm[0],
+        centre_mm[1],
+        direction[0],
+        direction[1],
+        width_mm,
+        length_mm,
+    ];
+    if values.iter().any(|v| !v.is_finite()) {
+        return Err(
+            CommandError::new(ErrorCode::NonFiniteNumber, "hole", "value is not finite")
+                .with_rule("DV-ATTR-003"),
+        );
+    }
+    let norm = direction[0].hypot(direction[1]);
+    if (norm - 1.0).abs() > 1e-9 || width_mm <= 0.0 || length_mm <= width_mm {
+        return Err(CommandError::new(
+            ErrorCode::InvalidArgument,
+            "hole",
+            "a slot has a unit direction and a length longer than its width",
+        ));
+    }
+    let radius = width_mm / 2.0;
+    let index = ROUND_HOLE_RADIUS_LIMITS
+        .iter()
+        .position(|limit| radius <= *limit)
+        .ok_or_else(|| {
+            CommandError::new(
+                ErrorCode::UnsupportedGeometry,
+                "hole.radius",
+                "the radius needs more than 256 segments",
+            )
+        })?;
+    let half = (16 + 4 * index) / 2;
+    let reach = (length_mm - width_mm) / 2.0;
+    let (u, w) = (direction, [-direction[1], direction[0]]);
+    let mut polygon = Vec::with_capacity(2 * (half + 1));
+    // Clockwise: the far end's half circle from +w down through +u to -w, then the near end's
+    // from -w down through -u to +w; the straight sides close between them.
+    for (sign, start) in [
+        (1.0, core::f64::consts::FRAC_PI_2),
+        (-1.0, -core::f64::consts::FRAC_PI_2),
+    ] {
+        let end = [
+            centre_mm[0] + sign * reach * u[0],
+            centre_mm[1] + sign * reach * u[1],
+        ];
+        for k in 0..=half {
+            let theta = start - core::f64::consts::PI * (k as f64) / (half as f64);
+            let (sin, cos) = theta.sin_cos();
+            polygon.push([
+                end[0] + radius * (cos * u[0] + sin * w[0]),
+                end[1] + radius * (cos * u[1] + sin * w[1]),
+            ]);
+        }
+    }
+    Ok(polygon)
+}
+
 /// What one through-cut record of a plate authors (A13): a fastener hole (A04), a polygon
 /// cut or a part cut. All three replay through the same certified kernel subtraction and
 /// share the per-element ordinal counter and the `cut:f.h<ordinal>` wall ids; the kind
@@ -3550,13 +3621,12 @@ pub enum BoltLength {
 /// of the first lies at `point1 + on_plane * y + depth * z` and the shank runs along `+z`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BoltGroupInputs {
-    /// Connected parts: 2 to [`MAX_RELATIONSHIP_TARGETS`] distinct plates, beams or columns,
+    /// Connected parts: 1 to [`MAX_RELATIONSHIP_TARGETS`] distinct plates, beams or columns,
     /// the main part first. Every part must be crossed by the axis of at least one fastener.
     pub parts: Vec<ElementId>,
-    /// Content digest of the pinned fastener definition the group places.
-    pub fastener_digest: ContentDigest,
-    /// The complete definition the digest pins, re-admitted by the engine.
-    pub fastener: FastenerSpec,
+    /// The pinned fastener definition the group places; `None` is a hole group, which cuts
+    /// holes of its own diameter and places no hardware.
+    pub fastener: Option<GroupFastener>,
     /// World start of the row in millimetres.
     pub point1_mm: [f64; 3],
     /// World end of the row; distinct from `point1_mm`.
@@ -3574,6 +3644,10 @@ pub struct BoltGroupInputs {
     pub offset_start_mm: f64,
     /// The spacings or the generator that expands to them.
     pub spacing: BoltSpacing,
+    /// The distances between neighbouring rows across the row line (the group's `y`), in
+    /// millimetres: empty is one row on the line; `n` values give `n + 1` rows centred on it.
+    /// Every row repeats the fasteners along `x`.
+    pub row_spacings_mm: Vec<f64>,
     /// Washer under the head; `None` takes the definition's preference.
     pub washer_under_head: Option<bool>,
     /// Washer under the nut; `None` takes the definition's preference.
@@ -3584,41 +3658,76 @@ pub struct BoltGroupInputs {
     /// `None` takes the definition's own `hole_mode`.
     pub hole_mode: Option<crate::model::fastener::HoleMode>,
     /// The clearance the generated holes use beyond the nominal diameter, in millimetres;
-    /// `None` takes the definition's `hole_clearance_mm`.
+    /// `None` takes the definition's `hole_clearance_mm`. A hole group carries none.
     pub hole_clearance_mm: Option<f64>,
+    /// The hole diameter of a hole group in millimetres (the width of a slotted hole); required
+    /// without a fastener and refused with one, whose holes are `nominal + clearance`.
+    pub hole_diameter_mm: Option<f64>,
+    /// Total axial search length centred on the group plane. Absent means automatic.
+    pub cut_depth_mm: Option<f64>,
+    /// The shape of the generated holes: round, or slotted along or across the row.
+    pub hole_type: crate::model::fastener::HoleType,
+}
+
+/// The fastener definition a bolt group pins: its content digest and the complete values the
+/// digest names, re-admitted by the engine.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroupFastener {
+    /// Content digest of the pinned definition.
+    pub digest: ContentDigest,
+    /// The complete definition the digest pins.
+    pub spec: FastenerSpec,
 }
 
 impl BoltGroupInputs {
-    /// The hole mode the group follows: the command's own setting, or the definition's
-    /// preference (bolt amendment section 5: `generate` is a bolt's default, `none` a screw's).
+    /// The hole mode the group follows: `only` for a hole group, else the command's own
+    /// setting or the definition's preference (bolt amendment section 5: `generate` is a
+    /// bolt's default, `none` a screw's).
     pub fn resolved_hole_mode(&self) -> crate::model::fastener::HoleMode {
         use crate::model::fastener::{FastenerKind, HoleMode};
-        self.hole_mode.unwrap_or(match self.fastener.kind {
-            FastenerKind::Bolt => HoleMode::Generate,
-            FastenerKind::Screw => HoleMode::None,
-        })
+        match &self.fastener {
+            None => HoleMode::Only,
+            Some(fastener) => self.hole_mode.unwrap_or(match fastener.spec.kind {
+                FastenerKind::Bolt => HoleMode::Generate,
+                FastenerKind::Screw => HoleMode::None,
+            }),
+        }
     }
 
     /// The clearance the generated holes use beyond the nominal diameter: the group's own
-    /// value, or the definition's.
-    pub fn resolved_hole_clearance_mm(&self) -> f64 {
-        self.hole_clearance_mm
-            .unwrap_or(self.fastener.hole_clearance_mm)
+    /// value, or the definition's; `None` for a hole group.
+    pub fn resolved_hole_clearance_mm(&self) -> Option<f64> {
+        self.fastener.as_ref().map(|fastener| {
+            self.hole_clearance_mm
+                .unwrap_or(fastener.spec.hole_clearance_mm)
+        })
     }
 
-    /// Admits the request: the definition re-admitted (`F04` codes), 2 to
-    /// [`MAX_RELATIONSHIP_TARGETS`] distinct parts, two distinct points within the coordinate
+    /// The diameter of the generated holes (the width of a slotted hole): `nominal +
+    /// clearance` for a bolt group, the group's own diameter for a hole group. Admission
+    /// guarantees the hole group's value; an unadmitted one reads as zero, which no hole
+    /// generator accepts.
+    pub fn resolved_hole_diameter_mm(&self) -> f64 {
+        match (&self.fastener, self.resolved_hole_clearance_mm()) {
+            (Some(fastener), Some(clearance)) => fastener.spec.nominal_diameter_mm + clearance,
+            _ => self.hole_diameter_mm.unwrap_or(0.0),
+        }
+    }
+
+    /// Admits the request: the definition re-admitted (`F04` codes), 1 to
+    /// [`MAX_RELATIONSHIP_TARGETS`] distinct parts (one part is a group placed in a single part,
+    /// as anchor or erection holes are), two distinct points within the coordinate
     /// cap, a finite unit plane normal, finite position values and spacings of up to
     /// [`MAX_BOLT_GROUP_SIZE`] fasteners, and a fixed length the definition lists. Whether the
     /// parts exist, are supported and are crossed, and which standard length `auto` picks, are
     /// the engine's decisions.
     pub fn validate_arguments(&self) -> Result<(), CommandError> {
-        self.fastener.validate()?;
-        if self.parts.len() < 2 || self.parts.len() > MAX_RELATIONSHIP_TARGETS {
+        self.validate_hole()?;
+        if self.parts.is_empty() || self.parts.len() > MAX_RELATIONSHIP_TARGETS {
             return Err(CommandError::new(
                 ErrorCode::InvalidArgument,
                 "parts",
-                "a bolt group connects 2 to 1024 parts",
+                "a bolt group holds 1 to 1024 parts",
             )
             .with_rule("DV-REL-004"));
         }
@@ -3693,6 +3802,16 @@ impl BoltGroupInputs {
             )
             .with_rule("DV-ATTR-003"));
         }
+        if self
+            .cut_depth_mm
+            .is_some_and(|v| !v.is_finite() || v <= 0.0 || v > DIMENSION_CAP_MM)
+        {
+            return Err(CommandError::new(
+                ErrorCode::InvalidArgument,
+                "cut_depth_mm",
+                "cut depth must be positive and within the dimension limit",
+            ));
+        }
         for (value, field) in [
             (&self.on_plane_mm, "on_plane_mm"),
             (&self.depth_mm, "depth_mm"),
@@ -3729,13 +3848,50 @@ impl BoltGroupInputs {
                 "the offset start is a distance from point1",
             ));
         }
+        if self.row_spacings_mm.len() >= MAX_BOLT_GROUP_SIZE {
+            return Err(CommandError::new(
+                ErrorCode::InvalidArgument,
+                "row_spacings_mm",
+                "the row spacings give 1 to 512 rows",
+            ));
+        }
+        for spacing in &self.row_spacings_mm {
+            if !spacing.is_finite() {
+                return Err(CommandError::new(
+                    ErrorCode::NonFiniteNumber,
+                    "row_spacings_mm",
+                    "a row spacing is not finite",
+                )
+                .with_rule("DV-ATTR-003"));
+            }
+            if *spacing <= 0.0 || *spacing > DIMENSION_CAP_MM {
+                return Err(CommandError::new(
+                    ErrorCode::InvalidArgument,
+                    "row_spacings_mm",
+                    "a row spacing is positive and within the dimension cap",
+                ));
+            }
+        }
+        let along = match &self.spacing {
+            BoltSpacing::Spacings(spacings) => spacings.len().saturating_add(1),
+            BoltSpacing::Pitch { count, .. } | BoltSpacing::OffsetEnd { count, .. } => *count,
+        };
+        if along.saturating_mul(self.row_spacings_mm.len().saturating_add(1)) > MAX_BOLT_GROUP_SIZE
+        {
+            return Err(CommandError::new(
+                ErrorCode::LimitExceeded,
+                "row_spacings_mm",
+                "the rows times the fasteners per row exceed 512 fasteners",
+            ));
+        }
         match &self.spacing {
             BoltSpacing::Spacings(spacings) => {
-                if spacings.is_empty() || spacings.len() >= MAX_BOLT_GROUP_SIZE {
+                // An empty list is one fastener per row.
+                if spacings.len() >= MAX_BOLT_GROUP_SIZE {
                     return Err(CommandError::new(
                         ErrorCode::InvalidArgument,
                         "spacings_mm",
-                        "the spacings give 2 to 512 fasteners",
+                        "the spacings give 1 to 512 fasteners",
                     ));
                 }
                 for spacing in spacings {
@@ -3808,7 +3964,7 @@ impl BoltGroupInputs {
                 }
             }
         }
-        if let BoltLength::Fixed(length) = self.length {
+        if let (BoltLength::Fixed(length), Some(fastener)) = (self.length, &self.fastener) {
             if !length.is_finite() {
                 return Err(CommandError::new(
                     ErrorCode::NonFiniteNumber,
@@ -3817,7 +3973,7 @@ impl BoltGroupInputs {
                 )
                 .with_rule("DV-ATTR-003"));
             }
-            if !self.fastener.lengths_mm.contains(&length) {
+            if !fastener.spec.lengths_mm.contains(&length) {
                 return Err(CommandError::new(
                     ErrorCode::InvalidArgument,
                     "length_mm",
@@ -3844,6 +4000,98 @@ impl BoltGroupInputs {
         Ok(())
     }
 
+    /// Admits what the group pins and the hole it cuts (bolt amendment section 5): a bolt group
+    /// re-admits its definition and takes no hole diameter of its own and no `only` mode; a
+    /// hole group (no fastener) takes `only` or no mode, a positive hole diameter within the
+    /// dimension cap, and no washer, fixed length or clearance. A slotted hole needs generated
+    /// holes and a finite length longer than the hole diameter, within the dimension cap.
+    fn validate_hole(&self) -> Result<(), CommandError> {
+        use crate::model::fastener::{HoleMode, HoleType};
+        let refuse = |field, message| {
+            Err(CommandError::new(
+                ErrorCode::InvalidArgument,
+                field,
+                message,
+            ))
+        };
+        match &self.fastener {
+            Some(fastener) => {
+                fastener.spec.validate()?;
+                if self.hole_mode == Some(HoleMode::Only) {
+                    return refuse(
+                        "hole_mode",
+                        "only is the mode of a hole group, which names no fastener",
+                    );
+                }
+                if self.hole_diameter_mm.is_some() {
+                    return refuse(
+                        "hole_diameter_mm",
+                        "a bolt group's hole is the nominal diameter plus the clearance",
+                    );
+                }
+            }
+            None => {
+                if !matches!(self.hole_mode, None | Some(HoleMode::Only)) {
+                    return refuse(
+                        "hole_mode",
+                        "a group without a fastener is a hole group; its mode is only",
+                    );
+                }
+                if self.washer_under_head == Some(true) || self.washer_under_nut == Some(true) {
+                    return refuse("washer_under_head", "a hole group places no washer");
+                }
+                if matches!(self.length, BoltLength::Fixed(_)) {
+                    return refuse("length_mm", "a hole group has no fastener length");
+                }
+                if self.hole_clearance_mm.is_some() {
+                    return refuse(
+                        "hole_clearance_mm",
+                        "a hole group gives its hole diameter, not a clearance",
+                    );
+                }
+                let Some(diameter) = self.hole_diameter_mm else {
+                    return refuse("hole_diameter_mm", "a hole group needs a hole diameter");
+                };
+                if !diameter.is_finite() {
+                    return Err(CommandError::new(
+                        ErrorCode::NonFiniteNumber,
+                        "hole_diameter_mm",
+                        "value is not finite",
+                    )
+                    .with_rule("DV-ATTR-003"));
+                }
+                if diameter < ABSOLUTE_FLOOR_MM || diameter > DIMENSION_CAP_MM {
+                    return refuse(
+                        "hole_diameter_mm",
+                        "the hole diameter is positive and within the dimension cap",
+                    );
+                }
+            }
+        }
+        if let HoleType::Slotted { length_mm, .. } = self.hole_type {
+            if self.resolved_hole_mode() == HoleMode::None {
+                return refuse("hole_type", "a slotted hole needs generated holes");
+            }
+            if !length_mm.is_finite() {
+                return Err(CommandError::new(
+                    ErrorCode::NonFiniteNumber,
+                    "slot_length_mm",
+                    "value is not finite",
+                )
+                .with_rule("DV-ATTR-003"));
+            }
+            if length_mm <= self.resolved_hole_diameter_mm() + ABSOLUTE_FLOOR_MM
+                || length_mm > DIMENSION_CAP_MM
+            {
+                return refuse(
+                    "slot_length_mm",
+                    "the slot is longer than the hole diameter and within the dimension cap",
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// SHA-256 of a versioned, length-prefixed encoding of the validated request. The definition
     /// travels by its digest: content-addressed pinning makes equal digests equal definitions.
     pub fn content_fingerprint(&self) -> Result<ContentDigest, CommandError> {
@@ -3857,12 +4105,18 @@ impl BoltGroupInputs {
             .with_rule("DV-ATTR-003")
         };
         let mut bytes = Vec::with_capacity(320 + 32 * self.parts.len());
-        bytes.extend_from_slice(b"BeamCraft/A14/BoltGroupInputs/v2\0");
+        bytes.extend_from_slice(b"BeamCraft/A14/BoltGroupInputs/v3\0");
         bytes.extend_from_slice(&(self.parts.len() as u64).to_le_bytes());
         for part in &self.parts {
             bytes.extend_from_slice(part.as_bytes());
         }
-        bytes.extend_from_slice(self.fastener_digest.as_bytes());
+        match &self.fastener {
+            Some(fastener) => {
+                bytes.push(1);
+                bytes.extend_from_slice(fastener.digest.as_bytes());
+            }
+            None => bytes.push(0),
+        }
         for point in [self.point1_mm, self.point2_mm, self.plane_normal_mm] {
             for v in point {
                 bytes.extend_from_slice(&canonical_f64_bytes(v).map_err(|_| bad())?);
@@ -3923,6 +4177,28 @@ impl BoltGroupInputs {
                 bytes.extend_from_slice(&canonical_f64_bytes(clearance).map_err(|_| bad())?);
             }
         }
+        bytes.extend_from_slice(&(self.row_spacings_mm.len() as u64).to_le_bytes());
+        for spacing in &self.row_spacings_mm {
+            bytes.extend_from_slice(&canonical_f64_bytes(*spacing).map_err(|_| bad())?);
+        }
+        if let Some(depth) = self.cut_depth_mm {
+            bytes.extend_from_slice(b"cut-depth");
+            bytes.extend_from_slice(&canonical_f64_bytes(depth).map_err(|_| bad())?);
+        }
+        match self.hole_diameter_mm {
+            None => bytes.push(0),
+            Some(diameter) => {
+                bytes.push(1);
+                bytes.extend_from_slice(&canonical_f64_bytes(diameter).map_err(|_| bad())?);
+            }
+        }
+        match self.hole_type {
+            crate::model::fastener::HoleType::Round => bytes.push(0),
+            crate::model::fastener::HoleType::Slotted { length_mm, axis } => {
+                bytes.push(1 + axis as u8);
+                bytes.extend_from_slice(&canonical_f64_bytes(length_mm).map_err(|_| bad())?);
+            }
+        }
         Sha256::digest(&bytes).map_err(|_| {
             CommandError::new(ErrorCode::LimitExceeded, "content", "content is too large")
                 .with_rule("DV-LIM-001")
@@ -3931,7 +4207,7 @@ impl BoltGroupInputs {
 }
 
 /// A14.3 `CreateBoltGroup`: a new `connection` element that places one row of identical
-/// fasteners of a pinned definition between 2 to 1024 parts (bolt amendment section 6). With
+/// fasteners of a pinned definition, or the holes of a hole group, in 1 to 1024 parts (bolt amendment section 6). With
 /// `hole_mode = generate` the group also writes one through-hole operation record per crossing
 /// fastener on every connected plate (A14.4); members refuse until the G14 contract lands.
 #[derive(Debug, Clone, PartialEq)]
@@ -6604,9 +6880,15 @@ mod tests {
         };
         fastener.validate().unwrap();
         BoltGroupInputs {
+            row_spacings_mm: Vec::new(),
             parts: vec![id(2), id(3)],
-            fastener_digest: ContentDigest::from_bytes([7u8; 32]),
-            fastener,
+            fastener: Some(GroupFastener {
+                digest: ContentDigest::from_bytes([7u8; 32]),
+                spec: fastener,
+            }),
+            cut_depth_mm: None,
+            hole_diameter_mm: None,
+            hole_type: crate::model::fastener::HoleType::Round,
             point1_mm: [0.0, 0.0, 0.0],
             point2_mm: [400.0, 0.0, 0.0],
             plane_normal_mm: [0.0, 0.0, 1.0],
@@ -6697,7 +6979,29 @@ mod tests {
             variant(&|v| v.hole_mode = Some(crate::model::fastener::HoleMode::None)),
             variant(&|v| v.hole_clearance_mm = Some(3.0)),
             variant(&|v| {
-                v.fastener_digest = ContentDigest::from_bytes([8u8; 32]);
+                if let Some(fastener) = v.fastener.as_mut() {
+                    fastener.digest = ContentDigest::from_bytes([8u8; 32]);
+                }
+            }),
+            variant(&|v| {
+                v.hole_type = crate::model::fastener::HoleType::Slotted {
+                    length_mm: 40.0,
+                    axis: crate::model::fastener::SlotAxis::X,
+                };
+            }),
+            variant(&|v| {
+                v.hole_type = crate::model::fastener::HoleType::Slotted {
+                    length_mm: 40.0,
+                    axis: crate::model::fastener::SlotAxis::Y,
+                };
+            }),
+            variant(&|v| {
+                v.fastener = None;
+                v.hole_mode = None;
+                v.hole_clearance_mm = None;
+                v.washer_under_head = None;
+                v.washer_under_nut = None;
+                v.hole_diameter_mm = Some(22.0);
             }),
         ] {
             assert_ne!(different, base);
@@ -6708,13 +7012,13 @@ mod tests {
             inputs.resolved_hole_mode(),
             crate::model::fastener::HoleMode::Generate
         );
-        assert_eq!(inputs.resolved_hole_clearance_mm(), 2.0);
+        assert_eq!(inputs.resolved_hole_clearance_mm(), Some(2.0));
         let mut screw = inputs.clone();
-        screw.fastener.kind = crate::model::fastener::FastenerKind::Screw;
-        screw.fastener.nut_across_flats_mm = None;
-        screw.fastener.nut_height_mm = None;
-        screw.fastener.washer_under_nut = false;
-        screw.fastener.validate().unwrap();
+        screw.fastener.as_mut().unwrap().spec.kind = crate::model::fastener::FastenerKind::Screw;
+        screw.fastener.as_mut().unwrap().spec.nut_across_flats_mm = None;
+        screw.fastener.as_mut().unwrap().spec.nut_height_mm = None;
+        screw.fastener.as_mut().unwrap().spec.washer_under_nut = false;
+        screw.fastener.as_mut().unwrap().spec.validate().unwrap();
         assert_eq!(
             screw.resolved_hole_mode(),
             crate::model::fastener::HoleMode::None
@@ -6725,7 +7029,7 @@ mod tests {
             crate::model::fastener::HoleMode::Generate
         );
         screw.hole_clearance_mm = Some(1.0);
-        assert_eq!(screw.resolved_hole_clearance_mm(), 1.0);
+        assert_eq!(screw.resolved_hole_clearance_mm(), Some(1.0));
         assert_eq!(
             CreateBoltGroup {
                 new_id: id(1),
@@ -6746,10 +7050,14 @@ mod tests {
             v.validate_arguments().unwrap_err().field
         };
         assert_eq!(
-            field(&|v| v.parts = vec![id(2)]),
+            field(&|v| v.parts = Vec::new()),
             "parts",
-            "one part is no group"
+            "a group holds at least one part"
         );
+        // One part is a group placed in a single part (anchor or erection holes).
+        let mut single = bolt_group_inputs();
+        single.parts = vec![id(2)];
+        assert!(single.validate_arguments().is_ok());
         assert_eq!(
             field(&|v| v.parts = vec![id(2), id(2)]),
             "parts",
@@ -6765,10 +7073,6 @@ mod tests {
             field(&|v| v.offset_start_mm = -1.0),
             "offset_start_mm",
             "the offset start is a distance"
-        );
-        assert_eq!(
-            field(&|v| v.spacing = BoltSpacing::Spacings(vec![])),
-            "spacings_mm"
         );
         assert_eq!(
             field(&|v| v.spacing = BoltSpacing::Spacings(vec![0.0])),
@@ -7600,5 +7904,104 @@ mod tests {
                 "placement.translation_mm".to_owned()
             )
         );
+    }
+
+    #[test]
+    fn a_hole_group_names_no_fastener_and_gives_its_own_diameter() {
+        use crate::model::fastener::{HoleMode, HoleType, SlotAxis};
+        let mut holes = bolt_group_inputs();
+        holes.fastener = None;
+        holes.washer_under_head = None;
+        holes.washer_under_nut = None;
+        holes.hole_clearance_mm = None;
+        holes.hole_diameter_mm = Some(22.0);
+        holes.validate_arguments().unwrap();
+        assert_eq!(holes.resolved_hole_mode(), HoleMode::Only);
+        assert_eq!(holes.resolved_hole_clearance_mm(), None);
+        assert_eq!(holes.resolved_hole_diameter_mm(), 22.0);
+        let field = |change: &dyn Fn(&mut BoltGroupInputs)| {
+            let mut v = holes.clone();
+            change(&mut v);
+            v.validate_arguments().unwrap_err().field
+        };
+        assert_eq!(field(&|v| v.hole_diameter_mm = None), "hole_diameter_mm");
+        assert_eq!(
+            field(&|v| v.hole_diameter_mm = Some(0.0)),
+            "hole_diameter_mm"
+        );
+        assert_eq!(
+            field(&|v| v.hole_mode = Some(HoleMode::Generate)),
+            "hole_mode"
+        );
+        assert_eq!(
+            field(&|v| v.hole_clearance_mm = Some(2.0)),
+            "hole_clearance_mm"
+        );
+        assert_eq!(
+            field(&|v| v.washer_under_head = Some(true)),
+            "washer_under_head"
+        );
+        assert_eq!(field(&|v| v.length = BoltLength::Fixed(50.0)), "length_mm");
+        // A bolt group's hole is its nominal plus clearance: it takes no diameter and no `only`.
+        let bolts = bolt_group_inputs();
+        let mut sized = bolts.clone();
+        sized.hole_diameter_mm = Some(22.0);
+        assert_eq!(
+            sized.validate_arguments().unwrap_err().field,
+            "hole_diameter_mm"
+        );
+        let mut only = bolts.clone();
+        only.hole_mode = Some(HoleMode::Only);
+        assert_eq!(only.validate_arguments().unwrap_err().field, "hole_mode");
+        // A slot is longer than the hole and needs generated holes.
+        let mut slot = holes.clone();
+        slot.hole_type = HoleType::Slotted {
+            length_mm: 40.0,
+            axis: SlotAxis::Y,
+        };
+        slot.validate_arguments().unwrap();
+        let mut stubby = slot.clone();
+        stubby.hole_type = HoleType::Slotted {
+            length_mm: 22.0,
+            axis: SlotAxis::X,
+        };
+        assert_eq!(
+            stubby.validate_arguments().unwrap_err().field,
+            "slot_length_mm"
+        );
+        let mut quiet = bolts;
+        quiet.hole_mode = Some(HoleMode::None);
+        quiet.hole_type = HoleType::Slotted {
+            length_mm: 40.0,
+            axis: SlotAxis::X,
+        };
+        assert_eq!(quiet.validate_arguments().unwrap_err().field, "hole_type");
+    }
+
+    #[test]
+    fn a_slotted_hole_polygon_is_a_clockwise_stadium_of_the_given_length() {
+        let polygon = slotted_hole_polygon([10.0, 5.0], [0.0, 1.0], 22.0, 40.0).unwrap();
+        let (mut low, mut high) = ([f64::MAX; 2], [f64::MIN; 2]);
+        for point in &polygon {
+            for axis in 0..2 {
+                low[axis] = low[axis].min(point[axis]);
+                high[axis] = high[axis].max(point[axis]);
+            }
+        }
+        // Elongated along +Y: 40 long, 22 wide, centred on the given point.
+        assert!((high[1] - low[1] - 40.0).abs() < 1e-9);
+        assert!((high[0] - low[0] - 22.0).abs() < 1e-9);
+        assert!(((high[1] + low[1]) / 2.0 - 5.0).abs() < 1e-9);
+        // Clockwise: the shoelace area is negative and equals the stadium's.
+        let twice: f64 = polygon
+            .iter()
+            .zip(polygon.iter().cycle().skip(1))
+            .map(|(a, b)| a[0] * b[1] - b[0] * a[1])
+            .sum();
+        let exact = 22.0 * 18.0 + core::f64::consts::PI * 11.0 * 11.0;
+        assert!(twice < 0.0);
+        assert!((-twice / 2.0 - exact).abs() < exact * 0.02);
+        assert!(slotted_hole_polygon([0.0; 2], [1.0, 0.0], 22.0, 22.0).is_err());
+        assert!(slotted_hole_polygon([0.0; 2], [2.0, 0.0], 22.0, 40.0).is_err());
     }
 }

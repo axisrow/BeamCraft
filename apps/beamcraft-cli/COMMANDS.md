@@ -3,11 +3,17 @@
 Generated from `src/registry.rs`; do not edit. Regenerate it with
 `BEAMCRAFT_BLESS=1 cargo test -p beamcraft-cli --test cli registry::the_reference_is_current`.
 
-A command is `beamcraft COMMAND --option VALUE ...`. In a usage line an option written bare is
+A command is `beamcraft COMMAND --option VALUE ...`; an option may also be written
+`--option=VALUE`, which every transport expands into the same pair before it parses.
+In a usage line an option written bare is
 required, `[--option VALUE]` is optional, and `(--a X | --b Y)` means exactly one of them is
 required. A rule that links optional options (for example `--width` with `--length`) is in
 the family help, `beamcraft --help`, and in the refusal. `read` commands change nothing
 persistent; `write` commands change the store, the settings, a library or an output file.
+A usage line that ends in `[--timeout-ms MS] [--cancel-after-ms MS]` takes a control:
+`--timeout-ms` is the budget of each layer-engine operation the command runs (1..120000,
+60000 by default) and `--cancel-after-ms` the delay after which they are cancelled
+(0..120000). A command that runs no such operation is not bounded by them.
 
 ## blobs
 
@@ -78,6 +84,7 @@ create-plate --store ROOT --thickness MM [--width MM] [--length MM]
     [--offset MM] [--material-digest SHA256] [--material TEXT] [--hole-rect X,Y,W,H;X,Y,W,H;...]
     [--hole-round X,Y,D;X,Y,D;...] [--hole-segments N] [--new-id UUID] [--op-id UUID]
     [--revision-id UUID] [--actor-id UUID] [--project-id UUID] [--workspace-id UUID]
+    [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### create-lofted-plate
@@ -88,7 +95,7 @@ write.
 create-lofted-plate --store ROOT --start X,Y,Z;X,Y,Z;... --end X,Y,Z;X,Y,Z;... [--name TEXT]
     [--class INT32] [--translation X,Y,Z] [--orientation-xyzw X,Y,Z,W] [--material-digest SHA256]
     [--new-id UUID] [--op-id UUID] [--revision-id UUID] [--actor-id UUID] [--project-id UUID]
-    [--workspace-id UUID]
+    [--workspace-id UUID] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### inspect-lofted-plates
@@ -96,7 +103,7 @@ create-lofted-plate --store ROOT --start X,Y,Z;X,Y,Z;... --end X,Y,Z;X,Y,Z;... [
 read.
 
 ```text
-inspect-lofted-plates --store ROOT
+inspect-lofted-plates --store ROOT [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### add-hole
@@ -107,7 +114,7 @@ write.
 add-hole --store ROOT --id UUID (--polygon X,Y;X,Y;... | --hole-rect X,Y,W,H | --hole-round X,Y,D)
     [--axis-point X,Y,Z] [--axis-direction X,Y,Z] [--diameter MM] [--from MM] [--to MM]
     [--operation-id UUID] [--revision-id UUID] [--actor-id UUID] [--project-id UUID]
-    [--workspace-id UUID]
+    [--workspace-id UUID] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### update-hole
@@ -119,6 +126,7 @@ update-hole --store ROOT --id UUID --operation-id UUID
     (--polygon X,Y;X,Y;... | --hole-rect X,Y,W,H | --hole-round X,Y,D) [--axis-point X,Y,Z]
     [--axis-direction X,Y,Z] [--diameter MM] [--from MM] [--to MM] [--op-id UUID]
     [--revision-id UUID] [--actor-id UUID] [--project-id UUID] [--workspace-id UUID]
+    [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### remove-hole
@@ -127,7 +135,8 @@ write.
 
 ```text
 remove-hole --store ROOT --id UUID --operation-id UUID [--op-id UUID] [--revision-id UUID]
-    [--actor-id UUID] [--project-id UUID] [--workspace-id UUID]
+    [--actor-id UUID] [--project-id UUID] [--workspace-id UUID] [--timeout-ms MS]
+    [--cancel-after-ms MS]
 ```
 
 ### inspect-elements
@@ -135,7 +144,8 @@ remove-hole --store ROOT --id UUID --operation-id UUID [--op-id UUID] [--revisio
 read.
 
 ```text
-inspect-elements --store ROOT [--element UUID] [--offset N] [--limit N]
+inspect-elements --store ROOT [--element UUID] [--offset N] [--limit N] [--timeout-ms MS]
+    [--cancel-after-ms MS]
 ```
 
 ## definitions
@@ -146,8 +156,9 @@ write.
 
 ```text
 define-material --store ROOT [--density N] [--grade TEXT] [--standard TEXT] [--name TEXT]
-    [--library FILE] [--environment FILE] [--designation TEXT] [--revision-id UUID]
-    [--actor-id UUID] [--project-id UUID] [--workspace-id UUID]
+    [--library FILE] [--environment FILE] [--designation TEXT] [--op-id UUID] [--revision-id UUID]
+    [--actor-id UUID] [--project-id UUID] [--workspace-id UUID] [--timeout-ms MS]
+    [--cancel-after-ms MS]
 ```
 
 ### define-profile
@@ -160,8 +171,9 @@ define-profile --store ROOT [--width MM] [--height MM]
     [--h MM] [--b MM] [--tw MM] [--tf MM] [--t MM] [--r MM] [--r1 MM] [--c MM] [--d MM] [--s MM]
     [--k N] [--outer X,Y;X,Y;...] [--cavity X,Y;...|X,Y;...] [--library FILE] [--environment FILE]
     [--user-library FILE] [--designation TEXT] [--standard TEXT] [--area-mm2 N]
-    [--mass-per-meter-kg N] [--surface-per-meter-m2 N] [--name TEXT] [--revision-id UUID]
-    [--actor-id UUID] [--project-id UUID] [--workspace-id UUID]
+    [--mass-per-meter-kg N] [--surface-per-meter-m2 N] [--name TEXT] [--op-id UUID]
+    [--revision-id UUID] [--actor-id UUID] [--project-id UUID] [--workspace-id UUID]
+    [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### define-fastener
@@ -170,7 +182,8 @@ write.
 
 ```text
 define-fastener --store ROOT --fastener-library FILE --designation TEXT [--name TEXT]
-    [--revision-id UUID] [--actor-id UUID] [--project-id UUID] [--workspace-id UUID]
+    [--op-id UUID] [--revision-id UUID] [--actor-id UUID] [--project-id UUID]
+    [--workspace-id UUID] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### definitions
@@ -178,7 +191,8 @@ define-fastener --store ROOT --fastener-library FILE --designation TEXT [--name 
 read.
 
 ```text
-definitions --store ROOT [--name TEXT] [--offset N] [--limit N]
+definitions --store ROOT [--name TEXT] [--offset N] [--limit N] [--timeout-ms MS]
+    [--cancel-after-ms MS]
 ```
 
 ## library
@@ -190,7 +204,8 @@ read.
 ```text
 list-library (--library FILE | --environment FILE | --fastener-library FILE | --project ROOT)
     [--user-library FILE] [--family TEXT] [--filter TEXT] [--offset N] [--limit N]
-    [--shadow-offset N] [--namespace profile|fastener|material|all]
+    [--shadow-offset N] [--namespace profile|fastener|material|all] [--timeout-ms MS]
+    [--cancel-after-ms MS]
 ```
 
 ### show-library
@@ -200,7 +215,8 @@ read.
 ```text
 show-library --designation TEXT
     (--library FILE | --environment FILE | --fastener-library FILE | --project ROOT)
-    [--user-library FILE] [--namespace profile|fastener|material]
+    [--user-library FILE] [--namespace profile|fastener|material] [--timeout-ms MS]
+    [--cancel-after-ms MS]
 ```
 
 ### add-library
@@ -213,7 +229,8 @@ add-library --library FILE --designation TEXT [--library-id TEXT] [--title TEXT]
     [--family i_shape|channel|tapered_i|tapered_c|angle|rhs|chs|lipped_c|plain_c|lipped_z|omega|custom]
     [--h MM] [--b MM] [--tw MM] [--tf MM] [--t MM] [--r MM] [--r1 MM] [--c MM] [--d MM] [--s MM]
     [--k N] [--outer X,Y;X,Y;...] [--cavity X,Y;X,Y;...|X,Y;X,Y;...] [--standard TEXT]
-    [--area-mm2 N] [--mass-per-meter-kg N] [--surface-per-meter-m2 N]
+    [--area-mm2 N] [--mass-per-meter-kg N] [--surface-per-meter-m2 N] [--timeout-ms MS]
+    [--cancel-after-ms MS]
 ```
 
 ## member
@@ -231,7 +248,8 @@ create-member --store ROOT (--profile-digest SHA256 | --profile TEXT)
     [--z MM] [--level UUID] [--offset MM] [--section-plane left|centre|right]
     [--section-plane-offset MM] [--section-depth front|centre|back] [--section-depth-offset MM]
     [--start-offset MM] [--end-offset MM] [--new-id UUID] [--op-id UUID] [--revision-id UUID]
-    [--actor-id UUID] [--project-id UUID] [--workspace-id UUID]
+    [--actor-id UUID] [--project-id UUID] [--workspace-id UUID] [--timeout-ms MS]
+    [--cancel-after-ms MS]
 ```
 
 ### create-polybeam
@@ -243,7 +261,7 @@ create-polybeam --store ROOT --points X,Y,Z;X,Y,Z;... (--profile-digest SHA256 |
     [--kind beam|column] [--material-digest SHA256] [--material TEXT] [--name TEXT]
     [--class INT32] [--translation X,Y,Z] [--orientation-xyzw X,Y,Z,W] [--new-id UUID]
     [--op-id UUID] [--revision-id UUID] [--actor-id UUID] [--project-id UUID]
-    [--workspace-id UUID]
+    [--workspace-id UUID] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### create-curved-beam
@@ -256,7 +274,7 @@ create-curved-beam --store ROOT (--profile-digest SHA256 | --profile TEXT)
     [--kind beam|column] [--material-digest SHA256] [--material TEXT] [--name TEXT]
     [--class INT32] [--translation X,Y,Z] [--orientation-xyzw X,Y,Z,W] [--new-id UUID]
     [--op-id UUID] [--revision-id UUID] [--actor-id UUID] [--project-id UUID]
-    [--workspace-id UUID]
+    [--workspace-id UUID] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ## work_plane
@@ -268,7 +286,7 @@ read.
 ```text
 work-plane
     (--plane OX,OY,OZ,XX,XY,XZ,YX,YY,YZ | --parallel xy|xz|yz | --points OX,OY,OZ,PX,PY,PZ,QX,QY,QZ | --vertical AX,AY,AZ,BX,BY,BZ | --store ROOT)
-    [--offset MM] [--origin X,Y,Z] [--direction X,Y,Z]
+    [--offset MM] [--origin X,Y,Z] [--direction X,Y,Z] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### resolve-construction-point
@@ -277,7 +295,8 @@ read.
 
 ```text
 resolve-construction-point --reference X,Y,Z (--toward X,Y,Z | --origin X,Y,Z) [--direction X,Y,Z]
-    [--distance MM] [--ortho true|false] [--plane OX,OY,OZ,XX,XY,XZ,YX,YY,YZ]
+    [--distance MM] [--ortho true|false] [--plane OX,OY,OZ,XX,XY,XZ,YX,YY,YZ] [--timeout-ms MS]
+    [--cancel-after-ms MS]
 ```
 
 ## edit
@@ -297,6 +316,7 @@ update-element --store ROOT --id UUID [--name TEXT] [--class INT32] [--profile-d
     [--rotate-about X,Y,Z] [--rotate-axis X,Y,Z] [--rotate-angle RAD] [--mirror-point X,Y,Z]
     [--mirror-normal X,Y,Z] [--move-from X,Y,Z] [--move-to X,Y,Z] [--op-id UUID]
     [--revision-id UUID] [--actor-id UUID] [--project-id UUID] [--workspace-id UUID]
+    [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### move-plate-vertex
@@ -305,7 +325,8 @@ write.
 
 ```text
 move-plate-vertex --store ROOT --id UUID --vertex N --to X,Y [--op-id UUID] [--revision-id UUID]
-    [--actor-id UUID] [--project-id UUID] [--workspace-id UUID]
+    [--actor-id UUID] [--project-id UUID] [--workspace-id UUID] [--timeout-ms MS]
+    [--cancel-after-ms MS]
 ```
 
 ### move-plate-edge
@@ -314,7 +335,8 @@ write.
 
 ```text
 move-plate-edge --store ROOT --id UUID --edge N --delta DX,DY [--op-id UUID] [--revision-id UUID]
-    [--actor-id UUID] [--project-id UUID] [--workspace-id UUID]
+    [--actor-id UUID] [--project-id UUID] [--workspace-id UUID] [--timeout-ms MS]
+    [--cancel-after-ms MS]
 ```
 
 ### insert-plate-vertex
@@ -324,6 +346,7 @@ write.
 ```text
 insert-plate-vertex --store ROOT --id UUID --edge N --point X,Y [--op-id UUID]
     [--revision-id UUID] [--actor-id UUID] [--project-id UUID] [--workspace-id UUID]
+    [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### delete-plate-vertex
@@ -332,7 +355,8 @@ write.
 
 ```text
 delete-plate-vertex --store ROOT --id UUID --vertex N [--op-id UUID] [--revision-id UUID]
-    [--actor-id UUID] [--project-id UUID] [--workspace-id UUID]
+    [--actor-id UUID] [--project-id UUID] [--workspace-id UUID] [--timeout-ms MS]
+    [--cancel-after-ms MS]
 ```
 
 ### set-plate-corner
@@ -342,7 +366,7 @@ write.
 ```text
 set-plate-corner --store ROOT --id UUID --vertex N --corner SHAPE[:DIMENSIONS][@DZ1,DZ2]
     [--op-id UUID] [--revision-id UUID] [--actor-id UUID] [--project-id UUID]
-    [--workspace-id UUID]
+    [--workspace-id UUID] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### cut-by-plane
@@ -352,7 +376,7 @@ write.
 ```text
 cut-by-plane --store ROOT --id UUID --operation-id UUID --point X,Y,Z --normal X,Y,Z
     --keep positive|negative [--op-id UUID] [--revision-id UUID] [--actor-id UUID]
-    [--project-id UUID] [--workspace-id UUID]
+    [--project-id UUID] [--workspace-id UUID] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### update-cut
@@ -362,7 +386,7 @@ write.
 ```text
 update-cut --store ROOT --id UUID --operation-id UUID --point X,Y,Z --normal X,Y,Z
     --keep positive|negative [--op-id UUID] [--revision-id UUID] [--actor-id UUID]
-    [--project-id UUID] [--workspace-id UUID]
+    [--project-id UUID] [--workspace-id UUID] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### remove-cut
@@ -371,7 +395,8 @@ write.
 
 ```text
 remove-cut --store ROOT --id UUID --operation-id UUID [--op-id UUID] [--revision-id UUID]
-    [--actor-id UUID] [--project-id UUID] [--workspace-id UUID]
+    [--actor-id UUID] [--project-id UUID] [--workspace-id UUID] [--timeout-ms MS]
+    [--cancel-after-ms MS]
 ```
 
 ### cut-by-line
@@ -381,7 +406,7 @@ write.
 ```text
 cut-by-line --store ROOT --id UUID --operation-id UUID --point-a X,Y,Z --point-b X,Y,Z
     --axis X,Y,Z --keep positive|negative [--op-id UUID] [--revision-id UUID] [--actor-id UUID]
-    [--project-id UUID] [--workspace-id UUID]
+    [--project-id UUID] [--workspace-id UUID] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### cut-by-polygon
@@ -391,7 +416,8 @@ write.
 ```text
 cut-by-polygon --store ROOT --id UUID --operation-id UUID --polygon X,Y;X,Y;...
     [--axis-point U,V,W] [--axis-direction X,Y,Z] [--op-id UUID] [--revision-id UUID]
-    [--actor-id UUID] [--project-id UUID] [--workspace-id UUID]
+    [--actor-id UUID] [--project-id UUID] [--workspace-id UUID] [--timeout-ms MS]
+    [--cancel-after-ms MS]
 ```
 
 ### cut-by-part
@@ -401,6 +427,7 @@ write.
 ```text
 cut-by-part --store ROOT --id UUID --operation-id UUID --tool UUID [--op-id UUID]
     [--revision-id UUID] [--actor-id UUID] [--project-id UUID] [--workspace-id UUID]
+    [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### fit-end-to-part
@@ -410,6 +437,7 @@ write.
 ```text
 fit-end-to-part --store ROOT --id UUID --operation-id UUID --tool UUID [--op-id UUID]
     [--revision-id UUID] [--actor-id UUID] [--project-id UUID] [--workspace-id UUID]
+    [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### chamfer-part
@@ -419,7 +447,7 @@ write.
 ```text
 chamfer-part --store ROOT --id UUID --operation-id UUID --vertex-index N --first-distance MM
     --second-distance MM [--op-id UUID] [--revision-id UUID] [--actor-id UUID] [--project-id UUID]
-    [--workspace-id UUID]
+    [--workspace-id UUID] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### split-part
@@ -429,7 +457,7 @@ write.
 ```text
 split-part --store ROOT --id UUID --new-id UUID --new-name TEXT --operation-id UUID --point X,Y,Z
     --normal X,Y,Z --keep positive|negative [--op-id UUID] [--revision-id UUID] [--actor-id UUID]
-    [--project-id UUID] [--workspace-id UUID]
+    [--project-id UUID] [--workspace-id UUID] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### combine-parts
@@ -439,6 +467,7 @@ write.
 ```text
 combine-parts --store ROOT --survivor UUID --consumed UUID --operation-id UUID [--op-id UUID]
     [--revision-id UUID] [--actor-id UUID] [--project-id UUID] [--workspace-id UUID]
+    [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### bend-plate
@@ -449,6 +478,7 @@ write.
 bend-plate --store ROOT --id UUID --operation-id UUID --kind fold|roll --point-a X,Y,Z
     --point-b X,Y,Z --radius MM [--radius-b MM] [--angle-rad RAD] [--op-id UUID]
     [--revision-id UUID] [--actor-id UUID] [--project-id UUID] [--workspace-id UUID]
+    [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### cut-by-pass
@@ -458,7 +488,7 @@ write.
 ```text
 cut-by-pass --store ROOT --id UUID --operation-id UUID --point X,Y,Z --direction X,Y,Z --depth MM
     --diameter MM [--op-id UUID] [--revision-id UUID] [--actor-id UUID] [--project-id UUID]
-    [--workspace-id UUID]
+    [--workspace-id UUID] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ## delete
@@ -469,7 +499,7 @@ write.
 
 ```text
 delete-element --store ROOT --id UUID [--op-id UUID] [--revision-id UUID] [--actor-id UUID]
-    [--project-id UUID] [--workspace-id UUID]
+    [--project-id UUID] [--workspace-id UUID] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ## copy
@@ -479,9 +509,10 @@ delete-element --store ROOT --id UUID [--op-id UUID] [--revision-id UUID] [--act
 write.
 
 ```text
-copy-element --store ROOT --id UUID [--name TEXT] [--offset X,Y,Z] [--copy-from X,Y,Z]
-    [--copy-to X,Y,Z] [--new-id UUID] [--new-axis-ids UUID,UUID,...] [--op-id UUID]
+copy-element --store ROOT --id UUID[,UUID...] [--name TEXT] [--offset X,Y,Z] [--copy-from X,Y,Z]
+    [--copy-to X,Y,Z] [--new-id UUID[,UUID...]] [--new-axis-ids UUID,UUID,...] [--op-id UUID]
     [--revision-id UUID] [--actor-id UUID] [--project-id UUID] [--workspace-id UUID]
+    [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### copy-instance
@@ -491,6 +522,7 @@ write.
 ```text
 copy-instance --store ROOT --id UUID [--name TEXT] [--offset X,Y,Z] [--new-id UUID] [--op-id UUID]
     [--revision-id UUID] [--actor-id UUID] [--project-id UUID] [--workspace-id UUID]
+    [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### array-linear
@@ -500,7 +532,7 @@ write.
 ```text
 array-linear --store ROOT --id UUID --count N --direction X,Y,Z --spacing MM [--name TEXT]
     [--op-id UUID] [--revision-id UUID] [--actor-id UUID] [--project-id UUID]
-    [--workspace-id UUID]
+    [--workspace-id UUID] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### array-polar
@@ -510,7 +542,7 @@ write.
 ```text
 array-polar --store ROOT --id UUID --count N --point X,Y,Z --axis X,Y,Z --angle RAD [--name TEXT]
     [--op-id UUID] [--revision-id UUID] [--actor-id UUID] [--project-id UUID]
-    [--workspace-id UUID]
+    [--workspace-id UUID] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ## workspace
@@ -522,7 +554,7 @@ write.
 ```text
 create-workspace --store ROOT --workspace-dir DIR [--workspace-id UUID] [--user-id UUID]
     [--revision-id UUID] [--op-id UUID] [--scope-code CODE] [--scope-section CODE]
-    [--scope-zone CODE] [--scope-shared true|false]
+    [--scope-zone CODE] [--scope-shared true|false] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### inspect-workspace
@@ -530,7 +562,7 @@ create-workspace --store ROOT --workspace-dir DIR [--workspace-id UUID] [--user-
 read.
 
 ```text
-inspect-workspace --store ROOT --workspace-dir DIR
+inspect-workspace --store ROOT --workspace-dir DIR [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### publish-workspace
@@ -538,7 +570,7 @@ inspect-workspace --store ROOT --workspace-dir DIR
 write.
 
 ```text
-publish-workspace --store ROOT --workspace-dir DIR
+publish-workspace --store ROOT --workspace-dir DIR [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### resolve-workspace
@@ -547,7 +579,7 @@ write.
 
 ```text
 resolve-workspace --workspace-dir DIR --op-id UUID --discard UUID --expected-draft UUID
-    [--actor-id UUID]
+    [--actor-id UUID] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### undo-revision
@@ -555,7 +587,8 @@ resolve-workspace --workspace-dir DIR --op-id UUID --discard UUID --expected-dra
 write.
 
 ```text
-undo-revision --store ROOT [--revision-id UUID] [--op-id UUID]
+undo-revision --store ROOT [--revision-id UUID] [--op-id UUID] [--timeout-ms MS]
+    [--cancel-after-ms MS]
 ```
 
 ### redo-revision
@@ -563,7 +596,8 @@ undo-revision --store ROOT [--revision-id UUID] [--op-id UUID]
 write.
 
 ```text
-redo-revision --store ROOT [--revision-id UUID] [--op-id UUID]
+redo-revision --store ROOT [--revision-id UUID] [--op-id UUID] [--timeout-ms MS]
+    [--cancel-after-ms MS]
 ```
 
 ### undo-workspace
@@ -571,7 +605,8 @@ redo-revision --store ROOT [--revision-id UUID] [--op-id UUID]
 write.
 
 ```text
-undo-workspace --workspace-dir DIR [--revision-id UUID] [--op-id UUID]
+undo-workspace --workspace-dir DIR [--revision-id UUID] [--op-id UUID] [--timeout-ms MS]
+    [--cancel-after-ms MS]
 ```
 
 ### redo-workspace
@@ -579,7 +614,8 @@ undo-workspace --workspace-dir DIR [--revision-id UUID] [--op-id UUID]
 write.
 
 ```text
-redo-workspace --workspace-dir DIR [--revision-id UUID] [--op-id UUID]
+redo-workspace --workspace-dir DIR [--revision-id UUID] [--op-id UUID] [--timeout-ms MS]
+    [--cancel-after-ms MS]
 ```
 
 ### inspect-workspace-history
@@ -587,7 +623,7 @@ redo-workspace --workspace-dir DIR [--revision-id UUID] [--op-id UUID]
 read.
 
 ```text
-inspect-workspace-history --workspace-dir DIR
+inspect-workspace-history --workspace-dir DIR [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ## rebase
@@ -598,7 +634,7 @@ write.
 
 ```text
 rebase-workspace --store ROOT --workspace-dir DIR --op-id UUID --expected-head UUID
-    --expected-draft UUID [--actor-id UUID]
+    --expected-draft UUID [--actor-id UUID] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### compensate-workspace
@@ -607,7 +643,7 @@ write.
 
 ```text
 compensate-workspace --store ROOT --workspace-dir DIR --target-revision UUID --op-id UUID
-    --expected-head UUID [--actor-id UUID]
+    --expected-head UUID [--actor-id UUID] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ## reference
@@ -619,7 +655,7 @@ write.
 ```text
 attach-reference --store ROOT --source FILE [--name TEXT] [--translation X,Y,Z]
     [--rotation-z-deg DEG] [--new-id UUID] [--op-id UUID] [--revision-id UUID] [--actor-id UUID]
-    [--project-id UUID] [--workspace-id UUID]
+    [--project-id UUID] [--workspace-id UUID] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### move-reference
@@ -629,6 +665,7 @@ write.
 ```text
 move-reference --store ROOT --id UUID [--translation X,Y,Z] [--rotation-z-deg DEG] [--op-id UUID]
     [--revision-id UUID] [--actor-id UUID] [--project-id UUID] [--workspace-id UUID]
+    [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### update-reference
@@ -637,7 +674,8 @@ write.
 
 ```text
 update-reference --store ROOT --id UUID --source FILE [--op-id UUID] [--revision-id UUID]
-    [--actor-id UUID] [--project-id UUID] [--workspace-id UUID]
+    [--actor-id UUID] [--project-id UUID] [--workspace-id UUID] [--timeout-ms MS]
+    [--cancel-after-ms MS]
 ```
 
 ### correct-reference-units
@@ -647,7 +685,7 @@ write.
 ```text
 correct-reference-units --store ROOT --id UUID [--meters-per-unit F] [--up-axis Y|Z]
     [--clear true] [--op-id UUID] [--revision-id UUID] [--actor-id UUID] [--project-id UUID]
-    [--workspace-id UUID]
+    [--workspace-id UUID] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### write-reference
@@ -656,7 +694,7 @@ read.
 
 ```text
 write-reference --store ROOT --id UUID (--target source | --prim /DefaultPrim/Path)
-    [--attribute NAME]
+    [--attribute NAME] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### inspect-reference
@@ -664,7 +702,7 @@ write-reference --store ROOT --id UUID (--target source | --prim /DefaultPrim/Pa
 read.
 
 ```text
-inspect-reference --store ROOT
+inspect-reference --store ROOT [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### measure-reference
@@ -672,7 +710,7 @@ inspect-reference --store ROOT
 read.
 
 ```text
-measure-reference --store ROOT [--id UUID]
+measure-reference --store ROOT [--id UUID] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ## assembly
@@ -683,7 +721,8 @@ write.
 
 ```text
 create-assembly --store ROOT --name TEXT [--new-id UUID] [--op-id UUID] [--revision-id UUID]
-    [--actor-id UUID] [--project-id UUID] [--workspace-id UUID]
+    [--actor-id UUID] [--project-id UUID] [--workspace-id UUID] [--timeout-ms MS]
+    [--cancel-after-ms MS]
 ```
 
 ### attach-to-assembly
@@ -692,7 +731,8 @@ write.
 
 ```text
 attach-to-assembly --store ROOT --id UUID --assembly-id UUID [--op-id UUID] [--revision-id UUID]
-    [--actor-id UUID] [--project-id UUID] [--workspace-id UUID]
+    [--actor-id UUID] [--project-id UUID] [--workspace-id UUID] [--timeout-ms MS]
+    [--cancel-after-ms MS]
 ```
 
 ### detach-from-assembly
@@ -701,7 +741,7 @@ write.
 
 ```text
 detach-from-assembly --store ROOT --id UUID [--op-id UUID] [--revision-id UUID] [--actor-id UUID]
-    [--project-id UUID] [--workspace-id UUID]
+    [--project-id UUID] [--workspace-id UUID] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### set-main-part
@@ -710,7 +750,8 @@ write.
 
 ```text
 set-main-part --store ROOT --id UUID --assembly-id UUID [--op-id UUID] [--revision-id UUID]
-    [--actor-id UUID] [--project-id UUID] [--workspace-id UUID]
+    [--actor-id UUID] [--project-id UUID] [--workspace-id UUID] [--timeout-ms MS]
+    [--cancel-after-ms MS]
 ```
 
 ### explode-assembly
@@ -719,7 +760,7 @@ write.
 
 ```text
 explode-assembly --store ROOT --id UUID [--op-id UUID] [--revision-id UUID] [--actor-id UUID]
-    [--project-id UUID] [--workspace-id UUID]
+    [--project-id UUID] [--workspace-id UUID] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### assemblies
@@ -727,7 +768,7 @@ explode-assembly --store ROOT --id UUID [--op-id UUID] [--revision-id UUID] [--a
 read.
 
 ```text
-assemblies --store ROOT
+assemblies --store ROOT [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ## weld
@@ -741,7 +782,7 @@ create-weld --store ROOT --name TEXT --main UUID --secondary UUID --size MM
     --location workshop|site --side arrow|other|both [--assemble auto|off] [--type fillet]
     [--path X,Y,Z;X,Y,Z;...] [--all-around true|false] [--contour none|flush|concave|convex]
     [--new-id UUID] [--op-id UUID] [--revision-id UUID] [--actor-id UUID] [--project-id UUID]
-    [--workspace-id UUID]
+    [--workspace-id UUID] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### welds
@@ -749,7 +790,7 @@ create-weld --store ROOT --name TEXT --main UUID --secondary UUID --size MM
 read.
 
 ```text
-welds --store ROOT [--offset N] [--limit N]
+welds --store ROOT [--offset N] [--limit N] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ## bolt
@@ -759,13 +800,16 @@ welds --store ROOT [--offset N] [--limit N]
 write.
 
 ```text
-create-bolt-group --store ROOT --name TEXT --parts UUID,UUID,... --point1 X,Y,Z --point2 X,Y,Z
-    --plane-normal X,Y,Z --offset-start MM (--fastener-digest SHA256 | --designation TEXT)
-    [--fastener-library FILE] [--rotation-deg DEG] [--on-plane MM] [--depth MM]
-    [--spacings MM,MM,...] [--count N] [--pitch MM] [--offset-end MM]
+create-bolt-group --store ROOT --name TEXT --parts UUID[,UUID...] --point1 X,Y,Z --point2 X,Y,Z
+    --plane-normal X,Y,Z --offset-start MM
+    (--fastener-digest SHA256 | --designation TEXT | --hole-diameter MM) [--fastener-library FILE]
+    [--rotation-deg DEG] [--on-plane MM] [--depth MM] [--cut-depth MM|auto] [--spacings MM,MM,...]
+    [--row-spacings MM,MM,...|none] [--count N] [--pitch MM] [--offset-end MM]
     [--washer-under-head true|false] [--washer-under-nut true|false] [--length-mode auto|fixed]
-    [--length MM] [--hole-mode generate|none] [--hole-clearance MM] [--new-id UUID] [--op-id UUID]
-    [--revision-id UUID] [--actor-id UUID] [--project-id UUID] [--workspace-id UUID]
+    [--length MM] [--hole-mode generate|only|none] [--hole-clearance MM]
+    [--hole-type round|slotted] [--slot-length MM] [--slot-axis x|y] [--new-id UUID]
+    [--op-id UUID] [--revision-id UUID] [--actor-id UUID] [--project-id UUID]
+    [--workspace-id UUID] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### update-bolt-group
@@ -773,13 +817,16 @@ create-bolt-group --store ROOT --name TEXT --parts UUID,UUID,... --point1 X,Y,Z 
 write.
 
 ```text
-update-bolt-group --store ROOT --target UUID [--name TEXT] [--parts UUID,UUID,...]
+update-bolt-group --store ROOT --target UUID [--name TEXT] [--parts UUID[,UUID...]]
     [--fastener-library FILE] [--fastener-digest SHA256] [--designation TEXT] [--point1 X,Y,Z]
     [--point2 X,Y,Z] [--plane-normal X,Y,Z] [--rotation-deg DEG] [--on-plane MM] [--depth MM]
-    [--offset-start MM] [--spacings MM,MM,...] [--count N] [--pitch MM] [--offset-end MM]
+    [--cut-depth MM|auto] [--offset-start MM] [--spacings MM,MM,...]
+    [--row-spacings MM,MM,...|none] [--count N] [--pitch MM] [--offset-end MM]
     [--washer-under-head true|false] [--washer-under-nut true|false] [--length-mode auto|fixed]
-    [--length MM] [--hole-mode generate|none] [--hole-clearance MM] [--repin true] [--op-id UUID]
+    [--length MM] [--hole-mode generate|only|none] [--hole-clearance MM] [--hole-diameter MM]
+    [--hole-type round|slotted] [--slot-length MM] [--slot-axis x|y] [--repin true] [--op-id UUID]
     [--revision-id UUID] [--actor-id UUID] [--project-id UUID] [--workspace-id UUID]
+    [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### bolts
@@ -787,7 +834,7 @@ update-bolt-group --store ROOT --target UUID [--name TEXT] [--parts UUID,UUID,..
 read.
 
 ```text
-bolts --store ROOT [--offset N] [--limit N]
+bolts --store ROOT [--offset N] [--limit N] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### fastener-geometry
@@ -797,6 +844,7 @@ read.
 ```text
 fastener-geometry --fastener-library FILE --designation TEXT --length MM [--count N]
     [--density KG_M3] [--washer-under-head true|false] [--washer-under-nut true|false]
+    [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ## level
@@ -808,6 +856,7 @@ write.
 ```text
 create-level --store ROOT --name TEXT --elevation MM [--new-id UUID] [--op-id UUID]
     [--revision-id UUID] [--actor-id UUID] [--project-id UUID] [--workspace-id UUID]
+    [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### create-levels
@@ -816,7 +865,8 @@ write.
 
 ```text
 create-levels --store ROOT --elevations EXPR [--names TEXT] [--op-id UUID] [--revision-id UUID]
-    [--actor-id UUID] [--project-id UUID] [--workspace-id UUID]
+    [--actor-id UUID] [--project-id UUID] [--workspace-id UUID] [--timeout-ms MS]
+    [--cancel-after-ms MS]
 ```
 
 ### update-level
@@ -826,7 +876,7 @@ write.
 ```text
 update-level --store ROOT --id UUID [--name TEXT] [--elevation MM] [--move-elements true|false]
     [--op-id UUID] [--revision-id UUID] [--actor-id UUID] [--project-id UUID]
-    [--workspace-id UUID]
+    [--workspace-id UUID] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### levels
@@ -834,7 +884,7 @@ update-level --store ROOT --id UUID [--name TEXT] [--elevation MM] [--move-eleme
 read.
 
 ```text
-levels --store ROOT
+levels --store ROOT [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ## coordination
@@ -846,6 +896,7 @@ write.
 ```text
 set-project-metadata --store ROOT [--code CODE] [--name TEXT] [--organization TEXT] [--op-id UUID]
     [--revision-id UUID] [--actor-id UUID] [--project-id UUID] [--workspace-id UUID]
+    [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### define-section
@@ -855,7 +906,7 @@ write.
 ```text
 define-section --store ROOT --code CODE --module TOKENS [--section-id UUID] [--label TEXT]
     [--op-id UUID] [--revision-id UUID] [--actor-id UUID] [--project-id UUID]
-    [--workspace-id UUID]
+    [--workspace-id UUID] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### define-zone
@@ -865,6 +916,7 @@ write.
 ```text
 define-zone --store ROOT --code CODE [--zone-id UUID] [--label TEXT] [--op-id UUID]
     [--revision-id UUID] [--actor-id UUID] [--project-id UUID] [--workspace-id UUID]
+    [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### show-project
@@ -873,7 +925,7 @@ read.
 
 ```text
 show-project --store ROOT [--op-id UUID] [--revision-id UUID] [--actor-id UUID]
-    [--project-id UUID] [--workspace-id UUID]
+    [--project-id UUID] [--workspace-id UUID] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### connect-project
@@ -882,9 +934,9 @@ write.
 
 ```text
 connect-project --store ROOT --source-store ROOT --source-project UUID --source-revision UUID
-    --label TEXT [--scope whole|CODE] [--connection-id UUID] [--translation X,Y,Z]
-    [--orientation X,Y,Z,W] [--op-id UUID] [--revision-id UUID] [--actor-id UUID]
-    [--project-id UUID] [--workspace-id UUID]
+    --label TEXT --project-id UUID --workspace-id UUID [--scope whole|CODE] [--connection-id UUID]
+    [--translation X,Y,Z] [--orientation X,Y,Z,W] [--op-id UUID] [--revision-id UUID]
+    [--actor-id UUID] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### update-connection
@@ -895,7 +947,8 @@ write.
 update-connection --store ROOT --connection UUID --expected-revision UUID --source-store ROOT
     --source-project UUID --source-revision UUID [--scope whole|CODE] [--label TEXT]
     [--translation X,Y,Z] [--orientation X,Y,Z,W] [--op-id UUID] [--revision-id UUID]
-    [--actor-id UUID] [--project-id UUID] [--workspace-id UUID]
+    [--actor-id UUID] [--project-id UUID] [--workspace-id UUID] [--timeout-ms MS]
+    [--cancel-after-ms MS]
 ```
 
 ### remove-connection
@@ -904,7 +957,8 @@ write.
 
 ```text
 remove-connection --store ROOT --connection UUID [--op-id UUID] [--revision-id UUID]
-    [--actor-id UUID] [--project-id UUID] [--workspace-id UUID]
+    [--actor-id UUID] [--project-id UUID] [--workspace-id UUID] [--timeout-ms MS]
+    [--cancel-after-ms MS]
 ```
 
 ### resolve-connection
@@ -913,7 +967,8 @@ read.
 
 ```text
 resolve-connection --store ROOT --connection UUID [--op-id UUID] [--revision-id UUID]
-    [--actor-id UUID] [--project-id UUID] [--workspace-id UUID]
+    [--actor-id UUID] [--project-id UUID] [--workspace-id UUID] [--timeout-ms MS]
+    [--cancel-after-ms MS]
 ```
 
 ## attribute
@@ -925,7 +980,7 @@ write.
 ```text
 attribute-define --store ROOT --name TEXT --type text|number|integer|boolean|choice [--unit TEXT]
     [--options A,B,C] [--set TEXT] [--op-id UUID] [--revision-id UUID] [--actor-id UUID]
-    [--project-id UUID] [--workspace-id UUID]
+    [--project-id UUID] [--workspace-id UUID] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### attribute-undefine
@@ -934,7 +989,7 @@ write.
 
 ```text
 attribute-undefine --store ROOT --name TEXT [--op-id UUID] [--revision-id UUID] [--actor-id UUID]
-    [--project-id UUID] [--workspace-id UUID]
+    [--project-id UUID] [--workspace-id UUID] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### attribute-set
@@ -944,6 +999,7 @@ write.
 ```text
 attribute-set --store ROOT --element UUID --name TEXT --value TEXT [--op-id UUID]
     [--revision-id UUID] [--actor-id UUID] [--project-id UUID] [--workspace-id UUID]
+    [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### attribute-clear
@@ -952,7 +1008,8 @@ write.
 
 ```text
 attribute-clear --store ROOT --element UUID --name TEXT [--op-id UUID] [--revision-id UUID]
-    [--actor-id UUID] [--project-id UUID] [--workspace-id UUID]
+    [--actor-id UUID] [--project-id UUID] [--workspace-id UUID] [--timeout-ms MS]
+    [--cancel-after-ms MS]
 ```
 
 ### attribute-get
@@ -960,7 +1017,7 @@ attribute-clear --store ROOT --element UUID --name TEXT [--op-id UUID] [--revisi
 read.
 
 ```text
-attribute-get --store ROOT --element UUID
+attribute-get --store ROOT --element UUID [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### attributes
@@ -968,7 +1025,7 @@ attribute-get --store ROOT --element UUID
 read.
 
 ```text
-attributes --store ROOT
+attributes --store ROOT [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ## filters
@@ -979,6 +1036,7 @@ read.
 
 ```text
 query-elements --store ROOT --rule FILE [--limit N] [--after UUID] [--expected-model SHA256|none]
+    [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ## grid
@@ -996,7 +1054,7 @@ create-grid --store ROOT --name TEXT [--new-id UUID] [--origin X,Y] [--rotation 
     [--v-label-step N] [--v-label-order ascending|descending] [--v-axis-ids UUID,UUID,...]
     [--v-span MM,MM] [--v-from X,Y] [--v-to X,Y] [--v-label TEXT] [--v-axis-id UUID]
     [--op-id UUID] [--revision-id UUID] [--actor-id UUID] [--project-id UUID]
-    [--workspace-id UUID]
+    [--workspace-id UUID] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### update-grid
@@ -1008,7 +1066,8 @@ update-grid --store ROOT --id UUID [--name TEXT] [--origin X,Y] [--rotation DEG]
     [--fit-spans true|false] [--u-expression TEXT] [--u-labels TEXT]
     [--u-new-axis-ids UUID,UUID,...] [--u-span MM,MM] [--v-expression TEXT] [--v-labels TEXT]
     [--v-new-axis-ids UUID,UUID,...] [--v-span MM,MM] [--op-id UUID] [--revision-id UUID]
-    [--actor-id UUID] [--project-id UUID] [--workspace-id UUID]
+    [--actor-id UUID] [--project-id UUID] [--workspace-id UUID] [--timeout-ms MS]
+    [--cancel-after-ms MS]
 ```
 
 ### list-grids
@@ -1016,7 +1075,8 @@ update-grid --store ROOT --id UUID [--name TEXT] [--origin X,Y] [--rotation DEG]
 read.
 
 ```text
-list-grids --store ROOT [--connection UUID] [--offset N] [--limit N]
+list-grids --store ROOT [--connection UUID] [--offset N] [--limit N] [--timeout-ms MS]
+    [--cancel-after-ms MS]
 ```
 
 ### resolve-grid-point
@@ -1024,7 +1084,8 @@ list-grids --store ROOT [--connection UUID] [--offset N] [--limit N]
 read.
 
 ```text
-resolve-grid-point --store ROOT --grid UUID|TEXT|CONN:UUID --labels U,V
+resolve-grid-point --store ROOT --grid UUID|TEXT|CONN:UUID --labels U,V [--timeout-ms MS]
+    [--cancel-after-ms MS]
 ```
 
 ### resolve-grid-plane
@@ -1032,7 +1093,8 @@ resolve-grid-point --store ROOT --grid UUID|TEXT|CONN:UUID --labels U,V
 read.
 
 ```text
-resolve-grid-plane --store ROOT --grid UUID|TEXT --label TEXT
+resolve-grid-plane --store ROOT --grid UUID|TEXT --label TEXT [--timeout-ms MS]
+    [--cancel-after-ms MS]
 ```
 
 ### draw-grid-line
@@ -1042,7 +1104,7 @@ write.
 ```text
 draw-grid-line --store ROOT --id UUID --family u|v --label TEXT --from X,Y --to X,Y
     [--new-axis-id UUID] [--op-id UUID] [--revision-id UUID] [--actor-id UUID] [--project-id UUID]
-    [--workspace-id UUID]
+    [--workspace-id UUID] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### reshape-grid-line
@@ -1052,6 +1114,7 @@ write.
 ```text
 reshape-grid-line --store ROOT --id UUID --axis-id UUID --from X,Y --to X,Y [--op-id UUID]
     [--revision-id UUID] [--actor-id UUID] [--project-id UUID] [--workspace-id UUID]
+    [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### remove-grid-line
@@ -1060,7 +1123,8 @@ write.
 
 ```text
 remove-grid-line --store ROOT --id UUID --axis-id UUID [--op-id UUID] [--revision-id UUID]
-    [--actor-id UUID] [--project-id UUID] [--workspace-id UUID]
+    [--actor-id UUID] [--project-id UUID] [--workspace-id UUID] [--timeout-ms MS]
+    [--cancel-after-ms MS]
 ```
 
 ### relabel-grid-line
@@ -1070,7 +1134,7 @@ write.
 ```text
 relabel-grid-line --store ROOT --id UUID [--axis-id UUID] [--label TEXT] [--family u|v]
     [--labels TEXT] [--op-id UUID] [--revision-id UUID] [--actor-id UUID] [--project-id UUID]
-    [--workspace-id UUID]
+    [--workspace-id UUID] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### bind-grid
@@ -1079,7 +1143,7 @@ write.
 
 ```text
 bind-grid --store ROOT --id UUID --grid UUID [--op-id UUID] [--revision-id UUID] [--actor-id UUID]
-    [--project-id UUID] [--workspace-id UUID]
+    [--project-id UUID] [--workspace-id UUID] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### unbind-grid
@@ -1088,7 +1152,7 @@ write.
 
 ```text
 unbind-grid --store ROOT --id UUID [--op-id UUID] [--revision-id UUID] [--actor-id UUID]
-    [--project-id UUID] [--workspace-id UUID]
+    [--project-id UUID] [--workspace-id UUID] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ## construction
@@ -1100,7 +1164,7 @@ write.
 ```text
 create-construction --store ROOT --name TEXT --kind point|line|circle|plane --a X,Y,Z [--b X,Y,Z]
     [--radius MM] [--new-id UUID] [--op-id UUID] [--revision-id UUID] [--actor-id UUID]
-    [--project-id UUID] [--workspace-id UUID]
+    [--project-id UUID] [--workspace-id UUID] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### list-construction
@@ -1108,7 +1172,7 @@ create-construction --store ROOT --name TEXT --kind point|line|circle|plane --a 
 read.
 
 ```text
-list-construction --store ROOT
+list-construction --store ROOT [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ## export
@@ -1148,6 +1212,25 @@ read.
 ifc-shapes --source FILE
 ```
 
+### ifc-convert
+
+write.
+
+```text
+ifc-convert --source FILE --output FILE [--overwrite]
+```
+
+### import-ifc
+
+write.
+
+```text
+import-ifc --source FILE [--store ROOT] [--parent DIR] [--name TEXT] [--library FILE]
+    [--environment FILE] [--user-library FILE] [--config-dir DIR] [--op-id UUID]
+    [--revision-id UUID] [--actor-id UUID] [--project-id UUID] [--workspace-id UUID]
+    [--timeout-ms MS] [--cancel-after-ms MS]
+```
+
 ## numbering
 
 ### preview-numbering
@@ -1158,7 +1241,7 @@ read.
 preview-numbering --store ROOT [--plate-series PREFIX:START] [--beam-series PREFIX:START]
     [--column-series PREFIX:START] [--assembly-series PREFIX:START] [--tolerance MM]
     [--compare-name true|false] [--compare-holes true|false] [--previous SHA256] [--offset N]
-    [--limit N]
+    [--limit N] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### approve-numbering
@@ -1170,6 +1253,7 @@ approve-numbering --store ROOT --preview-token SHA256 [--plate-series PREFIX:STA
     [--beam-series PREFIX:START] [--column-series PREFIX:START] [--assembly-series PREFIX:START]
     [--tolerance MM] [--compare-name true|false] [--compare-holes true|false] [--op-id UUID]
     [--revision-id UUID] [--actor-id UUID] [--project-id UUID] [--workspace-id UUID]
+    [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### inspect-numbering
@@ -1177,7 +1261,7 @@ approve-numbering --store ROOT --preview-token SHA256 [--plate-series PREFIX:STA
 read.
 
 ```text
-inspect-numbering --store ROOT [--offset N] [--limit N]
+inspect-numbering --store ROOT [--offset N] [--limit N] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ## changeset
@@ -1188,7 +1272,7 @@ write.
 
 ```text
 create-changeset --store ROOT --workspace-dir DIR [--changeset-id UUID] [--revision-id UUID]
-    [--actor-id UUID]
+    [--actor-id UUID] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### inspect-changeset
@@ -1196,7 +1280,7 @@ create-changeset --store ROOT --workspace-dir DIR [--changeset-id UUID] [--revis
 read.
 
 ```text
-inspect-changeset --workspace-dir DIR --changeset SHA256
+inspect-changeset --workspace-dir DIR --changeset SHA256 [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### apply-changeset
@@ -1205,6 +1289,7 @@ write.
 
 ```text
 apply-changeset --store ROOT --workspace-dir DIR --changeset SHA256 --actor-id UUID
+    [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ## coordinator
@@ -1260,7 +1345,7 @@ inspect-coordinator-head --address IP:PORT --token-file FILE
 read.
 
 ```text
-list-views --file FILE [--store ROOT]
+list-views --file FILE [--store ROOT] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### save-view
@@ -1281,6 +1366,7 @@ save-view --file FILE [--name TEXT] [--new-id UUID] [--author TEXT] [--comment T
     [--hidden-kinds none|KIND,...] [--work-area none|MM,MM,MM,MM,MM,MM] [--color default|R,G,B]
     [--opacity 0..1] [--representation full|simplified] [--colour-set none|NAME] [--folder PATH]
     [--favorite true|false] [--default true|false] [--copy-from VIEW] [--overrides none|SPEC;...]
+    [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### update-view
@@ -1299,6 +1385,7 @@ update-view --file FILE --view ID|NAME [--name TEXT] [--store ROOT] [--target X,
     [--hidden-kinds none|KIND,...] [--work-area none|MM,MM,MM,MM,MM,MM] [--color default|R,G,B]
     [--opacity 0..1] [--representation full|simplified] [--colour-set none|NAME] [--folder PATH]
     [--favorite true|false] [--default true|false] [--copy-from VIEW] [--overrides none|SPEC;...]
+    [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### remove-view
@@ -1306,7 +1393,7 @@ update-view --file FILE --view ID|NAME [--name TEXT] [--store ROOT] [--target X,
 write.
 
 ```text
-remove-view --file FILE --view ID|NAME [--store ROOT]
+remove-view --file FILE --view ID|NAME [--store ROOT] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### apply-view
@@ -1314,7 +1401,7 @@ remove-view --file FILE --view ID|NAME [--store ROOT]
 read.
 
 ```text
-apply-view --file FILE --view ID|NAME [--store ROOT]
+apply-view --file FILE --view ID|NAME [--store ROOT] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### list-view-filters
@@ -1322,7 +1409,7 @@ apply-view --file FILE --view ID|NAME [--store ROOT]
 read.
 
 ```text
-list-view-filters --file FILE [--store ROOT]
+list-view-filters --file FILE [--store ROOT] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### save-view-filter
@@ -1331,7 +1418,7 @@ write.
 
 ```text
 save-view-filter --file FILE --name TEXT [--store ROOT] [--rename-from NAME] [--match all|any]
-    [--conditions none|ROW;...]
+    [--conditions none|ROW;...] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### remove-view-filter
@@ -1339,7 +1426,7 @@ save-view-filter --file FILE --name TEXT [--store ROOT] [--rename-from NAME] [--
 write.
 
 ```text
-remove-view-filter --file FILE --name NAME [--store ROOT]
+remove-view-filter --file FILE --name NAME [--store ROOT] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### rename-view-folder
@@ -1347,7 +1434,8 @@ remove-view-filter --file FILE --name NAME [--store ROOT]
 write.
 
 ```text
-rename-view-folder --file FILE --from PATH --to PATH [--store ROOT]
+rename-view-folder --file FILE --from PATH --to PATH [--store ROOT] [--timeout-ms MS]
+    [--cancel-after-ms MS]
 ```
 
 ### remove-view-folder
@@ -1355,7 +1443,7 @@ rename-view-folder --file FILE --from PATH --to PATH [--store ROOT]
 write.
 
 ```text
-remove-view-folder --file FILE --name PATH [--store ROOT]
+remove-view-folder --file FILE --name PATH [--store ROOT] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### define-preset
@@ -1365,7 +1453,7 @@ write.
 ```text
 define-preset --file FILE --name TEXT [--store ROOT] [--hidden-kinds none|KIND,...]
     [--depth none|ABOVE,BELOW] [--representation full|simplified] [--colour-set none|NAME]
-    [--grids true|false] [--overrides none|SPEC;...]
+    [--grids true|false] [--overrides none|SPEC;...] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### list-presets
@@ -1373,7 +1461,7 @@ define-preset --file FILE --name TEXT [--store ROOT] [--hidden-kinds none|KIND,.
 read.
 
 ```text
-list-presets --file FILE [--store ROOT]
+list-presets --file FILE [--store ROOT] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### remove-preset
@@ -1381,7 +1469,7 @@ list-presets --file FILE [--store ROOT]
 write.
 
 ```text
-remove-preset --file FILE --name TEXT [--store ROOT]
+remove-preset --file FILE --name TEXT [--store ROOT] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### apply-preset
@@ -1390,6 +1478,7 @@ write.
 
 ```text
 apply-preset --file FILE --views-file FILE --preset NAME --view ID|NAME [--store ROOT]
+    [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ## annotation
@@ -1402,7 +1491,7 @@ write.
 annotation-create --store ROOT --name TEXT --kind dimension|mark|leader --new-id UUID
     [--from FEATURE_ID] [--to FEATURE_ID] [--anchor FEATURE_ID] [--attribute TEXT] [--text TEXT]
     [--end X,Y,Z] [--op-id UUID] [--revision-id UUID] [--actor-id UUID] [--project-id UUID]
-    [--workspace-id UUID]
+    [--workspace-id UUID] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### annotation-list
@@ -1410,7 +1499,18 @@ annotation-create --store ROOT --name TEXT --kind dimension|mark|leader --new-id
 read.
 
 ```text
-annotation-list --store ROOT
+annotation-list --store ROOT [--timeout-ms MS] [--cancel-after-ms MS]
+```
+
+## calc
+
+### calc
+
+read.
+
+```text
+calc [--rule ID] [--input NAME=NUMBER|X,Y,Z|TOKEN] [--store ROOT] [--profile NAME]
+    [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ## record
@@ -1420,12 +1520,15 @@ annotation-list --store ROOT
 write.
 
 ```text
-record-create --store ROOT --name TEXT --kind joint_intent|gap_requirement|corner_cut
-    --new-id UUID [--scope UUID,UUID,...] [--connection UUID:WELD|CONTACT:UUID] [--gap-a UUID]
-    [--gap-b UUID] [--gap-min MM] [--gap-max MM] [--gap-tolerance MM] [--target UUID]
-    [--neighbours UUID,UUID] [--required-mm MM] [--tolerance-mm MM] [--upper-bound-mm MM]
-    [--upper-bound-tolerance-mm MM] [--purpose clearance|access] [--op-id UUID]
-    [--revision-id UUID] [--actor-id UUID] [--project-id UUID] [--workspace-id UUID]
+record-create --store ROOT --name TEXT
+    --kind joint_intent|gap_requirement|corner_cut|derived_requirement --new-id UUID
+    [--scope UUID,UUID,...] [--connection UUID:WELD|CONTACT:UUID] [--gap-a UUID] [--gap-b UUID]
+    [--gap-min MM] [--gap-max MM] [--gap-tolerance MM] [--target UUID] [--neighbours UUID,UUID]
+    [--required-mm MM|X,Y,Z] [--tolerance-mm MM] [--upper-bound-mm MM]
+    [--upper-bound-tolerance-mm MM] [--purpose clearance|access] [--axis x|y|z]
+    [--measure axis-start|axis-end|top|underside] [--rule ID] [--input NAME=VALUE] [--result NAME]
+    [--read-from TEXT] [--op-id UUID] [--revision-id UUID] [--actor-id UUID] [--project-id UUID]
+    [--workspace-id UUID] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### record-list
@@ -1433,7 +1536,7 @@ record-create --store ROOT --name TEXT --kind joint_intent|gap_requirement|corne
 read.
 
 ```text
-record-list --store ROOT
+record-list --store ROOT [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ## history
@@ -1443,7 +1546,8 @@ record-list --store ROOT
 read.
 
 ```text
-inspect-history --store ROOT [--workspaces-root DIR] [--workspace-dir DIR]
+inspect-history --store ROOT [--workspaces-root DIR] [--workspace-dir DIR] [--timeout-ms MS]
+    [--cancel-after-ms MS]
 ```
 
 ### compact-history
@@ -1453,7 +1557,7 @@ write.
 ```text
 compact-history --store ROOT (--keep-head | --keep N) [--dry-run] [--yes] [--backup DIR]
     [--no-backup] [--workspaces-root DIR] [--workspace-dir DIR] [--no-workspaces]
-    [--ledger-tail N] [--orphan-grace-secs N]
+    [--ledger-tail N] [--orphan-grace-secs N] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ## view
@@ -1465,6 +1569,7 @@ read.
 ```text
 snapshot-view --plates N [--hide KIND,...] [--representation full|simplified]
     [--stand-in-simplified true|false] [--select UUID,...] [--revision SHA256] [--generation U64]
+    [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### inspect-view-changes
@@ -1474,6 +1579,7 @@ read.
 ```text
 inspect-view-changes --plates N --edit move-first|resize-first|add-one|remove-last,...
     [--since TOKEN] [--stand-in-simplified true|false] [--revision SHA256] [--generation U64]
+    [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### clip-view
@@ -1482,7 +1588,8 @@ read.
 
 ```text
 clip-view --plates N [--cut X,Y,Z,X,Y,Z;...] [--area MM,MM,MM,MM,MM,MM]
-    [--stand-in-simplified true|false] [--revision SHA256] [--generation U64]
+    [--stand-in-simplified true|false] [--revision SHA256] [--generation U64] [--timeout-ms MS]
+    [--cancel-after-ms MS]
 ```
 
 ## pick
@@ -1494,7 +1601,7 @@ read.
 ```text
 pick --store ROOT --targets face,edge,vertex [--origin X,Y,Z] [--direction X,Y,Z] [--t-max MM]
     [--include-backfaces true|false] [--point X,Y,Z] [--radius MM] [--max-hits N]
-    [--exclude KIND,...]
+    [--exclude KIND,...] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### snap
@@ -1506,7 +1613,7 @@ snap --store ROOT --point X,Y,Z [--radius MM] [--kinds KIND,...] [--max-hits N]
     [--plane OX,OY,OZ,XX,XY,XZ,YX,YY,YZ] [--origin X,Y,Z] [--direction X,Y,Z] [--aperture F]
     [--cursor-radius MM] [--reference-snaps true|false] [--geometry-snaps true|false]
     [--grid-snaps true|false] [--construction-snaps true|false] [--grids UUID,...]
-    [--nearest true|false] [--from X,Y,Z]
+    [--nearest true|false] [--from X,Y,Z] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### lookup-feature
@@ -1514,7 +1621,7 @@ snap --store ROOT --point X,Y,Z [--radius MM] [--kinds KIND,...] [--max-hits N]
 read.
 
 ```text
-lookup-feature --store ROOT --feature-id TEXT
+lookup-feature --store ROOT --feature-id TEXT [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### list-feature
@@ -1522,7 +1629,8 @@ lookup-feature --store ROOT --feature-id TEXT
 read.
 
 ```text
-list-feature --store ROOT --id UUID [--offset N] [--limit N]
+list-feature --store ROOT --id UUID [--offset N] [--limit N] [--timeout-ms MS]
+    [--cancel-after-ms MS]
 ```
 
 ### element-edges
@@ -1530,7 +1638,7 @@ list-feature --store ROOT --id UUID [--offset N] [--limit N]
 read.
 
 ```text
-element-edges --store ROOT --id UUID
+element-edges --store ROOT --id UUID [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ## view_export
@@ -1561,7 +1669,7 @@ screenshot-view --out FILE (--store ROOT | --source FILE) [--width U32] [--heigh
 write.
 
 ```text
-export-bom --store ROOT --out FILE [--summary FILE]
+export-bom --store ROOT --out FILE [--summary FILE] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ## checks
@@ -1572,6 +1680,7 @@ read.
 
 ```text
 check-model --store ROOT [--revision UUID] [--element UUID] [--offset N] [--limit N]
+    [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ## schedules
@@ -1582,7 +1691,7 @@ write.
 
 ```text
 schedule-export --store ROOT --out FILE [--template FILE] [--schedule NAME] [--summary FILE]
-    [--html FILE]
+    [--html FILE] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### schedule-define
@@ -1590,7 +1699,7 @@ schedule-export --store ROOT --out FILE [--template FILE] [--schedule NAME] [--s
 write.
 
 ```text
-schedule-define --store ROOT --name NAME --template FILE
+schedule-define --store ROOT --name NAME --template FILE [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### schedule-undefine
@@ -1598,7 +1707,7 @@ schedule-define --store ROOT --name NAME --template FILE
 write.
 
 ```text
-schedule-undefine --store ROOT --name NAME
+schedule-undefine --store ROOT --name NAME [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### schedules
@@ -1606,7 +1715,7 @@ schedule-undefine --store ROOT --name NAME
 read.
 
 ```text
-schedules --store ROOT
+schedules --store ROOT [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ## drawing
@@ -1619,6 +1728,7 @@ write.
 preview-drawing --store ROOT --id UUID --drawing-id UUID --view-id UUID --dimension-id UUID
     --anchor-a FEATURE_ID --anchor-b FEATURE_ID [--name TEXT] [--plane front|top|right]
     [--scale N] [--origin X,Y] [--offset MM] [--decimals 0..3] [--intent-out FILE]
+    [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### create-drawing
@@ -1628,8 +1738,9 @@ write.
 ```text
 create-drawing --store ROOT --document-dir DIR --op-id UUID --revision-id UUID --actor-id UUID
     --id UUID --drawing-id UUID --view-id UUID --dimension-id UUID --anchor-a FEATURE_ID
-    --anchor-b FEATURE_ID [--name TEXT] [--view-title TEXT] [--plane front|top|right] [--scale N]
-    [--origin X,Y] [--offset MM] [--decimals 0..3]
+    --anchor-b FEATURE_ID [--name TEXT] [--view-title TEXT] [--subject UUID] [--views-file FILE]
+    [--view SELECTOR] [--plane front|top|right] [--scale N] [--origin X,Y] [--offset MM]
+    [--decimals 0..3] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### refresh-drawing
@@ -1640,8 +1751,9 @@ write.
 refresh-drawing --store ROOT --document-dir DIR --expected-head UUID --op-id UUID
     --revision-id UUID --actor-id UUID --id UUID --drawing-id UUID --view-id UUID
     --dimension-id UUID --anchor-a FEATURE_ID --anchor-b FEATURE_ID [--name TEXT]
-    [--view-title TEXT] [--plane front|top|right] [--scale N] [--origin X,Y] [--offset MM]
-    [--decimals 0..3]
+    [--view-title TEXT] [--subject UUID] [--views-file FILE] [--view SELECTOR]
+    [--plane front|top|right] [--scale N] [--origin X,Y] [--offset MM] [--decimals 0..3]
+    [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### edit-drafting
@@ -1650,7 +1762,7 @@ write.
 
 ```text
 edit-drafting --document-dir DIR --expected-head UUID --op-id UUID --revision-id UUID
-    --actor-id UUID [--drafting UUID:kind:X,Y,...]
+    --actor-id UUID [--drafting UUID:kind:X,Y,...] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### edit-views
@@ -1659,7 +1771,8 @@ write.
 
 ```text
 edit-views --document-dir DIR --expected-head UUID --op-id UUID --revision-id UUID --actor-id UUID
-    --placed-view SPEC [--placed-section SPEC] [--placed-detail SPEC]
+    --placed-view SPEC [--placed-section SPEC] [--placed-detail SPEC] [--timeout-ms MS]
+    [--cancel-after-ms MS]
 ```
 
 ### edit-sheet
@@ -1669,7 +1782,7 @@ write.
 ```text
 edit-sheet --document-dir DIR --expected-head UUID --op-id UUID --revision-id UUID --actor-id UUID
     [--sheet-size SIZE] [--sheet-frame true|false] [--sheet-project TEXT] [--sheet-author TEXT]
-    [--sheet-remove true]
+    [--sheet-remove true] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### publish-drawing
@@ -1678,7 +1791,7 @@ write.
 
 ```text
 publish-drawing --document-dir DIR --expected-head UUID --op-id UUID --revision-id UUID
-    --actor-id UUID --version-id UUID
+    --actor-id UUID --version-id UUID [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### inspect-drawing
@@ -1686,7 +1799,7 @@ publish-drawing --document-dir DIR --expected-head UUID --op-id UUID --revision-
 read.
 
 ```text
-inspect-drawing --document-dir DIR [--model-store ROOT]
+inspect-drawing --document-dir DIR [--model-store ROOT] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### inspect-drawing-versions
@@ -1694,7 +1807,7 @@ inspect-drawing --document-dir DIR [--model-store ROOT]
 read.
 
 ```text
-inspect-drawing-versions --document-dir DIR
+inspect-drawing-versions --document-dir DIR [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### export-drawing
@@ -1703,7 +1816,8 @@ write.
 
 ```text
 export-drawing --document-dir DIR --version-id UUID --out FILE [--format svg|pdf]
-    [--sheet a4|a3|a2|a1|a0]
+    [--sheet a4|a3|a2|a1|a0] [--font liberation|arial] [--config-dir DIR] [--timeout-ms MS]
+    [--cancel-after-ms MS]
 ```
 
 ### print-drawing
@@ -1712,7 +1826,8 @@ write.
 
 ```text
 print-drawing --document-dir DIR --version-id UUID [--sheet a4|a3|a2|a1|a0] [--printer NAME]
-    [--dry-run true|false]
+    [--dry-run true|false] [--font liberation|arial] [--config-dir DIR] [--timeout-ms MS]
+    [--cancel-after-ms MS]
 ```
 
 ## start
@@ -1724,7 +1839,8 @@ write.
 ```text
 create-project [--parent DIR] [--name TEXT] [--unique-name true|false] [--here] [--config-dir DIR]
     [--environment ID] [--code CODE] [--sections LIST] [--op-id UUID] [--revision-id UUID]
-    [--actor-id UUID] [--project-id UUID] [--workspace-id UUID]
+    [--actor-id UUID] [--project-id UUID] [--workspace-id UUID] [--timeout-ms MS]
+    [--cancel-after-ms MS]
 ```
 
 ### list-project
@@ -1732,7 +1848,7 @@ create-project [--parent DIR] [--name TEXT] [--unique-name true|false] [--here] 
 read.
 
 ```text
-list-project --dir DIR
+list-project --dir DIR [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ## commands
@@ -1785,4 +1901,14 @@ write.
 
 ```text
 run-script --store ROOT --file FILE [--task-screenshot FILE] [--atomic-base SHA256]
+```
+
+## ids
+
+### id-new
+
+read.
+
+```text
+id-new [--count N]
 ```

@@ -62,9 +62,10 @@ use steel::engine::weld::{PartKind, Parts};
 use steel::layer as steel_layer;
 use steel::layer::{Bolt as LayerBolt, BoltGroup as LayerBoltGroup};
 use steel::model::command::{
-    BoltGroupInputs, BoltLength, BoltSpacing, BoltSpec, CreateBolt, CreateBoltGroup, HoleKind,
-    HoleRecord, MAX_HOLES, MemberHoleRecord, UpdateBoltGroup,
+    BoltGroupInputs, BoltLength, BoltSpacing, BoltSpec, CreateBolt, CreateBoltGroup, GroupFastener,
+    HoleKind, HoleRecord, MAX_HOLES, MemberHoleRecord, UpdateBoltGroup,
 };
+use steel::model::fastener::{HoleMode, HoleType, SlotAxis};
 
 mod input;
 pub use input::{
@@ -187,9 +188,9 @@ fn bolt_of(
 /// authored properties. The engine's decisions (crossing, grip, length) are already in it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GroupSpec {
-    /// Content digest of the pinned fastener definition.
-    #[serde(with = "crate::digest_wire")]
-    pub fastener: ContentDigest,
+    /// Content digest of the pinned fastener definition; `None` for a hole group.
+    #[serde(with = "crate::digest_wire::option")]
+    pub fastener: Option<ContentDigest>,
     /// World start of the row in millimetres.
     pub point1_mm: [f64; 3],
     /// World end of the row.
@@ -210,6 +211,9 @@ pub struct GroupSpec {
     pub spacing_value_mm: f64,
     /// The authoritative distances between neighbouring fasteners.
     pub spacings_mm: Vec<f64>,
+    /// The distances between neighbouring rows across the row line; empty is one row.
+    #[serde(default)]
+    pub row_spacings_mm: Vec<f64>,
     /// `auto` or `fixed`.
     pub length_mode: String,
     /// The resolved shank length in millimetres.
@@ -218,13 +222,95 @@ pub struct GroupSpec {
     pub washer_under_head: bool,
     /// Whether a washer sits under the nut.
     pub washer_under_nut: bool,
-    /// `generate` or `none` (bolt amendment section 5).
+    /// `generate`, `none` or `only` (bolt amendment section 5); `only` is a hole group.
     pub hole_mode: String,
-    /// The group's own hole clearance; `None` reads as the pinned definition's.
+    /// The group's own hole clearance; present exactly when `hole_mode` is `generate`.
     pub hole_clearance_mm: Option<f64>,
+    /// The hole diameter of a hole group; present exactly when `hole_mode` is `only`.
+    #[serde(default)]
+    pub hole_diameter_mm: Option<f64>,
+    /// Maximum reach along the axis from the seated bearing plane. Absent means automatic.
+    #[serde(default)]
+    pub cut_depth_mm: Option<f64>,
+    /// `round` or `slotted`.
+    #[serde(default = "round_token")]
+    pub hole_type: String,
+    /// The overall length of a slotted hole.
+    #[serde(default)]
+    pub slot_length_mm: Option<f64>,
+    /// `x` (along the row) or `y` (across it) for a slotted hole.
+    #[serde(default)]
+    pub slot_axis: Option<String>,
+}
+
+fn round_token() -> String {
+    "round".to_owned()
 }
 
 impl GroupSpec {
+    /// The stored hole shape; a damaged slot record reads as a round hole, which the layer's
+    /// own validation never admits.
+    pub fn hole_type(&self) -> HoleType {
+        match (
+            self.hole_type.as_str(),
+            self.slot_length_mm,
+            self.slot_axis.as_deref().and_then(SlotAxis::from_token),
+        ) {
+            ("slotted", Some(length_mm), Some(axis)) => HoleType::Slotted { length_mm, axis },
+            _ => HoleType::Round,
+        }
+    }
+
+    /// The complete inputs of the stored group over `parts`, with the pinned definition
+    /// resolved from `definitions`: what an edit that changes nothing else re-places.
+    pub fn stored_inputs(
+        &self,
+        parts: Vec<ElementId>,
+        definitions: &BTreeMap<ContentDigest, crate::definition::DefinitionRecord>,
+    ) -> Result<BoltGroupInputs, Refusal> {
+        let fastener = match self.fastener {
+            None => None,
+            Some(digest) => match definitions.get(&digest) {
+                Some(crate::definition::DefinitionRecord::Fastener { spec }) => {
+                    Some(GroupFastener {
+                        digest,
+                        spec: spec.clone(),
+                    })
+                }
+                _ => {
+                    return Err(integrity(
+                        "a committed bolt group's fastener definition is missing",
+                    ));
+                }
+            },
+        };
+        Ok(BoltGroupInputs {
+            parts,
+            fastener,
+            point1_mm: self.point1_mm,
+            point2_mm: self.point2_mm,
+            plane_normal_mm: self.plane_normal_mm,
+            rotation_rad: self.rotation_rad,
+            on_plane_mm: self.on_plane_mm,
+            depth_mm: self.depth_mm,
+            offset_start_mm: self.offset_start_mm,
+            spacing: self.spacing(),
+            row_spacings_mm: self.row_spacings_mm.clone(),
+            washer_under_head: Some(self.washer_under_head),
+            washer_under_nut: Some(self.washer_under_nut),
+            length: if self.length_mode == "fixed" {
+                BoltLength::Fixed(self.length_mm)
+            } else {
+                BoltLength::Auto
+            },
+            hole_mode: HoleMode::from_token(&self.hole_mode),
+            hole_clearance_mm: self.hole_clearance_mm,
+            cut_depth_mm: self.cut_depth_mm,
+            hole_diameter_mm: self.hole_diameter_mm,
+            hole_type: self.hole_type(),
+        })
+    }
+
     /// The stored generator or explicit list of distances.
     pub fn spacing(&self) -> BoltSpacing {
         match self.spacing_mode.as_str() {
@@ -239,11 +325,33 @@ impl GroupSpec {
             _ => BoltSpacing::Spacings(self.spacings_mm.clone()),
         }
     }
+
+    /// Re-derives the committed fastener positions from the stored group, for display and queries.
+    pub fn placed(&self) -> Result<steel::engine::bolt::BoltGroupPlaced, CommandError> {
+        use steel::engine::bolt::{BoltGroupPlaced, StoredPlacement};
+        BoltGroupPlaced::from_stored(&StoredPlacement {
+            point1_mm: self.point1_mm,
+            point2_mm: self.point2_mm,
+            plane_normal_mm: self.plane_normal_mm,
+            rotation_rad: self.rotation_rad,
+            on_plane_mm: self.on_plane_mm,
+            depth_mm: self.depth_mm,
+            offset_start_mm: self.offset_start_mm,
+            spacings_mm: self.spacings_mm.clone(),
+            row_spacings_mm: self.row_spacings_mm.clone(),
+            length_mm: self.length_mm,
+            washer_under_head: self.washer_under_head,
+            washer_under_nut: self.washer_under_nut,
+        })
+    }
 }
 
 /// One A14.3 bolt group of the head.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BoltGroupView {
+    /// Resolved from the model for property editing, even when the library has changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned: Option<PinnedFastener>,
     /// Identity.
     #[serde(with = "crate::view::identity")]
     pub id: ElementId,
@@ -282,10 +390,21 @@ pub(crate) fn bolt_group_of(
             .map(str::to_owned)
             .ok_or_else(damaged)
     };
-    let fastener = property(prim, "steel:bolt:fastener")
-        .and_then(text)
-        .and_then(|t| t.parse::<ContentDigest>().ok())
-        .ok_or_else(damaged)?;
+    let fastener = match property(prim, "steel:bolt:fastener") {
+        Some(value) => Some(
+            text(value)
+                .and_then(|t| t.parse::<ContentDigest>().ok())
+                .ok_or_else(damaged)?,
+        ),
+        None => None,
+    };
+    let optional_number = |name: &str| -> Result<Option<f64>, Refusal> {
+        match property(prim, name) {
+            Some(Value::Number(value)) => Ok(Some(*value)),
+            Some(_) => Err(damaged()),
+            None => Ok(None),
+        }
+    };
     let spacings = match property(prim, "steel:bolt:spacingsMm") {
         Some(Value::Array(items)) => items
             .iter()
@@ -302,6 +421,7 @@ pub(crate) fn bolt_group_of(
     let part = |path: &String| by_path.get(path.as_str()).copied().ok_or_else(damaged);
     let parts = targets.iter().map(part).collect::<Result<Vec<_>, _>>()?;
     Ok(BoltGroupView {
+        pinned: None,
         id,
         name: property(prim, "bim:name")
             .and_then(text)
@@ -320,16 +440,26 @@ pub(crate) fn bolt_group_of(
             spacing_mode: token("steel:bolt:spacingMode")?,
             spacing_value_mm: number_of("steel:bolt:spacingValueMm")?,
             spacings_mm: spacings,
+            row_spacings_mm: match property(prim, "steel:bolt:rowSpacingsMm") {
+                Some(Value::Array(items)) => items
+                    .iter()
+                    .map(|v| number(v).ok_or_else(damaged))
+                    .collect::<Result<Vec<_>, _>>()?,
+                Some(_) => return Err(damaged()),
+                None => Vec::new(),
+            },
             length_mode: token("steel:bolt:lengthMode")?,
             length_mm: number_of("steel:bolt:lengthMm")?,
             washer_under_head: flag("steel:bolt:washerUnderHead")?,
             washer_under_nut: flag("steel:bolt:washerUnderNut")?,
             hole_mode: token("steel:bolt:holeMode")?,
-            hole_clearance_mm: match property(prim, "steel:bolt:holeClearanceMm") {
-                Some(value) => match value {
-                    Value::Number(clearance) => Some(*clearance),
-                    _ => return Err(damaged()),
-                },
+            hole_clearance_mm: optional_number("steel:bolt:holeClearanceMm")?,
+            cut_depth_mm: optional_number("steel:bolt:cutDepthMm")?,
+            hole_diameter_mm: optional_number("steel:bolt:holeDiameterMm")?,
+            hole_type: token("steel:bolt:holeType")?,
+            slot_length_mm: optional_number("steel:bolt:slotLengthMm")?,
+            slot_axis: match property(prim, "steel:bolt:slotAxis") {
+                Some(_) => Some(token("steel:bolt:slotAxis")?),
                 None => None,
             },
         },
@@ -397,7 +527,12 @@ pub(crate) fn attach_bolt_scene(
     let geometry = world_geometry_for(decoded, Framed::Skip).ok();
     let mut scene = Vec::new();
     for view in views {
-        let spec = match decoded.definitions.get(&view.spec.fastener) {
+        // A hole group cuts group-owned holes in its parts and places no 3D fastener hardware
+        // or proxy mesh.
+        let Some(digest) = view.spec.fastener else {
+            continue;
+        };
+        let spec = match decoded.definitions.get(&digest) {
             Some(crate::definition::DefinitionRecord::Fastener { spec }) => spec.clone(),
             _ => {
                 return Err(integrity(
@@ -409,19 +544,19 @@ pub(crate) fn attach_bolt_scene(
             .spec
             .hole_clearance_mm
             .unwrap_or(spec.hole_clearance_mm);
-        let placed = steel::engine::bolt::BoltGroupPlaced::from_stored(
-            &crate::plate::bolt_placement(view.spec.clone()),
-        )?;
+        let mut placed = view.spec.placed()?;
         let far = geometry
             .as_ref()
-            .map(|(bounds, faces, ..)| {
-                steel::engine::bolt::far_faces(
-                    &placed,
+            .map(|(bounds, faces, _, _, _, _, members)| {
+                steel::engine::bolt::far_faces_with_members(
+                    &mut placed,
                     &spec,
                     clearance,
                     &view.parts,
                     bounds,
                     faces,
+                    members,
+                    view.spec.cut_depth_mm,
                 )
             })
             .unwrap_or_default();
@@ -551,6 +686,23 @@ fn world_geometry_for(
         let min = expand(corner, -1.0);
         let max = expand(opposite, 1.0);
         bounds.insert(authored.id, [min, max]);
+        // Measure the stack before bolt drilling. Otherwise a ray down an existing
+        // bore sees the opposite flange on redraw or edit. Retain independent cuts
+        // and holes. The final replay still checks collisions with other groups.
+        let restored;
+        let mesh = if authored
+            .hole_records
+            .iter()
+            .any(|hole| hole.owner.is_some())
+        {
+            let mut stock = authored.clone();
+            stock.hole_records.retain(|hole| hole.owner.is_none());
+            let body = evaluate_member(&stock, profiles(&stock.profile)?)?;
+            restored = Some(crate::plate::kernel_mesh(&body.solid)?);
+            &restored
+        } else {
+            mesh
+        };
         if let Some(part_faces) = part_faces(mesh, &placement) {
             faces.insert(authored.id, part_faces);
         }
@@ -670,7 +822,7 @@ pub(crate) fn records_of(
             }
             // The definition digest discriminates an A14.3 group from an A05 annotation group;
             // the structural validator has already refused a mixed property set.
-            Some("connection") if property(prim, "steel:bolt:fastener").is_some() => {
+            Some("connection") if property(prim, "steel:bolt:point1Mm").is_some() => {
                 groups.push(bolt_group_of(prim, id, &by_path)?);
                 PartKind::Other
             }
@@ -778,7 +930,7 @@ fn expected_spec(
         BoltSpacing::OffsetEnd { offset_end_mm, .. } => ("offset_end".to_owned(), *offset_end_mm),
     };
     GroupSpec {
-        fastener: inputs.fastener_digest,
+        fastener: inputs.fastener.as_ref().map(|fastener| fastener.digest),
         point1_mm: inputs.point1_mm,
         point2_mm: inputs.point2_mm,
         plane_normal_mm: inputs.plane_normal_mm,
@@ -789,6 +941,7 @@ fn expected_spec(
         spacing_mode,
         spacing_value_mm,
         spacings_mm: placed.spacings_mm.clone(),
+        row_spacings_mm: inputs.row_spacings_mm.clone(),
         length_mode: match inputs.length {
             BoltLength::Auto => "auto".to_owned(),
             BoltLength::Fixed(_) => "fixed".to_owned(),
@@ -796,13 +949,24 @@ fn expected_spec(
         length_mm: placed.length_mm,
         washer_under_head: placed.washer_under_head,
         washer_under_nut: placed.washer_under_nut,
-        hole_mode: match inputs.resolved_hole_mode() {
-            steel::model::fastener::HoleMode::Generate => "generate".to_owned(),
-            steel::model::fastener::HoleMode::None => "none".to_owned(),
-        },
+        hole_mode: inputs.resolved_hole_mode().token().to_owned(),
         hole_clearance_mm: match inputs.resolved_hole_mode() {
-            steel::model::fastener::HoleMode::Generate => Some(inputs.resolved_hole_clearance_mm()),
-            steel::model::fastener::HoleMode::None => None,
+            HoleMode::Generate => inputs.resolved_hole_clearance_mm(),
+            HoleMode::None | HoleMode::Only => None,
+        },
+        cut_depth_mm: inputs.cut_depth_mm,
+        hole_diameter_mm: match inputs.fastener {
+            None => inputs.hole_diameter_mm,
+            Some(_) => None,
+        },
+        hole_type: inputs.hole_type.token().to_owned(),
+        slot_length_mm: match inputs.hole_type {
+            HoleType::Slotted { length_mm, .. } => Some(length_mm),
+            HoleType::Round => None,
+        },
+        slot_axis: match inputs.hole_type {
+            HoleType::Slotted { axis, .. } => Some(axis.token().to_owned()),
+            HoleType::Round => None,
         },
     }
 }
@@ -959,7 +1123,12 @@ fn regenerated_holes(
         }
         next.hole_records.sort_by_key(|r| r.ordinal);
         // The replay is the refusal gate: a hole that does not fit refuses the command.
-        let body = steel::engine::command::evaluate_plate(&next)?;
+        let body = steel::engine::command::evaluate_plate(&next).map_err(|mut error| {
+            if error.code == ErrorCode::InvalidArgument && error.field == "holes_mm" {
+                error.message = "Bolt holes must fit inside the plate and stay clear of other holes. Check bolt spacing, offsets and clearance.";
+            }
+            error
+        })?;
         let quantities =
             body.quantities_for(next.material.as_ref().map(&materials).transpose()?)?;
         let record = PlateRecord {
@@ -1008,16 +1177,10 @@ fn regenerated_holes(
             }
             let record_id = derived_op_id(op_id, serial)?;
             serial += 1;
-            // The authoritative polygon comes from the accepted member-hole generator, the
-            // same one a hand-placed `add-hole` stores (the F06 member-hole amendment).
-            let polygon_mm =
-                steel::model::command::HoleSpec::Member(steel::model::command::MemberHole {
-                    axis_point_mm: hole.axis_point_mm,
-                    axis_direction: hole.axis_direction,
-                    extent: hole.extent,
-                    diameter_mm: hole.diameter_mm,
-                })
-                .polygon()?;
+            // The authoritative polygon is the engine's decision: the accepted member-hole
+            // generator a hand-placed `add-hole` stores (the F06 member-hole amendment), or
+            // the group's slot.
+            let polygon_mm = hole.polygon_mm.clone();
             next.hole_records.push(MemberHoleRecord {
                 operation_id: record_id,
                 ordinal,
@@ -1100,63 +1263,62 @@ pub struct GroupChange {
 /// Resolves the definition a command carries: its canonical resource must be exactly the
 /// digest the command names, so the stored record and the pinned values cannot diverge.
 fn definition_resource(
-    definition: &crate::definition::DefinitionRecord,
-    command_digest: ContentDigest,
-) -> Result<Resource, Refusal> {
-    let resource = definition.resource()?;
-    if resource.digest != command_digest {
-        return Err(integrity(
+    definition: Option<&crate::definition::DefinitionRecord>,
+    inputs: &BoltGroupInputs,
+) -> Result<Option<Resource>, Refusal> {
+    match (definition, &inputs.fastener) {
+        (None, None) => Ok(None),
+        (Some(definition), Some(fastener)) => {
+            let resource = definition.resource()?;
+            if resource.digest != fastener.digest {
+                return Err(integrity(
+                    "the command does not carry the resolved definition",
+                ));
+            }
+            Ok(Some(resource))
+        }
+        _ => Err(integrity(
             "the command does not carry the resolved definition",
-        ));
+        )),
     }
-    Ok(resource)
 }
 
-/// Authors the A14.3 shape of one command's inputs and placement.
+/// Authors the A14.3 shape of one command's inputs and placement: the stored record
+/// [`expected_spec`] decides, over the command's parts.
 fn layer_group(
     inputs: &BoltGroupInputs,
     placed: &steel::engine::bolt::BoltGroupPlaced,
 ) -> LayerBoltGroup {
+    let spec = expected_spec(inputs, placed);
     LayerBoltGroup {
         connects: inputs.parts.iter().map(|part| part.to_string()).collect(),
-        fastener: inputs.fastener_digest,
-        point1_mm: inputs.point1_mm,
-        point2_mm: inputs.point2_mm,
-        plane_normal_mm: inputs.plane_normal_mm,
-        rotation_rad: inputs.rotation_rad,
-        on_plane_mm: inputs.on_plane_mm,
-        depth_mm: inputs.depth_mm,
-        offset_start_mm: inputs.offset_start_mm,
-        spacing_mode: match &inputs.spacing {
-            BoltSpacing::Spacings(_) => "spacings".to_owned(),
-            BoltSpacing::Pitch { .. } => "pitch".to_owned(),
-            BoltSpacing::OffsetEnd { .. } => "offset_end".to_owned(),
-        },
-        spacing_value_mm: match &inputs.spacing {
-            BoltSpacing::Spacings(_) => 0.0,
-            BoltSpacing::Pitch { pitch_mm, .. } => *pitch_mm,
-            BoltSpacing::OffsetEnd { offset_end_mm, .. } => *offset_end_mm,
-        },
-        spacings_mm: placed.spacings_mm.clone(),
-        length_mode: match inputs.length {
-            BoltLength::Auto => "auto".to_owned(),
-            BoltLength::Fixed(_) => "fixed".to_owned(),
-        },
-        length_mm: placed.length_mm,
-        washer_under_head: placed.washer_under_head,
-        washer_under_nut: placed.washer_under_nut,
-        hole_mode: match inputs.resolved_hole_mode() {
-            steel::model::fastener::HoleMode::Generate => "generate".to_owned(),
-            steel::model::fastener::HoleMode::None => "none".to_owned(),
-        },
-        hole_clearance_mm: match inputs.resolved_hole_mode() {
-            steel::model::fastener::HoleMode::Generate => Some(inputs.resolved_hole_clearance_mm()),
-            steel::model::fastener::HoleMode::None => None,
-        },
+        fastener: spec.fastener,
+        point1_mm: spec.point1_mm,
+        point2_mm: spec.point2_mm,
+        plane_normal_mm: spec.plane_normal_mm,
+        rotation_rad: spec.rotation_rad,
+        on_plane_mm: spec.on_plane_mm,
+        depth_mm: spec.depth_mm,
+        offset_start_mm: spec.offset_start_mm,
+        spacing_mode: spec.spacing_mode,
+        spacing_value_mm: spec.spacing_value_mm,
+        spacings_mm: spec.spacings_mm,
+        row_spacings_mm: spec.row_spacings_mm,
+        length_mode: spec.length_mode,
+        length_mm: spec.length_mm,
+        washer_under_head: spec.washer_under_head,
+        washer_under_nut: spec.washer_under_nut,
+        hole_mode: spec.hole_mode,
+        hole_clearance_mm: spec.hole_clearance_mm,
+        cut_depth_mm: spec.cut_depth_mm,
+        hole_diameter_mm: spec.hole_diameter_mm,
+        hole_type: spec.hole_type,
+        slot_length_mm: spec.slot_length_mm,
+        slot_axis: spec.slot_axis,
     }
 }
 
-/// Creates one A14.3 bolt group over 2 to 1024 existing parts and publishes the next revision,
+/// Creates one A14.3 bolt group over 1 to 1024 existing parts and publishes the next revision,
 /// or replays the operation. The resolved fastener definition is pinned in the same
 /// transaction when the model does not hold it yet (bolt amendment section 6); with
 /// `hole_mode = generate` the same transaction also writes one group-owned hole record per
@@ -1165,11 +1327,11 @@ pub fn create_bolt_group(
     store: &RevisionStore,
     context: &BoltContext,
     command: &CreateBoltGroup,
-    definition: &crate::definition::DefinitionRecord,
+    definition: Option<&crate::definition::DefinitionRecord>,
     hook: &mut dyn CommitHook,
 ) -> Result<GroupChange, Refusal> {
     command.validate_arguments()?;
-    let resource = definition_resource(definition, command.inputs.fastener_digest)?;
+    let resource = definition_resource(definition, &command.inputs)?;
     let control = control();
     let (head, base) = load_base(store, &context.project, &context.workspace)?;
     let before: BTreeMap<String, _> = base
@@ -1188,9 +1350,14 @@ pub fn create_bolt_group(
     // The replay comparison needs the placement; a request that no longer places (its parts
     // moved away) is not a replay of anything, so a failure here just means "not the same".
     let expected = || {
-        steel::engine::bolt::place_bolt_group(&command.inputs, &model.bounds, &model.faces)
-            .map(|placed| expected_spec(&command.inputs, &placed))
-            .ok()
+        steel::engine::bolt::place_bolt_group_with_members(
+            &command.inputs,
+            &model.bounds,
+            &model.faces,
+            &model.member_inputs,
+        )
+        .map(|placed| expected_spec(&command.inputs, &placed))
+        .ok()
     };
     let accepted = match (&prior, &recorded) {
         (PriorOp::Accepted { .. }, Some((_, sequence, _))) => {
@@ -1225,10 +1392,12 @@ pub fn create_bolt_group(
         }
         PriorOp::Unseen => {}
     }
-    let (placed, footprint) =
-        model
-            .parts
-            .create_bolt_group(command, &model.bounds, &model.faces)?;
+    let (placed, footprint) = model.parts.create_bolt_group_with_members(
+        command,
+        &model.bounds,
+        &model.faces,
+        &model.member_inputs,
+    )?;
     // The hole decision shares the transaction: generate writes one record per crossing
     // fastener on every plate and on every member whose stack a fastener crosses, none
     // writes no part (A14.4, the F06 member-hole amendment).
@@ -1264,7 +1433,7 @@ pub fn create_bolt_group(
     let schema = schema_identity()?;
     // The definition is pinned in the same transaction unless the model already holds it.
     let mut resources = Vec::new();
-    if !model.definitions.contains_key(&resource.digest) {
+    if let Some(resource) = resource.filter(|r| !model.definitions.contains_key(&r.digest)) {
         resources.push(resource);
     }
     let (mut author, opened) =
@@ -1329,11 +1498,11 @@ pub fn update_bolt_group(
     store: &RevisionStore,
     context: &BoltContext,
     command: &UpdateBoltGroup,
-    definition: &crate::definition::DefinitionRecord,
+    definition: Option<&crate::definition::DefinitionRecord>,
     hook: &mut dyn CommitHook,
 ) -> Result<GroupChange, Refusal> {
     command.validate_arguments()?;
-    let resource = definition_resource(definition, command.inputs.fastener_digest)?;
+    let resource = definition_resource(definition, &command.inputs)?;
     let control = control();
     let (head, base) = load_base(store, &context.project, &context.workspace)?;
     let before: BTreeMap<String, _> = base
@@ -1361,9 +1530,14 @@ pub fn update_bolt_group(
     })?;
     // A request that no longer places is not a replay of anything (see the create).
     let expected = || {
-        steel::engine::bolt::place_bolt_group(&command.inputs, &model.bounds, &model.faces)
-            .map(|placed| expected_spec(&command.inputs, &placed))
-            .ok()
+        steel::engine::bolt::place_bolt_group_with_members(
+            &command.inputs,
+            &model.bounds,
+            &model.faces,
+            &model.member_inputs,
+        )
+        .map(|placed| expected_spec(&command.inputs, &placed))
+        .ok()
     };
     let accepted = match (&prior, &recorded) {
         (PriorOp::Accepted { .. }, Some((_, sequence, _))) => {
@@ -1402,10 +1576,12 @@ pub fn update_bolt_group(
         }
         PriorOp::Unseen => {}
     }
-    let (placed, footprint) =
-        model
-            .parts
-            .update_bolt_group(command, &model.bounds, &model.faces)?;
+    let (placed, footprint) = model.parts.update_bolt_group_with_members(
+        command,
+        &model.bounds,
+        &model.faces,
+        &model.member_inputs,
+    )?;
     // Editing regenerates the holes (bolt amendment section 6): the new decision replaces the
     // group's old records in the same transaction, and turning generate off removes them. A
     // group that never generated and stays quiet touches no part.
@@ -1427,7 +1603,7 @@ pub fn update_bolt_group(
         .groups
         .iter()
         .find(|g| g.id == command.target_id)
-        .is_some_and(|g| g.spec.hole_mode == "generate");
+        .is_some_and(|g| matches!(g.spec.hole_mode.as_str(), "generate" | "only"));
     let (hole_writes, footprint) =
         if holes.is_empty() && member_holes.is_empty() && !generated_before {
             (Vec::new(), footprint)
@@ -1446,7 +1622,7 @@ pub fn update_bolt_group(
         };
     let schema = schema_identity()?;
     let mut resources = Vec::new();
-    if !model.definitions.contains_key(&resource.digest) {
+    if let Some(resource) = resource.filter(|r| !model.definitions.contains_key(&r.digest)) {
         resources.push(resource);
     }
     // The scoped author routes this write through the workspace's authorized section/zone
@@ -1734,66 +1910,24 @@ pub(crate) fn follow_moved_part(
     let mut regenerating = BTreeSet::new();
     for group in &groups {
         let spec = &group.spec;
-        let fastener = match model.definitions.get(&spec.fastener) {
-            Some(crate::definition::DefinitionRecord::Fastener { spec }) => spec.clone(),
-            _ => {
-                return Err(integrity(
-                    "a committed bolt group's fastener definition is missing",
-                ));
-            }
-        };
         let follows = group.parts.first() == Some(&moved);
-        let (point1_mm, point2_mm, plane_normal_mm) = if follows {
-            (
-                carry(spec.point1_mm),
-                carry(spec.point2_mm),
-                carry_vector(spec.plane_normal_mm),
-            )
-        } else {
-            (spec.point1_mm, spec.point2_mm, spec.plane_normal_mm)
-        };
-        let count = spec.spacings_mm.len() + 1;
-        let inputs = BoltGroupInputs {
-            parts: group.parts.clone(),
-            fastener_digest: spec.fastener,
-            fastener,
-            point1_mm,
-            point2_mm,
-            plane_normal_mm,
-            rotation_rad: spec.rotation_rad,
-            on_plane_mm: spec.on_plane_mm,
-            depth_mm: spec.depth_mm,
-            offset_start_mm: spec.offset_start_mm,
-            spacing: match spec.spacing_mode.as_str() {
-                "pitch" => BoltSpacing::Pitch {
-                    count,
-                    pitch_mm: spec.spacing_value_mm,
-                },
-                "offset_end" => BoltSpacing::OffsetEnd {
-                    count,
-                    offset_end_mm: spec.spacing_value_mm,
-                },
-                _ => BoltSpacing::Spacings(spec.spacings_mm.clone()),
-            },
-            washer_under_head: Some(spec.washer_under_head),
-            washer_under_nut: Some(spec.washer_under_nut),
-            length: if spec.length_mode == "fixed" {
-                BoltLength::Fixed(spec.length_mm)
-            } else {
-                BoltLength::Auto
-            },
-            hole_mode: steel::model::fastener::HoleMode::from_token(&spec.hole_mode),
-            hole_clearance_mm: spec.hole_clearance_mm,
-        };
+        let mut inputs = spec.stored_inputs(group.parts.clone(), &model.definitions)?;
+        if follows {
+            inputs.point1_mm = carry(spec.point1_mm);
+            inputs.point2_mm = carry(spec.point2_mm);
+            inputs.plane_normal_mm = carry_vector(spec.plane_normal_mm);
+        }
         let command = UpdateBoltGroup {
             target_id: group.id,
             name: None,
             inputs,
         };
-        let (placed, group_footprint) =
-            model
-                .parts
-                .update_bolt_group(&command, &model.bounds, &model.faces)?;
+        let (placed, group_footprint) = model.parts.update_bolt_group_with_members(
+            &command,
+            &model.bounds,
+            &model.faces,
+            &model.member_inputs,
+        )?;
         footprint = footprint.union(group_footprint)?;
         admit_drilled(&model, &command.inputs)?;
         let holes = steel::engine::bolt::generate_holes(
@@ -1809,7 +1943,10 @@ pub(crate) fn follow_moved_part(
             &placed.seats_mm,
             &model.member_inputs,
         )?;
-        if !holes.is_empty() || !member_holes.is_empty() || spec.hole_mode == "generate" {
+        if !holes.is_empty()
+            || !member_holes.is_empty()
+            || matches!(spec.hole_mode.as_str(), "generate" | "only")
+        {
             regenerating.insert(group.id);
             owned_holes.extend(holes.into_iter().map(|hole| (group.id, hole)));
             owned_member_holes.extend(member_holes.into_iter().map(|hole| (group.id, hole)));

@@ -181,7 +181,9 @@ fn read_fastener(p: &Prim) -> Result<FastenerSpec, Diagnostic> {
     if lengths.len() > MAX_FASTENER_LENGTHS {
         return Err(limit());
     }
-    let hole_mode = HoleMode::from_token(&token("steel:fastener:holeMode")?).ok_or_else(invalid)?;
+    let hole_mode = HoleMode::from_token(&token("steel:fastener:holeMode")?)
+        .filter(|m| *m != HoleMode::Only)
+        .ok_or_else(invalid)?;
     Ok(FastenerSpec {
         designation: optional_text(p, "steel:fastener:designation")?,
         standard: optional_text(p, "steel:fastener:standard")?,

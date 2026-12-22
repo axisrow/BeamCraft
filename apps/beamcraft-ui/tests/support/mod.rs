@@ -1,15 +1,35 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Required real-binary prerequisites; absence is a failed acceptance check.
 
-// A module of the `ui` test binary: the suites' own allows do not reach it.
-#![allow(clippy::expect_used)]
+// A module of the `ui` test binary: the suites' own allows do not reach it. The loud
+// isolation verdict below is a deliberate test-support panic.
+#![allow(clippy::expect_used, clippy::panic)]
 use std::path::{Path, PathBuf};
+
+/// Fails the calling test loudly when the run would touch the user's real application
+/// configuration: without an explicit `BEAMCRAFT_CONFIG_DIR` the settings resolve to the
+/// real profile, where sibling workers' local runs leave recent entries that decide test
+/// outcomes ([issue 841](https://github.com/axisrow/BeamCraft/issues/841)). A machine
+/// without a real configuration (CI, a fresh account) is never failed.
+pub fn isolated_config() {
+    let unset = std::env::var_os("BEAMCRAFT_CONFIG_DIR").is_none_or(|value| value.is_empty());
+    if unset
+        && session::settings::default_dir().is_some_and(|dir| dir.try_exists().unwrap_or(false))
+    {
+        panic!(
+            "set BEAMCRAFT_CONFIG_DIR to a fresh empty directory: this test must not read the real application config"
+        );
+    }
+}
 
 /// One random value per process boot, for fixture directory names. A pid alone is not unique
 /// across runs — the OS recycles pids, and a directory left behind by a killed process then
 /// collides with a later run whose counter restarted at zero (a known collision class). A
-/// process-wide random nonce cannot collide with any other boot.
+/// process-wide random nonce cannot collide with any other boot. Every fixture names its
+/// directories through this nonce before any child spawns, so it is also where the
+/// configuration-isolation check ([`isolated_config`]) runs.
 pub fn boot_nonce() -> u64 {
+    isolated_config();
     use std::hash::{BuildHasher, RandomState};
     static NONCE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *NONCE.get_or_init(|| RandomState::new().hash_one(0u64))

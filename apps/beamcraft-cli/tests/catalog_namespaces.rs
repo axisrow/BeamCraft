@@ -325,7 +325,10 @@ fn every_namespace_lists_and_searches_through_one_command() {
     let bolts = f.listing(&store, &["--namespace", "fastener"]);
     assert_eq!(
         designations(&bolts),
-        ["FIRM-M16", "M12", "M16", "M20", "M24", "M27", "M30"]
+        [
+            "FIRM-M16", "ISO-M12", "ISO-M16", "ISO-M20", "ISO-M24", "M12", "M16", "M20", "M24",
+            "M27", "M30",
+        ]
     );
     for bolt in list(&bolts, "entries") {
         assert_eq!(text(bolt, "kind"), "fastener");
@@ -359,7 +362,7 @@ fn every_namespace_lists_and_searches_through_one_command() {
     // Every namespace through one command: a needle reaches the namespace that holds it and
     // nothing else answers.
     let bolts = f.listing(&store, &["--namespace", "all", "--filter", "m16"]);
-    assert_eq!(designations(&bolts), ["FIRM-M16", "M16"]);
+    assert_eq!(designations(&bolts), ["FIRM-M16", "ISO-M16", "M16"]);
     let grades = f.listing(&store, &["--namespace", "all", "--filter", "s355j0"]);
     assert_eq!(designations(&grades), ["S355J0"]);
 }
@@ -484,6 +487,7 @@ fn the_shadow_report_covers_every_namespace() {
             ("neutral", "blank-profiles"),
             ("project", "beamcraft-din-fasteners"),
             ("firm", "mine"),
+            ("neutral", "beamcraft-default-fasteners"),
             ("project", "europe-en-10025-materials"),
             ("firm", "mine"),
         ]
@@ -503,7 +507,11 @@ fn the_shadow_report_covers_every_namespace() {
         assert_eq!(text(&own[0], "designation"), designation);
         assert_eq!(
             list(&listed, "libraries").len(),
-            if namespace == "profile" { 4 } else { 2 }
+            match namespace {
+                "profile" => 4,
+                "fastener" => 3,
+                _ => 2,
+            }
         );
     }
     let page = f.listing(
@@ -695,15 +703,24 @@ fn a_lost_environment_copy_is_reported_in_every_namespace() {
     fs::remove_dir_all(Path::new(&store).join("environment")).unwrap();
     let lost = "the project was created with the environment europe version 1, whose copy is no longer in the project";
     let bolts = f.listing(&store, &["--namespace", "fastener"]);
-    assert_eq!(designations(&bolts), ["FIRM-M16", "M20"]);
+    assert_eq!(
+        designations(&bolts),
+        [
+            "FIRM-M16", "ISO-M12", "ISO-M16", "ISO-M20", "ISO-M24", "M20"
+        ]
+    );
     assert_eq!(
         count(&bolts, "shadowed_count"),
         0,
         "nothing shadows the firm bolts now"
     );
-    // The firm file is the one fastener library of the chain and no environment remains: the
-    // reply names it under --namespace too, as the reply of a single --library does.
-    assert_eq!(text(at(&bolts, &["library"]), "id"), "mine");
+    // The firm file and the neutral default bolts are the fastener libraries of the chain and no
+    // environment remains.
+    let sources: Vec<String> = list(&bolts, "libraries")
+        .iter()
+        .map(|s| text(at(s, &["library"]), "id"))
+        .collect();
+    assert_eq!(sources, ["mine", "beamcraft-default-fasteners"]);
     assert!(text(at(&bolts, &["environment_lost"]), "message").contains(lost));
     for namespace in ["profile", "material", "all"] {
         let listed = f.listing(&store, &["--namespace", namespace]);
@@ -737,22 +754,29 @@ fn a_lost_environment_copy_is_reported_in_every_namespace() {
     f.not_found(&store, &["--namespace", "material"], "S355J2");
 
     // A plain project: a namespace no layer of the chain declares lists empty and resolves
-    // nothing, without a warning.
+    // nothing, without a warning; its fasteners are the neutral environment's default bolts.
     let bare = Fixture::new();
     let store = bare.create("Bare", "blank");
-    for namespace in ["fastener", "material"] {
-        let listed = bare.listing(&store, &["--namespace", namespace]);
-        assert_eq!(count(&listed, "entry_count"), 0, "{namespace}");
-        assert!(list(&listed, "libraries").is_empty(), "{namespace}");
-        assert!(listed.get("environment_lost").is_err(), "{namespace}");
-    }
+    let listed = bare.listing(&store, &["--namespace", "material"]);
+    assert_eq!(count(&listed, "entry_count"), 0);
+    assert!(list(&listed, "libraries").is_empty());
+    assert!(listed.get("environment_lost").is_err());
+    let bolts = bare.listing(&store, &["--namespace", "fastener"]);
+    assert_eq!(
+        designations(&bolts),
+        ["ISO-M12", "ISO-M16", "ISO-M20", "ISO-M24"]
+    );
+    assert!(bolts.get("environment_lost").is_err());
     bare.not_found(&store, &["--namespace", "material"], "S355J0");
     let all = bare.listing(&store, &["--namespace", "all"]);
     let profiles = bare.listing(&store, &["--namespace", "profile"]);
-    assert_eq!(count(&all, "entry_count"), count(&profiles, "entry_count"));
+    assert_eq!(
+        count(&all, "entry_count"),
+        count(&profiles, "entry_count") + 4
+    );
     assert_eq!(
         list(&all, "libraries").len(),
-        list(&profiles, "libraries").len()
+        list(&profiles, "libraries").len() + 1
     );
 }
 

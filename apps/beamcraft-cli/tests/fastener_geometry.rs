@@ -120,15 +120,17 @@ fn a_group_shares_one_prototype_and_reports_the_components() {
     let hexagon = 3.0f64.sqrt() / 2.0 * 17.0 * 17.0 * 6.5;
     assert!((num(&head, "volume_each_mm3") - hexagon).abs() < 1e-6);
     let shank = component(&body, "shank");
-    let circle = core::f64::consts::PI * 6.0 * 6.0 * 50.0;
+    let circle = core::f64::consts::PI * 6.0 * 6.0 * (50.0 - 6.5);
     assert!(num(&shank, "volume_each_mm3") <= circle);
     assert!(circle - num(&shank, "volume_each_mm3") < circle * 0.01);
     // The stack: the bearing face is zero, the washer and head sit below it (outside the
-    // joint), the shank starts inside the head and runs through the joint, and the nut stack
-    // hangs downward from the thread tip at 41.5: nut 29.5..38.5, washer nut 27.5..29.5.
+    // joint), the shank starts at the head's joint face under the washer and runs through the
+    // joint to the thread tip at 41.5, and the nut stack hangs downward from the tip: nut
+    // 29.5..38.5, washer nut 27.5..29.5.
     assert_eq!(num(&component(&body, "washer_head"), "z_offset_mm"), -2.0);
     assert_eq!(num(&component(&body, "head"), "z_offset_mm"), -8.5);
-    assert_eq!(num(&component(&body, "shank"), "z_offset_mm"), -8.5);
+    assert_eq!(num(&component(&body, "shank"), "z_offset_mm"), -2.0);
+    assert_eq!(num(&component(&body, "shank"), "height_mm"), 43.5);
     assert_eq!(num(&component(&body, "nut"), "z_offset_mm"), 29.5);
     assert_eq!(num(&component(&body, "washer_nut"), "z_offset_mm"), 27.5);
     // The chord rule: a multiple of four vertices, at most 0.05 mm deviation.
@@ -142,12 +144,9 @@ fn a_group_shares_one_prototype_and_reports_the_components() {
     assert!(is_null(
         component(&body, "head").get("approximation").unwrap()
     ));
-    // The whole-group figures are the union of the components: the shank runs through the
-    // head, so the totals sit below the sum of the rows by exactly that overlap prism.
+    // The whole-group figures are the sum of the components: no two of them overlap.
     let each: f64 = rows.iter().map(|r| num(r, "volume_each_mm3")).sum();
-    let overlap = num(&shank, "volume_each_mm3") / num(&shank, "height_mm") * 6.5;
-    assert!(num(&body, "volume_each_mm3") < each);
-    assert!((num(&body, "volume_each_mm3") - (each - overlap)).abs() < 1e-6);
+    assert!((num(&body, "volume_each_mm3") - each).abs() < 1e-6);
     assert!((num(&body, "mass_kg") - num(&body, "volume_mm3") * 7850.0 / 1e9).abs() < 1e-9);
 }
 

@@ -4,7 +4,7 @@
 //! The operating system's folder dialog and file manager.
 //!
 //! Windows and macOS show their own dialog through `rfd`. Linux asks the configured desktop
-//! portal to choose a file or folder. Where the portal is unavailable, `zenity` and `kdialog`
+//! portal for files and uses an in-window folder chooser with explicit confirmation. Where the portal is unavailable, `zenity` and `kdialog`
 //! can supply the dialog. A background thread waits for the result.
 
 use std::path::{Path, PathBuf};
@@ -33,17 +33,28 @@ impl std::fmt::Display for DialogError {
 pub(crate) type Selection = Result<Option<PathBuf>, DialogError>;
 
 /// One pending desktop dialog, with the action that requested it.
-pub(crate) struct Picker<A>(Option<(A, Receiver<Selection>)>);
+pub(crate) struct Picker<A> {
+    pending: Option<(A, Receiver<Selection>)>,
+    #[cfg(target_os = "linux")]
+    folder: Option<folder::Chooser>,
+}
+
+#[cfg(target_os = "linux")]
+mod folder;
 
 impl<A> Default for Picker<A> {
     fn default() -> Self {
-        Self(None)
+        Self {
+            pending: None,
+            #[cfg(target_os = "linux")]
+            folder: None,
+        }
     }
 }
 
 impl<A> Picker<A> {
     pub(crate) fn pending(&self) -> bool {
-        self.0.is_some()
+        self.pending.is_some()
     }
 
     pub(crate) fn start(
@@ -54,11 +65,30 @@ impl<A> Picker<A> {
         title: &'static str,
         start: Option<&Path>,
     ) -> Result<(), DialogError> {
+        #[cfg(target_os = "linux")]
+        if choice == FileChoice::Folder {
+            if !self.pending() {
+                let (send, receive) = mpsc::channel();
+                self.folder = Some(folder::Chooser::new(ctx, title, start, send));
+                self.pending = Some((action, receive));
+                ctx.request_repaint();
+            }
+            return Ok(());
+        }
         let start = start.map(Path::to_path_buf);
         self.run(ctx, action, move || match choice {
             FileChoice::File => pick_file(title, start.as_deref()),
             FileChoice::Folder => pick_folder(title, start.as_deref()),
         })
+    }
+
+    pub(crate) fn show_folder(&mut self, _ctx: &egui::Context) {
+        #[cfg(target_os = "linux")]
+        if let Some(folder) = &mut self.folder
+            && folder.show(_ctx)
+        {
+            self.folder = None;
+        }
     }
 
     fn run(
@@ -79,13 +109,13 @@ impl<A> Picker<A> {
                 wake.request_repaint();
             })
             .map_err(|e| DialogError::Failed(format!("could not start the file picker: {e}")))?;
-        self.0 = Some((action, receive));
+        self.pending = Some((action, receive));
         ctx.request_repaint();
         Ok(())
     }
 
     pub(crate) fn poll(&mut self) -> Option<(A, Selection)> {
-        let (_, receive) = self.0.as_ref()?;
+        let (_, receive) = self.pending.as_ref()?;
         let result = match receive.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return None,
@@ -93,7 +123,7 @@ impl<A> Picker<A> {
                 "the file picker ended without an answer".into(),
             )),
         };
-        self.0.take().map(|(action, _)| (action, result))
+        self.pending.take().map(|(action, _)| (action, result))
     }
 }
 

@@ -8,6 +8,7 @@ use crate::drawing::operations::{
     published_drawings, resolve_published, view_id,
 };
 use crate::project::creation::fresh_id;
+use beamcraft_engine::drawing::DrawingFont;
 use beamcraft_host::{control::Control, revision::ExpectedBase};
 use beamcraft_model::ErrorCode;
 use beamcraft_model::drawing::Freshness;
@@ -410,6 +411,13 @@ pub(super) fn export(request: &DrawingExport) -> Result<(Reply, Vec<u8>), Refusa
     steel::layer::install();
     let store = DocumentStore::open(&request.directory)?;
     let drawing = resolve_published(&store, request.version)?;
-    let count = drawing.export(request.format, None, &request.destination)?;
+    // The worker protocol carries no font choice yet, so the window's exports draw with
+    // the bundled default; the CLI names its font explicitly.
+    let count = drawing.export(
+        request.format,
+        None,
+        &request.destination,
+        DrawingFont::default(),
+    )?;
     Ok((Reply::DrawingExported(count), Vec::new()))
 }

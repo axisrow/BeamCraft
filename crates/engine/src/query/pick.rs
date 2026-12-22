@@ -1329,8 +1329,9 @@ pub struct SnapContext<'a> {
     pub construction: &'a [beamcraft_model::construction::ConstructionObject],
     /// Restrict candidates to this working plane, preserving their exact coordinates.
     pub plane: Option<crate::work_plane::WorkPlane>,
-    /// In a face-on view, consider physical edges and member axes at any depth.
-    /// The perpendicular is measured in this plane, but hits retain their world coordinates.
+    /// In a face-on view, consider physical edges, member axes and their points (vertices,
+    /// midpoints, axis ends) at any depth. The perpendicular is measured in this plane, but
+    /// hits retain their world coordinates.
     pub line_projection: Option<crate::work_plane::WorkPlane>,
     /// Optional cursor ray: accept a cone around the pointer instead of a sphere around a point.
     pub cursor: Option<SnapCursor>,
@@ -1632,11 +1633,8 @@ fn snap_bodies(
             if !(distance.is_finite() && finite(point)) {
                 return Err(uncertain());
             }
-            let candidate_context = match kind {
-                SnapKind::Axis | SnapKind::Edge | SnapKind::Perpendicular => &line_context,
-                _ => context,
-            };
-            if let Some(distance) = snap_distance(p, point, band, candidate_context) {
+            // A face-on view offers the points of an edge at any depth, like the edge itself.
+            if let Some(distance) = snap_distance(p, point, band, &line_context) {
                 candidates.push(SnapCandidate {
                     grid: None,
                     element_id: entry.id,
@@ -1758,12 +1756,7 @@ fn snap_bodies(
                 if !context.allows(kind, SnapOrigin::Reference) {
                     return;
                 }
-                let candidate_context = if kind == SnapKind::Axis {
-                    &line_context
-                } else {
-                    context
-                };
-                if let Some(distance) = snap_distance(p, point, band, candidate_context) {
+                if let Some(distance) = snap_distance(p, point, band, &line_context) {
                     candidates.push(SnapCandidate {
                         grid: None,
                         element_id: axis.element_id,

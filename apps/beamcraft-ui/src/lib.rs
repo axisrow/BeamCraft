@@ -32,6 +32,7 @@ pub mod dialog;
 pub mod dock;
 pub mod drawing;
 pub mod edit;
+pub mod exit;
 pub mod grid;
 pub mod kit;
 pub mod levels;

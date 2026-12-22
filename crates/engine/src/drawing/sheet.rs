@@ -13,7 +13,7 @@
 //! document without a sheet keeps the earlier loose-paper export, and content that does not
 //! fit the frame refuses instead of being rescaled or clipped.
 
-use super::font::{TEXT_HEIGHT_MM, draws, text_fills, text_width};
+use super::font::{DrawingFont, TEXT_HEIGHT_MM, draws, text_fills, text_width};
 use super::svg::{
     MAX_EXPORT_BYTES, StrokeGroups, TextFills, circle_strokes, contour_strokes, dash_array,
     drafting_layers, escape, fill_element, flipped_about, normalized, path, path_element,
@@ -145,6 +145,7 @@ fn render_view(
     origin: [f64; 2],
     geometry: Vec<[[f64; 2]; 2]>,
     dimension: Option<&[[[f64; 2]; 2]]>,
+    font: DrawingFont,
 ) -> Result<RenderedView, CommandError> {
     let strokes = normalized(geometry)?;
     // The annotation keeps the geometry's own horizontal centre and moves down to clear
@@ -175,10 +176,10 @@ fn render_view(
         (origin[0], origin[1])
     };
     let place = [
-        centre_x - text_width(&label) / 2.0,
+        centre_x - text_width(font, &label)? / 2.0,
         bottom - VIEW_TITLE_GAP_MM,
     ];
-    Ok((id.to_string(), strokes, text_fills(&label, place)))
+    Ok((id.to_string(), strokes, text_fills(font, &label, place)?))
 }
 
 /// Finds the first candidate origin whose bounded text box clears every placed text box
@@ -235,6 +236,7 @@ fn member_mark_layer<'a>(
     marks: &BTreeMap<ElementId, String>,
     placed: &mut Vec<[f64; 4]>,
     drawn: &[[[f64; 2]; 2]],
+    font: DrawingFont,
 ) -> Result<Option<SheetLayer>, CommandError> {
     let mut fills: TextFills = TextFills::new();
     for (element, edges) in members {
@@ -266,7 +268,7 @@ fn member_mark_layer<'a>(
                 high[1] = high[1].max(y);
             }
         }
-        let width = text_width(text);
+        let width = text_width(font, text)?;
         let start = [low[0], high[1] + MEMBER_MARK_GAP_MM];
         // The mark steps up one text line at a time, within the bounded search the detail
         // callouts use, grown by the marks already placed: the placed table is shared
@@ -275,7 +277,7 @@ fn member_mark_layer<'a>(
         let steps = (0..=DETAIL_CALLOUT_SEARCH_LINES + placed.len())
             .map(|step| [start[0], start[1] + step as f64 * DETAIL_CALLOUT_LINE_MM]);
         let origin = clear_text_origin(start, width, steps, placed, drawn);
-        fills.extend(text_fills(text, origin));
+        fills.extend(text_fills(font, text, origin)?);
         placed.push([
             origin[0],
             origin[1],
@@ -313,6 +315,7 @@ fn layout(
     section_members: &[MembersSectionProjection],
     detail_members: &[MembersDetailProjection],
     marks: &BTreeMap<ElementId, String>,
+    font: DrawingFont,
 ) -> Result<SheetLayout, CommandError> {
     let Some(sheet) = drawing.sheet() else {
         return Err(invalid("the document carries no sheet"));
@@ -360,7 +363,7 @@ fn layout(
             }
         })
         .collect::<Result<Vec<&MembersDetailGeometry>, _>>()?;
-    let (groups, label_fills, _) = stroke_groups(primary)?;
+    let (groups, label_fills, _) = stroke_groups(primary, font)?;
     let [width_mm, height_mm] = sheet.size.size_mm();
     let inset = sheet.frame.inset_mm;
     let [inner_x, inner_y] = [width_mm - inset, height_mm - inset];
@@ -408,14 +411,19 @@ fn layout(
     let mut block_text: TextFills = TextFills::new();
     for (index, (label, value)) in rows.iter().enumerate() {
         let baseline = inset + index as f64 * row_height + (row_height - TEXT_HEIGHT_MM) / 2.0;
-        block_text.extend(text_fills(label, [block_x + TITLE_BLOCK_PAD_MM, baseline]));
         block_text.extend(text_fills(
+            font,
+            label,
+            [block_x + TITLE_BLOCK_PAD_MM, baseline],
+        )?);
+        block_text.extend(text_fills(
+            font,
             value,
             [
                 block_x + TITLE_BLOCK_LABEL_MM + TITLE_BLOCK_PAD_MM,
                 baseline,
             ],
-        ));
+        )?);
     }
     let block = normalized(block)?;
     // Placed views draw their resolved wireframes in document order; the primary view's
@@ -436,6 +444,7 @@ fn layout(
             .flat_map(|member| member.edges.iter().map(|edge| edge.paper_mm))
             .collect(),
         Some(&clearance),
+        font,
     )?;
     let mut layers = vec![
         SheetLayer {
@@ -466,6 +475,7 @@ fn layout(
                 .flat_map(|member| member.edges.iter().map(|edge| edge.paper_mm))
                 .collect(),
             None,
+            font,
         )?;
         layers.push(SheetLayer {
             class: "body",
@@ -508,6 +518,7 @@ fn layout(
             section.paper_origin_mm,
             strokes,
             None,
+            font,
         )?;
         layers.push(SheetLayer {
             class: "body",
@@ -549,6 +560,7 @@ fn layout(
             detail.paper_origin_mm,
             strokes,
             None,
+            font,
         )?;
         layers.push(SheetLayer {
             class: "body",
@@ -596,6 +608,7 @@ fn layout(
         marks,
         &mut placed_marks,
         &drawn,
+        font,
     )?;
     if let Some(layer) = primary_mark {
         drawn.extend(layer.strokes.iter().copied());
@@ -611,6 +624,7 @@ fn layout(
             marks,
             &mut placed_marks,
             &drawn,
+            font,
         )?;
         if let Some(layer) = layer {
             drawn.extend(layer.strokes.iter().copied());
@@ -631,6 +645,7 @@ fn layout(
             marks,
             &mut placed_marks,
             &drawn,
+            font,
         )?;
         if let Some(layer) = layer {
             drawn.extend(layer.strokes.iter().copied());
@@ -652,6 +667,7 @@ fn layout(
             marks,
             &mut placed_marks,
             &drawn,
+            font,
         )?;
         if let Some(layer) = layer {
             drawn.extend(layer.strokes.iter().copied());
@@ -679,7 +695,7 @@ fn layout(
         if let Some(title) = &detail.title {
             let [cx, cy] = detail.center_paper_mm;
             let reach = detail.radius_mm * std::f64::consts::FRAC_1_SQRT_2 + DETAIL_CALLOUT_GAP_MM;
-            let width = text_width(title);
+            let width = text_width(font, title)?;
             let start = [cx + reach, cy + reach];
             let reach_lines = 2 * callouts.len() + DETAIL_CALLOUT_SEARCH_LINES;
             let candidates = (0..=reach_lines).flat_map(|step| {
@@ -695,7 +711,7 @@ fn layout(
                 origin[0] + width,
                 origin[1] + DETAIL_CALLOUT_LINE_MM,
             ]);
-            let text = text_fills(title, origin);
+            let text = text_fills(font, title, origin)?;
             drawn.extend(contour_strokes(&text));
             callout_fills.extend(text);
         }
@@ -709,7 +725,7 @@ fn layout(
         });
     }
     // Drawn objects on visible layers sit above the views they annotate.
-    for layer in drafting_layers(drawing)? {
+    for layer in drafting_layers(drawing, font)? {
         layers.push(SheetLayer {
             class: "drafting",
             data_view: None,
@@ -810,10 +826,10 @@ fn layout(
 
 /// Renders the exact resolved published geometry of every view as deterministic vector
 /// sheet SVG bytes, upright in SVG's Y-down space: strokes for geometry, filled glyph
-/// paths for text. The document must carry an admitted sheet and fully resolved views;
-/// anything unresolved, out of the frame or over the byte cap refuses. Every view is
-/// annotated below its geometry with its title and display scale, and every drawn object
-/// on a visible layer renders on the sheet.
+/// paths for text drawn from `font`. The document must carry an admitted sheet and fully
+/// resolved views; anything unresolved, out of the frame or over the byte cap refuses.
+/// Every view is annotated below its geometry with its title and display scale, and every
+/// drawn object on a visible layer renders on the sheet.
 #[allow(clippy::too_many_arguments)]
 pub fn export_svg(
     drawing: &Drawing,
@@ -824,6 +840,7 @@ pub fn export_svg(
     section_members: &[MembersSectionProjection],
     detail_members: &[MembersDetailProjection],
     marks: &BTreeMap<ElementId, String>,
+    font: DrawingFont,
 ) -> Result<Vec<u8>, CommandError> {
     // A stored revision with a now-undrawable name, title or title block exports as blanks;
     // refuse the drawn surface honestly instead (visual audit finding 11).
@@ -837,6 +854,7 @@ pub fn export_svg(
         section_members,
         detail_members,
         marks,
+        font,
     )?;
     let spec = drawing.spec();
     let mut text = format!(
@@ -895,8 +913,9 @@ pub fn export_svg(
 
 /// Renders the exact resolved published sheet as a deterministic vector PDF on the sheet's
 /// own paper: the same fixed sheet the SVG surface renders, with the frame, the title
-/// block, every resolved view and every drawn object on a visible layer. Anything
-/// unresolved, out of the frame or over the byte cap refuses.
+/// block, every resolved view and every drawn object on a visible layer. Text draws as
+/// filled glyph paths from `font`. Anything unresolved, out of the frame or over the byte
+/// cap refuses.
 #[allow(clippy::too_many_arguments)]
 pub fn export_pdf(
     drawing: &Drawing,
@@ -907,6 +926,7 @@ pub fn export_pdf(
     section_members: &[MembersSectionProjection],
     detail_members: &[MembersDetailProjection],
     marks: &BTreeMap<ElementId, String>,
+    font: DrawingFont,
 ) -> Result<Vec<u8>, CommandError> {
     // A stored revision with a now-undrawable name, title or title block exports as blanks;
     // refuse the drawn surface honestly instead (visual audit finding 11).
@@ -920,6 +940,7 @@ pub fn export_pdf(
         section_members,
         detail_members,
         marks,
+        font,
     )?;
     let mut paths: Vec<PagePath> = layout
         .layers
@@ -1006,6 +1027,80 @@ mod tests {
         CutSide, DEFAULT_SCALE_DENOMINATOR, DetailSpec, DimensionSpec, Drawing, DrawingSpec,
         MAX_SUBJECTS, Plane, SectionSpec, SourceModelPin, ViewSpec,
     };
+
+    // These tests pin the default drawing font's bytes; a choice test lives in the font
+    // module, where the choice is made.
+    #[allow(clippy::too_many_arguments)]
+    fn export_svg(
+        drawing: &Drawing,
+        version: DocumentVersionId,
+        primary: &Projection,
+        primary_members: &MembersProjection,
+        placed_members: &[MembersProjection],
+        section_members: &[MembersSectionProjection],
+        detail_members: &[MembersDetailProjection],
+        marks: &BTreeMap<ElementId, String>,
+    ) -> Result<Vec<u8>, CommandError> {
+        super::export_svg(
+            drawing,
+            version,
+            primary,
+            primary_members,
+            placed_members,
+            section_members,
+            detail_members,
+            marks,
+            DrawingFont::Liberation,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn export_pdf(
+        drawing: &Drawing,
+        version: DocumentVersionId,
+        primary: &Projection,
+        primary_members: &MembersProjection,
+        placed_members: &[MembersProjection],
+        section_members: &[MembersSectionProjection],
+        detail_members: &[MembersDetailProjection],
+        marks: &BTreeMap<ElementId, String>,
+    ) -> Result<Vec<u8>, CommandError> {
+        super::export_pdf(
+            drawing,
+            version,
+            primary,
+            primary_members,
+            placed_members,
+            section_members,
+            detail_members,
+            marks,
+            DrawingFont::Liberation,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn layout(
+        drawing: &Drawing,
+        version: DocumentVersionId,
+        primary: &Projection,
+        primary_members: &MembersProjection,
+        placed_members: &[MembersProjection],
+        section_members: &[MembersSectionProjection],
+        detail_members: &[MembersDetailProjection],
+        marks: &BTreeMap<ElementId, String>,
+    ) -> Result<SheetLayout, CommandError> {
+        super::layout(
+            drawing,
+            version,
+            primary,
+            primary_members,
+            placed_members,
+            section_members,
+            detail_members,
+            marks,
+            DrawingFont::Liberation,
+        )
+    }
     use crate::query::feature::FeatureId;
     use beamcraft_model::digest::ContentDigest;
     use beamcraft_model::id::{

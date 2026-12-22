@@ -5,6 +5,7 @@ pub mod github;
 pub mod local;
 pub mod mac_recheck;
 pub mod process;
+pub mod queue;
 pub mod report;
 
 use std::io::Read;
@@ -37,10 +38,20 @@ pub fn read(path: &Path) -> Result<String> {
 
 /// Captures a short command response without allowing unbounded output allocation.
 pub fn capture(command: &mut Command) -> Result<String> {
+    captured(command, Stdio::inherit())
+}
+
+/// The same response with the child's stderr silenced: a probe that fails is an
+/// answer rather than a diagnostic, and its refusal text must not reach the output.
+pub fn capture_quiet(command: &mut Command) -> Result<String> {
+    captured(command, Stdio::null())
+}
+
+fn captured(command: &mut Command, stderr: Stdio) -> Result<String> {
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
+        .stderr(stderr)
         .spawn()?;
     let mut bytes = Vec::new();
     if let Some(stdout) = child.stdout.take() {
@@ -62,3 +73,11 @@ pub fn capture(command: &mut Command) -> Result<String> {
 pub fn git(root: &Path, args: &[&str]) -> Result<String> {
     capture(Command::new("git").current_dir(root).args(args))
 }
+
+// Run the real argument parser with the test-only clock and load source.
+#[cfg(test)]
+extern crate self as beamcraft_test_gate;
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "main.rs"]
+mod cli;

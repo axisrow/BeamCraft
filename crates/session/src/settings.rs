@@ -18,6 +18,7 @@
 //! the caller decides. A save writes a complete temporary file next to the target and renames it
 //! over the target, so a reader sees the old or the new file.
 
+use beamcraft_engine::drawing::DrawingFont;
 use beamcraft_json::{Json, Limits};
 use beamcraft_model::ErrorCode;
 use beamcraft_model::id::Uuid7;
@@ -169,6 +170,10 @@ pub struct Settings {
     /// this field and a `null` both mean nothing was chosen: the window follows its platform
     /// default.
     pub camera: Option<CameraPreference>,
+    /// The drawing font the sheet and drawing exports draw their text from (upstream issue
+    /// 954): the bundled Liberation Sans by default, or Arial from the licensed local
+    /// installation. Exports that name their font explicitly do not read this field.
+    pub drawing_font: DrawingFont,
     /// The author profile, once entered.
     pub profile: Option<Profile>,
     /// The identifier of the environment chosen at start.
@@ -341,6 +346,7 @@ impl Settings {
                 "camera",
                 self.camera.map_or(Json::Null, |c| Json::text(c.as_str())),
             ),
+            ("drawing_font", Json::text(self.drawing_font.as_str())),
             ("profile", profile),
             ("environment", text_or_null(self.environment.as_deref())),
             ("skip_launcher", Json::Bool(self.skip_launcher)),
@@ -374,6 +380,9 @@ impl Settings {
         }
         if json.get("camera").is_ok() {
             keys.push("camera");
+        }
+        if json.get("drawing_font").is_ok() {
+            keys.push("drawing_font");
         }
         json.closed(&keys).map_err(shape)?;
         if json
@@ -427,6 +436,12 @@ impl Settings {
                     CameraPreference::parse(value.string().map_err(shape)?)
                         .map_err(|_| damaged("the settings camera preset is not valid"))?,
                 ),
+            },
+            drawing_font: match json.get("drawing_font") {
+                // A file from before the field draws with the bundled default.
+                Err(_) => DrawingFont::default(),
+                Ok(value) => DrawingFont::parse(value.string().map_err(shape)?)
+                    .map_err(|_| damaged("the settings drawing font is not valid"))?,
             },
             profile,
             environment: optional_text("environment")?,
@@ -574,6 +589,44 @@ mod tests {
         assert_eq!(Settings::decode(&s.encode().unwrap()).unwrap(), s);
         let empty = Settings::default();
         assert_eq!(Settings::decode(&empty.encode().unwrap()).unwrap(), empty);
+        let arial = Settings {
+            drawing_font: DrawingFont::Arial,
+            ..Settings::default()
+        };
+        assert_eq!(
+            Settings::decode(&arial.encode().unwrap()).unwrap(),
+            arial,
+            "the chosen drawing font round trips"
+        );
+    }
+
+    #[test]
+    fn the_drawing_font_is_optional_for_old_files_and_strict_when_present() {
+        let legacy = br#"{"version":1,"profile":null,"environment":null,"skip_launcher":false,"models_dir":null,"recent":[]}"#;
+        assert_eq!(
+            Settings::decode(legacy).unwrap().drawing_font,
+            DrawingFont::Liberation
+        );
+        for font in [DrawingFont::Liberation, DrawingFont::Arial] {
+            let settings = Settings {
+                drawing_font: font,
+                ..Settings::default()
+            };
+            assert_eq!(
+                Settings::decode(&settings.encode().unwrap()).unwrap(),
+                settings
+            );
+        }
+        let unknown = String::from_utf8(legacy.to_vec()).unwrap().replace(
+            "\"version\":1",
+            "\"version\":1,\"drawing_font\":\"helvetica\"",
+        );
+        assert_eq!(
+            Settings::decode(unknown.as_bytes()).unwrap_err().code,
+            ErrorCode::IntegrityError
+        );
+        let wrong_type = unknown.replace("\"helvetica\"", "1");
+        assert!(Settings::decode(wrong_type.as_bytes()).is_err());
     }
 
     #[test]

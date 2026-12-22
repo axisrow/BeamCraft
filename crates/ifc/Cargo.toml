@@ -10,6 +10,7 @@ authors.workspace = true
 
 [dependencies]
 beamcraft-model.workspace = true
+ifc-lite-export = { version = "=33.0.0", default-features = false }
 
 [lints]
 workspace = true

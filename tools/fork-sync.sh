@@ -10,8 +10,8 @@
 # upstream does not have yet are listed with the exact upstream-PR commands;
 # the script never opens a PR itself. Never land a sync merge through a
 # squash-merged PR: the squash drops the merge ancestry and every later sync
-# re-merges a phantom upstream delta. See CONTRIBUTING.md, "Keep the fork
-# aligned".
+# re-merges a phantom upstream delta. See docs/development.md, "Fork and mirror
+# maintenance", step 1.
 set -euo pipefail
 
 usage() {

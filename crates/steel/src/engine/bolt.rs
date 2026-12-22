@@ -34,6 +34,7 @@
 
 use crate::model::command::{
     BoltGroupInputs, BoltLength, BoltSpacing, CreateBolt, CreateBoltGroup, UpdateBoltGroup,
+    slotted_hole_polygon,
 };
 use crate::model::fastener::{FastenerKind, FastenerSpec, HoleMode};
 use beamcraft_engine::footprint::Footprint;
@@ -61,7 +62,8 @@ const PARALLEL_FLOOR: f64 = 1e-6;
 const SLAB_PARALLEL: f64 = 1e-12;
 
 /// The orthonormal frame of one group: the row `x`, the plane axis `y` and the shank axis `z`.
-type Frame = ([f64; 3], [f64; 3], [f64; 3]);
+/// A group's unit axes `(x, y, z)`: along the row, across it, along the shank.
+pub type Frame = ([f64; 3], [f64; 3], [f64; 3]);
 
 impl crate::engine::weld::Parts {
     /// Decides a bolt group creation and returns its footprint. Errors leave nothing applied.
@@ -236,12 +238,26 @@ pub struct StoredPlacement {
     pub offset_start_mm: f64,
     /// The authoritative distances between neighbouring fasteners.
     pub spacings_mm: Vec<f64>,
+    /// The distances between neighbouring rows across the row line; empty is one row.
+    pub row_spacings_mm: Vec<f64>,
     /// The resolved shank length in millimetres.
     pub length_mm: f64,
     /// Whether a washer sits under the head.
     pub washer_under_head: bool,
     /// Whether a washer sits under the nut.
     pub washer_under_nut: bool,
+}
+
+/// The unit frame `(x, y, z)` a group of these points, plane normal and rotation places along:
+/// `x` along the row, `z` the shank axis from the head towards the nut, `y = z × x`. The same
+/// decision [`place_bolt_group`] makes; a tool reads it to seat the head on the parts.
+pub fn group_frame(
+    point1: [f64; 3],
+    point2: [f64; 3],
+    normal: [f64; 3],
+    rotation_rad: f64,
+) -> Result<Frame, CommandError> {
+    frame_of(point1, point2, normal, rotation_rad)
 }
 
 /// Unit frame of the group (bolt amendment section 4): `x` along the row, `z` the plane
@@ -387,28 +403,32 @@ fn bearing_ray_offsets(
     x: [f64; 3],
     y: [f64; 3],
 ) -> Vec<[f64; 3]> {
-    ring_offsets(
-        &inputs.fastener,
-        inputs.resolved_hole_clearance_mm(),
-        washer_under_head,
-        x,
-        y,
-    )
+    let hole = inputs.resolved_hole_diameter_mm();
+    // A hole group has nothing bearing on the part: its ring sits just outside the hole.
+    let bearing = inputs.fastener.as_ref().map_or(0.0, |fastener| {
+        bearing_diameter(&fastener.spec, washer_under_head)
+    });
+    ring_offsets(hole, bearing, x, y)
 }
 
-/// The ray offsets of [`bearing_ray_offsets`] from the definition and the resolved clearance.
+/// The outer diameter of what bears on the part: the washer when one is resolved under the
+/// head, the head itself otherwise.
+fn bearing_diameter(spec: &FastenerSpec, washer_under_head: bool) -> f64 {
+    match (washer_under_head, &spec.washer) {
+        (true, Some(washer)) => washer.outer_diameter_mm,
+        _ => spec.head_across_flats_mm,
+    }
+}
+
+/// The ray offsets of [`bearing_ray_offsets`] from the hole and bearing diameters.
 fn ring_offsets(
-    spec: &FastenerSpec,
-    clearance_mm: f64,
-    washer_under_head: bool,
+    hole_diameter_mm: f64,
+    bearing_diameter_mm: f64,
     x: [f64; 3],
     y: [f64; 3],
 ) -> Vec<[f64; 3]> {
-    let hole = (spec.nominal_diameter_mm + clearance_mm) / 2.0;
-    let bearing = match (washer_under_head, &spec.washer) {
-        (true, Some(washer)) => washer.outer_diameter_mm,
-        _ => spec.head_across_flats_mm,
-    } / 2.0;
+    let hole = hole_diameter_mm / 2.0;
+    let bearing = bearing_diameter_mm / 2.0;
     let radius = 0.5 * (hole + bearing.max(hole * 1.2));
     let mut offsets = Vec::with_capacity(BEARING_RAYS + 1);
     offsets.push([0.0; 3]);
@@ -433,6 +453,8 @@ fn ring_intervals(
     axis: &[f64; 3],
     offsets: &[[f64; 3]],
     faces: &Faces,
+    member: Option<&MemberHoleInput>,
+    cut_depth: Option<f64>,
 ) -> Vec<(f64, f64)> {
     let mut best: Vec<(f64, f64)> = Vec::new();
     let mut best_grip = 0.0_f64;
@@ -442,7 +464,16 @@ fn ring_intervals(
             bearing[1] + offset[1],
             bearing[2] + offset[2],
         ];
-        let found = face_intervals(&origin, axis, faces);
+        let mut found = face_intervals(&origin, axis, faces);
+        // A bolt normal to an I flange seats on its inner face. The opposite
+        // flange is across open air. A tube, by contrast, keeps both walls.
+        if let Some(limit) = cut_depth {
+            found.retain(|(_, end)| *end <= limit + 1e-6);
+        } else if member.is_some_and(|m| {
+            m.straight && m.i_section && dot(*axis, m.frame[1]).abs() >= 1.0 - 1e-10
+        }) {
+            found.truncate(1);
+        }
         let grip = grip_of(found.clone());
         if grip > best_grip {
             best_grip = grip;
@@ -517,6 +548,63 @@ fn face_intervals(origin: &[f64; 3], axis: &[f64; 3], faces: &Faces) -> Vec<(f64
     intervals
 }
 
+/// With an explicit search length the picked plane can be inside the stack.
+/// Find the outer bearing face behind it, even when the centre ray passes
+/// through a previously drilled hole. Return the forward reach from that face.
+fn seat_head(
+    bearing: &mut [f64; 3],
+    axis: [f64; 3],
+    rays: &[[f64; 3]],
+    parts: &[ElementId],
+    bounds: &BTreeMap<ElementId, Bounds>,
+    faces: &BTreeMap<ElementId, Faces>,
+    depth: Option<f64>,
+) -> Option<f64> {
+    let half = depth? * 0.5;
+    let reverse = axis.map(|v| -v);
+    let mut back = 0.0_f64;
+    for part in parts {
+        let Some((_, exit)) = bounds
+            .get(part)
+            .and_then(|b| axis_interval(bearing, &reverse, b))
+        else {
+            continue;
+        };
+        if let Some(mesh) = faces.get(part) {
+            for ray in rays {
+                let origin = [
+                    bearing[0] + ray[0],
+                    bearing[1] + ray[1],
+                    bearing[2] + ray[2],
+                ];
+                for (_, end) in face_intervals(&origin, &reverse, mesh) {
+                    if end <= half + 1e-6 {
+                        back = back.max(end);
+                    }
+                }
+            }
+        } else if exit <= half + 1e-6 {
+            back = back.max(exit);
+        }
+    }
+    for (point, direction) in bearing.iter_mut().zip(reverse) {
+        *point += back * direction;
+    }
+    Some(half + back)
+}
+
+/// A seated row may have moved backwards from the picked plane.
+fn forward_limit(inputs: &BoltGroupInputs, axis: [f64; 3], bearing: [f64; 3]) -> Option<f64> {
+    let delta = [
+        inputs.point1_mm[0] - bearing[0],
+        inputs.point1_mm[1] - bearing[1],
+        inputs.point1_mm[2] - bearing[2],
+    ];
+    inputs
+        .cut_depth_mm
+        .map(|d| d * 0.5 + inputs.depth_mm + dot(delta, axis))
+}
+
 /// The frame of a group and the bearing point of every fastener: the shared placement
 /// arithmetic of [`place_bolt_group`] and of a committed group's stored values
 /// ([`BoltGroupPlaced::from_stored`]). The bearings start at `offset_start` along the row from
@@ -531,25 +619,38 @@ fn frame_and_bearings(
     depth_mm: f64,
     offset_start_mm: f64,
     spacings_mm: &[f64],
+    row_spacings_mm: &[f64],
 ) -> Result<(Frame, Vec<[f64; 3]>), CommandError> {
     let (x, y, z) = frame_of(point1_mm, point2_mm, plane_normal_mm, rotation_rad)?;
-    let first = [
-        point1_mm[0] + on_plane_mm * y[0] + depth_mm * z[0],
-        point1_mm[1] + on_plane_mm * y[1] + depth_mm * z[1],
-        point1_mm[2] + on_plane_mm * y[2] + depth_mm * z[2],
-    ];
-    let mut bearings = Vec::with_capacity(spacings_mm.len() + 1);
-    let mut along = offset_start_mm;
-    for _ in 0..=spacings_mm.len() {
-        bearings.push([
-            first[0] + along * x[0],
-            first[1] + along * x[1],
-            first[2] + along * x[2],
-        ]);
-        let Some(next) = spacings_mm.get(bearings.len() - 1) else {
-            break;
-        };
-        along += *next;
+    // The rows sit across the line at the running sum of their spacings, centred on it.
+    let width: f64 = row_spacings_mm.iter().sum();
+    let mut across = Vec::with_capacity(row_spacings_mm.len() + 1);
+    let mut offset = -width / 2.0;
+    across.push(offset);
+    for spacing in row_spacings_mm {
+        offset += *spacing;
+        across.push(offset);
+    }
+    let mut bearings = Vec::with_capacity((spacings_mm.len() + 1) * across.len());
+    for row in across {
+        let side = on_plane_mm + row;
+        let first = [
+            point1_mm[0] + side * y[0] + depth_mm * z[0],
+            point1_mm[1] + side * y[1] + depth_mm * z[1],
+            point1_mm[2] + side * y[2] + depth_mm * z[2],
+        ];
+        let mut along = offset_start_mm;
+        for index in 0..=spacings_mm.len() {
+            bearings.push([
+                first[0] + along * x[0],
+                first[1] + along * x[1],
+                first[2] + along * x[2],
+            ]);
+            let Some(next) = spacings_mm.get(index) else {
+                break;
+            };
+            along += *next;
+        }
     }
     Ok(((x, y, z), bearings))
 }
@@ -583,18 +684,32 @@ pub fn place_bolt_group(
     bounds: &BTreeMap<ElementId, Bounds>,
     faces: &BTreeMap<ElementId, Faces>,
 ) -> Result<BoltGroupPlaced, CommandError> {
+    place_bolt_group_with_members(inputs, bounds, faces, &BTreeMap::new())
+}
+
+/// Like [place_bolt_group], accounting for accessible inner faces of I-section flanges.
+pub fn place_bolt_group_with_members(
+    inputs: &BoltGroupInputs,
+    bounds: &BTreeMap<ElementId, Bounds>,
+    faces: &BTreeMap<ElementId, Faces>,
+    members: &BTreeMap<ElementId, MemberHoleInput>,
+) -> Result<BoltGroupPlaced, CommandError> {
     inputs.validate_arguments()?;
-    let spec = &inputs.fastener;
-    let washer_under_head = inputs.washer_under_head.unwrap_or(spec.washer_under_head);
-    let washer_under_nut = inputs.washer_under_nut.unwrap_or(spec.washer_under_nut);
-    if washer_under_head && spec.washer.is_none() {
+    let spec = inputs.fastener.as_ref().map(|fastener| &fastener.spec);
+    let washer_under_head =
+        spec.is_some_and(|spec| inputs.washer_under_head.unwrap_or(spec.washer_under_head));
+    let washer_under_nut =
+        spec.is_some_and(|spec| inputs.washer_under_nut.unwrap_or(spec.washer_under_nut));
+    if washer_under_head && spec.is_some_and(|spec| spec.washer.is_none()) {
         return Err(CommandError::new(
             ErrorCode::InvalidArgument,
             "washer_under_head",
             "the definition carries no washer to place under the head",
         ));
     }
-    if washer_under_nut && (spec.washer.is_none() || spec.kind != FastenerKind::Bolt) {
+    if washer_under_nut
+        && spec.is_some_and(|spec| spec.washer.is_none() || spec.kind != FastenerKind::Bolt)
+    {
         return Err(CommandError::new(
             ErrorCode::InvalidArgument,
             "washer_under_nut",
@@ -603,7 +718,7 @@ pub fn place_bolt_group(
     }
     let chord = chord_of(inputs.point1_mm, inputs.point2_mm);
     let spacings = expand_spacings(&inputs.spacing, chord, inputs.offset_start_mm)?;
-    let ((x, y, z), bearings) = frame_and_bearings(
+    let ((x, y, z), mut bearings) = frame_and_bearings(
         inputs.point1_mm,
         inputs.point2_mm,
         inputs.plane_normal_mm,
@@ -612,6 +727,7 @@ pub fn place_bolt_group(
         inputs.depth_mm,
         inputs.offset_start_mm,
         &spacings,
+        &inputs.row_spacings_mm,
     )?;
     // The grip decides the one length of the group; the crossing stays the box admission, the
     // length itself follows the faces on the bearing ring.
@@ -620,7 +736,16 @@ pub fn place_bolt_group(
     let mut clamped = vec![false; inputs.parts.len()];
     let mut max_grip = 0.0_f64;
     let mut seats = Vec::with_capacity(bearings.len());
-    for bearing in &bearings {
+    for bearing in &mut bearings {
+        let limit = seat_head(
+            bearing,
+            z,
+            &rays,
+            &inputs.parts,
+            bounds,
+            faces,
+            inputs.cut_depth_mm,
+        );
         let mut intervals = Vec::new();
         for (index, part) in inputs.parts.iter().enumerate() {
             let Some(admitted) = bounds.get(part).and_then(|b| axis_interval(bearing, &z, b))
@@ -631,7 +756,10 @@ pub fn place_bolt_group(
                 *done = true;
             }
             let found = match faces.get(part) {
-                Some(part_faces) => ring_intervals(bearing, &z, &rays, part_faces),
+                Some(part_faces) => {
+                    ring_intervals(bearing, &z, &rays, part_faces, members.get(part), limit)
+                }
+                None if limit.is_some_and(|limit| admitted.1 > limit + 1e-6) => Vec::new(),
                 None => vec![admitted],
             };
             if !found.is_empty()
@@ -650,7 +778,13 @@ pub fn place_bolt_group(
                 .map(|interval| interval.1)
                 .fold(0.0, f64::max),
         );
-        max_grip = max_grip.max(grip_of(intervals));
+        // An explicit reach can span separated walls. The shank must bridge the gap too.
+        let grip = if inputs.cut_depth_mm.is_some() {
+            seats.last().copied().unwrap_or_default()
+        } else {
+            grip_of(intervals)
+        };
+        max_grip = max_grip.max(grip);
     }
     if crossed.iter().any(|done| !done) {
         return Err(CommandError::new(
@@ -660,6 +794,13 @@ pub fn place_bolt_group(
         ));
     }
     if clamped.iter().any(|done| !done) {
+        if inputs.cut_depth_mm.is_some() {
+            return Err(CommandError::new(
+                ErrorCode::InvalidArgument,
+                "cut_depth_mm",
+                "cut depth does not reach a complete wall of every selected part",
+            ));
+        }
         return Err(CommandError::new(
             ErrorCode::InvalidArgument,
             "parts",
@@ -667,6 +808,20 @@ pub fn place_bolt_group(
              or past its outline, so no bearing ring finds its material",
         ));
     }
+    // A hole group has no fastener and so no length: the stored length is zero.
+    let Some(spec) = spec else {
+        return Ok(BoltGroupPlaced {
+            x,
+            y,
+            z,
+            bearings_mm: bearings,
+            spacings_mm: spacings,
+            length_mm: 0.0,
+            washer_under_head,
+            washer_under_nut,
+            seats_mm: seats,
+        });
+    };
     let washer_thickness = spec.washer.map(|w| w.thickness_mm).unwrap_or(0.0);
     let near_washer = if washer_under_head {
         washer_thickness
@@ -680,9 +835,9 @@ pub fn place_bolt_group(
     };
     let nut_height = spec.nut_height_mm.unwrap_or(0.0);
     // The prototype stacks the head assembly on the outside of the joint, below the bearing
-    // plane, and the shank starts inside the head (issue 562 item 5): the shank's course
-    // through the joint loses the head height before the grip begins, so the length must
-    // cover it on top of the grip, the nut washer, the nut and the protrusion — otherwise
+    // plane, and the length runs from the head's far face to the thread tip (issue 562 item 5):
+    // the head height is spent before the grip begins, so the length must cover it on top of
+    // the grip, the nut washer, the nut and the protrusion — otherwise
     // the nut lands short of the far plate and floats on bare shank.
     let required = max_grip
         + near_washer
@@ -747,17 +902,41 @@ pub fn far_faces(
     bounds: &BTreeMap<ElementId, Bounds>,
     faces: &BTreeMap<ElementId, Faces>,
 ) -> Vec<Option<f64>> {
-    let rays = ring_offsets(
+    far_faces_with_members(
+        &mut placed.clone(),
         spec,
         clearance_mm,
-        placed.washer_under_head,
+        parts,
+        bounds,
+        faces,
+        &BTreeMap::new(),
+        None,
+    )
+}
+
+/// Like [far_faces], accounting for accessible inner faces of I-section flanges.
+#[allow(clippy::too_many_arguments)]
+pub fn far_faces_with_members(
+    placed: &mut BoltGroupPlaced,
+    spec: &FastenerSpec,
+    clearance_mm: f64,
+    parts: &[ElementId],
+    bounds: &BTreeMap<ElementId, Bounds>,
+    faces: &BTreeMap<ElementId, Faces>,
+    members: &BTreeMap<ElementId, MemberHoleInput>,
+    cut_depth: Option<f64>,
+) -> Vec<Option<f64>> {
+    let rays = ring_offsets(
+        spec.nominal_diameter_mm + clearance_mm,
+        bearing_diameter(spec, placed.washer_under_head),
         placed.x,
         placed.y,
     );
     placed
         .bearings_mm
-        .iter()
+        .iter_mut()
         .map(|bearing| {
+            let cut_depth = seat_head(bearing, placed.z, &rays, parts, bounds, faces, cut_depth);
             parts
                 .iter()
                 .filter_map(|part| {
@@ -769,11 +948,24 @@ pub fn far_faces(
                     let found: Vec<(f64, f64)> = match faces.get(part) {
                         Some(part_faces) => rays
                             .iter()
-                            .flat_map(|ray| ring_intervals(bearing, &placed.z, &[*ray], part_faces))
+                            .flat_map(|ray| {
+                                ring_intervals(
+                                    bearing,
+                                    &placed.z,
+                                    &[*ray],
+                                    part_faces,
+                                    members.get(part),
+                                    cut_depth,
+                                )
+                            })
                             .collect(),
                         None => vec![admitted],
                     };
-                    found.iter().map(|(_, end)| *end).reduce(f64::max)
+                    found
+                        .iter()
+                        .map(|(_, end)| *end)
+                        .filter(|end| cut_depth.is_none_or(|limit| *end <= limit + 1e-6))
+                        .reduce(f64::max)
                 })
                 .reduce(f64::max)
         })
@@ -807,6 +999,7 @@ impl BoltGroupPlaced {
             stored.depth_mm,
             stored.offset_start_mm,
             &stored.spacings_mm,
+            &stored.row_spacings_mm,
         )?;
         Ok(Self {
             x,
@@ -846,6 +1039,7 @@ pub fn preview_row(inputs: &BoltGroupInputs) -> Result<BoltRow, CommandError> {
         inputs.depth_mm,
         inputs.offset_start_mm,
         &spacings,
+        &inputs.row_spacings_mm,
     )?;
     Ok(BoltRow {
         x,
@@ -916,7 +1110,6 @@ pub fn generate_holes(
     if inputs.resolved_hole_mode() == HoleMode::None {
         return Ok(Vec::new());
     }
-    let diameter = inputs.fastener.nominal_diameter_mm + inputs.resolved_hole_clearance_mm();
     let mut holes = Vec::new();
     for part in &inputs.parts {
         if members.contains(part) {
@@ -941,7 +1134,9 @@ pub fn generate_holes(
         let mid_z = (slab[0][2] + slab[1][2]) / 2.0;
         for bearing in &row.bearings_mm {
             let local = to_local_point(placement, *bearing);
-            if axis_interval(&local, &axis, slab).is_none() {
+            if axis_interval(&local, &axis, slab).is_none_or(|(_, end)| {
+                forward_limit(inputs, row.z, *bearing).is_some_and(|limit| end > limit + 1e-6)
+            }) {
                 continue;
             }
             if axis[2].abs() < MIN_HOLE_AXIS_COSINE {
@@ -956,15 +1151,74 @@ pub fn generate_holes(
             let centre = [local[0] + axis[0] * along, local[1] + axis[1] * along];
             holes.push(GeneratedHole {
                 part: *part,
-                polygon_mm: crate::model::command::HoleSpec::Round {
-                    centre_mm: centre,
-                    diameter_mm: diameter,
-                }
-                .polygon()?,
+                polygon_mm: plate_hole_polygon(inputs, row, placement, centre)?,
             });
         }
     }
     Ok(holes)
+}
+
+/// The authoritative polygon of one generated hole in a plate's local XY, centred at
+/// `centre_mm`: the round hole of the group's hole diameter, or its slot, elongated along the
+/// in-plane part of the group axis it names (bolt amendment section 5). The window's preview
+/// draws the same polygon the command cuts.
+pub fn plate_hole_polygon(
+    inputs: &BoltGroupInputs,
+    row: &BoltRow,
+    placement: &Placement,
+    centre_mm: [f64; 2],
+) -> Result<Vec<[f64; 2]>, CommandError> {
+    let diameter = inputs.resolved_hole_diameter_mm();
+    match slot_of(inputs, row) {
+        Some((direction, length)) => {
+            let local = to_local_vector(placement, direction);
+            slotted_hole_polygon(
+                centre_mm,
+                in_plane(
+                    local[0],
+                    local[1],
+                    "the slot axis is more than 60 degrees off the plate's plane",
+                )?,
+                diameter,
+                length,
+            )
+        }
+        None => crate::model::command::HoleSpec::Round {
+            centre_mm,
+            diameter_mm: diameter,
+        }
+        .polygon(),
+    }
+}
+
+/// The slot of a group as a world direction and its overall length, or `None` for round holes.
+fn slot_of(inputs: &BoltGroupInputs, row: &BoltRow) -> Option<([f64; 3], f64)> {
+    use crate::model::fastener::{HoleType, SlotAxis};
+    match inputs.hole_type {
+        HoleType::Round => None,
+        HoleType::Slotted { length_mm, axis } => Some((
+            match axis {
+                SlotAxis::X => row.x,
+                SlotAxis::Y => row.y,
+            },
+            length_mm,
+        )),
+    }
+}
+
+/// The unit in-plane direction of a slot from the two in-plane components of its axis. A slot
+/// axis more than 60 degrees off the cut plane ([`MIN_HOLE_AXIS_COSINE`]) is refused: its
+/// projection would shorten the slot beyond recognition.
+fn in_plane(u: f64, v: f64, what: &'static str) -> Result<[f64; 2], CommandError> {
+    let norm = u.hypot(v);
+    if !(norm.is_finite() && norm >= MIN_HOLE_AXIS_COSINE) {
+        return Err(CommandError::new(
+            ErrorCode::UnsupportedGeometry,
+            "hole_type",
+            what,
+        ));
+    }
+    Ok([u / norm, v / norm])
 }
 
 /// The member-side facts the generated-hole decision reads for one member part (this slice):
@@ -975,6 +1229,8 @@ pub fn generate_holes(
 /// plus the straight-member requirement).
 #[derive(Debug, Clone)]
 pub struct MemberHoleInput {
+    /// An open I section has independently accessible flanges.
+    pub i_section: bool,
     /// World-space triangles of the member's stored scene mesh.
     pub faces: Faces,
     /// The member frame axes `X_r`, `Y_r`, `Z_m` in world coordinates.
@@ -1005,8 +1261,9 @@ pub struct GeneratedMemberHole {
     pub axis_direction: [f64; 3],
     /// How far the cutter reaches: a range that spans the crossed stack past both faces.
     pub extent: crate::model::command::HoleExtent,
-    /// The round generator's diameter: `nominal + clearance`.
-    pub diameter_mm: f64,
+    /// The authoritative clockwise polygon in the hole frame (x along the member axis, y along
+    /// `axis_direction × x`): the round member-hole generator's, or a slot's.
+    pub polygon_mm: Vec<[f64; 2]>,
 }
 
 /// Decides the generated holes of a placed group on its connected members (the F06
@@ -1045,7 +1302,8 @@ pub fn generate_member_holes(
             "the far seat of every fastener is needed to bound the stack",
         ));
     }
-    let diameter = inputs.fastener.nominal_diameter_mm + inputs.resolved_hole_clearance_mm();
+    let diameter = inputs.resolved_hole_diameter_mm();
+    let slot = slot_of(inputs, row);
     let mut holes = Vec::new();
     for part in &inputs.parts {
         let Some(member) = members.get(part) else {
@@ -1105,7 +1363,11 @@ pub fn generate_member_holes(
             // seat: the fastener's nut seats there, so material past it is not crossed.
             let stack: Vec<(f64, f64)> = face_intervals(bearing, &row.z, &member.faces)
                 .into_iter()
-                .filter(|(start, _)| *start < *seat)
+                .filter(|(start, end)| {
+                    *start < *seat
+                        && forward_limit(inputs, row.z, *bearing)
+                            .is_none_or(|limit| *end <= limit + 1e-6)
+                })
                 .map(|(start, end)| (start, end.min(*seat)))
                 .collect();
             let (Some(first), Some(last)) = (stack.first(), stack.last()) else {
@@ -1127,15 +1389,45 @@ pub fn generate_member_holes(
                 let p = local(world);
                 (p[0] - centre[0]) * du + (p[1] - centre[1]) * dv
             };
+            let extent = crate::model::command::HoleExtent::Range {
+                from_mm: reach(at(first.0)) - crate::engine::member_hole::CUTTER_OVERSHOOT_MM,
+                to_mm: reach(at(last.1)) + crate::engine::member_hole::CUTTER_OVERSHOOT_MM,
+            };
+            let polygon_mm = match slot {
+                // The hole frame's x is the member axis (`Z_m`) and its y is `(dv, -du, 0)`.
+                Some((direction, length)) => {
+                    let m = [
+                        dot(direction, member.frame[0]),
+                        dot(direction, member.frame[1]),
+                        dot(direction, member.frame[2]),
+                    ];
+                    slotted_hole_polygon(
+                        [0.0, 0.0],
+                        in_plane(
+                            m[2],
+                            m[0] * dv - m[1] * du,
+                            "the slot axis is more than 60 degrees off the member wall's plane",
+                        )?,
+                        diameter,
+                        length,
+                    )?
+                }
+                None => {
+                    crate::model::command::HoleSpec::Member(crate::model::command::MemberHole {
+                        axis_point_mm: centre,
+                        axis_direction: [du, dv, 0.0],
+                        extent,
+                        diameter_mm: diameter,
+                    })
+                    .polygon()?
+                }
+            };
             holes.push(GeneratedMemberHole {
                 part: *part,
                 axis_point_mm: centre,
                 axis_direction: [du, dv, 0.0],
-                extent: crate::model::command::HoleExtent::Range {
-                    from_mm: reach(at(first.0)) - crate::engine::member_hole::CUTTER_OVERSHOOT_MM,
-                    to_mm: reach(at(last.1)) + crate::engine::member_hole::CUTTER_OVERSHOOT_MM,
-                },
-                diameter_mm: diameter,
+                extent,
+                polygon_mm,
             });
         }
     }
@@ -1187,6 +1479,17 @@ impl crate::engine::weld::Parts {
         bounds: &BTreeMap<ElementId, Bounds>,
         faces: &BTreeMap<ElementId, Faces>,
     ) -> Result<(BoltGroupPlaced, Footprint), CommandError> {
+        self.create_bolt_group_with_members(command, bounds, faces, &BTreeMap::new())
+    }
+
+    /// Decide the group using the member sections for the flange seats.
+    pub fn create_bolt_group_with_members(
+        &self,
+        command: &CreateBoltGroup,
+        bounds: &BTreeMap<ElementId, Bounds>,
+        faces: &BTreeMap<ElementId, Faces>,
+        members: &BTreeMap<ElementId, MemberHoleInput>,
+    ) -> Result<(BoltGroupPlaced, Footprint), CommandError> {
         command.validate_arguments()?;
         if self.kinds.contains_key(&command.new_id) {
             return Err(CommandError::new(
@@ -1196,11 +1499,15 @@ impl crate::engine::weld::Parts {
             ));
         }
         check_parts(&command.inputs.parts, self)?;
-        let placed = place_bolt_group(&command.inputs, bounds, faces)?;
+        let placed = place_bolt_group_with_members(&command.inputs, bounds, faces, members)?;
         let footprint = Footprint::for_bolt_group(
             command.new_id,
             &command.inputs.parts,
-            command.inputs.fastener_digest,
+            command
+                .inputs
+                .fastener
+                .as_ref()
+                .map(|fastener| fastener.digest),
         )?;
         Ok((placed, footprint))
     }
@@ -1214,6 +1521,17 @@ impl crate::engine::weld::Parts {
         bounds: &BTreeMap<ElementId, Bounds>,
         faces: &BTreeMap<ElementId, Faces>,
     ) -> Result<(BoltGroupPlaced, Footprint), CommandError> {
+        self.update_bolt_group_with_members(command, bounds, faces, &BTreeMap::new())
+    }
+
+    /// Decide the group using the member sections for the flange seats.
+    pub fn update_bolt_group_with_members(
+        &self,
+        command: &UpdateBoltGroup,
+        bounds: &BTreeMap<ElementId, Bounds>,
+        faces: &BTreeMap<ElementId, Faces>,
+        members: &BTreeMap<ElementId, MemberHoleInput>,
+    ) -> Result<(BoltGroupPlaced, Footprint), CommandError> {
         command.validate_arguments()?;
         if !self.kinds.contains_key(&command.target_id) {
             return Err(CommandError::new(
@@ -1223,11 +1541,15 @@ impl crate::engine::weld::Parts {
             ));
         }
         check_parts(&command.inputs.parts, self)?;
-        let placed = place_bolt_group(&command.inputs, bounds, faces)?;
+        let placed = place_bolt_group_with_members(&command.inputs, bounds, faces, members)?;
         let footprint = Footprint::for_bolt_group_edit(
             command.target_id,
             &command.inputs.parts,
-            command.inputs.fastener_digest,
+            command
+                .inputs
+                .fastener
+                .as_ref()
+                .map(|fastener| fastener.digest),
             command.name.is_some(),
         )?;
         Ok((placed, footprint))
@@ -1239,6 +1561,7 @@ mod tests {
     use super::*;
     use crate::engine::weld::PartKind;
     use crate::model::command::BoltSpec;
+    use crate::model::command::GroupFastener;
 
     fn id(n: u32) -> ElementId {
         ElementId::parse(&format!("019a7bf0-0000-7000-8000-0000005{n:05}")).unwrap()
@@ -1448,9 +1771,15 @@ mod tests {
         };
         fastener.validate().unwrap();
         BoltGroupInputs {
+            row_spacings_mm: Vec::new(),
             parts: vec![id(1), id(2)],
-            fastener_digest: beamcraft_model::digest::ContentDigest::from_bytes([3u8; 32]),
-            fastener,
+            fastener: Some(GroupFastener {
+                digest: beamcraft_model::digest::ContentDigest::from_bytes([3u8; 32]),
+                spec: fastener,
+            }),
+            cut_depth_mm: None,
+            hole_diameter_mm: None,
+            hole_type: crate::model::fastener::HoleType::Round,
             point1_mm: [0.0, 0.0, 0.0],
             point2_mm: [400.0, 0.0, 0.0],
             plane_normal_mm: [0.0, 0.0, 1.0],
@@ -1487,7 +1816,7 @@ mod tests {
             }
         };
         let mut frame = group_inputs();
-        frame.fastener.lengths_mm = vec![2000.0];
+        frame.fastener.as_mut().unwrap().spec.lengths_mm = vec![2000.0];
         let mut bounds = BTreeMap::new();
         wide(&mut bounds);
         let placed = place(&frame, &bounds).unwrap();
@@ -1523,6 +1852,48 @@ mod tests {
             placed.bearings_mm,
             vec![[50.0, 0.0, 0.0], [130.0, 0.0, 0.0], [220.0, 0.0, 0.0]]
         );
+    }
+
+    #[test]
+    fn row_spacings_repeat_the_row_across_the_line_centred_on_it() {
+        let grid = place(
+            &BoltGroupInputs {
+                row_spacings_mm: vec![100.0],
+                ..group_inputs()
+            },
+            &group_bounds(1000.0),
+        )
+        .unwrap();
+        // Two rows 100 apart, centred on the line; each repeats the spacings along x.
+        assert_eq!(
+            grid.bearings_mm,
+            vec![
+                [50.0, -50.0, 0.0],
+                [130.0, -50.0, 0.0],
+                [220.0, -50.0, 0.0],
+                [50.0, 50.0, 0.0],
+                [130.0, 50.0, 0.0],
+                [220.0, 50.0, 0.0],
+            ]
+        );
+        // The preview decides the same bearings.
+        let row = preview_row(&BoltGroupInputs {
+            row_spacings_mm: vec![100.0],
+            ..group_inputs()
+        })
+        .unwrap();
+        assert_eq!(row.bearings_mm, grid.bearings_mm);
+        // A grid past 512 fasteners and a non-positive row spacing are refused.
+        for rows in [vec![1.0; 200], vec![0.0], vec![-10.0], vec![f64::NAN]] {
+            assert!(
+                preview_row(&BoltGroupInputs {
+                    row_spacings_mm: rows.clone(),
+                    ..group_inputs()
+                })
+                .is_err(),
+                "{rows:?}"
+            );
+        }
     }
 
     #[test]
@@ -1628,7 +1999,7 @@ mod tests {
         assert_eq!(off.unwrap_err().field, "parts");
         // No listed length covers the joint.
         let mut short = group_inputs();
-        short.fastener.lengths_mm = vec![30.0];
+        short.fastener.as_mut().unwrap().spec.lengths_mm = vec![30.0];
         assert_eq!(
             place(&short, &group_bounds(1000.0)).unwrap_err().code,
             ErrorCode::UnsupportedGeometry
@@ -1668,10 +2039,10 @@ mod tests {
     fn washer_switches_follow_the_definition() {
         // A definition without a washer refuses a switch that needs one.
         let mut bare = group_inputs();
-        bare.fastener.washer = None;
-        bare.fastener.washer_under_head = false;
-        bare.fastener.washer_under_nut = false;
-        bare.fastener.validate().unwrap();
+        bare.fastener.as_mut().unwrap().spec.washer = None;
+        bare.fastener.as_mut().unwrap().spec.washer_under_head = false;
+        bare.fastener.as_mut().unwrap().spec.washer_under_nut = false;
+        bare.fastener.as_mut().unwrap().spec.validate().unwrap();
         let mut head = bare.clone();
         head.washer_under_head = Some(true);
         assert_eq!(
@@ -1686,10 +2057,10 @@ mod tests {
         );
         // A screw has no nut, so no washer under one; absent switches take the defaults.
         let mut screw = bare;
-        screw.fastener.kind = FastenerKind::Screw;
-        screw.fastener.nut_across_flats_mm = None;
-        screw.fastener.nut_height_mm = None;
-        screw.fastener.validate().unwrap();
+        screw.fastener.as_mut().unwrap().spec.kind = FastenerKind::Screw;
+        screw.fastener.as_mut().unwrap().spec.nut_across_flats_mm = None;
+        screw.fastener.as_mut().unwrap().spec.nut_height_mm = None;
+        screw.fastener.as_mut().unwrap().spec.validate().unwrap();
         let mut asked = screw.clone();
         asked.washer_under_nut = Some(true);
         assert_eq!(
@@ -1702,8 +2073,8 @@ mod tests {
         assert!(!placed.washer_under_head && !placed.washer_under_nut);
         // A screw without a nut needs no nut height in the required length.
         let mut long = screw;
-        long.fastener.lengths_mm = vec![14.0, 30.0, 45.0];
-        long.fastener.validate().unwrap();
+        long.fastener.as_mut().unwrap().spec.lengths_mm = vec![14.0, 30.0, 45.0];
+        long.fastener.as_mut().unwrap().spec.validate().unwrap();
         // Grip 10 + protrusion 5 = 15: the smallest listed length is 30.
         assert_eq!(place(&long, &group_bounds(1000.0)).unwrap().length_mm, 30.0);
     }
@@ -1715,6 +2086,61 @@ mod tests {
             placements.insert(*part, Placement::IDENTITY);
         }
         placements
+    }
+
+    #[test]
+    fn a_hole_group_cuts_its_own_diameter_and_slots_without_a_fastener() {
+        use crate::model::fastener::{HoleType, SlotAxis};
+        let mut inputs = group_inputs();
+        inputs.fastener = None;
+        inputs.washer_under_head = None;
+        inputs.washer_under_nut = None;
+        inputs.hole_clearance_mm = None;
+        inputs.hole_diameter_mm = Some(26.0);
+        let bounds = group_bounds(1000.0);
+        // No fastener: no washers and no length, only the row.
+        let placed = place(&inputs, &bounds).unwrap();
+        assert_eq!(placed.length_mm, 0.0);
+        assert!(!placed.washer_under_head && !placed.washer_under_nut);
+        let translations = hole_args(&inputs);
+        let round = generate_holes(
+            &inputs,
+            &placed.row(),
+            &bounds,
+            &translations,
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        assert_eq!(round.len(), 6);
+        let extent = |polygon: &[[f64; 2]], axis: usize| {
+            let values = polygon.iter().map(|p| p[axis]);
+            values.clone().fold(f64::MIN, f64::max) - values.fold(f64::MAX, f64::min)
+        };
+        for hole in &round {
+            assert!((extent(&hole.polygon_mm, 0) - 26.0).abs() < 1e-9);
+            assert!((extent(&hole.polygon_mm, 1) - 26.0).abs() < 1e-9);
+        }
+        // A slot along the row (x) runs along the plate's X; across it (y), along its Y.
+        for (axis, long, short) in [(SlotAxis::X, 0, 1), (SlotAxis::Y, 1, 0)] {
+            let mut slotted = inputs.clone();
+            slotted.hole_type = HoleType::Slotted {
+                length_mm: 40.0,
+                axis,
+            };
+            let holes = generate_holes(
+                &slotted,
+                &placed.row(),
+                &bounds,
+                &translations,
+                &BTreeSet::new(),
+            )
+            .unwrap();
+            assert_eq!(holes.len(), 6);
+            for hole in &holes {
+                assert!((extent(&hole.polygon_mm, long) - 40.0).abs() < 1e-9);
+                assert!((extent(&hole.polygon_mm, short) - 26.0).abs() < 1e-9);
+            }
+        }
     }
 
     #[test]
@@ -1795,11 +2221,11 @@ mod tests {
         assert!((radius - 10.0).abs() <= 1e-9);
         // A screw defaults to none and writes no part; an explicit generate overrides it.
         let mut screw = inputs.clone();
-        screw.fastener.kind = FastenerKind::Screw;
-        screw.fastener.nut_across_flats_mm = None;
-        screw.fastener.nut_height_mm = None;
-        screw.fastener.washer_under_nut = false;
-        screw.fastener.validate().unwrap();
+        screw.fastener.as_mut().unwrap().spec.kind = FastenerKind::Screw;
+        screw.fastener.as_mut().unwrap().spec.nut_across_flats_mm = None;
+        screw.fastener.as_mut().unwrap().spec.nut_height_mm = None;
+        screw.fastener.as_mut().unwrap().spec.washer_under_nut = false;
+        screw.fastener.as_mut().unwrap().spec.validate().unwrap();
         let quiet = generate_holes(
             &screw,
             &placed.row(),
@@ -1889,6 +2315,7 @@ mod tests {
         inputs.insert(
             member,
             MemberHoleInput {
+                i_section: false,
                 faces,
                 frame: [[0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]],
                 origin_mm: [0.0, 0.0, 0.0],
@@ -1934,7 +2361,12 @@ mod tests {
         assert_eq!(holes.len(), 3);
         for (index, hole) in holes.iter().enumerate() {
             assert_eq!(hole.part, member);
-            assert_eq!(hole.diameter_mm, 18.0);
+            let radius = hole
+                .polygon_mm
+                .iter()
+                .map(|p| p[0].hypot(p[1]))
+                .fold(0.0, f64::max);
+            assert!((radius - 9.0).abs() < 1e-9, "an 18 mm round hole");
             assert_eq!(hole.axis_direction, [0.0, 1.0, 0.0], "along +Y_r");
             // The axis point sits on the stack's mid: 30 mm from the bearing plane along
             // the shank, at the fastener's own station. In frame coordinates: u = 0 (the
@@ -1955,6 +2387,77 @@ mod tests {
             assert!((from_mm + 11.0).abs() <= 1e-9, "from {from_mm}");
             assert!((to_mm - 11.0).abs() <= 1e-9, "to {to_mm}");
         }
+    }
+
+    #[test]
+    fn i_flange_seat_and_holes_stop_before_the_opposite_flange() {
+        let member = id(3);
+        let inputs = member_group_inputs(member);
+        let mut bounds = group_bounds(1000.0);
+        bounds.insert(member, [[0., -100., 10.], [1000., 100., 300.]]);
+        let mut faces = box_faces_of(&bounds);
+        faces.insert(id(1), box_faces([0., -250., 0.], [1000., 250., 10.]));
+        let mut walls = box_faces([0., -100., 10.], [1000., 100., 30.]);
+        walls.extend(box_faces([0., -100., 280.], [1000., 100., 300.]));
+        faces.insert(member, walls.clone());
+        let mut members = flanged_member_inputs(member);
+        let section = members.get_mut(&member).unwrap();
+        section.i_section = true;
+        section.faces = walls;
+        let placed = place_bolt_group_with_members(&inputs, &bounds, &faces, &members).unwrap();
+        assert_eq!(placed.seats_mm, vec![30.; 3]);
+        let spec = &inputs.fastener.as_ref().unwrap().spec;
+        assert_eq!(
+            far_faces_with_members(
+                &mut placed.clone(),
+                spec,
+                2.,
+                &inputs.parts,
+                &bounds,
+                &faces,
+                &members,
+                None
+            ),
+            vec![Some(30.); 3]
+        );
+        let holes =
+            generate_member_holes(&inputs, &placed.row(), &placed.seats_mm, &members).unwrap();
+        assert_eq!(holes.len(), 3);
+        assert!(
+            holes
+                .iter()
+                .all(|hole| (hole.axis_point_mm[1] - 20.).abs() < 1e-9)
+        );
+    }
+
+    #[test]
+    fn centred_cut_seats_the_head_outside_the_plate_on_create_and_reopen() {
+        let mut inputs = group_inputs();
+        inputs.depth_mm = 16.;
+        inputs.cut_depth_mm = Some(100.);
+        let mut bounds = group_bounds(1000.);
+        bounds.insert(id(1), [[0., -250., 0.], [1000., 250., 16.]]);
+        bounds.insert(id(2), [[0., -250., 16.], [1000., 250., 28.]]);
+        let faces = box_faces_of(&bounds);
+        let placed = place_bolt_group(&inputs, &bounds, &faces).unwrap();
+        assert_eq!(placed.seats_mm, vec![28.; 3]);
+        assert!(placed.bearings_mm.iter().all(|p| p[2] == 0.));
+        let mut reopened = placed.clone();
+        reopened.bearings_mm = preview_row(&inputs).unwrap().bearings_mm;
+        let far = far_faces_with_members(
+            &mut reopened,
+            &inputs.fastener.as_ref().unwrap().spec,
+            2.,
+            &inputs.parts,
+            &bounds,
+            &faces,
+            &BTreeMap::new(),
+            inputs.cut_depth_mm,
+        );
+        assert_eq!(reopened.bearings_mm, placed.bearings_mm);
+        assert_eq!(far, vec![Some(28.); 3]);
+        inputs.cut_depth_mm = Some(30.);
+        assert!(place_bolt_group(&inputs, &bounds, &faces).is_err());
     }
 
     #[test]
@@ -2327,9 +2830,15 @@ mod tests {
         };
         fastener.validate().unwrap();
         BoltGroupInputs {
+            row_spacings_mm: Vec::new(),
             parts: vec![id(1), id(2)],
-            fastener_digest: beamcraft_model::digest::ContentDigest::from_bytes([4u8; 32]),
-            fastener,
+            fastener: Some(GroupFastener {
+                digest: beamcraft_model::digest::ContentDigest::from_bytes([4u8; 32]),
+                spec: fastener,
+            }),
+            cut_depth_mm: None,
+            hole_diameter_mm: None,
+            hole_type: crate::model::fastener::HoleType::Round,
             point1_mm: [500.0, -6.5, 1600.0],
             point2_mm: [650.0, -6.5, 1600.0],
             plane_normal_mm: [0.0, 1.0, 0.0],
@@ -2418,10 +2927,10 @@ mod tests {
         let faces = knee_faces();
         let inputs = knee_inputs();
         let placed = place_bolt_group(&inputs, &bounds, &faces).unwrap();
-        let clearance = inputs.resolved_hole_clearance_mm();
+        let clearance = inputs.resolved_hole_clearance_mm().unwrap();
         let far = far_faces(
             &placed,
-            &inputs.fastener,
+            &inputs.fastener.as_ref().unwrap().spec,
             clearance,
             &inputs.parts,
             &bounds,
@@ -2435,14 +2944,21 @@ mod tests {
         assert!(first <= placed.length_mm);
         let plate_only = far_faces(
             &placed,
-            &inputs.fastener,
+            &inputs.fastener.as_ref().unwrap().spec,
             clearance,
             &[id(2)],
             &bounds,
             &faces,
         );
         assert!(plate_only.iter().all(Option::is_some), "{plate_only:?}");
-        let none = far_faces(&placed, &inputs.fastener, clearance, &[], &bounds, &faces);
+        let none = far_faces(
+            &placed,
+            &inputs.fastener.as_ref().unwrap().spec,
+            clearance,
+            &[],
+            &bounds,
+            &faces,
+        );
         assert!(none.iter().all(Option::is_none));
     }
 
@@ -2699,6 +3215,7 @@ mod tests {
         let inputs = group_inputs();
         let placed = place(&inputs, &group_bounds(1000.0)).unwrap();
         let stored = crate::engine::bolt::StoredPlacement {
+            row_spacings_mm: Vec::new(),
             point1_mm: inputs.point1_mm,
             point2_mm: inputs.point2_mm,
             plane_normal_mm: inputs.plane_normal_mm,
@@ -2730,6 +3247,7 @@ mod tests {
         )
         .unwrap();
         let stored = crate::engine::bolt::StoredPlacement {
+            row_spacings_mm: Vec::new(),
             point1_mm: inputs.point1_mm,
             point2_mm: inputs.point2_mm,
             plane_normal_mm: inputs.plane_normal_mm,

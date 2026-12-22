@@ -2,9 +2,12 @@
 //! Real Cargo/nextest stages, fresh inventories and exact-source verification.
 
 use crate::{
-    Result, capture, fail, git, process, read,
-    report::{NEXTEST_VERSION, Os, Report, Scope, Stage, cli_paths, oid},
+    Result, capture, fail, git, process, queue, read,
+    report::{self, NEXTEST_VERSION, Os, Report, Scope, Stage, oid},
 };
+// Only the macOS probe answers quietly; elsewhere the import would sit unused.
+#[cfg(target_os = "macos")]
+use crate::capture_quiet;
 use quick_xml::{Reader, events::Event};
 use serde_json::Value;
 use std::ffi::OsStr;
@@ -17,8 +20,8 @@ const DOC_LIMIT: Duration = Duration::from_secs(120);
 
 /// Options for a final local gate. No arbitrary test filters or platform overrides are accepted.
 pub struct Options {
-    /// Full workspace or whole CLI package.
-    pub scope: Scope,
+    /// Explicit selection, or automatic from the final source snapshot.
+    pub scope: Option<Scope>,
     /// Integration base ref.
     pub base: String,
     /// Explicit CLI/UI contract assertion.
@@ -27,6 +30,13 @@ pub struct Options {
     pub report: Option<PathBuf>,
     /// The existing sync's staged, uncommitted merge rather than an ordinary clean HEAD.
     pub staged_merge: bool,
+    /// Join the shared gate queue and wait for this worktree's turn before the gate.
+    pub wait: bool,
+    /// Require the shared quiet window before attempting to take the gate lock.
+    pub quiet_window: bool,
+    /// Refuse before any stage while the machine is over an admission ceiling: the guard of a
+    /// gate outside the queue, the no-PR sync gate included.
+    pub guard: bool,
 }
 
 /// Source identity before and after a gate.
@@ -68,7 +78,8 @@ pub fn snapshot(root: &Path, staged: bool) -> Result<Snapshot> {
     })
 }
 
-/// Returns both old and new paths of changes; NUL delimiting handles spaces and renames safely.
+/// Returns both old and new paths of changes; a leading status protects initial
+/// whitespace in the first filename from the command reader's trim.
 pub fn changed_paths(root: &Path, base: &str, head: &str) -> Result<Vec<String>> {
     if !oid(base) || !oid(head) {
         return fail("scope comparison requires object IDs");
@@ -77,7 +88,9 @@ pub fn changed_paths(root: &Path, base: &str, head: &str) -> Result<Vec<String>>
         root,
         &[
             "diff",
-            "--name-only",
+            "--name-status",
+            "--no-ext-diff",
+            "--ignore-submodules=none",
             "--no-renames",
             "-z",
             base,
@@ -85,11 +98,30 @@ pub fn changed_paths(root: &Path, base: &str, head: &str) -> Result<Vec<String>>
             "--",
         ],
     )?;
-    Ok(text
-        .split('\0')
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .collect())
+    let mut fields = text.split_terminator('\0');
+    let mut paths = Vec::new();
+    while let Some(status) = fields.next() {
+        if !matches!(status, "A" | "M" | "D") {
+            return fail("ambiguous change type");
+        }
+        paths.push(fields.next().ok_or("missing change path")?.to_owned());
+    }
+    Ok(paths)
+}
+
+pub(crate) fn scope_for(
+    root: &Path,
+    base: &str,
+    head: &str,
+    assertion: Option<&str>,
+) -> (Scope, &'static str) {
+    match changed_paths(root, base, head) {
+        Ok(paths) => report::selection(paths.iter().map(String::as_str), assertion),
+        Err(_) => (
+            Scope::Full,
+            "cannot establish the complete application diff",
+        ),
+    }
 }
 
 fn build_target(root: &Path) -> PathBuf {
@@ -119,6 +151,62 @@ pub fn max_jobs(value: Option<&OsStr>) -> Result<Option<u32>> {
             "BEAMCRAFT_GATE_MAX_JOBS must be a positive integer, not {text:?}"
         )),
     }
+}
+
+/// Parses a Low Power Mode probe response: `Some(true)` only for an explicit "on".
+/// The sysctl form answers with a bare `0`/`1`; `pmset -g` prints a
+/// `lowpowermode <0|1>` settings line. Anything unreadable means the probe cannot
+/// tell, which never refuses a gate. macOS compiles it for its probe; other
+/// platforms compile it only into unit-test builds, where its tests call it.
+#[cfg(any(target_os = "macos", test))]
+fn low_power_on(response: &str) -> Option<bool> {
+    match response.trim() {
+        "0" => Some(false),
+        "1" => Some(true),
+        _ => response.lines().find_map(|line| {
+            let mut parts = line.split_whitespace();
+            (parts.next() == Some("lowpowermode")).then(|| parts.next() == Some("1"))
+        }),
+    }
+}
+
+/// Whether this macOS machine reports Low Power Mode, which roughly doubles test
+/// wall time and kills a run at the global budget with most tests never started.
+/// The sysctl OID exists on older releases; macOS 26 answers only through `pmset`.
+/// A missing OID or an unreadable probe is not evidence of throttling. Both probes
+/// fail quietly: a missing OID is an answer, not a diagnostic for the gate output.
+#[cfg(target_os = "macos")]
+fn throttled() -> bool {
+    if let Ok(value) = capture_quiet(Command::new("sysctl").args(["-n", "kern.lowpowermode"])) {
+        return low_power_on(&value).unwrap_or(false);
+    }
+    if let Ok(settings) = capture_quiet(Command::new("pmset").arg("-g")) {
+        return low_power_on(&settings).unwrap_or(false);
+    }
+    false
+}
+
+/// Other platforms have not shown the throttled-budget failure; follow up only if
+/// it is ever observed there.
+#[cfg(not(target_os = "macos"))]
+fn throttled() -> bool {
+    false
+}
+
+/// Refuses a recorded gate on a machine that cannot meet the fixed execution
+/// budgets, before the first stage runs ([issue #838](https://github.com/axisrow/BeamCraft/issues/838)):
+/// a throttled run used to die at the global budget after ten wasted minutes.
+/// Asked before queueing and again under the lock after a queue wait, so the
+/// verdict always reflects the machine that would actually run the tests.
+/// `BEAMCRAFT_GATE_TEST_THROTTLED` simulates the refusal in the runner's
+/// conformance fixtures; it can only add a refusal, never mask a real probe.
+pub(crate) fn refuse_throttled_machine() -> Result<()> {
+    if throttled() || std::env::var_os("BEAMCRAFT_GATE_TEST_THROTTLED").is_some() {
+        return fail(
+            "machine appears throttled (macOS Low Power Mode is on); record the gate on normal power",
+        );
+    }
+    Ok(())
 }
 
 /// Puts a child below interactive work while it keeps every core. macOS schedules by QoS class
@@ -205,7 +293,17 @@ pub fn nextest(
 }
 
 pub(crate) fn stage(name: &str, command: &mut Command, output: &Path, limit: Duration) -> Stage {
-    match process::run(name, command, output, limit) {
+    supervised(name, command, output, limit, None)
+}
+
+fn supervised(
+    name: &str,
+    command: &mut Command,
+    output: &Path,
+    limit: Duration,
+    guard: Option<&process::Gate<'_>>,
+) -> Stage {
+    match process::run_with(name, command, output, limit, guard) {
         Ok(result) => result,
         Err(error) => {
             eprintln!("gate: {name}: {error}");
@@ -223,6 +321,63 @@ pub(crate) fn stage(name: &str, command: &mut Command, output: &Path, limit: Dur
 /// such a selection holds no doctests at all, so the doctest step passes vacuously.
 pub fn no_library_targets(stderr: &str) -> bool {
     stderr.contains("no library targets found in package")
+}
+
+fn not_run(name: &str) -> Stage {
+    Stage {
+        name: name.into(),
+        exit_code: 1,
+        elapsed_ms: 0,
+        timed_out: false,
+    }
+}
+
+const UI_BINARIES: [&str; 2] = ["beamcraft", "beamcraft-usd-worker"];
+
+// UI acceptance executes both siblings. Build them, not their test targets.
+fn ui_binaries(
+    root: &Path,
+    output: &Path,
+    jobs: Option<u32>,
+    guard: Option<&process::Gate<'_>>,
+) -> Stage {
+    let mut build = cargo(root, jobs);
+    build
+        .args(["build", "--locked", "--profile", "test"])
+        .args(Scope::Cli.cargo_args());
+    for binary in UI_BINARIES {
+        build.args(["--bin", binary]);
+    }
+    supervised("ui-binaries", &mut build, output, BUILD_LIMIT, guard)
+}
+
+fn doctests(
+    root: &Path,
+    output: &Path,
+    scope: Scope,
+    jobs: Option<u32>,
+    guard: Option<&process::Gate<'_>>,
+) -> Stage {
+    let mut docs = supervised(
+        "doctests",
+        cargo(root, jobs)
+            .arg("test")
+            .args(scope.cargo_args())
+            .args(["--doc", "--locked", "--no-fail-fast"]),
+        output,
+        DOC_LIMIT,
+        guard,
+    );
+    // The bin-only CLI and worker have no doctests. Keep Cargo's refusal in the log.
+    if scope == Scope::Cli
+        && docs.exit_code != 0
+        && !docs.timed_out
+        && read(&output.join("doctests.stderr.log")).is_ok_and(|text| no_library_targets(&text))
+    {
+        eprintln!("gate: doctests: the selection has no library targets; no doctests to run");
+        docs.exit_code = 0;
+    }
+    docs
 }
 
 /// Counts the exact runnable tests selected by the nextest list JSON, not a log-line heuristic.
@@ -350,6 +505,90 @@ pub fn junit(text: &str) -> Result<TestResult> {
     })
 }
 
+/// Tests slower than `limit` in a JUnit report, slowest first, each as `name 118s`.
+pub fn slow_tests(text: &str, limit: Duration) -> Result<Vec<String>> {
+    let mut reader = Reader::from_str(text);
+    let mut slow = Vec::new();
+    loop {
+        match reader.read_event()? {
+            Event::Start(e) | Event::Empty(e) if e.name().as_ref() == b"testcase" => {
+                let (mut name, mut class, mut time) = (None, None, 0.0);
+                let normalize = |attr: quick_xml::events::attributes::Attribute<'_>| {
+                    attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                        .map(|value| value.into_owned())
+                };
+                for attr in e.attributes() {
+                    let attr = attr?;
+                    match attr.key.as_ref() {
+                        b"name" => name = Some(normalize(attr)?),
+                        b"classname" => class = Some(normalize(attr)?),
+                        b"time" => time = normalize(attr)?.parse::<f64>()?,
+                        _ => {}
+                    }
+                }
+                let elapsed = Duration::try_from_secs_f64(time)?;
+                if elapsed > limit {
+                    let name = match class {
+                        Some(class) => format!("{class}::{}", name.unwrap_or_default()),
+                        None => name.unwrap_or_default(),
+                    };
+                    slow.push((elapsed, format!("{name} {}s", elapsed.as_secs())));
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    slow.sort_by_key(|(elapsed, _)| std::cmp::Reverse(*elapsed));
+    Ok(slow.into_iter().map(|(_, name)| name).collect())
+}
+
+/// What nextest writes when it, or the kernel for it, ended a test process: the kill at the
+/// global timeout, SIGTERM first and SIGKILL once the grace period is over, and a kill for want
+/// of memory. A crash of the change wears the same `test abort` type with its own signal.
+const ENDED: [&[u8]; 2] = [b"signal 15 (SIGTERM)", b"signal 9 (SIGKILL)"];
+
+/// Counts the cases nextest killed at a budget and those that failed on their own. A kill is
+/// `test timeout`, or `test abort` ending in SIGTERM or SIGKILL. An abort by any other signal,
+/// a panic or a test that could not start is a failure of the change, whatever the machine was
+/// doing. A gate whose tests were only killed says nothing about the change it ran (issue #870).
+pub fn budget_kills(text: &str) -> Result<(u64, u64)> {
+    let mut reader = Reader::from_str(text);
+    let (mut killed, mut failed) = (0_u64, 0_u64);
+    loop {
+        match reader.read_event()? {
+            Event::Start(e) | Event::Empty(e) if e.name().as_ref() == b"failure" => {
+                let (mut kind, mut ended) = (Vec::new(), false);
+                for attr in e.attributes().flatten() {
+                    match attr.key.as_ref() {
+                        b"type" => kind = attr.value.into_owned(),
+                        b"message" => {
+                            ended = ENDED
+                                .iter()
+                                .any(|mark| attr.value.windows(mark.len()).any(|w| w == *mark))
+                        }
+                        _ => {}
+                    }
+                }
+                let kill = match kind.as_slice() {
+                    b"test timeout" => true,
+                    b"test abort" => ended,
+                    _ => false,
+                };
+                if kill {
+                    killed += 1;
+                } else {
+                    failed += 1;
+                }
+            }
+            Event::Start(e) | Event::Empty(e) if e.name().as_ref() == b"error" => failed += 1,
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    Ok((killed, failed))
+}
+
 pub(crate) fn finish_tests(step: &mut Stage, output: &Path, expected: u64, budget_ms: u64) -> u64 {
     match read(&output.join("junit.xml")).and_then(|text| junit(&text)) {
         Ok(result) => {
@@ -374,13 +613,153 @@ pub(crate) fn finish_tests(step: &mut Stage, output: &Path, expected: u64, budge
     }
 }
 
-/// Executes and records the full local gate, retaining failed reports for diagnosis.
-pub fn check(root: &Path, options: Options) -> Result<PathBuf> {
+/// Executes and records the full local gate, retaining failed reports for diagnosis. A gate in
+/// the shared queue holds its slot for the run and leaves a line in the queue's run log; without
+/// a queue, and for the owner's no-PR sync, the gate is exactly what it always was.
+/// The child inherits its supervisor's stdout; only the runner returns a path.
+pub fn check(
+    root: &Path,
+    options: Options,
+    ticket_path: Option<PathBuf>,
+) -> Result<Option<PathBuf>> {
     let jobs = max_jobs(std::env::var_os("BEAMCRAFT_GATE_MAX_JOBS").as_deref())?;
-    let _lock = process::lock()?;
-    if options.scope == Scope::Full && std::env::var_os("BEAMCRAFT_THEME").is_some() {
-        return fail("unset BEAMCRAFT_THEME for a full gate: it suppresses theme acceptance tests");
+    let admission = queue::admission(std::env::var_os("BEAMCRAFT_GATE_ADMISSION").as_deref())?;
+    let peak = queue::Peak::default();
+    let mut slot = None;
+    // The child must finish the same request even if the setting changes after launch.
+    if !options.staged_merge && (ticket_path.is_some() || options.wait || queue::automatic(root)?) {
+        let dir = queue::directory()?;
+        let stale =
+            queue::stale_after(std::env::var_os("BEAMCRAFT_GATE_QUEUE_STALE_SECS").as_deref())?;
+        let Some(path) = ticket_path else {
+            preflight(root, &options, jobs)?;
+            let path = queue::reserve(&dir, root, stale)?;
+            queue::supervise(&path, stale)?;
+            return Ok(None);
+        };
+        let state = if options.quiet_window && cfg!(any(target_os = "linux", target_os = "macos")) {
+            queue::State::WaitingLoad
+        } else {
+            queue::State::Ready
+        };
+        let ticket = queue::Ticket::claim(&dir, &root.to_string_lossy(), &path, stale, state)?;
+        slot = Some(queue::Holder::start(ticket, admission)?);
     }
+    if options.guard {
+        queue::refuse_loaded(admission)?;
+    }
+    let direct;
+    let guard = match &slot {
+        Some(s) => process::Gate {
+            lock: &s.lock,
+            ticket: Some(&s.ticket),
+            peak: &peak,
+        },
+        None => {
+            direct = process::lock()?;
+            process::Gate {
+                lock: &direct,
+                ticket: None,
+                peak: &peak,
+            }
+        }
+    };
+    let (path, report) = stages(root, options, jobs, &guard)?;
+    let verdict = report.validate();
+    let (killed, failed) = path
+        .parent()
+        .and_then(|output| read(&output.join("junit.xml")).ok())
+        .and_then(|text| budget_kills(&text).ok())
+        .unwrap_or((0, 0));
+    // Tests killed at their budget with none failing on its own died of the machine when memory
+    // was over a ceiling. That is memory pressure, not a failing change, and only while the
+    // tests are the one stage that failed: a lint or a broken doc beside the kills is a real
+    // failure that a re-run would meet again.
+    let failed_stages: Vec<&str> = report
+        .stages
+        .iter()
+        .filter(|stage| stage.exit_code != 0)
+        .map(|stage| stage.name.as_str())
+        .collect();
+    let pressure = verdict.is_err()
+        && failed_stages == ["tests"]
+        && killed > 0
+        && failed == 0
+        && peak.over(admission);
+    if let (Some(slot), Some(output)) = (&mut slot, path.parent()) {
+        let gate_ms = report
+            .stages
+            .iter()
+            .fold(0_u64, |sum, stage| sum.saturating_add(stage.elapsed_ms));
+        let slow = read(&output.join("junit.xml"))
+            .and_then(|text| slow_tests(&text, queue::SLOW_TEST))
+            .unwrap_or_default();
+        slot.record(
+            report.scope,
+            gate_ms,
+            slow,
+            verdict.is_ok(),
+            &peak,
+            pressure,
+        );
+    }
+    if pressure {
+        return fail(format!(
+            "memory pressure: {killed} test(s) were killed at their budget and none failed on its own, while memory peaked at compressor {} and swap {}. The change is untested: record the gate again on a calm machine",
+            queue::size(peak.peaks().0),
+            queue::size(peak.peaks().1)
+        ));
+    }
+    verdict?;
+    Ok(Some(path))
+}
+
+/// The directory `beamcraft_session::settings::default_dir` resolves to when
+/// `BEAMCRAFT_CONFIG_DIR` is unset, duplicated to keep this tool dependency-free.
+fn real_config_dir() -> Option<PathBuf> {
+    let var = |name: &str| {
+        std::env::var_os(name)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
+    if cfg!(windows) {
+        return var("APPDATA").map(|dir| dir.join("BeamCraft"));
+    }
+    if cfg!(target_os = "macos") {
+        return var("HOME").map(|home| home.join("Library/Application Support/BeamCraft"));
+    }
+    var("XDG_CONFIG_HOME")
+        .map(|dir| dir.join("beamcraft"))
+        .or_else(|| var("HOME").map(|home| home.join(".config/beamcraft")))
+}
+
+/// Refuses a recorded gate that would read the user's real application configuration:
+/// siblings' local runs pollute settings.json, and its recent entries have decided test
+/// outcomes ([issue #841](https://github.com/axisrow/BeamCraft/issues/841)). The gate
+/// requires `BEAMCRAFT_CONFIG_DIR`; a machine without a real configuration (CI, a fresh
+/// account) has nothing to isolate from and is never refused.
+pub(crate) fn refuse_real_config() -> Result<()> {
+    let unset = std::env::var_os("BEAMCRAFT_CONFIG_DIR").is_none_or(|value| value.is_empty());
+    if unset && real_config_dir().is_some_and(|dir| dir.try_exists().unwrap_or(false)) {
+        return fail(
+            "set BEAMCRAFT_CONFIG_DIR to a fresh empty directory: a recorded gate must not read the real application config",
+        );
+    }
+    Ok(())
+}
+
+/// Everything a gate needs before its first stage, asked without taking the lock.
+fn preflight(root: &Path, options: &Options, jobs: Option<u32>) -> Result<()> {
+    refuse_real_config()?;
+    refuse_throttled_machine()?;
+    source(root, options)?;
+    report_file(root, options)?;
+    tool_versions(root, jobs)?;
+    Ok(())
+}
+
+/// The clean source and its integration base, or the reason this worktree cannot run a gate.
+fn source(root: &Path, options: &Options) -> Result<(Snapshot, String, Scope, &'static str)> {
     let before = snapshot(root, options.staged_merge)?;
     if options.base.starts_with('-') {
         return fail("base cannot be an option");
@@ -401,30 +780,33 @@ pub fn check(root: &Path, options: Options) -> Result<PathBuf> {
         root,
         &["merge-base", "--is-ancestor", &base, &before.commit],
     )?;
-    if options.scope == Scope::Cli {
-        if options.staged_merge
-            || !cli_paths(
-                changed_paths(root, &base, &before.commit)?
-                    .iter()
-                    .map(String::as_str),
-            )
-        {
-            return fail(
-                "CLI-only requires CLI source/test changes without shared components, manifests or contracts",
-            );
-        }
-        if !options
-            .reason
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty() && s.len() <= 2048)
-        {
-            return fail(
-                "provide --ui-independent-reason explaining unchanged UI-consumed commands/options/JSON",
-            );
-        }
+    if (options.scope == Some(Scope::Cli) || options.reason.is_some())
+        && !options.reason.as_deref().is_some_and(report::valid_reason)
+    {
+        return fail(
+            "provide --ui-independent-reason explaining unchanged UI-consumed commands/options/JSON",
+        );
     }
+    let (scope, why) = if options.staged_merge {
+        (Scope::Full, "staged merge")
+    } else if options.scope == Some(Scope::Full) {
+        (Scope::Full, "explicit full check")
+    } else {
+        scope_for(root, &base, &before.commit, options.reason.as_deref())
+    };
+    if options.scope.is_some_and(|requested| requested != scope) {
+        return fail(format!("requested scope is ineligible: {why}"));
+    }
+    if scope != Scope::Cli && std::env::var_os("BEAMCRAFT_THEME").is_some() {
+        return fail("unset BEAMCRAFT_THEME: it suppresses theme acceptance tests");
+    }
+    Ok((before, base, scope, why))
+}
+
+/// The fresh report file of this gate; an existing report directory is refused.
+fn report_file(root: &Path, options: &Options) -> Result<PathBuf> {
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
-    let report_path = options.report.unwrap_or_else(|| {
+    let report_path = options.report.clone().unwrap_or_else(|| {
         root.join(format!(
             "target/test-gate/{stamp}-{}/report.json",
             std::process::id()
@@ -441,22 +823,48 @@ pub fn check(root: &Path, options: Options) -> Result<PathBuf> {
     if output.exists() {
         return fail("report directory already exists; each gate needs fresh evidence");
     }
-    std::fs::create_dir_all(output)?;
+    Ok(report_path)
+}
+
+/// The tool versions a report records; the nextest release is pinned.
+fn tool_versions(root: &Path, jobs: Option<u32>) -> Result<(String, String, String)> {
     let rustc = capture(Command::new("rustc").arg("--version"))?;
     let cargo_version = capture(cargo(root, jobs).arg("--version"))?;
     let nextest_version = capture(cargo(root, jobs).args(["nextest", "--version"]))?;
     if nextest_version.split_whitespace().nth(1) != Some(NEXTEST_VERSION) {
         return fail("install cargo-nextest 0.9.149 before running the gate");
     }
+    Ok((rustc, cargo_version, nextest_version))
+}
+
+/// Runs the stages of a committed-source check and writes its report, valid or not. The checks
+/// of `preflight` run again here, under the lock.
+fn stages(
+    root: &Path,
+    options: Options,
+    jobs: Option<u32>,
+    guard: &process::Gate<'_>,
+) -> Result<(PathBuf, Report)> {
+    let (before, base, scope, why) = source(root, &options)?;
+    eprintln!("gate: scope {}: {why}", scope.name());
+    refuse_real_config()?;
+    refuse_throttled_machine()?;
+    let report_path = report_file(root, &options)?;
+    let output = report_path
+        .parent()
+        .ok_or("report needs a parent directory")?;
+    std::fs::create_dir_all(output)?;
+    let (rustc, cargo_version, nextest_version) = tool_versions(root, jobs)?;
     let cfg = config(root, output)?;
-    let selection = options.scope.cargo_args();
-    let mut stages = vec![stage(
+    let selection = scope.cargo_args();
+    let run =
+        |name, command: &mut Command, limit| supervised(name, command, output, limit, Some(guard));
+    let mut stages = vec![run(
         "format",
         cargo(root, jobs).args(["fmt", "--all", "--", "--check"]),
-        output,
         BUILD_LIMIT,
     )];
-    stages.push(stage(
+    stages.push(run(
         "clippy",
         cargo(root, jobs).arg("clippy").args(selection).args([
             "--all-targets",
@@ -465,17 +873,27 @@ pub fn check(root: &Path, options: Options) -> Result<PathBuf> {
             "-D",
             "warnings",
         ]),
-        output,
         BUILD_LIMIT,
     ));
-    let prepare = stage(
-        "prepare",
-        nextest(root, "list", options.scope.profile(), &cfg, jobs)
-            .args(selection)
-            .args(["--locked", "--message-format", "json"]),
-        output,
-        BUILD_LIMIT,
-    );
+    let prerequisites = if scope == Scope::Ui {
+        let binaries = ui_binaries(root, output, jobs, Some(guard));
+        let ok = binaries.exit_code == 0;
+        stages.push(binaries);
+        ok
+    } else {
+        true
+    };
+    let prepare = if prerequisites {
+        run(
+            "prepare",
+            nextest(root, "list", scope.profile(), &cfg, jobs)
+                .args(selection)
+                .args(["--locked", "--message-format", "json"]),
+            BUILD_LIMIT,
+        )
+    } else {
+        not_run("prepare")
+    };
     let prepared = prepare.exit_code == 0;
     stages.push(prepare);
     let expected = if prepared {
@@ -489,9 +907,9 @@ pub fn check(root: &Path, options: Options) -> Result<PathBuf> {
         0
     };
     let mut tests = if expected > 0 {
-        stage(
+        run(
             "tests",
-            nextest(root, "run", options.scope.profile(), &cfg, jobs)
+            nextest(root, "run", scope.profile(), &cfg, jobs)
                 .args(selection)
                 .args([
                     "--locked",
@@ -501,56 +919,25 @@ pub fn check(root: &Path, options: Options) -> Result<PathBuf> {
                     "--no-tests",
                     "fail",
                 ]),
-            output,
             BUILD_LIMIT,
         )
     } else {
-        Stage {
-            name: "tests".into(),
-            exit_code: 1,
-            elapsed_ms: 0,
-            timed_out: false,
-        }
+        not_run("tests")
     };
-    let executed = finish_tests(&mut tests, output, expected, options.scope.budget_ms());
+    let executed = finish_tests(&mut tests, output, expected, scope.budget_ms());
     stages.push(tests);
-    let mut docs = if prepared {
-        stage(
-            "doctests",
-            cargo(root, jobs).arg("test").args(selection).args([
-                "--doc",
-                "--locked",
-                "--no-fail-fast",
-            ]),
-            output,
-            DOC_LIMIT,
-        )
+    stages.push(if prepared {
+        doctests(root, output, scope, jobs, Some(guard))
     } else {
-        Stage {
-            name: "doctests".into(),
-            exit_code: 1,
-            elapsed_ms: 0,
-            timed_out: false,
-        }
-    };
-    // A bin-only selection (the CLI package ships no library target) gives cargo no
-    // doctests to run; the refusal stays in the stage's stderr log for auditing.
-    if docs.exit_code != 0
-        && !docs.timed_out
-        && read(&output.join("doctests.stderr.log")).is_ok_and(|text| no_library_targets(&text))
-    {
-        eprintln!("gate: doctests: the selection has no library targets; no doctests to run");
-        docs.exit_code = 0;
-    }
-    stages.push(docs);
-    stages.push(stage(
+        not_run("doctests")
+    });
+    stages.push(run(
         "docs",
         cargo(root, jobs)
             .arg("doc")
             .args(selection)
             .args(["--no-deps", "--locked"])
             .env("RUSTDOCFLAGS", "-D warnings"),
-        output,
         BUILD_LIMIT,
     ));
     let ignored_tests = if prepared {
@@ -570,9 +957,11 @@ pub fn check(root: &Path, options: Options) -> Result<PathBuf> {
         merge_parent: before.merge_parent.clone(),
         os: Os::current()?,
         arch: std::env::consts::ARCH.into(),
-        scope: options.scope,
-        ui_tested: options.scope == Scope::Full,
-        ui_independent_reason: options.reason,
+        scope,
+        scope_reason: Some(why.into()),
+        cli_tested: scope != Scope::Ui,
+        ui_tested: scope != Scope::Cli,
+        ui_independent_reason: options.reason.filter(|_| scope == Scope::Cli),
         rustc,
         cargo: cargo_version,
         nextest: nextest_version,
@@ -585,47 +974,52 @@ pub fn check(root: &Path, options: Options) -> Result<PathBuf> {
     };
     std::fs::write(&report_path, serde_json::to_vec_pretty(&report)?)?;
     eprintln!("gate: report {}", report_path.display());
-    report.validate()?;
-    Ok(report_path)
+    Ok((report_path, report))
 }
 
 /// Builds a CI archive and checks doctests, preserving both failure statuses.
-pub fn ci_archive(root: &Path, output: &Path) -> Result<()> {
+pub fn ci_archive(root: &Path, output: &Path, scope: Scope) -> Result<()> {
     std::fs::create_dir_all(output)?;
-    let build = stage(
-        "archive",
-        cargo(root, None)
-            .args([
-                "nextest",
-                "archive",
-                "--workspace",
-                "--locked",
-                "--archive-file",
-            ])
-            .arg(output.join("nextest-archive.tar.zst")),
-        output,
-        BUILD_LIMIT,
-    );
-    let docs = if build.exit_code == 0 {
-        stage(
-            "doctests",
-            cargo(root, None).args(["test", "--workspace", "--doc", "--locked", "--no-fail-fast"]),
-            output,
-            DOC_LIMIT,
-        )
-    } else {
-        Stage {
-            name: "doctests".into(),
-            exit_code: 1,
-            elapsed_ms: 0,
-            timed_out: false,
+    eprintln!("gate: archiving {} tests", scope.name());
+    let mut stages = Vec::new();
+    let mut archive = cargo(root, None);
+    archive
+        .args(["nextest", "archive", "--locked"])
+        .args(scope.cargo_args())
+        .arg("--archive-file")
+        .arg(output.join("nextest-archive.tar.zst"));
+    if scope == Scope::Ui {
+        stages.push(ui_binaries(root, output, None, None));
+        // nextest only discovers binaries belonging to the selected packages.
+        let mut cfg = read(&root.join(".config/nextest.toml"))?;
+        for binary in UI_BINARIES {
+            cfg.push_str(&format!(
+                "\n[[profile.default.archive.include]]\npath = \"debug/{binary}{}\"\nrelative-to = \"target\"\non-missing = \"error\"\n",
+                std::env::consts::EXE_SUFFIX,
+            ));
         }
+        let path = output.join("archive.toml");
+        std::fs::write(&path, cfg)?;
+        archive
+            .args(["--profile", "default", "--config-file"])
+            .arg(path);
+    }
+    let build = if stages.iter().all(|s| s.exit_code == 0) {
+        stage("archive", &mut archive, output, BUILD_LIMIT)
+    } else {
+        not_run("archive")
     };
+    let docs = if build.exit_code == 0 {
+        doctests(root, output, scope, None, None)
+    } else {
+        not_run("doctests")
+    };
+    stages.extend([build, docs]);
     std::fs::write(
         output.join("archive-report.json"),
-        serde_json::to_vec_pretty(&[build.clone(), docs.clone()])?,
+        serde_json::to_vec_pretty(&stages)?,
     )?;
-    if build.exit_code != 0 || docs.exit_code != 0 {
+    if stages.iter().any(|s| s.exit_code != 0 || s.timed_out) {
         return fail("archive/doctest gate failed; see archive-report.json");
     }
     std::fs::copy(
@@ -700,12 +1094,7 @@ pub fn ci_test(root: &Path, output: &Path, archive: &Path, partition: &str) -> R
             BUILD_LIMIT,
         )
     } else {
-        Stage {
-            name: "tests".into(),
-            exit_code: 1,
-            elapsed_ms: 0,
-            timed_out: false,
-        }
+        not_run("tests")
     };
     let executed = finish_tests(&mut tests, output, expected, 180_000);
     std::fs::write(
@@ -718,4 +1107,27 @@ pub fn ci_test(root: &Path, output: &Path, archive: &Path, partition: &str) -> R
         return fail("CI partition failed or did not produce complete evidence");
     }
     Ok(())
+}
+
+// The parser compiles into unit-test builds on every platform, so these tests run
+// wherever the workspace tests do; plain library builds on other platforms compile
+// it out, which keeps their dead-code check clean.
+#[cfg(test)]
+mod throttle_probe {
+    use super::low_power_on;
+
+    #[test]
+    fn an_explicit_answer_is_parsed_and_noise_stays_unreadable() {
+        assert_eq!(low_power_on("1"), Some(true));
+        assert_eq!(low_power_on("0\n"), Some(false));
+        assert_eq!(low_power_on(" lowpowermode         1"), Some(true));
+        assert_eq!(low_power_on(" lowpowermode         0"), Some(false));
+        assert_eq!(
+            low_power_on("AC Power:\n lowpowermode         0\n"),
+            Some(false)
+        );
+        assert_eq!(low_power_on("unknown oid"), None);
+        assert_eq!(low_power_on(""), None);
+        assert_eq!(low_power_on("lowpowermode"), Some(false));
+    }
 }

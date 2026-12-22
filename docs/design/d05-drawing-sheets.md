@@ -23,24 +23,56 @@ now binds documents whose sheet, views and drawn objects together exceed it). `D
 with_sheet` / `without_sheet` are whole-document intent operations, exactly like
 `with_views`.
 
+## MVP drawing font setting
+
+The [owner decision of 2026-12-12](../plan/decisions.md#2026-12-12) approves a font setting for
+drawing text in [#954](https://github.com/Apibim-com/BeamCraft/issues/954). The MVP offers
+Liberation Sans and Arial. Additional font families can be added after the MVP.
+
+- Default to unmodified [Liberation Sans 2.1.5](https://github.com/liberationfonts/liberation-fonts/releases/tag/2.1.5),
+  bundled with its OFL-1.1 licence, copyright notices and attribution. Render its Latin and
+  Cyrillic text as vector outlines.
+- Offer Arial from a licensed local installation. Omit the Arial font files from installers,
+  project files, fixtures and exports. Verify that each output format uses the local font
+  within the terms of its licence. See the [Microsoft font redistribution FAQ](https://learn.microsoft.com/en-us/typography/fonts/font-faq).
+- Persist the selected family and exact font version in the drawing. Export requires that
+  version and reports a missing or mismatched font so the user can choose a replacement.
+  The engine, CLI and drawing settings expose the same selection. Exercise both the selection
+  and missing-font behavior in end-to-end tests.
+- Cap the rendered SVG at 50 MiB (52,428,800 bytes) per file for both sheet and loose-paper
+  exports. Enforce the SVG file limit separately from the PDF file limit.
+
+This fork shipped the setting in #842, and the renderer as built is described below. It
+departs from the third bullet: the family is the drawing setting (`drawing_font`) or an
+export option of the CLI, not a field of the drawing, so a drawing stores neither family nor
+font version and an export cannot check the version against the drawing.
+
 ## Whole-sheet output
 
 `drawing::sheet::export_svg` renders one exact published version as vector SVG bound to its
 version id: frame, title block, every resolved placed view in document order and the
 primary view's dimension groups. Geometry draws as strokes; text draws as filled glyph
-paths derived from the bundled Liberation Sans (OFL-1.1, pinned release 2.1.5, provenance
-in `ATTRIBUTION.md`) — ASCII and Russian lowercase fold onto their capitals, so admissible
-title text keeps every mark, and no font file, image or `<text>` element is embedded in
-the output: the font leaves the engine only as resolved polygons. The admitted set is a
-bounded policy — ASCII capitals, digits, space, the drawing punctuation `,:;-/()+ =#&_% .`,
-the 33-letter Russian alphabet (А–Я plus Ё) and №; everything else refuses at admission
-with the same typed errors as before, older revisions still open at decode, and their drawn
-exports refuse honestly until retitled. The same sheet reproduces byte-identical output
-across runs and processes — the render is a pure function of the published version bytes
-and the pinned font bytes, with no hinting or rasterizer — and anything unresolved, beyond
-the frame, or over the byte cap refuses instead of being rescaled or clipped; the cap grew
-from 64 KiB to 256 KiB, because filled glyph paths cost several times the old monoline
-strokes. Advances follow the font's own proportional metrics: a wide capital takes roughly
+paths derived from the chosen drawing font — the drawing font setting's two MVP choices
+(upstream issue 954, the verdict recorded in its upstream PR 956) are the bundled
+Liberation Sans (OFL-1.1, pinned release 2.1.5, provenance in `ATTRIBUTION.md`) by
+default, or Arial from the licensed local installation's standard font directories,
+which is never bundled and refuses typed when it is absent, unreadable or cannot draw
+the whole admitted set. ASCII and Russian lowercase fold onto their capitals, so
+admissible title text keeps every mark, and no font file, image or `<text>` element is
+embedded in the output: the font leaves the engine only as resolved polygons. The
+admitted set is a bounded policy — ASCII capitals, digits, space, the drawing
+punctuation `,:;-/()+ =#&_% .`, the 33-letter Russian alphabet (А–Я plus Ё) and №;
+everything else refuses at admission with the same typed errors as before, older
+revisions still open at decode, and their drawn exports refuse honestly until
+retitled. The same sheet reproduces byte-identical output across runs and processes per
+chosen font — the render is a pure function of the published version bytes and the
+chosen font's bytes, with no hinting or rasterizer — so the default stays identical on
+every machine while a chosen Arial follows the installed file's bytes. Anything
+unresolved, beyond the frame, or over the byte cap refuses instead of being rescaled or
+clipped; the SVG cap is the decided 50 MiB per file (upstream issue 954), replacing the
+256 KiB that filled glyph paths needed over the old monoline strokes, while the PDF
+surfaces keep their own 256 KiB cap, enforced separately from the SVG one. Advances
+follow the font's own proportional metrics: a wide capital takes roughly
 4.2–4.8 mm of text width against the retired atlas's fixed 3.0 mm per glyph, so a long
 title-block value can now refuse with `drawing content does not fit the sheet frame` where
 the atlas let it through. Content may not cover the

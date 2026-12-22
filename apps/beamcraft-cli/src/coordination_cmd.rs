@@ -220,6 +220,15 @@ fn run(args: &[OsString]) -> Run<Json> {
             project_json(descriptor.as_ref(), &connections)
         }
         "connect-project" => {
+            // A connection names the project and workspace it is authored into (issue 855):
+            // without both identities the command once reached the first coordination commit
+            // and failed inside it with an integrity error, so the refusal names both
+            // options before anything is resolved or written.
+            if !options.contains_key("--project-id") || !options.contains_key("--workspace-id") {
+                return Err(invalid(
+                    "--project-id and --workspace-id are required: a connection is authored into the named project",
+                ));
+            }
             let connection = match given("--connection-id") {
                 Some(text) => ConnectionId::parse(text).map_err(id_error)?,
                 None => ConnectionId::from_uuid(crate::command_context::default_id(

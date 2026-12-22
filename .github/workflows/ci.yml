@@ -2,7 +2,7 @@ name: CI
 
 # Canonical CI workflow: the single form shared by every BeamCraft repository. Anything
 # repository-specific belongs in its own workflow file beside this one, never inline
-# here, so syncing the repositories never conflicts in this path. Complete-workspace
+# here, so syncing the repositories never conflicts in this path. Cross-platform
 # test execution lives in ci-platform.yml beside this file (owner decision of
 # 2026-11-05); this wall stays receipt-gated and fast.
 
@@ -47,6 +47,8 @@ jobs:
       oses: ${{ steps.plan.outputs.oses }}
       primary: ${{ steps.plan.outputs.primary }}
       local_os: ${{ steps.plan.outputs.local_os }}
+      scope: ${{ steps.plan.outputs.scope }}
+      packages: ${{ steps.plan.outputs.packages }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -68,6 +70,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       CARGO_PROFILE_DEV_DEBUG: 0
+      # Fixed Cargo arguments from the verified scope enum, never PR text.
+      GATE_PACKAGES: ${{ needs.plan.outputs.packages }}
     strategy:
       fail-fast: false
       matrix:
@@ -86,14 +90,14 @@ jobs:
         if: matrix.os == needs.plan.outputs.primary
         run: cargo fmt --all -- --check
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: cargo clippy ${GATE_PACKAGES:?} --all-targets --locked -- -D warnings
       - name: Verify original fixtures
         run: cargo run --locked -p beamcraft-fixtures -- verify --dir tests/fixtures/f07
       - name: Check module boundaries
         run: cargo run --locked -p beamcraft-boundaries -- check
       - name: Docs
         if: matrix.os == needs.plan.outputs.primary
-        run: cargo doc --workspace --no-deps --locked
+        run: cargo doc ${GATE_PACKAGES:?} --no-deps --locked
         env:
           RUSTDOCFLAGS: -D warnings
 
@@ -189,4 +193,5 @@ jobs:
         env:
           GATE_NEEDS: ${{ toJSON(needs) }}
           GATE_OSES: ${{ needs.plan.outputs.oses }}
+          GATE_SCOPE: ${{ needs.plan.outputs.scope }}
           GH_TOKEN: ${{ github.token }}

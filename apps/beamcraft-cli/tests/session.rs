@@ -451,3 +451,116 @@ fn a_session_refuses_screenshot_view_with_the_typed_word() {
         "batch_abandoned"
     );
 }
+
+#[test]
+fn a_session_line_takes_the_control_options_like_a_one_process_command() {
+    // #852: the budget of the layer-engine operations is an option of the command itself, so
+    // a session on a large model asks for more than the default minute, between the batch
+    // brackets as well, and a deadline names itself exactly as in the one-process CLI.
+    let (_root, store) = fresh();
+    let root = store.arg();
+    let mut session = Session::start(&store);
+    let first = session.ask(&format!(
+        "create-plate --store {root} --new-id 019a7bf0-0000-7000-8000-0000000000c1 --op-id 019a7bf0-0000-7000-8000-0000000000c2 --width 200 --length 200 --thickness 8 --name first --timeout-ms 120000 --cancel-after-ms 120000"
+    ));
+    assert_eq!(Session::outcome(&first), "plate_created");
+    assert_eq!(store.sequence(), 1);
+    assert_eq!(Session::outcome(&session.ask("batch-open")), "batch_opened");
+    let carried = create_plate(
+        &root,
+        "019a7bf0-0000-7000-8000-0000000000c3",
+        "019a7bf0-0000-7000-8000-0000000000c4",
+        "10",
+    );
+    assert_eq!(
+        Session::outcome(&session.ask(&format!("{carried} --timeout-ms 120000"))),
+        "plate_created"
+    );
+    assert_eq!(
+        store.sequence(),
+        1,
+        "nothing between the brackets hits the disk"
+    );
+    assert_eq!(
+        Session::outcome(&session.ask("batch-commit --timeout-ms 120000")),
+        "batch_committed"
+    );
+    assert_eq!(store.sequence(), 2);
+    // A deadline on a session line names itself exactly as in the one-process CLI.
+    let refused = session.ask(&format!(
+        "create-plate --store {root} --new-id 019a7bf0-0000-7000-8000-0000000000c5 --op-id 019a7bf0-0000-7000-8000-0000000000c6 --width 200 --length 200 --thickness 8 --name third --timeout-ms 1"
+    ));
+    assert_eq!(Session::outcome(&refused), "rejected", "{refused:?}");
+    assert_eq!(
+        refused.get("message").unwrap().string().unwrap(),
+        "a layer-engine operation exceeded its 1 ms deadline; raise it with --timeout-ms (at most 120000)"
+    );
+    assert_eq!(store.sequence(), 2);
+    // The session stays alive, and a line without the options keeps the default budget.
+    assert_eq!(
+        Session::outcome(&session.ask(&create_plate(
+            &root,
+            "019a7bf0-0000-7000-8000-0000000000c7",
+            "019a7bf0-0000-7000-8000-0000000000c8",
+            "12",
+        ))),
+        "plate_created"
+    );
+    assert_eq!(store.sequence(), 3);
+}
+
+#[test]
+fn a_session_line_takes_inline_options_and_a_definition_operation_id() {
+    // #854: the natural `--key=value` spelling answers exactly as the separated pairs,
+    // and a definition's given --op-id is its replay key outside a batch and is deduped
+    // inside one like any carried command's operation.
+    let (_root, store) = fresh();
+    let root = store.arg();
+    let mut session = Session::start(&store);
+    // The inline spelling, including a value that starts with a minus.
+    let inline = session.ask(&format!(
+        "create-plate --store={root} --new-id=019a7bf0-0000-7000-8000-0000000000d1 --op-id=019a7bf0-0000-7000-8000-0000000000d2 --thickness=8 --contour=-100,-100;100,-100;100,100;-100,100"
+    ));
+    assert_eq!(Session::outcome(&inline), "plate_created", "{inline:?}");
+    assert_eq!(store.sequence(), 1);
+    // A definition with an explicit operation id commits its own operation pin.
+    let defined = session.ask(&format!(
+        "define-material --store {root} --density 7850 --grade RS --op-id 019a7bf0-0000-7000-8000-0000000000d3"
+    ));
+    assert_eq!(Session::outcome(&defined), "definition_created");
+    assert_eq!(store.sequence(), 2);
+    // The same definition again answers from the head and writes nothing.
+    let again = session.ask(&format!(
+        "define-material --store {root} --density 7850 --grade RS --op-id 019a7bf0-0000-7000-8000-0000000000d3"
+    ));
+    assert_eq!(Session::outcome(&again), "definition_exists");
+    // A different content under the same id is a reuse, as for every modelling command.
+    let reuse = session.ask(&format!(
+        "define-material --store {root} --density 7000 --grade RS2 --op-id 019a7bf0-0000-7000-8000-0000000000d3"
+    ));
+    assert_eq!(reuse.get("code").unwrap().string().unwrap(), "OP_ID_REUSE");
+    assert_eq!(store.sequence(), 2);
+    // Inside a batch the same operation id may not repeat.
+    assert_eq!(Session::outcome(&session.ask("batch-open")), "batch_opened");
+    let carried = session.ask(&format!(
+        "define-material --store {root} --density 7000 --grade RS2 --op-id 019a7bf0-0000-7000-8000-0000000000d4"
+    ));
+    assert_eq!(Session::outcome(&carried), "definition_created");
+    let (repeat, abandoned) = session.ask_refused_in_batch(&format!(
+        "define-material --store {root} --density 7000 --grade RS2 --op-id 019a7bf0-0000-7000-8000-0000000000d4"
+    ));
+    assert_eq!(repeat.get("code").unwrap().string().unwrap(), "OP_ID_REUSE");
+    assert_eq!(Session::outcome(&abandoned), "batch_abandoned");
+    // The batch is gone; the session stays alive and a fresh one commits the definition
+    // (the abandoned draft frees the operation id, so the same line carries again).
+    assert_eq!(Session::outcome(&session.ask("batch-open")), "batch_opened");
+    let recarried = session.ask(&format!(
+        "define-material --store {root} --density 7000 --grade RS2 --op-id 019a7bf0-0000-7000-8000-0000000000d4"
+    ));
+    assert_eq!(Session::outcome(&recarried), "definition_created");
+    assert_eq!(
+        Session::outcome(&session.ask("batch-commit")),
+        "batch_committed"
+    );
+    assert_eq!(store.sequence(), 3);
+}

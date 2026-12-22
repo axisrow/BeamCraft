@@ -27,8 +27,11 @@ use beamcraft_layer_engine::authored::{
 };
 use beamcraft_layer_engine::index::{ElementId as LayerElementId, LinkTarget};
 use beamcraft_model::command::CommandError;
+use beamcraft_model::digest::Sha256;
 use beamcraft_model::error::ErrorCode;
-use beamcraft_model::id::{OpId, ProjectId, RevisionId, WorkspaceId};
+use beamcraft_model::id::{
+    ElementId as ModelElementId, OpId, ProjectId, RevisionId, Uuid7 as ModelUuid7, WorkspaceId,
+};
 use session::Refusal;
 use session::pipeline::{
     Base, RevisionSummary, control, digest_of, has_head, host_uuid, integrity, load_base,
@@ -189,7 +192,7 @@ fn copy_with_mode(
         Err(e) => return Err(e.into()),
     };
     let copy = if let Some(source) = PartRecord::find(&plates, &members, command.source_id) {
-        source.copied(command, instance)?
+        source.copied(command, instance, &materials)?
     } else if crate::weld::is_weld(&base_request, &command.source_id, &control)? {
         // A weld always has element links (its `connects` record), so a single-element copy
         // would drop them (DV-REL-011).
@@ -389,5 +392,407 @@ fn copy_with_mode(
         revision: summarize(&committed.info),
         footprint: Some(footprint),
         changed_layers,
+    })
+}
+
+/// Inputs of one [`copy_selection`] call: one or more source elements copied together at a shared
+/// translation offset, carrying along every A14.3 bolt or hole group whose connected parts are all
+/// included in the copied set, committed as one atomic revision.
+#[derive(Debug, Clone)]
+pub struct CopySelectionRequest {
+    /// The logical operation (used as the batch retry key when multiple commands run).
+    pub op_id: OpId,
+    /// Identity of the revision this call creates.
+    pub revision_id: RevisionId,
+    /// The acting user (trusted context).
+    pub actor: Uuid7,
+    /// Project of a store that has no revision yet; a copy in such a store is `NOT_FOUND`.
+    pub project: ProjectId,
+    /// Workspace of a store that has no revision yet.
+    pub workspace: WorkspaceId,
+    /// Source element identities (at least one). Connection identities included alongside parts
+    /// (for example from a window box-selection) are ignored as independent sources; bolt groups
+    /// are copied iff all of their connected parts are copied.
+    pub source_ids: Vec<ModelElementId>,
+    /// Optional explicit identities for the copied parts (must match the number of copied parts
+    /// when supplied); otherwise deterministic identities are derived from `op_id`.
+    pub new_ids: Option<Vec<ModelElementId>>,
+    /// Optional label applied to copied parts when supplied.
+    pub name: Option<String>,
+    /// Model-space displacement in millimetres.
+    pub offset_mm: [f64; 3],
+}
+
+/// Result of [`copy_selection`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct CopiedSelection {
+    /// True when the same operation was already committed and nothing was written.
+    pub replayed: bool,
+    /// The copied parts in source order.
+    pub elements: Vec<PartRecord>,
+    /// Identities of the dependent bolt or hole groups copied onto `elements`.
+    pub bolt_groups: Vec<ModelElementId>,
+    /// The revision that holds the result.
+    pub revision: RevisionSummary,
+    /// The declared footprint when a single part without dependent groups was copied.
+    pub footprint: Option<Footprint>,
+    /// Names of the layers whose bytes changed (for single-command copies).
+    pub changed_layers: Vec<String>,
+}
+
+fn derived_selection_uuid(op_id: OpId, tag: &[u8], index: usize) -> Result<ModelUuid7, Refusal> {
+    let mut seed = Vec::with_capacity(48);
+    seed.extend_from_slice(b"BeamCraft/P05/CopySelection/v1\0");
+    seed.extend_from_slice(op_id.as_bytes());
+    seed.extend_from_slice(tag);
+    seed.push(0);
+    seed.extend_from_slice(&(index as u64).to_le_bytes());
+    let digest =
+        Sha256::digest(&seed).map_err(|_| integrity("copy selection identity cannot be hashed"))?;
+    let mut bytes = [0u8; 16];
+    for (slot, value) in bytes.iter_mut().zip(digest.as_bytes()) {
+        *slot = *value;
+    }
+    if let Some(v) = bytes.get_mut(6) {
+        *v = (*v & 0x0f) | 0x70;
+    }
+    if let Some(v) = bytes.get_mut(8) {
+        *v = (*v & 0x3f) | 0x80;
+    }
+    ModelUuid7::from_bytes(bytes).map_err(|_| integrity("copy selection identity is invalid"))
+}
+
+/// Copies one or more parts at a shared displacement and automatically copies every A14.3 bolt or
+/// hole group whose connected parts are all included in the copied set, publishing one atomic
+/// revision and one undo step.
+///
+/// If only a subset of a bolt group's connected parts is copied, only those parts are copied (with
+/// group-owned holes stripped) and the bolt group is not copied.
+pub fn copy_selection(
+    store: &RevisionStore,
+    request: &CopySelectionRequest,
+    hook: &mut dyn CommitHook,
+) -> Result<CopiedSelection, Refusal> {
+    if request.source_ids.is_empty() {
+        return Err(CommandError::new(
+            ErrorCode::InvalidArgument,
+            "source_ids",
+            "at least one source element is required",
+        )
+        .into());
+    }
+    if request.source_ids.len() > beamcraft_engine::limits::MAX_ELEMENTS {
+        return Err(CommandError::new(
+            ErrorCode::LimitExceeded,
+            "source_ids",
+            "the selection exceeds the model element limit",
+        )
+        .into());
+    }
+    let mut unique_sources = Vec::with_capacity(request.source_ids.len());
+    let mut seen_sources = std::collections::BTreeSet::new();
+    for &id in &request.source_ids {
+        if seen_sources.insert(id) {
+            unique_sources.push(id);
+        }
+    }
+
+    let control = control();
+    let (head, base) = load_base(store, &request.project, &request.workspace)?;
+    if !has_head(&head) {
+        return Err(not_found());
+    }
+    let base_request = open_base(&base)?;
+    let (plates, members, definitions) = {
+        let mut reader = Reader::default();
+        let opened = reader.open(base_request.clone(), &control)?;
+        let decoded = decode(&reader, &opened, &control)?;
+        let (plates, members) = evaluate_decoded(&decoded)?;
+        (plates, members, decoded.definitions)
+    };
+
+    // Filter out connection elements (bolt groups, welds) when parts are also selected so a
+    // window box-selection over bolted plates copies the plates and any fully-covered bolt groups.
+    let mut part_sources = Vec::with_capacity(unique_sources.len());
+    for &id in &unique_sources {
+        if PartRecord::find(&plates, &members, id).is_some() {
+            part_sources.push(id);
+        } else if crate::bolt::is_bolt(&base_request, &id, &control)?
+            || crate::weld::is_weld(&base_request, &id, &control)?
+        {
+            continue;
+        } else {
+            // Preserve non-part/missing elements so `copy_element` produces the exact refusal.
+            part_sources.push(id);
+        }
+    }
+    if part_sources.is_empty() {
+        let first = unique_sources.first().copied().ok_or_else(not_found)?;
+        let fallback_new = match &request.new_ids {
+            Some(ids) => ids.first().copied(),
+            None => None,
+        };
+        let fallback_new = match fallback_new {
+            Some(id) => id,
+            None => ModelElementId::from_uuid(derived_selection_uuid(
+                request.op_id,
+                b"fallback_part",
+                0,
+            )?),
+        };
+        let single = copy_element(
+            store,
+            &CopyRequest {
+                op_id: request.op_id,
+                revision_id: request.revision_id,
+                actor: request.actor.clone(),
+                project: request.project,
+                workspace: request.workspace,
+                command: CopyElement {
+                    source_id: first,
+                    new_id: fallback_new,
+                    name: request.name.clone(),
+                    offset_mm: request.offset_mm,
+                },
+            },
+            hook,
+        )?;
+        return Ok(CopiedSelection {
+            replayed: single.replayed,
+            elements: vec![single.element],
+            bolt_groups: Vec::new(),
+            revision: single.revision,
+            footprint: single.footprint,
+            changed_layers: single.changed_layers,
+        });
+    }
+
+    if let Some(ids) = &request.new_ids
+        && ids.len() != part_sources.len()
+    {
+        return Err(CommandError::new(
+            ErrorCode::InvalidArgument,
+            "new_ids",
+            "explicit new_ids must match the number of copied parts",
+        )
+        .into());
+    }
+
+    let source_set: std::collections::BTreeSet<ModelElementId> =
+        part_sources.iter().copied().collect();
+    let dependent_groups: Vec<crate::bolt::BoltGroupView> = crate::bolt::bolt_groups(store)?
+        .into_iter()
+        .filter(|g| !g.parts.is_empty() && g.parts.iter().all(|p| source_set.contains(p)))
+        .collect();
+
+    if part_sources.len() == 1 && dependent_groups.is_empty() {
+        let source_id = part_sources
+            .first()
+            .copied()
+            .ok_or_else(|| integrity("single-part selection is empty"))?;
+        let new_id = match &request.new_ids {
+            Some(ids) => ids
+                .first()
+                .copied()
+                .ok_or_else(|| integrity("single-part new_ids is empty"))?,
+            None => {
+                ModelElementId::from_uuid(derived_selection_uuid(request.op_id, b"part_id", 0)?)
+            }
+        };
+        let single = copy_element(
+            store,
+            &CopyRequest {
+                op_id: request.op_id,
+                revision_id: request.revision_id,
+                actor: request.actor.clone(),
+                project: request.project,
+                workspace: request.workspace,
+                command: CopyElement {
+                    source_id,
+                    new_id,
+                    name: request.name.clone(),
+                    offset_mm: request.offset_mm,
+                },
+            },
+            hook,
+        )?;
+        return Ok(CopiedSelection {
+            replayed: single.replayed,
+            elements: vec![single.element],
+            bolt_groups: Vec::new(),
+            revision: single.revision,
+            footprint: single.footprint,
+            changed_layers: single.changed_layers,
+        });
+    }
+
+    let mut owned_batch = if session::draft::is_open() {
+        None
+    } else {
+        let mut session = crate::batch::BatchSession::new(store);
+        session.open()?;
+        Some(session)
+    };
+
+    let mut all_replayed = true;
+    let mut copied_map = std::collections::BTreeMap::new();
+    let mut copied_ids = Vec::with_capacity(part_sources.len());
+    let mut initial_elements = Vec::with_capacity(part_sources.len());
+    for (index, &source_id) in part_sources.iter().enumerate() {
+        let new_id = match &request.new_ids {
+            Some(ids) => ids
+                .get(index)
+                .copied()
+                .ok_or_else(|| integrity("missing explicit new_id"))?,
+            None => {
+                ModelElementId::from_uuid(derived_selection_uuid(request.op_id, b"part_id", index)?)
+            }
+        };
+        let sub_op = OpId::from_uuid(derived_selection_uuid(request.op_id, b"part_op", index)?);
+        let sub_rev =
+            RevisionId::from_uuid(derived_selection_uuid(request.op_id, b"part_rev", index)?);
+        let copied = copy_element(
+            store,
+            &CopyRequest {
+                op_id: sub_op,
+                revision_id: sub_rev,
+                actor: request.actor.clone(),
+                project: request.project,
+                workspace: request.workspace,
+                command: CopyElement {
+                    source_id,
+                    new_id,
+                    name: request.name.clone(),
+                    offset_mm: request.offset_mm,
+                },
+            },
+            &mut beamcraft_host::revision::NoFault,
+        )?;
+        all_replayed &= copied.replayed;
+        copied_map.insert(source_id, copied.element.id());
+        copied_ids.push(copied.element.id());
+        initial_elements.push(copied.element);
+    }
+
+    let [ox, oy, oz] = request.offset_mm;
+    let mut copied_bolt_groups = Vec::with_capacity(dependent_groups.len());
+    for (index, group) in dependent_groups.iter().enumerate() {
+        let definition = group
+            .spec
+            .fastener
+            .map(|digest| {
+                definitions.get(&digest).ok_or_else(|| {
+                    integrity("a committed bolt group's fastener definition is missing")
+                })
+            })
+            .transpose()?;
+        let mapped_parts = group
+            .parts
+            .iter()
+            .map(|p| {
+                copied_map
+                    .get(p)
+                    .copied()
+                    .ok_or_else(|| integrity("dependent bolt group part missing from copy map"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let new_group_id =
+            ModelElementId::from_uuid(derived_selection_uuid(request.op_id, b"bolt_id", index)?);
+        let sub_op = OpId::from_uuid(derived_selection_uuid(request.op_id, b"bolt_op", index)?);
+        let sub_rev =
+            RevisionId::from_uuid(derived_selection_uuid(request.op_id, b"bolt_rev", index)?);
+        let mut inputs = group.spec.stored_inputs(mapped_parts, &definitions)?;
+        inputs.point1_mm = [
+            group.spec.point1_mm[0] + ox,
+            group.spec.point1_mm[1] + oy,
+            group.spec.point1_mm[2] + oz,
+        ];
+        inputs.point2_mm = [
+            group.spec.point2_mm[0] + ox,
+            group.spec.point2_mm[1] + oy,
+            group.spec.point2_mm[2] + oz,
+        ];
+        let created = crate::bolt::create_bolt_group(
+            store,
+            &crate::CommandContext {
+                op_id: sub_op,
+                revision_id: sub_rev,
+                actor: request.actor.clone(),
+                project: request.project,
+                workspace: request.workspace,
+            },
+            &steel::model::command::CreateBoltGroup {
+                new_id: new_group_id,
+                name: group.name.clone(),
+                inputs,
+            },
+            definition,
+            &mut beamcraft_host::revision::NoFault,
+        )?;
+        all_replayed &= created.replayed;
+        copied_bolt_groups.push(new_group_id);
+    }
+
+    let (replayed, revision) = if let Some(mut session) = owned_batch.take() {
+        if all_replayed {
+            session.abandon();
+            let current_head = head
+                .as_ref()
+                .ok_or_else(|| integrity("replayed selection copy has no head revision"))?;
+            (true, summarize(current_head.info()))
+        } else {
+            let batch_control = beamcraft_host::control::Control::new(
+                Some(120_000),
+                beamcraft_host::control::Cancellation::default(),
+            )
+            .map_err(|error| Refusal::new(error.code, error.message()))?;
+            let committed =
+                session.commit(request.op_id, &request.revision_id, &batch_control, hook)?;
+            (
+                matches!(
+                    committed.committed.outcome,
+                    beamcraft_host::revision::CommitOutcome::Replayed
+                ),
+                summarize(&committed.committed.info),
+            )
+        }
+    } else {
+        let (_, draft_base) = load_base(store, &request.project, &request.workspace)?;
+        (
+            all_replayed,
+            RevisionSummary {
+                revision_id: request.revision_id.to_string(),
+                manifest_digest: draft_base.digest,
+                sequence: 0,
+                details: None,
+            },
+        )
+    };
+
+    let elements = if copied_bolt_groups.is_empty() {
+        initial_elements
+    } else {
+        let (_, post_base) = load_base(store, &request.project, &request.workspace)?;
+        let post_req = open_base(&post_base)?;
+        let mut reader = Reader::default();
+        let opened = reader.open(post_req, &control)?;
+        let decoded = decode(&reader, &opened, &control)?;
+        let (post_plates, post_members) = evaluate_decoded(&decoded)?;
+        copied_ids
+            .iter()
+            .map(|&id| {
+                PartRecord::find(&post_plates, &post_members, id)
+                    .ok_or_else(|| integrity("copied part is absent after selection commit"))
+            })
+            .collect::<Result<Vec<_>, _>>()?
+    };
+
+    Ok(CopiedSelection {
+        replayed,
+        elements,
+        bolt_groups: copied_bolt_groups,
+        revision,
+        footprint: None,
+        changed_layers: Vec::new(),
     })
 }

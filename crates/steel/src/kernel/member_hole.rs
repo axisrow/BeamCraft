@@ -412,6 +412,7 @@ pub fn member_through_hole_with(
     // The curved, faceted or sloped wall faces inside the cutter range: served by the
     // strip registry when they form multi-facet chains, refused otherwise.
     let mut faceted: Vec<u16> = Vec::new();
+    let mut near_facet = false;
     let (p_min_y, p_max_y) = points
         .iter()
         .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
@@ -567,6 +568,11 @@ pub fn member_through_hole_with(
             // strip registry: faceted walls (a tube) are served by the chains of this
             // slice, sloped single-plane walls stay refused there.
             if t_hi >= zf - eps && t_lo <= zt + eps {
+                // A rolled section's root radii share the flange height range but
+                // are often entirely outside the cutter footprint. Keep whole chains
+                // together if any facet could touch the swept polygon.
+                near_facet |= (p_min_x - a_hi).max(a_lo - p_max_x) < eps
+                    && (p_min_y - b_hi).max(b_lo - p_max_y) < eps;
                 faceted.push(*face);
             }
             continue;
@@ -726,7 +732,14 @@ pub fn member_through_hole_with(
     }
     // A cutter through faceted walls: the strip registry carves the chains. A mix of
     // crossed flat faces and crossed chains is not served in this slice.
-    if !faceted.is_empty() {
+    // Only a single flat wall (one entry and one exit) can bypass this
+    // routing when the swept footprint demonstrably clears every fillet.
+    // Retain the existing mixed-wall refusal for hollow and multi-wall cuts.
+    let full_depth = solid.vertices.iter().all(|p| {
+        let t = height(*p);
+        t >= zf && t <= zt
+    });
+    if !faceted.is_empty() && (full_depth || near_facet || crossed.len() != 2) {
         if !crossed.is_empty() {
             return Err(OpFailure::unsupported(
                 OpField::Body,

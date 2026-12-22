@@ -4,6 +4,96 @@ Decisions that shape the plan, newest first. Each names its date and, where one 
 document that records it in detail. A later decision overrides an earlier one where they differ.
 Open questions are at the end.
 
+## 2026-12-15
+
+- **The USA MC shapes take the Nucor-Yamato catalog's metric names and availability, and
+  ride the parallel-flange channel family with no slope.** Owner decision on the fourth USA
+  profiles slice ([#708](https://github.com/axisrow/BeamCraft/issues/708)), reopening what
+  the 2026-11-25 S and C decision held: "a source that prints their slope, or an owner
+  convention declaring one, reopens them". The catalog is admitted for the MC shapes on the
+  L decision's terms — the designations are its metric names with the spaces dropped
+  (`MC460x86`), catalog availability is the availability filter (thirteen MC rows in three
+  groups; every other row of Annex A2 table A2.6 stays `NOT_FOUND`), and the fillet radius
+  R is its, under the General Notes - 6 theoretical-radius caveat. The slope convention is
+  the new half: the catalog's general notes state that the slope of the inside flange
+  surfaces of MC shapes varies and print no per-row value, so no slope is carried — the
+  rows ride the `channel` family, whose parameters carry no slope, instead of inventing a
+  value the sources contradict. The catalog rolls no M shape at all, so the annex's M table
+  ships nothing under the same filter. The dimensions, areas and masses stay the standard's
+  own SI column (table A2.6), re-entered as every slice re-entered theirs; the
+  parallel-flange closed form stays within one percent of every declared area. See
+  [usa-astm-a6-mc-profiles.md](../design/usa-astm-a6-mc-profiles.md).
+
+- **Canada ships its own fastener set from the admitted RCSC 2025 source, and nothing new
+  from the paid Canadian standards.** Decision on the Canada fastener slice
+  ([#709](https://github.com/axisrow/BeamCraft/issues/709)), scoping the maintainer verdict
+  of 2026-12-13 on upstream [#882](https://github.com/Apibim-com/BeamCraft/issues/882)
+  ("build separate catalogs by manually entering nominal dimensions from verified
+  standards"): the `canada` environment gains the eighteen F3125 A325/A490 heavy hex rows
+  of the public RCSC 2025 specification — the USA pack's admitted source, re-entered value
+  for value, the Canadian framing being that CISC notes new bolts comply with F3125. The
+  metric A325M/A490M series (dimensions per the paid ASME B18.2.6), the CSA S16 hole table
+  and the non-weldable G40.21 grade categories stay `NOT_FOUND`: their standards are paid
+  with no admitted public copy, and the standing rule holds — licence doubt ships nothing
+  and the design note records the gap. See [canada-rcsc-fasteners.md](../design/canada-rcsc-fasteners.md).
+
+## 2026-12-13
+
+- **The Canada CSA-marked W sizes enter from the Nucor-Yamato catalog's CSA marking.**
+  Maintainer decision of 2026-12-13 on the regional policy question
+  ([#882](https://github.com/Apibim-com/BeamCraft/issues/882)), applied by this slice:
+  BeamCraft builds its own regional environments, the kernel stores and computes
+  millimetres with exact inch-to-millimetre conversion at the input and display edges, and
+  the USA and Canada catalogs stay separate, entered by hand from verified standards whose
+  distribution is verifiable. For Canada the verified, distribution-permitted source of the
+  Canadian-market W rows is the Nucor-Yamato Structural Shapes catalog — already admitted
+  with attribution and already the packs' radius source — whose size list and dimension
+  pages mark exactly four W sizes for CSA G40.21 (W610x91, W610x84, W460x67, W460x61, each
+  beside its EDI inch name). The rows' values are the catalog's own metric pages, because
+  the openly readable edition of the standard the assortment follows (A6/A6M-05a) does not
+  carry them and CSA G40.21 itself is a paid standard that was not read; CISC stays barred.
+  See [canada-csa-g4021-profiles.md](../design/canada-csa-g4021-profiles.md).
+
+## 2026-12-12
+
+- **IFC4 reference conversion and IFClite licence exception.** The MVP supports IFC4 for
+  read-only IFC reference conversion (E04/X05, [#527](https://github.com/Apibim-com/BeamCraft/issues/527)).
+  The owner approved an `MPL-2.0` exception for the four official IFClite Rust packages at
+  version `33.0.0` listed in [`ATTRIBUTION.md`](../../ATTRIBUTION.md#ifclite-licence-exception).
+  Evaluate the Rust USD exporter for this workflow and validate the conversion and dependency
+  graph before integration. The exception applies to reference conversion.
+  In the first stage, one IFC4 delivery produces one read-only USD reference that the user can
+  model against. The original IFC stays in the user-managed project attachments under U23.
+  The reference keeps a conversion report listing which parts of the model were loaded and
+  which were skipped.
+  The MVP file-size ceilings are 500 MiB (524,288,000 bytes) for the input IFC and 500 MiB
+  for the converted USD reference, measured separately. The conversion, validation and storage
+  paths must support both ceilings with bounded resource use.
+  After attachment, the user refreshes the reference explicitly. Refresh reads the current IFC
+  from the attachment and rebuilds the reference scene and conversion report. The MVP does
+  not persist a digest of the original IFC, per-object source evidence or cross-delivery
+  identity mappings. See the [F12 MVP scope](../contracts/f12-external-reference-workflow-v0.1.md#mvp-ifc4-reference-loading).
+
+- **Configurable drawing fonts in the MVP (D05).** The drawing font setting offers Liberation
+  Sans and Arial in the MVP ([#954](https://github.com/Apibim-com/BeamCraft/issues/954)). Bundle
+  unmodified Liberation Sans 2.1.5 under `OFL-1.1` as the default, with its licence, notices and
+  attribution. Offer Arial through a licensed local installation. Additional families are
+  post-MVP. Set the SVG drawing export limit to 50 MiB per file. The
+  [D05 design note](../design/d05-drawing-sheets.md#mvp-drawing-font-setting) records the
+  export and configuration requirements.
+
+- **Modeling geometry tolerance of 0.1 mm.** Use 0.1 mm for millimetre-valued modeling
+  tolerances ([#769](https://github.com/Apibim-com/BeamCraft/issues/769)). Apply this first
+  to the default chord deviation for curved members, including long arcs. Use the affected
+  geometry contracts to record how the tolerance applies and version the policy when changing
+  runtime behavior. See the [P13 design note](../design/p13-curved-members.md#quantities-and-representation).
+
+- **Section orientation near vertical (F06).** Keep `eps_par = 1e-6` under tolerance policy 3
+  ([#864](https://github.com/Apibim-com/BeamCraft/issues/864)). The default section orientation
+  can jump at the threshold. Set an explicit roll about the member axis when the drawing
+  or model requires a particular section orientation. See the
+  [worked example in F06](../contracts/f06-geometry-contract-v0.1.md#4-tolerance-and-degeneracy-policy).
+
 ## 2026-12-11
 
 - **The South Africa pack adds the locally stocked UB and UC series beside its IPE series.**
@@ -814,6 +904,11 @@ Owner answers to [issue #129](https://github.com/Apibim-com/BeamCraft/issues/129
 - **Items after the MVP.** Items (I01), and with them reading GLB (I02) and IFC geometry (I03),
   are deferred whole. When they come back, only the geometry of a product becomes an item, no IFC
   model is converted into native elements, and files are untrusted input (`AGENTS.md` §4).
+  The item contract is [I01](../contracts/i01-item-contract-v0.1.md) (owner decisions of 2026-12-11).
+- **We compute only our own quantities.** Mass and volume that BeamCraft does not compute itself
+  (items, foreign references, any other element) are entered by the user as `bim:userMassKg` and
+  `bim:userVolumeMm3`, shown in their own schedule columns and never merged with computed values
+  (2026-12-11). No backward compatibility is kept for contract edits: contracts change in place.
 - **Own palette and shortcuts data.** The class colour palette, render-mode set and shortcut
   map are our own design and user-remappable presets (environment data). The Ctrl+1 to Ctrl+5
   habit is kept as a usability choice; no colour table, label or text of another product is

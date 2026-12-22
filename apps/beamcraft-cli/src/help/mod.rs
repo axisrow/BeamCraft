@@ -12,6 +12,7 @@ mod attribute;
 mod blobs;
 mod bolt;
 mod bom;
+mod calc;
 mod changeset;
 mod checks;
 mod commands;
@@ -27,6 +28,7 @@ mod export;
 mod filters;
 mod grid;
 mod history;
+mod ids;
 mod ifc;
 mod level;
 mod library;
@@ -77,6 +79,7 @@ const SECTIONS: &[&str] = &[
     construction::HELP,
     annotation::HELP,
     record::HELP,
+    calc::HELP,
     grid::LINES,
     grid::UPDATE,
     grid::QUERIES,
@@ -102,6 +105,7 @@ const SECTIONS: &[&str] = &[
     store::HELP,
     drawing::DOCUMENTS,
     session::HELP,
+    ids::HELP,
 ];
 
 /// Write the same help for no arguments, `--help` and `-h`.
@@ -120,6 +124,7 @@ pub(crate) fn for_family(family: &str) -> String {
         "blobs" => &[blobs::HELP],
         "bolt" => &[bolt::HELP],
         "bom" => &[bom::HELP],
+        "calc" => &[calc::HELP],
         "checks" => &[checks::HELP],
         "changeset" => &[changeset::HELP],
         "commands" => &[commands::HELP],
@@ -136,6 +141,7 @@ pub(crate) fn for_family(family: &str) -> String {
         "grid" => &[grid::LINES, grid::UPDATE, grid::QUERIES, grid::MAGNETIC],
         "history" => &[history::HELP],
         "ifc" => &[ifc::HELP],
+        "ids" => &[ids::HELP],
         "level" => &[level::HELP],
         "library" => &[library::HELP],
         "member" => &[member::HELP],
@@ -160,7 +166,17 @@ pub(crate) fn for_family(family: &str) -> String {
     if sections.is_empty() {
         return render();
     }
-    sections.join("\n")
+    let mut book = sections.join("\n");
+    // The control options are the same for every family that takes them, so its help ends
+    // with the one paragraph that states them.
+    if registry::COMMANDS
+        .iter()
+        .any(|c| c.family == family && c.takes_control_options())
+    {
+        book.push('\n');
+        book.push_str(revision::CONTROL);
+    }
+    book
 }
 
 fn render() -> String {

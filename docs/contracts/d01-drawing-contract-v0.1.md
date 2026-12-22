@@ -231,8 +231,9 @@ budget. Placement changes only through `Drawing::with_sheet` / `without_sheet` (
 `edit-sheet`, same replay discipline and no model store).
 
 The whole-sheet export (`drawing::sheet::export_svg`) renders one exact published version as
-deterministic vector SVG: frame, title block (text as filled glyph paths derived from the
-bundled Liberation Sans, no font or embedded text), every resolved placed view and the
+vector SVG deterministic under the chosen drawing font: frame, title block (text as filled
+glyph paths derived from the chosen drawing font — the D05 setting, the bundled Liberation
+Sans by default; no font or embedded text), every resolved placed view and the
 primary view's dimension groups.
 Anything unresolved refuses; every stroke must lie inside the frame — content that does not
 fit refuses instead of being rescaled or clipped. A document without a sheet keeps the

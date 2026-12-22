@@ -148,19 +148,20 @@ pub fn bend_plate_record(
         return Err(not_found());
     };
     // A group that generates holes does not serve a folded plate (A10), whether or not it owns
-    // a record on it: the plate folds once no such group lists it or an instance of its
-    // definition, which the fold takes along. The engine refuses it while a group owns one of
-    // its records, with the same rule.
+    // a record on it: a bolt group in `generate`, or a hole group in `only` whose holes are its
+    // own. The plate folds once no such group lists it or an instance of its definition, which
+    // the fold takes along. The engine refuses it while a group owns one of its records, with
+    // the same rule.
     let bent_together = instances.group(command.target_id)?;
     if groups.iter().any(|group| {
-        group.spec.hole_mode == "generate"
+        matches!(group.spec.hole_mode.as_str(), "generate" | "only")
             && group.parts.iter().any(|part| bent_together.contains(part))
     }) {
         return Err(beamcraft_model::command::CommandError::new(
             ErrorCode::DependencyConflict,
             "target_id",
-            "a bolt group that generates holes lists the plate; set its hole mode to none \
-             before folding the plate",
+            "a bolt group that generates holes lists the plate; set its hole mode to none, or \
+             delete the group, before folding the plate",
         )
         .with_rule("DV-REL-009")
         .into());

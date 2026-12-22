@@ -11,27 +11,31 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo run -p beamcraft-cli -- --version
 ```
 
-### The full gate
+### The recorded gate
 
 The [recorded gate policy](plan/test-gate.md) supersedes the literal-Cargo rule from #346.
 Commit the source, fetch the integration base, and run:
 
 ```sh
-cargo run --locked -p beamcraft-test-gate -- check --scope full
+cargo run --locked -p beamcraft-test-gate -- check
 # Independent CLI-only changes, with unchanged UI-consumed commands/options/JSON:
 cargo run --locked -p beamcraft-test-gate -- check --scope cli --ui-independent-reason "..."
 ```
 
 The runner performs non-mutating format validation, Clippy, an unfiltered nextest 0.9.149 run,
-mandatory doctests and documentation with `RUSTDOCFLAGS="-D warnings"`. CLI-only checks select
-all CLI targets without compiling the UI. Shared crates, UI, dependency manifests/lockfiles,
-build settings and shared contracts require `full`; uncertain changes use `full` as well.
+mandatory doctests and documentation with `RUSTDOCFLAGS="-D warnings"`. Automatic selection
+uses the whole diff: CLI tests/help omit UI; independent UI changes test only UI, with the
+matching CLI and worker binaries. Other CLI implementations require an independence reason
+to narrow. Shared, mixed or uncertain changes run the workspace. Force it with `--scope full`.
 
 The source must be committed and unchanged throughout verification. One native file lock
 serializes heavy local gates across worktrees; do not launch other manual heavy builds beside
-a gate. Logs and the versioned report are retained under ignored build output, with original
-exit statuses and fresh inventory/JUnit evidence. Ordinary-test failures do not suppress
-doctests when preparation succeeded. A later success never erases an earlier failure.
+a gate. Queuing is optional. Use `check --wait` for one run or opt a clone's AO workers in
+with `beamcraft.gateQueue=true`; see "Gate queue" in the runner guide for setup and handoff.
+Logs and the versioned report are retained under ignored build
+output, with original exit statuses and fresh inventory/JUnit evidence. Ordinary-test failures
+do not suppress doctests when preparation succeeded. A later success never erases an earlier
+failure.
 
 Execution budgets are 120 s per test, 180 s per CI partition, 300 s per local CLI run, 600 s per
 local workspace run and 120 s for the doctest command. The one exception is versioned in
@@ -49,9 +53,8 @@ cargo run --locked -p beamcraft-test-gate -- publish --report target/test-gate/R
 ```
 
 CI validates the current head/base/tree and runs the quality lanes on the two other OSes;
-the complete workspace runs in the separate platform track on integration pushes, nightly
-and dispatch.
-A CLI-only receipt explicitly means UI was omitted locally. Missing/stale reports fail the
+the platform track runs the same selection on integration pushes and the whole workspace
+nightly and on dispatch. Missing/stale reports fail the
 aggregate `CI verdict`. Integration reuses a PR result only for the identical source tree; a
 sync merge binds its full native gate to the merge tree and lands as a direct push to `master`
 (`AGENTS.md` §7). Release packaging is unchanged.
@@ -408,3 +411,45 @@ icon, so the UI loads that file and applies it, falling back to the coded I-sect
 missing. `cargo test -p beamcraft-cli --test macos_icon` checks the committed ICNS structure
 without a Rust build of the UI or macOS. On macOS, also confirm the icon in Finder, the Dock and
 the app switcher. The brand terms in `docs/brand/LICENSE-brand.txt` apply to the icon.
+
+## Fork and mirror maintenance
+
+These steps are for maintainers of a fork or mirror, not for a contributor sending a change.
+
+1. Keep the fork aligned with upstream: `bash tools/fork-sync.sh status` inspects the
+   divergence, `bash tools/fork-sync.sh sync` merges `upstream/master`, gates it on the local
+   recorded full gate and pushes `master`. A conflict on a fork-only path keeps the fork
+   version (including fork deletions); other files merge normally. Any other conflict aborts
+   the merge and exits 2 with the file list: it needs manual integration in a separate branch,
+   because auto-keeping the fork side would silently drop upstream work. After a green sync it
+   lists the fork-only commits upstream does not have yet, with the exact commands for their
+   upstream PR. Never land a sync merge through a squash-merged PR: the squash drops the merge
+   ancestry, and every later sync re-merges a phantom upstream delta against a stale base.
+   Upstream commits that touch `.github/workflows/` can only be pushed by the
+   optional `FORK_SYNC_TOKEN` secret (a PAT with repo and workflow scopes):
+   granting the default token the `workflows` permission makes GitHub reject
+   the whole workflow file as invalid, so without the secret such a sync stops
+   at the push (exit 4) until one is set. A PAT push also carries the account
+   identity, so every synced master tip gets a CI run. The script doubles as the
+   reference example for the small, single-purpose shell tools that live in [`tools/`](tools/).
+2. Mirror a merged fork PR to upstream: `bash tools/upstream-mirror.sh mirror <pr-number>`
+   replays the PR's reviewed commits (the merge commit's second parent) on a fresh
+   `upstream/master` and opens a mirror PR in `Apibim-com/BeamCraft` whose head is the replay
+   branch. Commits already upstream drop out as empty cherry-picks; a PR touching only
+   fork-only paths (the sync tooling, the fork icon pipeline) is skipped; any other conflict
+   stops the run for manual resolution — the mirror never auto-merges. The same workflow runs
+   automatically when a PR merges into fork `master` and on `workflow_dispatch` with a PR
+   number. Direct pushes to fork `master` bypass the PR trigger: mirror those by hand.
+3. Gate a branch before it becomes an upstream PR: `bash tools/upstream-pr-gate.sh <head-branch>`
+   fails when the branch is based on a stale `upstream/master` (it prints how many upstream commits
+   are missed) or when its diff deletes files that exist in `upstream/master` — rerun with
+   `--allow-delete <path> ...` listing every path meant to be deleted. On success it prints a short
+   diff summary. The script is read-only: it checks and never pushes, merges or rewrites anything.
+
+Mirrors (forks) of this repository keep their own `master` aligned with this one. This
+repository ships only [`tools/sync.schema.example`](tools/sync.schema.example) — the schema
+of such a sync, given as an example. No runnable sync script is committed here: upstream has
+no write access to any mirror, so sync automation cannot run from here. Keep your script
+inside your mirror and hold it to the schema: merge upstream commits without rewriting them,
+stop on a conflict for a human decision, and run the full recorded gate (`CONTRIBUTING.md` step 3) before committing
+the merge.

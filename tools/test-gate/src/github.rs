@@ -3,9 +3,9 @@
 
 use crate::{
     Result, capture, fail, git,
-    local::{changed_paths, snapshot},
+    local::{scope_for, snapshot},
     read,
-    report::{Os, Report, Scope, cli_paths, from_body, oid, with_report},
+    report::{Os, Report, Scope, from_body, oid, with_report},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -85,15 +85,21 @@ fn tree(root: &Path, sha: &str) -> Result<String> {
 }
 
 fn scope(root: &Path, report: &Report) -> Result<()> {
-    if report.scope == Scope::Cli {
+    if report.scope != Scope::Full {
         ensure_commit(root, &report.base)?;
         ensure_commit(root, &report.commit)?;
-        if !cli_paths(
-            changed_paths(root, &report.base, &report.commit)?
-                .iter()
-                .map(String::as_str),
-        ) {
-            return fail("CLI-only receipt includes changes outside CLI source/tests");
+        git(
+            root,
+            &["merge-base", "--is-ancestor", &report.base, &report.commit],
+        )?;
+        let (allowed, why) = scope_for(
+            root,
+            &report.base,
+            &report.commit,
+            report.ui_independent_reason.as_deref(),
+        );
+        if allowed != report.scope || report.scope_reason.as_deref().is_some_and(|s| s != why) {
+            return fail(format!("receipt scope is ineligible for this diff: {why}"));
         }
     }
     Ok(())
@@ -207,12 +213,16 @@ fn quality_lanes(repo: &str, local: Os) -> Vec<String> {
 pub struct Plan {
     /// Stable hosted-runner labels of the required quality lanes.
     pub oses: Vec<String>,
+    /// Validated selection for CI package checks and test archives.
+    pub scope: Scope,
     /// The selected lane that also runs platform-independent fmt/docs checks.
     pub primary: String,
     /// Local report OS, displayed explicitly in CI summaries.
     pub local_os: crate::report::Os,
     /// Local UI coverage (false for independent CLI verification).
     pub local_ui_tested: bool,
+    /// Local CLI test coverage (false for UI-only verification).
+    pub local_cli_tested: bool,
 }
 
 /// Selects two platforms only after validating the complete local report.
@@ -222,9 +232,11 @@ pub fn select(report: &Report, repo: &str) -> Result<Plan> {
     let primary = oses.first().ok_or("empty CI selection")?.clone();
     Ok(Plan {
         oses,
+        scope: report.scope,
         primary,
         local_os: report.os,
         local_ui_tested: report.ui_tested,
+        local_cli_tested: report.cli_tested,
     })
 }
 
@@ -249,7 +261,7 @@ pub fn verdict(needs: &Value, oses: &[String], event: &str, repo: &str, local: O
     }
     // Repository-specific policy checks (an attribution guard, for example) run as
     // separate workflow files beside this pipeline, so they are not required lanes.
-    // Complete-workspace test execution is the platform track (ci-platform.yml,
+    // Test execution is the platform track (ci-platform.yml,
     // owner decision 2026-11-05): it verifies every integration push and the
     // nightly cadence beside this pipeline instead of waiting inside its wall.
     require(
@@ -279,6 +291,7 @@ pub fn refresh_pr(
     payload: &Value,
     repo: &str,
     oses: &[String],
+    planned_scope: &str,
     local: Os,
 ) -> Result<()> {
     let event_pr = payload.get("pull_request").ok_or("missing PR event")?;
@@ -296,8 +309,9 @@ pub fn refresh_pr(
         field(event_pr, "/head/sha")?,
         repo,
     )?;
-    if selected.local_os != local || selected.oses != oses {
-        return fail("local OS evidence changed during CI");
+    if selected.oses != oses || selected.scope.name() != planned_scope || selected.local_os != local
+    {
+        return fail("local OS or scope evidence changed during CI");
     }
     check_live_base(repo, &current)
 }
@@ -548,6 +562,12 @@ pub fn plan_with(
         }
         if dispatch.is_some() && sha == head {
             report.validate_pr(head, field(&pr, "/base/sha")?, &actual_tree)?;
+        }
+        if event == "push"
+            && report.scope != Scope::Full
+            && payload.get("before").and_then(Value::as_str) != Some(report.base.as_str())
+        {
+            return fail("narrow receipt does not cover the complete integration push");
         }
         scope(root, &report)?;
         if matched.is_some() {

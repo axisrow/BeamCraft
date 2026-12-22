@@ -27,6 +27,11 @@ cargo build --offline -p beamcraft-cli --bins
 - **Units.** Millimetres and radians, right-handed, Z up. Never convert inside a CLI argument.
 - **Real runs only.** Run the real binary for every step and quote the JSON you captured. Never
   invent, paraphrase or simulate output. "It works" means you captured the JSON.
+- **Derive, never assume.** A dimension the source does not show is the start of a calculation,
+  not a guess. Compute it with `beamcraft calc --rule ID --input NAME=VALUE ...` and quote the
+  reply's `basis` and `results`; `calc` with no `--rule` lists the pinned rules. A rule that is
+  not pinned, or a value the standard leaves to the design calculation, is refused with what is
+  missing named: report that as a missing basis, never as permission to assume.
 - **Never crashes.** The CLI does not panic on input. Every refusal is one JSON object with a
   stable `code` and `message` and exit code 2; treat it as the normal error channel and read it.
 - **`--op-id` on every write.** Repeat the same id on a retry: the same id with the same
@@ -35,6 +40,13 @@ cargo build --offline -p beamcraft-cli --bins
   exit 4 or 124 replays without knowing the id it never saw.
 - **Exit codes.** 0 success, 2 input or validation refusal, 3 backend unavailable,
   4 outcome unknown, 124 deadline, 130 cancelled.
+- **Deadlines.** Every command that reads or writes the model takes `--timeout-ms MS` and
+  `--cancel-after-ms MS` (1..120000 and 0..120000). `--timeout-ms` is the budget of each
+  layer-engine operation of the command, 60000 by default. A reply with code `CANCELLED` and a
+  message that names a deadline means the store outgrew that budget; nothing was written.
+  Rerun the same command with the same `--op-id` and `--timeout-ms 120000`. When the message
+  says the option is at its maximum, a larger budget cannot help: build a smaller store or
+  wait for the per-element cost fix.
 - **Approved tasks.** Resolve the repository task and its approved requirements before
   preparing commands. The launcher supplies `BEAMCRAFT_TASK_SPEC` and
   `BEAMCRAFT_TASK_SPEC_SHA256` in every BeamCraft call for the task. For final screenshot

@@ -7,6 +7,7 @@
         string "bim:environment:version" = "1"
         string "bim:environment:title" = "Blank"
         string[] "bim:environment:libraries" = ["profiles.usda"]
+        string[] "bim:environment:fastener-libraries" = ["fasteners.usda"]
         string "bim:environment:presets" = "presets.usda"
         string "bim:environment:template" = "template.usda"
     }

@@ -727,6 +727,43 @@ fn a_conflicting_membership_refuses_the_weld_and_changes_nothing() {
     }
 }
 
+#[test]
+fn a_replay_of_an_older_operation_never_adds_the_amendment_assembly() {
+    let f = Fixture::new();
+    let main = f.named_plate(PART_A, "Gusset");
+    let second = f.named_plate(PART_B, "Flange");
+    // An operation recorded before the amendment: the weld only, no assembly.
+    let op = "019a7bf0-0000-7000-8000-0000006000c1";
+    let mut args = Fixture::weld_args(WELD, &main, &second);
+    args.extend_from_slice(&["--op-id", op]);
+    f.ok("create-weld", &args);
+    assert!(f.assemblies().is_empty());
+    // The same operation replayed under the amendment default (`auto`): the replay wins,
+    // and no assembly is silently added for a weld that was authored without one.
+    let replay = vec![
+        "--name",
+        "W1",
+        "--new-id",
+        WELD,
+        "--main",
+        main.as_str(),
+        "--secondary",
+        second.as_str(),
+        "--size",
+        "6",
+        "--location",
+        "workshop",
+        "--side",
+        "both",
+        "--op-id",
+        op,
+    ];
+    let again = f.ok("create-weld", &replay);
+    assert_eq!(text(&again, "outcome"), "weld_created_replayed");
+    assert!(f.assemblies().is_empty());
+    assert_eq!(f.welds().len(), 1);
+}
+
 fn as_strs(v: &[String]) -> Vec<&str> {
     v.iter().map(String::as_str).collect()
 }

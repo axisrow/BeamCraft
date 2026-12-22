@@ -215,6 +215,7 @@ mod tests {
     /// Three fasteners along `x` at `x = 50, 130, 220`, the bearing face on `z = 0`.
     fn placed() -> BoltGroupPlaced {
         BoltGroupPlaced::from_stored(&StoredPlacement {
+            row_spacings_mm: Vec::new(),
             point1_mm: [0.0; 3],
             point2_mm: [400.0, 0.0, 0.0],
             plane_normal_mm: [0.0, 0.0, 1.0],
@@ -307,6 +308,7 @@ mod tests {
     #[test]
     fn a_group_the_kernel_cannot_place_or_build_is_refused() {
         let stored = StoredPlacement {
+            row_spacings_mm: Vec::new(),
             point1_mm: [0.0; 3],
             point2_mm: [400.0, 0.0, 0.0],
             plane_normal_mm: [0.0, 0.0, 1.0],
@@ -404,6 +406,7 @@ mod tests {
         // washer and with the head's own face where the definition carries none.
         let placed = |washer_under_head: bool| -> BoltGroupPlaced {
             BoltGroupPlaced::from_stored(&StoredPlacement {
+                row_spacings_mm: Vec::new(),
                 point1_mm: [0.0; 3],
                 point2_mm: [400.0, 0.0, 0.0],
                 plane_normal_mm: [0.0, 0.0, 1.0],

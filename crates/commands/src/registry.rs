@@ -30,6 +30,8 @@ pub enum Route {
     Export,
     /// The IFC input study commands, which read a received file and change nothing.
     Ifc,
+    /// `import-ifc`, which turns a received steel IFC file into native members of a store.
+    Import,
     /// The view snapshot commands.
     View,
     /// The named-view session commands.
@@ -38,6 +40,8 @@ pub enum Route {
     Annotation,
     /// The Q03 recorded-input commands.
     Record,
+    /// `calc`, the dimension calculator.
+    Calc,
     /// The history inspection and compaction commands.
     History,
     /// The reference model commands.
@@ -98,6 +102,8 @@ pub enum Route {
     Batch,
     /// `run-script`, which holds one store and runs one script file to the end.
     Script,
+    /// `id-new`, which mints identities and touches no store.
+    Ids,
 }
 
 /// What a command changes.
@@ -142,6 +148,11 @@ pub const COMMON_IDENTITY_OPTIONS: [&str; 5] = [
     "--project-id",
     "--workspace-id",
 ];
+
+/// The control options added to a command that takes them ([`Command::takes_control_options`]):
+/// the budget of each layer-engine operation the command runs, and the delay after which they
+/// are cancelled.
+pub const CONTROL_OPTIONS: [&str; 2] = ["--timeout-ms", "--cancel-after-ms"];
 
 /// Whether a parameter must be given.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -226,6 +237,32 @@ const fn entry(
         access,
         ids,
         params,
+    }
+}
+
+impl Command {
+    /// Whether the command takes [`CONTROL_OPTIONS`]: every command the binary dispatches
+    /// through its command seam, so a command that reads or writes a large model can be given a
+    /// larger budget (`#852`). Not the store-level commands, which list them as ordinary
+    /// parameters with the same bounds; not the coordinator and IFC study commands, which run
+    /// under their own deadlines; not the modes and words that never reach the seam (`session`,
+    /// `run-script`, the batch words, the exports, `commands`) and not `id-new`, which runs no
+    /// layer-engine operation at all.
+    pub const fn takes_control_options(&self) -> bool {
+        !matches!(
+            self.route,
+            Route::Generic
+                | Route::Commands
+                | Route::ExportView
+                | Route::ScreenshotView
+                | Route::Export
+                | Route::Ifc
+                | Route::Coordinator
+                | Route::Session
+                | Route::Batch
+                | Route::Script
+                | Route::Ids
+        )
     }
 }
 
@@ -458,6 +495,9 @@ pub const COMMANDS: &[Command] = &[
             opt("--library", "FILE"),
             opt("--environment", "FILE"),
             opt("--designation", "TEXT"),
+            // `--op-id` without the other four defaults: the operation is the replay key of
+            // the definition inside a batch script, so a retried script re-mints nothing.
+            opt("--op-id", "UUID"),
             opt("--revision-id", "UUID"),
             opt("--actor-id", "UUID"),
             opt("--project-id", "UUID"),
@@ -500,6 +540,7 @@ pub const COMMANDS: &[Command] = &[
             opt("--mass-per-meter-kg", "N"),
             opt("--surface-per-meter-m2", "N"),
             opt("--name", "TEXT"),
+            opt("--op-id", "UUID"),
             opt("--revision-id", "UUID"),
             opt("--actor-id", "UUID"),
             opt("--project-id", "UUID"),
@@ -517,6 +558,7 @@ pub const COMMANDS: &[Command] = &[
             req("--fastener-library", "FILE"),
             req("--designation", "TEXT"),
             opt("--name", "TEXT"),
+            opt("--op-id", "UUID"),
             opt("--revision-id", "UUID"),
             opt("--actor-id", "UUID"),
             opt("--project-id", "UUID"),
@@ -1021,12 +1063,12 @@ pub const COMMANDS: &[Command] = &[
         Ids::Common,
         &[
             req("--store", "ROOT"),
-            req("--id", "UUID"),
+            req("--id", "UUID[,UUID...]"),
             opt("--name", "TEXT"),
             opt("--offset", "X,Y,Z"),
             opt("--copy-from", "X,Y,Z"),
             opt("--copy-to", "X,Y,Z"),
-            opt("--new-id", "UUID"),
+            opt("--new-id", "UUID[,UUID...]"),
             opt("--new-axis-ids", "UUID,UUID,..."),
         ],
     ),
@@ -1397,18 +1439,21 @@ pub const COMMANDS: &[Command] = &[
         &[
             req("--store", "ROOT"),
             req("--name", "TEXT"),
-            req("--parts", "UUID,UUID,..."),
+            req("--parts", "UUID[,UUID...]"),
             opt("--fastener-library", "FILE"),
             one(1, "--fastener-digest", "SHA256"),
             one(1, "--designation", "TEXT"),
+            one(1, "--hole-diameter", "MM"),
             req("--point1", "X,Y,Z"),
             req("--point2", "X,Y,Z"),
             req("--plane-normal", "X,Y,Z"),
             opt("--rotation-deg", "DEG"),
             opt("--on-plane", "MM"),
             opt("--depth", "MM"),
+            opt("--cut-depth", "MM|auto"),
             req("--offset-start", "MM"),
             opt("--spacings", "MM,MM,..."),
+            opt("--row-spacings", "MM,MM,...|none"),
             opt("--count", "N"),
             opt("--pitch", "MM"),
             opt("--offset-end", "MM"),
@@ -1416,8 +1461,11 @@ pub const COMMANDS: &[Command] = &[
             opt("--washer-under-nut", "true|false"),
             opt("--length-mode", "auto|fixed"),
             opt("--length", "MM"),
-            opt("--hole-mode", "generate|none"),
+            opt("--hole-mode", "generate|only|none"),
             opt("--hole-clearance", "MM"),
+            opt("--hole-type", "round|slotted"),
+            opt("--slot-length", "MM"),
+            opt("--slot-axis", "x|y"),
             opt("--new-id", "UUID"),
         ],
     ),
@@ -1431,7 +1479,7 @@ pub const COMMANDS: &[Command] = &[
             req("--store", "ROOT"),
             req("--target", "UUID"),
             opt("--name", "TEXT"),
-            opt("--parts", "UUID,UUID,..."),
+            opt("--parts", "UUID[,UUID...]"),
             opt("--fastener-library", "FILE"),
             opt("--fastener-digest", "SHA256"),
             opt("--designation", "TEXT"),
@@ -1441,8 +1489,10 @@ pub const COMMANDS: &[Command] = &[
             opt("--rotation-deg", "DEG"),
             opt("--on-plane", "MM"),
             opt("--depth", "MM"),
+            opt("--cut-depth", "MM|auto"),
             opt("--offset-start", "MM"),
             opt("--spacings", "MM,MM,..."),
+            opt("--row-spacings", "MM,MM,...|none"),
             opt("--count", "N"),
             opt("--pitch", "MM"),
             opt("--offset-end", "MM"),
@@ -1450,8 +1500,12 @@ pub const COMMANDS: &[Command] = &[
             opt("--washer-under-nut", "true|false"),
             opt("--length-mode", "auto|fixed"),
             opt("--length", "MM"),
-            opt("--hole-mode", "generate|none"),
+            opt("--hole-mode", "generate|only|none"),
             opt("--hole-clearance", "MM"),
+            opt("--hole-diameter", "MM"),
+            opt("--hole-type", "round|slotted"),
+            opt("--slot-length", "MM"),
+            opt("--slot-axis", "x|y"),
             opt("--repin", "true"),
         ],
     ),
@@ -1583,17 +1637,24 @@ pub const COMMANDS: &[Command] = &[
         "coordination",
         "connect-project",
         Access::Write,
-        Ids::Common,
+        // Issue 855: the project and workspace identities are the command's required
+        // parameters, not optional common ids.
+        Ids::None,
         &[
             req("--store", "ROOT"),
             req("--source-store", "ROOT"),
             req("--source-project", "UUID"),
             req("--source-revision", "UUID"),
             req("--label", "TEXT"),
+            req("--project-id", "UUID"),
+            req("--workspace-id", "UUID"),
             opt("--scope", "whole|CODE"),
             opt("--connection-id", "UUID"),
             opt("--translation", "X,Y,Z"),
             opt("--orientation", "X,Y,Z,W"),
+            opt("--op-id", "UUID"),
+            opt("--revision-id", "UUID"),
+            opt("--actor-id", "UUID"),
         ],
     ),
     entry(
@@ -1949,6 +2010,35 @@ pub const COMMANDS: &[Command] = &[
         Access::Read,
         Ids::None,
         &[req("--source", "FILE")],
+    ),
+    entry(
+        Route::Ifc,
+        "ifc",
+        "ifc-convert",
+        Access::Write,
+        Ids::None,
+        &[
+            req("--source", "FILE"),
+            req("--output", "FILE"),
+            opt("--overwrite", ""),
+        ],
+    ),
+    entry(
+        Route::Import,
+        "ifc",
+        "import-ifc",
+        Access::Write,
+        Ids::Common,
+        &[
+            req("--source", "FILE"),
+            opt("--store", "ROOT"),
+            opt("--parent", "DIR"),
+            opt("--name", "TEXT"),
+            opt("--library", "FILE"),
+            opt("--environment", "FILE"),
+            opt("--user-library", "FILE"),
+            opt("--config-dir", "DIR"),
+        ],
     ),
     entry(
         Route::Numbering,
@@ -2384,6 +2474,19 @@ pub const COMMANDS: &[Command] = &[
         &[req("--store", "ROOT")],
     ),
     entry(
+        Route::Calc,
+        "calc",
+        "calc",
+        Access::Read,
+        Ids::None,
+        &[
+            opt("--rule", "ID"),
+            opt("--input", "NAME=NUMBER|X,Y,Z|TOKEN"),
+            opt("--store", "ROOT"),
+            opt("--profile", "NAME"),
+        ],
+    ),
+    entry(
         Route::Record,
         "record",
         "record-create",
@@ -2392,7 +2495,10 @@ pub const COMMANDS: &[Command] = &[
         &[
             req("--store", "ROOT"),
             req("--name", "TEXT"),
-            req("--kind", "joint_intent|gap_requirement|corner_cut"),
+            req(
+                "--kind",
+                "joint_intent|gap_requirement|corner_cut|derived_requirement",
+            ),
             req("--new-id", "UUID"),
             opt("--scope", "UUID,UUID,..."),
             opt("--connection", "UUID:WELD|CONTACT:UUID"),
@@ -2403,11 +2509,17 @@ pub const COMMANDS: &[Command] = &[
             opt("--gap-tolerance", "MM"),
             opt("--target", "UUID"),
             opt("--neighbours", "UUID,UUID"),
-            opt("--required-mm", "MM"),
+            opt("--required-mm", "MM|X,Y,Z"),
             opt("--tolerance-mm", "MM"),
             opt("--upper-bound-mm", "MM"),
             opt("--upper-bound-tolerance-mm", "MM"),
             opt("--purpose", "clearance|access"),
+            opt("--axis", "x|y|z"),
+            opt("--measure", "axis-start|axis-end|top|underside"),
+            opt("--rule", "ID"),
+            opt("--input", "NAME=VALUE"),
+            opt("--result", "NAME"),
+            opt("--read-from", "TEXT"),
         ],
     ),
     entry(
@@ -2721,6 +2833,9 @@ pub const COMMANDS: &[Command] = &[
             req("--anchor-b", "FEATURE_ID"),
             opt("--name", "TEXT"),
             opt("--view-title", "TEXT"),
+            opt("--subject", "UUID"),
+            opt("--views-file", "FILE"),
+            opt("--view", "SELECTOR"),
             opt("--plane", "front|top|right"),
             opt("--scale", "N"),
             opt("--origin", "X,Y"),
@@ -2749,6 +2864,9 @@ pub const COMMANDS: &[Command] = &[
             req("--anchor-b", "FEATURE_ID"),
             opt("--name", "TEXT"),
             opt("--view-title", "TEXT"),
+            opt("--subject", "UUID"),
+            opt("--views-file", "FILE"),
+            opt("--view", "SELECTOR"),
             opt("--plane", "front|top|right"),
             opt("--scale", "N"),
             opt("--origin", "X,Y"),
@@ -2850,6 +2968,8 @@ pub const COMMANDS: &[Command] = &[
             req("--out", "FILE"),
             opt("--format", "svg|pdf"),
             opt("--sheet", "a4|a3|a2|a1|a0"),
+            opt("--font", "liberation|arial"),
+            opt("--config-dir", "DIR"),
         ],
     ),
     entry(
@@ -2864,6 +2984,8 @@ pub const COMMANDS: &[Command] = &[
             opt("--sheet", "a4|a3|a2|a1|a0"),
             opt("--printer", "NAME"),
             opt("--dry-run", "true|false"),
+            opt("--font", "liberation|arial"),
+            opt("--config-dir", "DIR"),
         ],
     ),
     entry(
@@ -2949,6 +3071,14 @@ pub const COMMANDS: &[Command] = &[
             opt("--atomic-base", "SHA256"),
         ],
     ),
+    entry(
+        Route::Ids,
+        "ids",
+        "id-new",
+        Access::Read,
+        Ids::None,
+        &[opt("--count", "N")],
+    ),
 ];
 
 /// The adapter that runs `word`, or `None` when it is not a registered command.
@@ -2969,7 +3099,8 @@ fn usage_item(param: &Param) -> String {
 }
 
 /// The usage items of a command: required options, then each one-of group as `(--a X | --b Y)`,
-/// then optional options in brackets, then the common identity options when it takes them.
+/// then optional options in brackets, then the common identity options and the control options
+/// when it takes them.
 fn usage_items(command: &Command) -> Vec<String> {
     let mut items: Vec<String> = command
         .params
@@ -3010,6 +3141,9 @@ fn usage_items(command: &Command) -> Vec<String> {
                 .map(|name| format!("[{name} UUID]")),
         );
     }
+    if command.takes_control_options() {
+        items.extend(CONTROL_OPTIONS.iter().map(|name| format!("[{name} MS]")));
+    }
     items
 }
 
@@ -3041,11 +3175,17 @@ pub fn reference_markdown() -> String {
         "# BeamCraft CLI command reference\n\n\
          Generated from `src/registry.rs`; do not edit. Regenerate it with\n\
          `BEAMCRAFT_BLESS=1 cargo test -p beamcraft-cli --test cli registry::the_reference_is_current`.\n\n\
-         A command is `beamcraft COMMAND --option VALUE ...`. In a usage line an option written bare is\n\
+         A command is `beamcraft COMMAND --option VALUE ...`; an option may also be written\n\
+         `--option=VALUE`, which every transport expands into the same pair before it parses.\n\
+         In a usage line an option written bare is\n\
          required, `[--option VALUE]` is optional, and `(--a X | --b Y)` means exactly one of them is\n\
          required. A rule that links optional options (for example `--width` with `--length`) is in\n\
          the family help, `beamcraft --help`, and in the refusal. `read` commands change nothing\n\
-         persistent; `write` commands change the store, the settings, a library or an output file.\n",
+         persistent; `write` commands change the store, the settings, a library or an output file.\n\
+         A usage line that ends in `[--timeout-ms MS] [--cancel-after-ms MS]` takes a control:\n\
+         `--timeout-ms` is the budget of each layer-engine operation the command runs (1..120000,\n\
+         60000 by default) and `--cancel-after-ms` the delay after which they are cancelled\n\
+         (0..120000). A command that runs no such operation is not bounded by them.\n",
     );
     let mut family = "";
     for command in COMMANDS {
@@ -3080,17 +3220,23 @@ fn param_json(param: &Param) -> Json {
     ])
 }
 
-/// Every option the command takes: its own, then the common identity options when it has them.
+/// Every option the command takes: its own, then the common identity options and the control
+/// options when it has them.
 fn parameters(command: &Command) -> Vec<Json> {
     let identity = match command.ids {
         Ids::None => &[][..],
         Ids::Common => &COMMON_IDENTITY_OPTIONS[..],
+    };
+    let control = match command.takes_control_options() {
+        true => &CONTROL_OPTIONS[..],
+        false => &[][..],
     };
     command
         .params
         .iter()
         .map(param_json)
         .chain(identity.iter().map(|name| param_json(&opt(name, "UUID"))))
+        .chain(control.iter().map(|name| param_json(&opt(name, "MS"))))
         .collect()
 }
 
@@ -3194,6 +3340,42 @@ mod tests {
                 let members = c.params.iter().filter(|p| p.need == Need::OneOf(g)).count();
                 assert!(members >= 2, "{}: group {g} has one member", c.name);
             }
+        }
+    }
+
+    #[test]
+    fn the_control_options_belong_to_the_dispatched_commands() {
+        let takes = |name: &str| {
+            COMMANDS
+                .iter()
+                .find(|c| c.name == name)
+                .map(Command::takes_control_options)
+        };
+        for name in ["create-member", "array-linear", "inspect-elements"] {
+            assert_eq!(takes(name), Some(true), "{name}");
+        }
+        for name in [
+            "commit-revision",
+            "session",
+            "run-script",
+            "batch-commit",
+            "export-ifc",
+            "ifc-convert",
+            "serve-coordinator",
+        ] {
+            assert_eq!(takes(name), Some(false), "{name}");
+        }
+        // A command that lists them as its own does not take them through the seam as well.
+        for command in COMMANDS {
+            let own = command
+                .params
+                .iter()
+                .any(|p| CONTROL_OPTIONS.contains(&p.name));
+            assert!(
+                !(command.takes_control_options() && own),
+                "{}",
+                command.name
+            );
         }
     }
 }
