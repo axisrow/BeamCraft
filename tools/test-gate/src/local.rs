@@ -666,8 +666,8 @@ pub fn check(
         .and_then(|output| read(&output.join("junit.xml")).ok())
         .and_then(|text| budget_kills(&text).ok())
         .unwrap_or((0, 0));
-    // Tests killed at their budget with none failing on its own died of the machine when swap
-    // was over its ceiling. That is memory pressure, not a failing change, and only while the
+    // Tests killed at their budget with none failing on its own died of the machine when memory
+    // was over a ceiling. That is memory pressure, not a failing change, and only while the
     // tests are the one stage that failed: a lint or a broken doc beside the kills is a real
     // failure that a re-run would meet again.
     let failed_stages: Vec<&str> = report
@@ -676,12 +676,11 @@ pub fn check(
         .filter(|stage| stage.exit_code != 0)
         .map(|stage| stage.name.as_str())
         .collect();
-    let swap = peak.get();
     let pressure = verdict.is_err()
         && failed_stages == ["tests"]
         && killed > 0
         && failed == 0
-        && swap >= admission.swap;
+        && peak.over(admission);
     if let (Some(slot), Some(output)) = (&mut slot, path.parent()) {
         let gate_ms = report
             .stages
@@ -690,13 +689,20 @@ pub fn check(
         let slow = read(&output.join("junit.xml"))
             .and_then(|text| slow_tests(&text, queue::SLOW_TEST))
             .unwrap_or_default();
-        slot.record(report.scope, gate_ms, slow, verdict.is_ok(), swap, pressure);
+        slot.record(
+            report.scope,
+            gate_ms,
+            slow,
+            verdict.is_ok(),
+            &peak,
+            pressure,
+        );
     }
     if pressure {
         return fail(format!(
-            "memory pressure: {killed} test(s) were killed at their budget and none failed on its own, while swap in use peaked at {} over the {} ceiling. The change is untested: record the gate again on a calm machine",
-            queue::size(swap),
-            queue::size(admission.swap)
+            "memory pressure: {killed} test(s) were killed at their budget and none failed on its own, while memory peaked at compressor {} and swap {}. The change is untested: record the gate again on a calm machine",
+            queue::size(peak.peaks().0),
+            queue::size(peak.peaks().1)
         ));
     }
     verdict?;
