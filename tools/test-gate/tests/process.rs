@@ -516,6 +516,20 @@ fn initial_commit(root: &Path) -> String {
     git(root, &["rev-parse", "HEAD"])
 }
 
+/// One fresh empty configuration directory per test process: the recorded gate refuses
+/// to read the user's real application config, so every fixture gate gets an isolated
+/// one (issue 841).
+fn fixture_config_dir() -> PathBuf {
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir =
+            std::env::temp_dir().join(format!("beamcraft-gate-config-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    })
+    .clone()
+}
+
 fn gate(root: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_beamcraft-test-gate"));
     cmd.current_dir(root)
@@ -523,7 +537,8 @@ fn gate(root: &Path) -> Command {
         .env_remove("BEAMCRAFT_GATE_QUEUE_STALE_SECS")
         .env_remove("BEAMCRAFT_THEME")
         .env("CARGO_TARGET_DIR", root.join("target"))
-        .env("XDG_CACHE_HOME", root.join("target/cache"));
+        .env("XDG_CACHE_HOME", root.join("target/cache"))
+        .env("BEAMCRAFT_CONFIG_DIR", fixture_config_dir());
     cmd
 }
 
@@ -742,7 +757,8 @@ fn cli_gate_runs_real_tests_and_doctests_without_building_the_ui() {
         // A ceiling set for an enclosing gate reaches this fixture gate through the environment.
         .env_remove("BEAMCRAFT_GATE_MAX_JOBS")
         .env("CARGO_TARGET_DIR", root.join("target"))
-        .env("XDG_CACHE_HOME", temp.0.join("cache"));
+        .env("XDG_CACHE_HOME", temp.0.join("cache"))
+        .env("BEAMCRAFT_CONFIG_DIR", fixture_config_dir());
     let result = process::run("cli-gate", &mut cmd, &temp.0, Duration::from_secs(180)).unwrap();
     let stderr = std::fs::read_to_string(temp.0.join("cli-gate.stderr.log")).unwrap();
     assert_eq!(result.exit_code, 0, "{stderr}");
@@ -800,7 +816,8 @@ fn cli_gate_runs_real_tests_and_doctests_without_building_the_ui() {
         .env("BEAMCRAFT_GATE_MAX_JOBS", "2")
         .env_remove("BEAMCRAFT_GATE_QUEUE_STALE_SECS")
         .env("CARGO_TARGET_DIR", root.join("target"))
-        .env("XDG_CACHE_HOME", temp.0.join("cache"));
+        .env("XDG_CACHE_HOME", temp.0.join("cache"))
+        .env("BEAMCRAFT_CONFIG_DIR", fixture_config_dir());
     let failed = process::run("mutated-gate", &mut cmd, &temp.0, Duration::from_secs(180)).unwrap();
     assert_ne!(failed.exit_code, 0);
     let queue = temp.0.join("cache/.beamcraft-test-gate/queue");
@@ -919,7 +936,8 @@ fn a_cli_gate_passes_vacuously_when_the_package_has_no_library_target() {
             "target/run/report.json",
         ])
         .env("CARGO_TARGET_DIR", root.join("target"))
-        .env("XDG_CACHE_HOME", temp.0.join("cache"));
+        .env("XDG_CACHE_HOME", temp.0.join("cache"))
+        .env("BEAMCRAFT_CONFIG_DIR", fixture_config_dir());
     let result = process::run("cli-gate", &mut cmd, &temp.0, Duration::from_secs(180)).unwrap();
     let stderr = std::fs::read_to_string(temp.0.join("cli-gate.stderr.log")).unwrap();
     assert_eq!(result.exit_code, 0, "{stderr}");
@@ -933,4 +951,80 @@ fn a_cli_gate_passes_vacuously_when_the_package_has_no_library_target() {
     assert_eq!(report.executed_tests, 2);
     let refusal = std::fs::read_to_string(root.join("target/run/doctests.stderr.log")).unwrap();
     assert!(local::no_library_targets(&refusal), "{refusal}");
+}
+
+#[test]
+fn a_gate_without_config_isolation_refuses_rather_than_read_the_real_config() {
+    let temp = Temp::new();
+    let root = temp.0.join("repo");
+    std::fs::create_dir(&root).unwrap();
+    write(&root, "README.md", "config isolation fixture\n");
+    write(&root, ".gitignore", "/target\n");
+    git(&root, &["init", "-b", "master"]);
+    git(&root, &["config", "user.name", "Gate test"]);
+    git(&root, &["config", "user.email", "gate@example.invalid"]);
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-m", "initial fixture"]);
+    let base = git(&root, &["rev-parse", "HEAD"]);
+    // A fake home whose platform default configuration exists: the shape of the
+    // owner's machine, fabricated per platform so every OS runs this refusal.
+    let home = temp.0.join("home");
+    let roaming = home.join("AppData/Roaming");
+    for dir in [
+        home.join("Library/Application Support/BeamCraft"),
+        roaming.join("BeamCraft"),
+        home.join(".config/beamcraft"),
+    ] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let shape = [
+        "check",
+        "--scope",
+        "full",
+        "--base",
+        &base,
+        "--report",
+        "target/refused/report.json",
+    ];
+    let refused = gate(&root)
+        .args(shape)
+        .env("HOME", &home)
+        .env("APPDATA", &roaming)
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("BEAMCRAFT_CONFIG_DIR")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("must not read the real application config"),
+        "{stderr}"
+    );
+    assert!(
+        !root.join("target/refused").exists(),
+        "a refusal writes no report"
+    );
+    // The isolation itself is the fix: the same gate walks past the refusal and
+    // fails later on this manifest-less fixture's own terms.
+    let isolated = gate(&root)
+        .args([
+            "check",
+            "--scope",
+            "full",
+            "--base",
+            &base,
+            "--report",
+            "target/isolated/report.json",
+        ])
+        .env("HOME", &home)
+        .env("APPDATA", &roaming)
+        .env_remove("XDG_CONFIG_HOME")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&isolated.stderr);
+    assert!(!isolated.status.success(), "{stderr}");
+    assert!(
+        !stderr.contains("must not read the real application config"),
+        "{stderr}"
+    );
 }

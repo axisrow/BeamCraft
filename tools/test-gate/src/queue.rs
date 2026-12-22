@@ -35,6 +35,10 @@ const PROBES: u8 = 3;
 const APART: Duration = Duration::from_secs(30);
 /// A binary gigabyte.
 const GIB: u64 = 1 << 30;
+/// Queue exits of one kind kept for the `--list` tail.
+const DEPARTURES: usize = 5;
+/// Longest stored and shown session label. It is display provenance, never a key.
+const SESSION_CAP: usize = 64;
 /// The run log inside the queue directory.
 const RUNS: &str = "runs.log";
 
@@ -395,6 +399,11 @@ pub struct Request {
     /// Wall time of admission, present only for a running gate.
     #[serde(default)]
     pub started_ms: Option<u64>,
+    /// Optional display-only session label, never an ownership key: the OS lease
+    /// proves ownership and queue identity stays root plus creation time ([issue
+    /// #841](https://github.com/axisrow/BeamCraft/issues/841)).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
 }
 
 /// One finished gate through the queue, a line of the run log.
@@ -427,6 +436,42 @@ pub struct Run {
     /// the ceiling.
     #[serde(default)]
     pub memory_pressure: bool,
+}
+
+/// Why a request left the queue without becoming a finished gate. The vocabulary is
+/// deliberately open: a later exit kind joins without changing any reader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Exit {
+    /// The command or its owner gave the place up.
+    Released,
+    /// The heartbeat went silent past the stale ceiling.
+    Expired,
+    /// The OS lease was free although the file still looked live.
+    LostLease,
+}
+impl Exit {
+    fn name(self) -> &'static str {
+        match self {
+            Exit::Released => "released",
+            Exit::Expired => "expired reservation",
+            Exit::LostLease => "lost lease",
+        }
+    }
+}
+
+/// One queue exit without a finished gate, a line of the run log: waiters read why a
+/// request vanished instead of asking ([issue #841](https://github.com/axisrow/BeamCraft/issues/841)).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Departure {
+    /// Wall-clock milliseconds when the request left the queue.
+    pub ended_ms: u64,
+    /// Branch the request was waiting for.
+    pub label: String,
+    /// Why it left.
+    pub exit: Exit,
+    /// Wall-clock milliseconds when the request was created.
+    pub created_ms: u64,
 }
 
 struct Entry {
@@ -568,10 +613,22 @@ fn scan(dir: &Path, prune: Option<Duration>) -> Result<Vec<Entry>> {
             path,
             request,
         };
-        if let Some(stale) = prune
-            && !leased(&entry.path)?.unwrap_or(entry.age <= stale)
-        {
-            remove(&entry.path)?;
+        if let Some(stale) = prune {
+            let lease = leased(&entry.path)?;
+            if !lease.unwrap_or(entry.age <= stale) {
+                depart(
+                    dir,
+                    &entry.request,
+                    if lease.is_some() {
+                        Exit::LostLease
+                    } else {
+                        Exit::Expired
+                    },
+                );
+                remove(&entry.path)?;
+            } else {
+                live.push(entry);
+            }
         } else {
             live.push(entry);
         }
@@ -636,20 +693,75 @@ pub fn warnings(run: &Run, norm: Option<Duration>) -> Vec<String> {
     warnings
 }
 
-fn log(dir: &Path, run: &Run) -> Result<()> {
+/// Appends one whole line to the run log in a single write. Concurrent appenders —
+/// a finished gate under the heavy lock, a prune or release under queue.lock — must
+/// never interleave: two glued JSON lines would lose both entries from the evidence.
+fn append_line(dir: &Path, mut line: String) -> std::io::Result<()> {
     use std::io::Write;
-    let mut file = std::fs::OpenOptions::new()
+    line.push('\n');
+    std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(dir.join(RUNS))?;
-    writeln!(file, "{}", serde_json::to_string(run)?)?;
+        .open(dir.join(RUNS))
+        .and_then(|mut file| file.write_all(line.as_bytes()))
+}
+
+fn log(dir: &Path, run: &Run) -> Result<()> {
+    append_line(dir, serde_json::to_string(run)?)?;
     Ok(())
+}
+
+/// Appends a queue exit to the run log, best effort: the departure is evidence for the
+/// other waiters, never a condition any queue command depends on.
+fn depart(dir: &Path, request: &Request, exit: Exit) {
+    let Ok(ended_ms) = now_ms() else {
+        return;
+    };
+    let line = Departure {
+        ended_ms,
+        label: request.label.clone(),
+        exit,
+        created_ms: request.created_ms,
+    };
+    let Ok(text) = serde_json::to_string(&line) else {
+        return;
+    };
+    let _ = append_line(dir, text);
+}
+
+/// The most recent queue exits, newest first, up to `limit`.
+fn departures(dir: &Path, limit: usize) -> Vec<Departure> {
+    let Ok(text) = read(&dir.join(RUNS)) else {
+        return Vec::new();
+    };
+    text.lines()
+        .rev()
+        .filter_map(|line| serde_json::from_str::<Departure>(line).ok())
+        .take(limit)
+        .collect()
+}
+
+/// Who a request belongs to: branch, short worktree name and the optional session
+/// label. The session label is provenance for people ([issue #841](https://github.com/axisrow/BeamCraft/issues/841));
+/// ownership stays with the OS lease, never with an environment value.
+fn who(request: &Request) -> String {
+    let worktree = Path::new(&request.root).file_name().map_or_else(
+        || request.root.clone(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    match &request.session {
+        Some(session) => {
+            let session: String = session.chars().take(SESSION_CAP).collect();
+            format!("{} ({}, session {session})", request.label, worktree)
+        }
+        None => format!("{} ({})", request.label, worktree),
+    }
 }
 
 fn headline(entries: &[Entry], mine: Option<usize>, per_gate: Duration) -> String {
     let owner = entries.iter().find(|e| e.request.state == Running);
     let status = match owner {
-        Some(e) => format!("running: {}, heartbeat {}", e.request.label, ago(e.age)),
+        Some(e) => format!("running: {}, heartbeat {}", who(&e.request), ago(e.age)),
         None => "no queued gate running".into(),
     };
     let position = match mine {
@@ -727,7 +839,20 @@ pub fn listing(dir: &Path, root: Option<&str>, stale: Duration) -> Result<String
         let number = index + 1;
         lines.push(format!(
             "  #{number}  {}  {detail}{stale_note}{yours}",
-            r.label
+            who(r)
+        ));
+    }
+    for departure in departures(dir, DEPARTURES) {
+        lines.push(format!(
+            "  - {}: {} (waited {}, {} ago)",
+            departure.exit.name(),
+            departure.label,
+            ago(Duration::from_millis(
+                departure.ended_ms.saturating_sub(departure.created_ms)
+            )),
+            ago(Duration::from_millis(
+                now.saturating_sub(departure.ended_ms)
+            )),
         ));
     }
     Ok(lines.join("\n"))
@@ -775,11 +900,16 @@ pub fn reserve(dir: &Path, root: &Path, stale: Duration) -> Result<PathBuf> {
         let prev = last.request.created_ms;
         created_ms = created_ms.max(prev.checked_add(1).ok_or("queue timestamp overflow")?);
     }
+    let session = std::env::var("AO_SESSION_ID")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| value.trim().chars().take(SESSION_CAP).collect::<String>());
     let path = dir.join(format!("{created_ms}-{}.json", std::process::id()));
     let request = Request {
         root,
         label,
         created_ms,
+        session,
         ..Request::default()
     };
     write(&path, &request)?;
@@ -795,6 +925,7 @@ pub fn release(dir: &Path, root: &str, stale: Duration) -> Result<()> {
             if mine.request.state == Running {
                 return fail("a gate owns this slot; stop that command before leaving the queue");
             }
+            depart(dir, &mine.request, Exit::Released);
             remove(&mine.path)?;
         }
     }
@@ -988,6 +1119,11 @@ impl Drop for Ticket {
             && let Ok(current) = serde_json::from_str::<Request>(&text)
             && current.pid == self.request.pid
         {
+            // A finished gate already tells its story in the run log; only a place
+            // given up before admission needs the release line.
+            if self.request.state != Running {
+                depart(&self.dir, &self.request, Exit::Released);
+            }
             let _ = self.lease.unlock();
             let _ = remove(&self.path);
         }
@@ -1306,6 +1442,7 @@ mod tests {
                 let mut cmd = Command::new(std::env::current_exe()?);
                 cmd.args(["--exact", "queue::tests::scheduled_cli", "--nocapture"])
                     .env("XDG_CACHE_HOME", &tmp)
+                    .env("BEAMCRAFT_CONFIG_DIR", tmp.join("gate-config"))
                     .env_remove("BEAMCRAFT_GATE_QUEUE_STALE_SECS")
                     .env("GATE_TEST_CLOCK", role)
                     .current_dir(root);
@@ -1348,7 +1485,10 @@ mod tests {
                 b.advance(21599, "waiting");
                 b.advance(21600, "exit"); // 06:00
                 assert!(!tmp.join("blocked-blocked/target").exists());
-                assert!(!dir.join(RUNS).exists());
+                // A cancelled reservation leaves its release in the log, never a run.
+                let log = std::fs::read_to_string(dir.join(RUNS))?;
+                assert!(log.contains("\"exit\":\"released\""), "{log}");
+                assert!(!log.contains("\"ok\""), "{log}");
             }
             assert_eq!(snapshot()[0].path, ticket.path);
             assert_eq!(snapshot()[0].request.created_ms, ticket.request.created_ms);

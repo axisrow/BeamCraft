@@ -88,6 +88,10 @@ fn command(root: &Path, args: &[&str]) -> Command {
     cmd.current_dir(root)
         .args(args)
         .env("XDG_CACHE_HOME", root.parent().unwrap())
+        .env(
+            "BEAMCRAFT_CONFIG_DIR",
+            root.parent().unwrap().join("gate-config"),
+        )
         .env_remove("AO_SESSION_ID")
         .env_remove("GITHUB_ACTIONS")
         .env_remove("BEAMCRAFT_GATE_QUEUE_STALE_SECS")
@@ -164,7 +168,7 @@ fn order_and_eta_use_occupancy_only_not_historical_load_wait() {
     }
     let list = || queue::listing(dir, Some("c"), TTL).unwrap();
     assert!(list().contains("position 2, eta ~24m"));
-    assert!(list().contains("#2  b  ready"));
+    assert!(list().contains("#2  b (b)  ready"));
     let mut log = File::create(dir.join("runs.log")).unwrap();
     let mut append = |held_ms, wait_ms, scope, ok| {
         let r = Run {
@@ -221,6 +225,50 @@ fn listing_never_reaps_and_an_active_lease_survives_sleep() {
 }
 
 #[test]
+fn exits_leave_reasons_in_the_log_and_labels_are_provenance_only() {
+    let temp = Temp::new();
+    let dir = temp.0.join("queue");
+    place(&dir, &request("stale", 1), TTL * 2);
+    let mut crashed = request("crashed", 2);
+    crashed.pid = Some(1);
+    let lost = place(&dir, &crashed, Duration::ZERO);
+    File::create(lost.with_extension("lease")).unwrap();
+    let live = place(&dir, &request("live", 3), Duration::ZERO);
+    let ticket = queue::Ticket::wait(&dir, "live", &live, TTL).unwrap();
+    let view = queue::listing(&dir, None, TTL).unwrap();
+    assert!(view.contains("expired reservation: stale"), "{view}");
+    assert!(view.contains("lost lease: crashed"), "{view}");
+    drop(ticket);
+    let log = fs::read_to_string(dir.join("runs.log")).unwrap();
+    let exits: Vec<String> = log
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter_map(|value| {
+            value
+                .get("exit")
+                .and_then(|exit| exit.as_str())
+                .map(str::to_owned)
+        })
+        .collect();
+    assert!(exits.iter().any(|exit| exit == "expired"), "{exits:?}");
+    assert!(exits.iter().any(|exit| exit == "lost_lease"), "{exits:?}");
+    assert!(exits.iter().any(|exit| exit == "released"), "{exits:?}");
+
+    let plain = repo(&temp.0, "labeled");
+    let mut join = command(&plain, &["queue"]);
+    join.env("AO_SESSION_ID", "worker-498");
+    assert!(join.output().unwrap().status.success());
+    let view = queue(&plain, "--list");
+    assert!(view.contains("session worker-498"), "{view}");
+    assert!(view.contains("labeled (labeled"), "{view}");
+    // A different session releases the place: the label never became an ownership key.
+    let mut leave = command(&plain, &["queue", "--release"]);
+    leave.env("AO_SESSION_ID", "someone-else");
+    assert!(leave.output().unwrap().status.success());
+    assert_eq!(json_files(&dir), 0);
+}
+
+#[test]
 fn the_first_writer_after_a_crash_releases_the_lost_lease() {
     let temp = Temp::new();
     let dir = temp.0.join("queue");
@@ -264,7 +312,7 @@ fn unreadable_and_foreign_files_do_not_break_the_queue() {
     fs::write(dir.join("2-2.json"), "{\"nonsense\":true}").unwrap();
     let good = place(&dir, &request("/w/good", 3000), Duration::ZERO);
     let view = queue::listing(&dir, None, TTL).unwrap();
-    assert!(view.contains("good  queued"));
+    assert!(view.contains("/w/good (good)  queued"), "{view}");
     assert!(dir.join("1-1.json").exists());
     queue::release(&dir, "absent", TTL).unwrap();
     assert!(good.exists());
@@ -574,7 +622,7 @@ fn reservations_report_position_but_cannot_block_a_ready_check() {
     assert!(queue(&a, "--list").contains("0 request"));
     assert!(!dir.exists());
     assert!(queue(&a, "").contains("position 0"));
-    assert!(queue(&b, "--list").contains("alice  queued"));
+    assert!(queue(&b, "--list").contains("alice (alice)  queued"));
     assert_eq!(json_files(&dir), 1);
     assert!(queue(&b, "").contains("position 1"));
     let log = refused(command(&b, WAIT).output().unwrap(), REFUSAL);
@@ -717,6 +765,9 @@ fn cancelling_a_ready_ticket_never_evicts_the_runner() {
     assert!(!a.join("target").exists());
     queue(&a, "--release");
     refused(owner.wait_with_output().unwrap(), "request is gone");
-    assert!(!dir.join("runs.log").exists());
+    // The release and the cancelled waiter leave their exits in the log, never a run.
+    let log = fs::read_to_string(dir.join("runs.log")).unwrap();
+    assert!(log.contains("\"exit\":\"released\""), "{log}");
+    assert!(!log.contains("\"ok\""), "{log}");
     assert_eq!(json_files(&dir), 0);
 }
