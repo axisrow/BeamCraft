@@ -4,7 +4,7 @@
 //! Help owned by the ifc input command family.
 
 pub(super) const HELP: &str = concat!(
-    "IFC input, read-only (E04 study; the reference workflow contract XR-SOURCE-002): ",
+    "IFC input (E04 study; the reference workflow contract XR-SOURCE-002): ",
     "ifc-inspect --source FILE (pins what one received IFC file declares, from the bytes ",
     "alone: the SHA-256 and size of the original bytes, the declared FILE_SCHEMA, the ",
     "descriptive FILE_NAME header, the entity inventory, the GlobalId inventory with its ",
@@ -26,5 +26,23 @@ pub(super) const HELP: &str = concat!(
     "capped at 500 MiB; a declared schema outside IFC4, bytes that are not an ISO 10303-21 ",
     "physical file and a file with no renderable geometry are refused; nothing becomes a ",
     "native BeamCraft element and no store is opened; the converted layer attaches through ",
-    "attach-reference like any foreign source, in metres and Z up)",
+    "attach-reference like any foreign source, in metres and Z up). ",
+    "import-ifc --source FILE (--store ROOT | --parent DIR --name NAME) [--library FILE | ",
+    "--environment FILE] [--user-library FILE] [--config-dir DIR] (issue 857, slice 1: ",
+    "imports the steel members of one received IFC4 file into an editable project as one ",
+    "revision: IfcBeam and IfcColumn products over an extruded admitted profile ",
+    "(I-shape, rectangle, circular hollow, arbitrary polyline with its cavities), placed in ",
+    "millimetres and Z up; a section whose designation answers in the named catalogue wins ",
+    "its catalogue profile (published as a definition when the model lacks it; a dimension ",
+    "disagreement beyond one millimetre is a listed loss), otherwise the section is built ",
+    "from the file's own dimensions; members import without a material binding in this ",
+    "slice; the reply carries the counts, the per-member loss list capped like ifc-inspect ",
+    "and the imported members capped for the reply; a file with no importable member is ",
+    "refused as a whole, and so is one with more members than one revision admits; element ",
+    "identities derive from the file digest and the file order, so re-importing imported ",
+    "bytes refuses the members it would duplicate; a retried import with the same --op-id ",
+    "replays; the destination is an existing store, or a project named by --parent and ",
+    "--name: created like create-project creates it when absent, opened when it is ",
+    "already a store, so a retried import reaches its replay — a refused import leaves ",
+    "that empty project in place; the common identity options apply to the import revision)",
 );

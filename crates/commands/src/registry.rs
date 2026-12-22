@@ -30,6 +30,8 @@ pub enum Route {
     Export,
     /// The IFC input study commands, which read a received file and change nothing.
     Ifc,
+    /// `import-ifc`, which turns a received steel IFC file into native members of a store.
+    Import,
     /// The view snapshot commands.
     View,
     /// The named-view session commands.
@@ -2019,6 +2021,23 @@ pub const COMMANDS: &[Command] = &[
             req("--source", "FILE"),
             req("--output", "FILE"),
             opt("--overwrite", ""),
+        ],
+    ),
+    entry(
+        Route::Import,
+        "ifc",
+        "import-ifc",
+        Access::Write,
+        Ids::Common,
+        &[
+            req("--source", "FILE"),
+            opt("--store", "ROOT"),
+            opt("--parent", "DIR"),
+            opt("--name", "TEXT"),
+            opt("--library", "FILE"),
+            opt("--environment", "FILE"),
+            opt("--user-library", "FILE"),
+            opt("--config-dir", "DIR"),
         ],
     ),
     entry(

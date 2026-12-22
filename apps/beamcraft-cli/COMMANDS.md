@@ -1220,6 +1220,17 @@ write.
 ifc-convert --source FILE --output FILE [--overwrite]
 ```
 
+### import-ifc
+
+write.
+
+```text
+import-ifc --source FILE [--store ROOT] [--parent DIR] [--name TEXT] [--library FILE]
+    [--environment FILE] [--user-library FILE] [--config-dir DIR] [--op-id UUID]
+    [--revision-id UUID] [--actor-id UUID] [--project-id UUID] [--workspace-id UUID]
+    [--timeout-ms MS] [--cancel-after-ms MS]
+```
+
 ## numbering
 
 ### preview-numbering

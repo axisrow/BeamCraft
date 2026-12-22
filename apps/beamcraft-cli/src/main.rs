@@ -40,6 +40,7 @@ mod grid_cmd;
 mod history_cmd;
 mod ids_cmd;
 mod ifc_cmd;
+mod import_cmd;
 mod level_cmd;
 mod library_cmd;
 mod numbering_cmd;
@@ -209,6 +210,7 @@ fn dispatch_routed(route: Option<Route>, args: &[std::ffi::OsString]) -> (Json, 
         Some(Route::History) => history_cmd::execute(args),
         Some(Route::Reference) => reference_cmd::execute(args),
         Some(Route::Ifc) => ifc_cmd::execute(args),
+        Some(Route::Import) => import_cmd::execute(args),
         Some(Route::Assembly) => assembly_cmd::execute(args),
         Some(Route::Rebase) => rebase_cmd::execute(args),
         Some(Route::Resolve) => resolve_cmd::execute(args),
