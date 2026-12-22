@@ -42,6 +42,7 @@ pub mod grid;
 pub mod history;
 pub mod history_compact;
 pub mod hole;
+pub mod ifc_import;
 pub mod ifc_view;
 pub mod level;
 mod level_follow;

@@ -24,6 +24,12 @@ Use `--base REF` for a stacked PR; the default is `origin/master`. The branch mu
 that base. The gate refuses dirty/untracked source and checks the snapshot again at completion.
 It never formats or commits source on your behalf.
 
+Export `BEAMCRAFT_CONFIG_DIR` to a fresh empty directory for any local test iteration: the
+recorded gate refuses to read the user's real application configuration when one exists, and
+UI tests fail loudly when they would touch it ([issue
+#841](https://github.com/axisrow/BeamCraft/issues/841)). CI and fresh accounts without a real
+configuration are unaffected.
+
 ### Automatic scope
 
 `check` (or `check --scope auto`) chooses under the lock, including after a queue wait.
@@ -243,6 +249,10 @@ cargo run --locked -p beamcraft-test-gate -- queue --release
   request about every 5 s. After `BEAMCRAFT_GATE_QUEUE_STALE_SECS` of observed silence
   (default 600, minimum 60), the supervisor stops only its own child tree. Sleep resets
   the timer. Peers reclaim abandoned leases and expired reservations, never kill by PID.
+  `--list` ends with the recent queue exits (release, expired reservation, lost lease),
+  so a vanished request needs no guesswork, and each request shows its branch, worktree
+  and an optional session label: provenance for people, never an ownership key — the OS
+  lease stays the ownership proof.
 - **Timing.** Read-only `queue --list` shows position, heartbeat, wait reason and separate
   run time. ETA excludes load wait and uses median occupancy of the last five successful
   full runs (stage time for old records; 12 min without history). `runs.log` records total
