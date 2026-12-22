@@ -237,6 +237,21 @@ fn an_authorized_scope_publishes_inside_itself_and_preserves_the_rest() {
         &plate_args(km, "KM plate"),
     );
     let km_published = f.publish(&store, wkm.to_str().unwrap());
+    // The KM-side bytes of the byte-for-byte compare below are captured here, right after
+    // this publication: `layer_of` reads the head, and a capture after the KMD publication
+    // would read the KMD head on both sides (issue 865 replies carry no layer list to read
+    // a revision's own bytes from).
+    let km_layers = [
+        "2401-DEMO_KM.usda",
+        "2401-DEMO_K2_KMD.usda",
+        "2401-DEMO_Grids.usda",
+        "2401-DEMO_K1_Grids.usda",
+        "2401-DEMO_K2_Grids.usda",
+        "root.usda",
+    ]
+    .iter()
+    .map(|name| (*name, f.layer_of(&store, &km_published, name)))
+    .collect::<Vec<_>>();
 
     // ...and the KMD/K1 workspace, forked after the KM publication, authors and edits the
     // KMD section with the same module.
@@ -266,20 +281,8 @@ fn an_authorized_scope_publishes_inside_itself_and_preserves_the_rest() {
     let kmd_layer = f.layer_of(&store, &kmd_published, "2401-DEMO_K1_KMD.usda");
     assert!(String::from_utf8_lossy(&kmd_layer).contains("KMD plate renamed"));
     // DV-SCOPE-003 positive: the KM section, the other zone, every grids layer of the other
-    // partitions and the root composition are preserved byte for byte. `layer_of` reads the
-    // head, so the KM side is captured before the KMD publication (issue 865 replies carry
-    // no layer list to read a revision's own bytes from).
-    let km_layers = [
-        "2401-DEMO_KM.usda",
-        "2401-DEMO_K2_KMD.usda",
-        "2401-DEMO_Grids.usda",
-        "2401-DEMO_K1_Grids.usda",
-        "2401-DEMO_K2_Grids.usda",
-        "root.usda",
-    ]
-    .iter()
-    .map(|name| (*name, f.layer_of(&store, &km_published, name)))
-    .collect::<Vec<_>>();
+    // partitions and the root composition are preserved byte for byte (the KM bytes were
+    // captured before this publication, above).
     for (name, bytes) in &km_layers {
         assert_eq!(
             bytes,
