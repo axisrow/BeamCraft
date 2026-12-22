@@ -81,13 +81,19 @@ pub struct Admission {
 }
 
 impl Admission {
-    /// The load ceilings the queue always had, and swap above the band an idle machine keeps:
-    /// on the shared Mac, stale pages hold swap at 11–13 GiB while the machine sits unused, and
-    /// every recorded budget death ran at 11–14 GiB. Swap alone cannot tell one from the other,
-    /// so this ceiling stops only real starvation and admits the idle band.
+    /// Load ceilings where a working desktop idles (issue #882), and swap above the band an
+    /// idle machine keeps: on the shared Mac, stale pages hold swap at 11–13 GiB while the
+    /// machine sits unused, and every recorded budget death ran at 11–14 GiB, so this ceiling
+    /// stops only real starvation and admits the idle band. The old load band of 4/5 never
+    /// opened on a working day — the owner's interactive load holds 7–16 — which queued gates
+    /// for hours; 8/10 is safe because the heavy phase runs below interactive priority
+    /// (`taskpolicy -c utility` on macOS), sharing the CPU with foreground apps instead of
+    /// starving them. Both are calibrated per machine through `BEAMCRAFT_GATE_ADMISSION`; an
+    /// operator tightens them on a quiet machine, such as a dedicated build box or a night
+    /// schedule.
     pub const DEFAULT: Self = Self {
-        load1: 4.0,
-        load5: 5.0,
+        load1: 8.0,
+        load5: 10.0,
         swap: 13_824 * 1024 * 1024,
     };
 
@@ -1362,13 +1368,14 @@ mod tests {
         for (sec, one, five, n) in [
             (0, 3., 4., 1),
             (20, 3., 4., 1),
-            (30, 4., 1., 0),
+            (30, 9., 1., 0),
             (60, 3., 4., 1),
-            (90, 1., 5., 0),
+            (90, 1., 11., 0),
             (120, 3., 4., 1),
             (180, 3., 4., 1),
             (210, 3., 4., 2),
-            (240, 3.99, 4.99, 3),
+            // The band a working desktop holds all day admits at the boundary (issue #882).
+            (240, 7.99, 9.99, 3),
         ] {
             let sample = Sample {
                 load: Some((one, five)),
@@ -1402,9 +1409,11 @@ mod tests {
             Some(Held::Memory)
         );
         assert_eq!(
-            admission.held_by(reading(4.0, 1.0, 2 * GIB)),
+            admission.held_by(reading(9.0, 1.0, 2 * GIB)),
             Some(Held::Load)
         );
+        // The band a working desktop holds all day is no evidence of pressure (issue #882).
+        assert_eq!(admission.held_by(reading(7.99, 9.99, 13 * GIB)), None);
         // What cannot be read is no evidence of pressure.
         assert_eq!(admission.held_by(Sample::default()), None);
         let mut window = Window::default();
@@ -1434,14 +1443,24 @@ mod tests {
 
     #[test]
     fn the_ceilings_come_from_one_setting_and_a_mistyped_one_stops_the_gate() {
+        // The load ceilings sit where a working desktop idles (issue #882): the owner's
+        // interactive load holds 7–16 during the day, and the old 4/5 band never opened.
+        assert_eq!(
+            Admission::DEFAULT,
+            Admission {
+                load1: 8.0,
+                load5: 10.0,
+                swap: 13_824 * 1024 * 1024,
+            }
+        );
         assert_eq!(admission(None).unwrap(), Admission::DEFAULT);
         assert_eq!(admission(Some(OsStr::new(""))).unwrap(), Admission::DEFAULT);
         assert_eq!(
             admission(Some(OsStr::new("swap=10G, load5 = 6"))).unwrap(),
             Admission {
-                load1: 4.0,
                 load5: 6.0,
-                swap: 10 * GIB
+                swap: 10 * GIB,
+                ..Admission::DEFAULT
             }
         );
         for typo in ["swap", "swap=8GB or so", "load1=-1", "memory=8G", "swap="] {
