@@ -19,9 +19,9 @@ Thanks for helping. Humans and AI agents follow the same rules.
    implementations use `--ui-independent-reason "..."` only if justified. Shared code,
    contracts, build settings and dependencies require full verification. Explicitly publish
    the resulting report with `publish --report PATH --pr NUMBER`. CI requires a current
-   head/base/tree report and runs the quality lanes on the two other operating systems;
-   platform tests use the same scope on integration pushes and run in full nightly and
-   on dispatch. See [the gate guide](tools/test-gate/README.md).
+   head/base/tree report. The fork runs Linux and Windows quality checks in CI.
+   Mac quality checks and the complete three-OS test suite run on integration pushes,
+   nightly and dispatch. See [the gate guide](tools/test-gate/README.md).
 4. Add a test for new behaviour. For a bug fix, confirm the test fails without the fix.
 5. Open a PR with the template filled in. CI must be green.
 

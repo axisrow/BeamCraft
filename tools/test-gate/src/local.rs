@@ -250,7 +250,7 @@ pub fn cargo(root: &Path, jobs: Option<u32>) -> Command {
     command
 }
 
-fn config(root: &Path, output: &Path) -> Result<PathBuf> {
+pub(crate) fn config(root: &Path, output: &Path) -> Result<PathBuf> {
     let original = read(&root.join(".config/nextest.toml"))?;
     if !original.contains("path = \"junit.xml\"") {
         return fail("gate profiles must write JUnit reports");
@@ -442,6 +442,8 @@ pub struct TestResult {
     pub elapsed_ms: u64,
     /// Whether every executed case passed.
     pub passed: bool,
+    /// Number of failures and errors declared by the root element.
+    pub failed: u64,
 }
 
 /// Reads fresh JUnit output and rejects incomplete XML or inconsistent testcase counts.
@@ -497,6 +499,9 @@ pub fn junit(text: &str) -> Result<TestResult> {
         executed: tests.checked_sub(skipped).ok_or("invalid skipped count")?,
         elapsed_ms: u64::try_from(time.as_millis())?,
         passed: errors == 0 && failures == 0,
+        failed: errors
+            .checked_add(failures)
+            .ok_or("invalid failure count")?,
     })
 }
 
@@ -584,7 +589,7 @@ pub fn budget_kills(text: &str) -> Result<(u64, u64)> {
     Ok((killed, failed))
 }
 
-fn finish_tests(step: &mut Stage, output: &Path, expected: u64, budget_ms: u64) -> u64 {
+pub(crate) fn finish_tests(step: &mut Stage, output: &Path, expected: u64, budget_ms: u64) -> u64 {
     match read(&output.join("junit.xml")).and_then(|text| junit(&text)) {
         Ok(result) => {
             step.elapsed_ms = result.elapsed_ms;

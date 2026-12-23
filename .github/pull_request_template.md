@@ -17,6 +17,10 @@ completing a slice does not accept its parent gate. Record delivery evidence in 
 - [ ] Explicitly published the report for this exact head/base/tree (`publish --report PATH --pr NUMBER`)
 - [ ] Reviewed failed/timed-out/ignored test evidence; a later success did not hide a failure
 
+Immediately before merging, verify the published receipt against the live target branch with
+`cargo run --locked -p beamcraft-test-gate -- verify-pr --pr NUMBER`. If the base moved,
+update the branch, rerun the gate and publish the new report.
+
 New behaviour needs a test. For a bug fix, check that the test fails before your fix.
 
 ## Never-crash

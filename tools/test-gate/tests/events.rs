@@ -267,6 +267,31 @@ fn opened_payload(body: &str, head: &str, base: &str) -> serde_json::Value {
 }
 
 #[test]
+fn fork_ci_never_waits_for_a_mac_regardless_of_receipt_os() {
+    let r = Repo::new();
+    let mut report = r.report(&r.git(&["rev-parse", "HEAD"]));
+    for os in [Os::Linux, Os::Windows, Os::Macos] {
+        report.os = os;
+        let body = report::with_report("", &report).unwrap();
+        let payload = opened_payload(&body, &report.commit, &report.base);
+        let p = github::plan_with(
+            &r.root,
+            "pull_request",
+            &payload,
+            &report.commit,
+            "axisrow/BeamCraft",
+            1,
+            &mut |_, _| panic!("valid receipt"),
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(p.local_os, os);
+        assert_eq!(p.oses, ["ubuntu-latest", "windows-latest"]);
+        assert_eq!(p.primary, "ubuntu-latest");
+    }
+}
+
+#[test]
 fn a_receipt_published_after_the_push_is_found_within_the_grace_window() {
     let r = Repo::new();
     let base = r.git(&["rev-parse", "HEAD"]);

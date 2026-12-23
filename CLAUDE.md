@@ -39,9 +39,9 @@ Clippy and documentation with warnings denied. It enforces execution budgets, se
 checks across worktrees and requires the committed source to stay unchanged. Let the runner
 choose the scope, or use `--scope full` to force the workspace. CLI implementations can
 narrow with `--ui-independent-reason "..."` when no shared code, dependencies, build settings
-or UI-consumed commands/options/JSON change. CI validates the receipt and runs the quality
-lanes on the two other operating systems; the platform track tests the same scope on
-integration pushes and the full workspace nightly and on dispatch; missing or
+or UI-consumed commands/options/JSON change. CI validates the receipt. In axisrow/BeamCraft
+Linux and Windows quality checks determine the main verdict. Mac quality and all three test
+suites run on integration pushes, nightly and dispatch. Missing or
 stale local evidence fails CI.
 Publish the report explicitly with the runner's `publish --report PATH --pr NUMBER` command.
 New head/base snapshots require a new report. See `tools/test-gate/README.md` and the owner
