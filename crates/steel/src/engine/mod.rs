@@ -29,6 +29,8 @@ pub mod member_hole;
 pub mod numbering_geometry;
 pub mod part;
 pub mod plate_draft;
+/// The union of two plate contours, for combining plates.
+pub mod plate_union;
 pub mod quantity;
 pub mod snap;
 pub mod solid_mesh;

@@ -293,6 +293,22 @@ pub(crate) fn paint(
 }
 
 impl App {
+    /// What the annotation tool waits for next, for the status bar.
+    pub(crate) fn annotation_prompt(&self) -> Option<&'static str> {
+        match self.annotation.tool {
+            Tool::Dimension => Some(match self.annotation.anchor {
+                Some(_) => "Pick the second feature.",
+                None => "Pick the first feature.",
+            }),
+            Tool::Mark => Some("Pick the feature to mark; the text is the attribute's value."),
+            Tool::Leader => Some(match self.annotation.leader_end {
+                Some(_) => "Pick the feature the leader points at.",
+                None => "Pick the leader's end point, then its feature.",
+            }),
+            Tool::None => None,
+        }
+    }
+
     /// The inspector panel of the Annotations bench.
     pub(super) fn annotation_panel(&mut self, ui: &mut egui::Ui) {
         let palette = Palette::current(ui);
@@ -318,24 +334,13 @@ impl App {
         });
         if self.annotation.tool != Tool::None {
             match self.annotation.tool {
-                Tool::Dimension => {
-                    ui.label(match self.annotation.anchor {
-                        Some(_) => "Pick the second feature.",
-                        None => "Pick the first feature.",
-                    });
-                }
+                Tool::Dimension | Tool::None => {}
                 Tool::Mark => {
                     crate::app::field(ui, "Attribute", &mut self.annotation.attribute);
-                    ui.label("Pick the feature to mark; the text is the attribute's value.");
                 }
                 Tool::Leader => {
                     crate::app::field(ui, "Text", &mut self.annotation.text);
-                    ui.label(match self.annotation.leader_end {
-                        Some(_) => "Pick the feature the leader points at.",
-                        None => "Pick the leader's end point, then its feature.",
-                    });
                 }
-                Tool::None => {}
             }
         }
         // Its outcome is told in the status bar (`App::status_note`).

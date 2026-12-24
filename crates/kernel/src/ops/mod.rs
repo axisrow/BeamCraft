@@ -9,7 +9,9 @@
 //! * [`plane_cut`]: split a body by a finite plane, keep one closed half-space and cap the
 //!   section with a triangulated planar face (one outer loop plus loops inside it);
 //! * [`through_hole`]: subtract a straight prism (a G05 round, oval or polygonal cavity along
-//!   Z) that fully traverses a Z-prism body (a plate or extrusion), strictly inside its outline.
+//!   Z) that fully traverses a Z-prism body (a plate or extrusion), strictly inside its outline;
+//! * [`convex_subtract`]: subtract a convex cutter (half-spaces) from a body of any shape, for
+//!   the cuts the two pilots refuse (crossing the outline, ending inside material).
 //!
 //! Everything outside those scopes is refused with a typed [`OpFailure`] and no partial result:
 //! non-prism bodies for holes, several outer section loops, a section that touches itself,
@@ -50,6 +52,7 @@ pub(crate) mod plane;
 pub mod seal;
 /// Shared with the steel crate.
 pub mod section;
+pub(crate) mod subtract;
 
 pub use body::{Body, MAX_LOCAL_ID_BYTES, MAX_ORDINAL};
 pub use cut::{Keep, plane_cut, plane_cut_with};
@@ -59,6 +62,7 @@ pub use hole::{
 };
 pub use plane::CutPlane;
 pub use seal::{OpKind, OpResult};
+pub use subtract::{MAX_CUTTER_PLANES, convex_subtract, convex_subtract_with};
 
 use crate::diagnostic::Stage;
 use crate::topology::Limits;

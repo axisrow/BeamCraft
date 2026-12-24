@@ -56,7 +56,7 @@ use steel::layer as steel_layer;
 use steel::layer::{MemberKind, MemberShape, PlateShape};
 use steel::model::command::{
     ChamferPart, CombineParts, CutByLine, CutByPart, CutByPlane, CutByPolygon, CutRecord,
-    FitEndToPart, SplitPart,
+    FitEndToLine, FitEndToPart, SplitPart,
 };
 
 fn not_found() -> Refusal {
@@ -263,6 +263,79 @@ fn replay_cut(
         changed_layers: Vec::new(),
     }))
 }
+/// The authored placement of a part, to take window points into its own frame.
+pub(crate) fn part_placement(
+    store: &RevisionStore,
+    project: &ProjectId,
+    workspace: &WorkspaceId,
+    target: ElementId,
+) -> Result<beamcraft_model::command::Placement, Refusal> {
+    let control = control();
+    let (head, base) = load_base(store, project, workspace)?;
+    if !has_head(&head) {
+        return Err(not_found());
+    }
+    let mut reader = Reader::default();
+    let opened = reader.open(open_base(&base)?, &control)?;
+    let decoded = decode(&reader, &opened, &control)?;
+    let plate = decoded.plates.iter().find(|(p, _)| p.id == target);
+    let member = decoded.members.iter().find(|(m, _)| m.id == target);
+    plate
+        .map(|(p, _)| p.placement)
+        .or_else(|| member.map(|(m, _)| m.placement))
+        .ok_or_else(not_found)
+}
+
+/// The `CutByPolygon` command for a polygon picked in the window (world coordinates, swept
+/// along `axis_world`) on the target plate or member: the points and the direction are mapped
+/// into the element's frame, then into the plate plane or the member frame.
+pub(crate) fn polygon_cut_command(
+    store: &RevisionStore,
+    project: &ProjectId,
+    workspace: &WorkspaceId,
+    target: ElementId,
+    operation_id: OpId,
+    points_world: &[[f64; 3]],
+    axis_world: [f64; 3],
+) -> Result<steel::model::command::CutByPolygon, Refusal> {
+    let control = control();
+    let (head, base) = load_base(store, project, workspace)?;
+    if !has_head(&head) {
+        return Err(not_found());
+    }
+    let mut reader = Reader::default();
+    let opened = reader.open(open_base(&base)?, &control)?;
+    let decoded = decode(&reader, &opened, &control)?;
+    let plate = decoded
+        .plates
+        .iter()
+        .find(|(p, _)| p.id == target)
+        .map(|(p, _)| p);
+    let member = decoded
+        .members
+        .iter()
+        .find(|(m, _)| m.id == target)
+        .map(|(m, _)| m);
+    let placement = plate
+        .map(|p| p.placement)
+        .or_else(|| member.map(|m| m.placement))
+        .ok_or_else(not_found)?;
+    let points: Vec<[f64; 3]> = points_world
+        .iter()
+        .map(|p| steel::engine::bolt::to_local_point(&placement, *p))
+        .collect();
+    let axis = steel::engine::bolt::to_local_vector(&placement, axis_world);
+    let (polygon_mm, frame) =
+        steel::engine::fabricate::polygon_in_target(plate, member, &points, axis)?;
+    Ok(steel::model::command::CutByPolygon {
+        target_id: target,
+        operation_id,
+        polygon_mm,
+        axis_point_mm: frame.map(|(point, _)| point),
+        axis_direction: frame.map(|(_, direction)| direction),
+    })
+}
+
 fn apply_cut(
     store: &RevisionStore,
     request: &CutRequest,
@@ -556,6 +629,8 @@ pub enum A13Command {
     Part(CutByPart),
     /// A trim flush with another plate's nearest face.
     Fit(FitEndToPart),
+    /// A trim at the plane through a line, keeping the part's middle.
+    FitLine(FitEndToLine),
     /// A chamfer of one plate contour vertex.
     Chamfer(ChamferPart),
     /// A split of one element in two at a plane.
@@ -670,12 +745,55 @@ pub fn a13_record(
             _ => None,
         }
     };
+    // The tool of a cut by part or a fit is any part: a plate, or a straight beam or column
+    // with its section resolved from the head's definitions.
+    let member_tool_of =
+        |id: ElementId| -> Result<Option<steel::engine::fabricate::MemberTool>, CommandError> {
+            match member_of(id) {
+                Some(member) => {
+                    let profile = profile_lookup(&definitions)(&member.profile)?;
+                    steel::engine::fabricate::MemberTool::new(&member, &profile).map(Some)
+                }
+                None => Ok(None),
+            }
+        };
+    let fit_with = |c: &FitEndToPart,
+                    plate: Option<&steel::engine::command::AuthoredPlate>,
+                    member: Option<&steel::engine::member::AuthoredMember>,
+                    used: &dyn Fn(&OpId) -> bool,
+                    next: u16|
+     -> Result<CutByPlaneOutcome, CommandError> {
+        use steel::engine::fabricate::{fit_end_to_member, fit_end_to_part};
+        match plate_of(c.tool_id) {
+            Some(tool) => fit_end_to_part(c, plate, member, Some(&tool), used, next),
+            None => match member_tool_of(c.tool_id)? {
+                Some(tool) => fit_end_to_member(c, plate, member, &tool, used, next),
+                None => fit_end_to_part(c, plate, member, None, used, next),
+            },
+        }
+    };
+    let part_cut_with = |c: &CutByPart,
+                         plate: Option<&steel::engine::command::AuthoredPlate>,
+                         member: Option<&steel::engine::member::AuthoredMember>,
+                         used: &dyn Fn(&OpId) -> bool,
+                         next: u16|
+     -> Result<steel::engine::fabricate::PolygonCutOutcome, CommandError> {
+        use steel::engine::fabricate::{cut_by_member, cut_by_part};
+        match plate_of(c.tool_id) {
+            Some(tool) => cut_by_part(c, plate, member, Some(&tool), used, next),
+            None => match member_tool_of(c.tool_id)? {
+                Some(tool) => cut_by_member(c, plate, member, &tool, used, next),
+                None => cut_by_part(c, plate, member, None, used, next),
+            },
+        }
+    };
     // The elements a replay predicate compares and the ids the commands touch.
     let (primary_id,) = match &request.command {
         A13Command::Line(c) => (c.target_id,),
         A13Command::Polygon(c) => (c.target_id,),
         A13Command::Part(c) => (c.target_id,),
         A13Command::Fit(c) => (c.target_id,),
+        A13Command::FitLine(c) => (c.target_id,),
         A13Command::Chamfer(c) => (c.target_id,),
         A13Command::Split(c) => (c.target_id,),
         A13Command::Combine(c) => (c.survivor_id,),
@@ -720,6 +838,7 @@ pub fn a13_record(
         A13Command::Polygon(c) => Some(c.operation_id),
         A13Command::Part(c) => Some(c.operation_id),
         A13Command::Fit(c) => Some(c.operation_id),
+        A13Command::FitLine(c) => Some(c.operation_id),
         A13Command::Chamfer(c) => Some(c.operation_id),
         A13Command::Split(c) => Some(c.operation_id),
         A13Command::Combine(_) => None,
@@ -860,12 +979,23 @@ pub fn a13_record(
                         Err(_) => return None,
                     },
                 ),
-                A13Command::Fit(c) => Probe::One(
-                    match steel::engine::fabricate::fit_end_to_part(
+                A13Command::FitLine(c) => Probe::One(
+                    match steel::engine::fabricate::fit_end_to_line(
                         c,
                         probe_plate_of(c.target_id).as_ref(),
                         probe_member_of(c.target_id).as_ref(),
-                        plate_of(c.tool_id).as_ref(),
+                        &no_used,
+                        probe_next,
+                    ) {
+                        Ok(outcome) => state_of_target(outcome.target),
+                        Err(_) => return None,
+                    },
+                ),
+                A13Command::Fit(c) => Probe::One(
+                    match fit_with(
+                        c,
+                        probe_plate_of(c.target_id).as_ref(),
+                        probe_member_of(c.target_id).as_ref(),
                         &no_used,
                         probe_next,
                     ) {
@@ -896,11 +1026,10 @@ pub fn a13_record(
                     },
                 ),
                 A13Command::Part(c) => Probe::One(
-                    match steel::engine::fabricate::cut_by_part(
+                    match part_cut_with(
                         c,
                         probe_plate_of(c.target_id).as_ref(),
                         probe_member_of(c.target_id).as_ref(),
-                        plate_of(c.tool_id).as_ref(),
                         &no_used,
                         probe_next,
                     ) {
@@ -948,6 +1077,7 @@ pub fn a13_record(
         A13Command::Polygon(c) => c.content_fingerprint()?,
         A13Command::Part(c) => c.content_fingerprint()?,
         A13Command::Fit(c) => c.content_fingerprint()?,
+        A13Command::FitLine(c) => c.content_fingerprint()?,
         A13Command::Chamfer(c) => c.content_fingerprint()?,
         A13Command::Split(c) => c.content_fingerprint()?,
         A13Command::Combine(c) => c.content_fingerprint()?,
@@ -1022,14 +1152,29 @@ pub fn a13_record(
     let mut ordinal: Option<u16> = None;
     let mut footprint;
     match &request.command {
-        A13Command::Line(c) => {
-            let outcome = steel::engine::fabricate::cut_by_line(
-                c,
-                plate_of(c.target_id).as_ref(),
-                member_of(c.target_id).as_ref(),
-                &used_contains,
-                history.get(&c.target_id).map_or(0, |h| h.next_ordinal),
-            )?;
+        A13Command::Line(_) | A13Command::FitLine(_) => {
+            // Both derive one plane record from a line; they differ in how the side is chosen.
+            let (target, outcome) = if let A13Command::FitLine(c) = &request.command {
+                let outcome = steel::engine::fabricate::fit_end_to_line(
+                    c,
+                    plate_of(c.target_id).as_ref(),
+                    member_of(c.target_id).as_ref(),
+                    &used_contains,
+                    history.get(&c.target_id).map_or(0, |h| h.next_ordinal),
+                )?;
+                (c.target_id, outcome)
+            } else if let A13Command::Line(c) = &request.command {
+                let outcome = steel::engine::fabricate::cut_by_line(
+                    c,
+                    plate_of(c.target_id).as_ref(),
+                    member_of(c.target_id).as_ref(),
+                    &used_contains,
+                    history.get(&c.target_id).map_or(0, |h| h.next_ordinal),
+                )?;
+                (c.target_id, outcome)
+            } else {
+                return Err(integrity("a line record lost its command"));
+            };
             let (id_text, cuts, authored) = match &outcome.target {
                 CutTarget::Plate(a) => (
                     a.id.to_string(),
@@ -1046,18 +1191,18 @@ pub fn a13_record(
             footprint = outcome
                 .footprint
                 .clone()
-                .union(instances.dependencies(c.target_id)?)?;
+                .union(instances.dependencies(target)?)?;
             ordinal = Some(outcome.ordinal);
             changes.push(steel_layer::cuts(id_text.clone(), cuts.clone()));
             changes.push(mesh_change_of(&element)?);
-            let group = instances.group(c.target_id)?;
+            let group = instances.group(target)?;
             let others: Vec<CutElement> = group
                 .iter()
-                .filter(|id| **id != c.target_id)
+                .filter(|id| **id != target)
                 .map(|id| shared_with_cuts(&plates, &members, *id, &element))
                 .collect::<Result<_, _>>()?;
             elements.push(element);
-            for (id, other) in group.iter().filter(|id| **id != c.target_id).zip(others) {
+            for (id, other) in group.iter().filter(|id| **id != target).zip(others) {
                 footprint = footprint
                     .union(Footprint::for_update(*id, false, false, true, false, None)?)?;
                 changes.push(mesh_change_of(&other)?);
@@ -1065,11 +1210,10 @@ pub fn a13_record(
             }
         }
         A13Command::Fit(c) => {
-            let outcome = steel::engine::fabricate::fit_end_to_part(
+            let outcome = fit_with(
                 c,
                 plate_of(c.target_id).as_ref(),
                 member_of(c.target_id).as_ref(),
-                plate_of(c.tool_id).as_ref(),
                 &used_contains,
                 history.get(&c.target_id).map_or(0, |h| h.next_ordinal),
             )?;
@@ -1230,11 +1374,10 @@ pub fn a13_record(
             } else {
                 hole_history.get(&c.target_id).map_or(0, |h| h.next_ordinal)
             };
-            let outcome = steel::engine::fabricate::cut_by_part(
+            let outcome = part_cut_with(
                 c,
                 plate_of(c.target_id).as_ref(),
                 member_of(c.target_id).as_ref(),
-                plate_of(c.tool_id).as_ref(),
                 &used_contains,
                 next_ordinal,
             )?;
@@ -1320,6 +1463,30 @@ pub fn a13_record(
                 id: created_id,
                 class: created_class,
             });
+            // A split member's halves end at the split: the kept one writes its new axis,
+            // end offsets and member holes, which moved back along the axis with its start.
+            if let (AuthoredState::Member(after), Some(before)) =
+                (&kept_state, member_of(c.target_id))
+            {
+                if after.axis_points_mm != before.axis_points_mm {
+                    changes.push(steel_layer::axis(
+                        kept_id.clone(),
+                        after.axis_points_mm.clone(),
+                    ));
+                }
+                if after.section_placement != before.section_placement {
+                    changes.push(steel_layer::section_placement(
+                        kept_id.clone(),
+                        after.section_placement,
+                    ));
+                }
+                if after.hole_records != before.hole_records {
+                    changes.push(steel_layer::member_holes(
+                        kept_id.clone(),
+                        after.hole_records.clone(),
+                    ));
+                }
+            }
             changes.push(steel_layer::cuts(kept_id, kept_cuts));
             changes.push(Change::Create(created_element(&created_state)?));
             changes.push(mesh_change_of(&kept)?);
@@ -1337,38 +1504,61 @@ pub fn a13_record(
                     )));
                 }
             }
-            let outcome = steel::engine::fabricate::combine_parts(
-                c,
-                member_of(c.survivor_id).as_ref(),
-                member_of(c.consumed_id).as_ref(),
-                &used_contains,
-            )?;
-            footprint = outcome.footprint.clone();
-            let authored = outcome.survivor.clone();
-            let before = member_of(c.survivor_id);
-            let moved = before.is_some_and(|head| {
-                head.placement.translation_mm != authored.placement.translation_mm
-            });
-            let survivor = evaluate_state(AuthoredState::Member(authored.clone()))?;
-            changes.push(steel_layer::axis(
-                authored.id.to_string(),
-                authored.axis_points_mm,
-            ));
-            if moved {
-                changes.push(Change::Placement {
-                    id: authored.id.to_string(),
-                    placement: Placement {
-                        translation_mm: authored.placement.translation_mm,
-                        orientation_xyzw: authored.placement.orientation_xyzw,
-                    },
+            // Two plates combine into one outline; two members into one axis.
+            if let Some(head) = plate_of(c.survivor_id) {
+                let outcome = steel::engine::fabricate::combine_plates(
+                    c,
+                    Some(&head),
+                    plate_of(c.consumed_id).as_ref(),
+                    &used_contains,
+                )?;
+                footprint = outcome.footprint.clone();
+                let authored = outcome.survivor;
+                let survivor = evaluate_state(AuthoredState::Plate(authored.clone()))?;
+                changes.push(steel_layer::contour(
+                    authored.id.to_string(),
+                    authored.contour_points_mm.clone(),
+                ));
+                changes.push(mesh_change_of(&survivor)?);
+                changes.push(Change::Delete {
+                    id: c.consumed_id.to_string(),
                 });
+                elements.push(survivor);
+                deleted = Some(c.consumed_id);
+            } else {
+                let outcome = steel::engine::fabricate::combine_parts(
+                    c,
+                    member_of(c.survivor_id).as_ref(),
+                    member_of(c.consumed_id).as_ref(),
+                    &used_contains,
+                )?;
+                footprint = outcome.footprint.clone();
+                let authored = outcome.survivor.clone();
+                let before = member_of(c.survivor_id);
+                let moved = before.is_some_and(|head| {
+                    head.placement.translation_mm != authored.placement.translation_mm
+                });
+                let survivor = evaluate_state(AuthoredState::Member(authored.clone()))?;
+                changes.push(steel_layer::axis(
+                    authored.id.to_string(),
+                    authored.axis_points_mm,
+                ));
+                if moved {
+                    changes.push(Change::Placement {
+                        id: authored.id.to_string(),
+                        placement: Placement {
+                            translation_mm: authored.placement.translation_mm,
+                            orientation_xyzw: authored.placement.orientation_xyzw,
+                        },
+                    });
+                }
+                changes.push(mesh_change_of(&survivor)?);
+                changes.push(Change::Delete {
+                    id: c.consumed_id.to_string(),
+                });
+                elements.push(survivor);
+                deleted = Some(c.consumed_id);
             }
-            changes.push(mesh_change_of(&survivor)?);
-            changes.push(Change::Delete {
-                id: c.consumed_id.to_string(),
-            });
-            elements.push(survivor);
-            deleted = Some(c.consumed_id);
         }
     }
 

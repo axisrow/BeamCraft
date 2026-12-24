@@ -2590,7 +2590,81 @@ impl CutByLine {
     /// for [`CutByPlane::content_fingerprint`].
     pub fn content_fingerprint(&self) -> Result<ContentDigest, CommandError> {
         fingerprint_cut(
-            b"BeamCraft/A13/CutByLine/v1",
+            b"BeamCraft/A13/CutByLine/v2",
+            self.target_id,
+            self.operation_id,
+            self.validate_arguments(),
+            |bytes| {
+                for value in self
+                    .point_a_mm
+                    .into_iter()
+                    .chain(self.point_b_mm)
+                    .chain(self.axis)
+                {
+                    push_f64(bytes, value)?;
+                }
+                // The kept side is part of the request: the same line keeping the other side
+                // is a different command, never a replay.
+                bytes.push(match self.keep {
+                    KeepSide::Positive => 0,
+                    KeepSide::Negative => 1,
+                });
+                Ok(())
+            },
+        )
+    }
+}
+
+/// `FitEndToLine` (A13): trims the end of a valid plate, beam or column at the plane through
+/// the line `point_a_mm`–`point_b_mm` and the given axis direction, keeping the side that holds
+/// the target's extent midpoint, as `FitEndToPart` keeps it. Picked in a plan or elevation, the
+/// axis is the sight direction and the line is the face the end is fitted to. The plane is
+/// derived once at admission and stored as an ordinary `plane_cut` record.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FitEndToLine {
+    /// The element to fit.
+    pub target_id: ElementId,
+    /// Full UUIDv7 of the new record; unused in the project.
+    pub operation_id: OpId,
+    /// First point of the fitting line, element-local millimetres.
+    pub point_a_mm: [f64; 3],
+    /// Second point of the fitting line, element-local millimetres; equal to `point_a_mm` is
+    /// `INVALID_ARGUMENT`.
+    pub point_b_mm: [f64; 3],
+    /// A non-zero direction the plane contains besides the line; parallel to the line is
+    /// `INVALID_ARGUMENT`.
+    pub axis: [f64; 3],
+}
+
+impl FitEndToLine {
+    /// The same line with an explicit kept side: the admission and the plane are those of
+    /// [`CutByLine`].
+    pub const fn as_line(&self, keep: KeepSide) -> CutByLine {
+        CutByLine {
+            target_id: self.target_id,
+            operation_id: self.operation_id,
+            point_a_mm: self.point_a_mm,
+            point_b_mm: self.point_b_mm,
+            axis: self.axis,
+            keep,
+        }
+    }
+
+    /// Admits what does not depend on geometry or model state, as [`CutByLine`] does.
+    pub fn validate_arguments(&self) -> Result<(), CommandError> {
+        self.as_line(KeepSide::Positive).validate_arguments()
+    }
+
+    /// The derived plane, as [`CutByLine::plane`].
+    pub fn plane(&self) -> Result<([f64; 3], [f64; 3]), CommandError> {
+        self.as_line(KeepSide::Positive).plane()
+    }
+
+    /// SHA-256 of a versioned, length-prefixed binary encoding of the validated arguments, as
+    /// for [`CutByPlane::content_fingerprint`].
+    pub fn content_fingerprint(&self) -> Result<ContentDigest, CommandError> {
+        fingerprint_cut(
+            b"BeamCraft/A13/FitEndToLine/v1",
             self.target_id,
             self.operation_id,
             self.validate_arguments(),

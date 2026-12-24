@@ -389,6 +389,21 @@ impl App {
             *endpoint = [point[0].to_string(), point[1].to_string()];
         }
         self.grid_line.click = if index == 0 { Some(true) } else { None };
+        // The end point is all a drawn line needs: it is saved at once.
+        if index == 1 {
+            self.start_grid();
+        }
+    }
+
+    /// What grid-line picking waits for next, for the status bar.
+    pub(crate) fn grid_prompt(&self) -> Option<&'static str> {
+        self.grid_line.click.map(|second| {
+            if second {
+                "Pick the end point: the line is saved at once."
+            } else {
+                "Pick the start point. Esc cancels picking."
+            }
+        })
     }
 
     pub(super) fn place_grid_line(&mut self, ray: crate::edit::Ray) {
@@ -496,17 +511,9 @@ impl App {
                 self.grid_line.click = Some(false);
                 self.beam_mode = false;
             }
-            if let Some(second) = self.grid_line.click {
-                ui.label(if second {
-                    "Pick end point; Apply saves the line."
-                } else {
-                    "Pick start point. Esc cancels picking."
-                });
-                if ui.button("Cancel picking").clicked() {
-                    self.grid_line.click = None;
-                }
+            if self.grid_line.click.is_some() && ui.button("Cancel picking").clicked() {
+                self.grid_line.click = None;
             }
-            ui.label("Snaps use the bottom snap panel (100 mm radius). Hidden grids are excluded.");
         }
     }
 

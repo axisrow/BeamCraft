@@ -7,6 +7,7 @@
 //! as before; tools that do not exist yet are shown disabled, with a tooltip saying so.
 
 use super::App;
+use super::fit_panel::Detail;
 use super::work_area::Arrange;
 use crate::edit::EditKind;
 use crate::publish::Phase;
@@ -561,10 +562,10 @@ impl App {
                     let free = !self.other_command_running() && !self.editor.busy();
                     if !self.menu_open {
                         if theme::icon_button(ui, Icon::Undo, "Undo", free).clicked() {
-                            self.start_edit(Some(EditKind::Undo));
+                            self.step_history(true);
                         }
                         if theme::icon_button(ui, Icon::Redo, "Redo", free).clicked() {
-                            self.start_edit(Some(EditKind::Redo));
+                            self.step_history(false);
                         }
                         ui.separator();
                     }
@@ -752,6 +753,12 @@ impl App {
                 // Every viewport command needs a pane to act on.
                 let has_pane = self.views.active_pane().is_some();
                 let mut pick = None;
+                let mut detail: Option<Detail> = None;
+                let detail_state: Vec<(Detail, bool)> =
+                    Detail::ALL.map(|tool| (tool, self.detail_active(tool))).to_vec();
+                let detail_on = |tool: Detail| {
+                    detail_state.iter().any(|(t, on)| *t == tool && *on)
+                };
                 let (mut undo, mut redo) = (false, false);
                 // A chevron click scrolls the ribbon on the next frame (the click lands after the
                 // ribbon was laid out); the plain wheel scrolls it too, it has one direction.
@@ -804,32 +811,8 @@ impl App {
                                 pick = Some(b);
                             }
                         }
-                        if tool_button(
-                            ui,
-                            Icon::Table,
-                            "Profiles",
-                            self.profile_catalog.open,
-                            self.profile_catalog.open || edits_free,
-                        )
-                        .on_hover_text("Browse Profile Catalogue or add parametric profiles")
-                        .clicked()
-                        {
-                            if self.profile_catalog.open {
-                                self.profile_catalog.open = false;
-                            } else {
-                                self.open_profile_catalog(
-                                    super::profile_catalog::ProfileTarget::MemberTool,
-                                );
-                            }
-                        }
                     });
                     group(ui, "Connect", &mut |ui| {
-                        if tool_button(ui, Icon::Table, "Bolt catalogue", self.bolt_catalog.open, store_free)
-                            .on_hover_text("Browse fasteners and select a bolt for placement")
-                            .clicked()
-                        {
-                            self.open_bolt_catalog();
-                        }
                         if tool_button(
                             ui,
                             Icon::Bolt,
@@ -864,33 +847,8 @@ impl App {
                                 pick = Some(Bench::Bolt);
                             }
                         }
-                        if tool_button(ui, Icon::Weld, "Weld", bench == Bench::Weld, store_free)
-                            .clicked()
-                        {
-                            pick = Some(Bench::Weld);
-                        }
-                        if tool_button(ui, Icon::Assembly, "Assemblies", bench == Bench::Assembly, store_free)
-                            .on_hover_text("Create, edit and explode steel assemblies")
-                            .clicked()
-                        {
-                            pick = Some(Bench::Assembly);
-                        }
-                    });
-                    group(ui, "Detailing", &mut |ui| {
-                        if tool_button(ui, Icon::End, "Fit end", bench == Bench::Fit, store_free)
-                            .on_hover_text("Trim a beam, column or plate end flush with a plate")
-                            .clicked()
-                        {
-                            pick = Some(Bench::Fit);
-                        }
-                        if tool_button(ui, Icon::Cut, "Cut part", bench == Bench::Cut, store_free)
-                            .on_hover_text("Cut or split a part by another part or by a plane")
-                            .clicked()
-                        {
-                            pick = Some(Bench::Cut);
-                        }
                         if tool_button(ui, Icon::Hole, "Hole", bench == Bench::Hole, store_free)
-                            .on_hover_text("Add or remove round and rectangular holes")
+                            .on_hover_text("Add or remove one round or rectangular hole in one part")
                             .clicked()
                         {
                             pick = Some(Bench::Hole);
@@ -902,6 +860,17 @@ impl App {
                             .clicked()
                         {
                             pick = Some(Bench::Pass);
+                        }
+                        if tool_button(ui, Icon::Weld, "Weld", bench == Bench::Weld, store_free)
+                            .clicked()
+                        {
+                            pick = Some(Bench::Weld);
+                        }
+                        if tool_button(ui, Icon::Assembly, "Assemblies", bench == Bench::Assembly, store_free)
+                            .on_hover_text("Create, edit and explode steel assemblies")
+                            .clicked()
+                        {
+                            pick = Some(Bench::Assembly);
                         }
                     });
                     }
@@ -921,13 +890,12 @@ impl App {
                         }
                     });
                     group(ui, "Detailing", &mut |ui| {
-                        for (b, icon, label) in [
-                            (Bench::Fit, Icon::End, "Fit end"),
-                            (Bench::Cut, Icon::Cut, "Cut part"),
-                            (Bench::Hole, Icon::Hole, "Hole"),
-                        ] {
-                            if tool_button(ui, icon, label, bench == b, store_free).clicked() {
-                                pick = Some(b);
+                        for tool in Detail::ALL {
+                            if tool_button(ui, tool.icon(), tool.label(), detail_on(tool), store_free)
+                                .on_hover_text(tool.hint())
+                                .clicked()
+                            {
+                                detail = Some(tool);
                             }
                         }
                     });
@@ -1043,6 +1011,15 @@ impl App {
                             self.set_grids_shown(on);
                             if !on { self.drop_grid_edit(); }
                         }
+                        if tool_button(ui, Icon::Cut, "Cut marks", self.show_cuts, has_pane)
+                            .on_hover_text("Show a mark on every cut, fitting and hole; click a mark to select it")
+                            .clicked()
+                        {
+                            self.show_cuts = !self.show_cuts;
+                            if !self.show_cuts {
+                                self.picked_record = None;
+                            }
+                        }
                     });
                     group(ui, "Colour", &mut |ui| {
                         if tool_button(ui, Icon::Filter, "Filters", self.views.filter_edit.is_some(), true)
@@ -1090,6 +1067,33 @@ impl App {
                         });
                     }
                     if self.ribbon_tab == RibbonTab::Manage {
+                        // The catalogues the Steel tools draw on.
+                        group(ui, "Catalogues", &mut |ui| {
+                            if tool_button(
+                                ui,
+                                Icon::Table,
+                                "Profiles",
+                                self.profile_catalog.open,
+                                self.profile_catalog.open || edits_free,
+                            )
+                            .on_hover_text("Browse Profile Catalogue or add parametric profiles")
+                            .clicked()
+                            {
+                                if self.profile_catalog.open {
+                                    self.profile_catalog.open = false;
+                                } else {
+                                    self.open_profile_catalog(
+                                        super::profile_catalog::ProfileTarget::MemberTool,
+                                    );
+                                }
+                            }
+                            if tool_button(ui, Icon::Table, "Bolt catalogue", self.bolt_catalog.open, store_free)
+                                .on_hover_text("Browse fasteners and select a bolt for placement")
+                                .clicked()
+                            {
+                                self.open_bolt_catalog();
+                            }
+                        });
                         group(ui, "Grids", &mut |ui| {
                             if tool_button(ui, Icon::Grid, "Rectangular grid", bench == Bench::Grid, store_free)
                                 .clicked()
@@ -1210,6 +1214,9 @@ impl App {
                     } else {
                         self.set_bench(bench);
                     }
+                }
+                if let Some(tool) = detail {
+                    self.open_detail(tool);
                 }
                 if undo {
                     self.start_edit(Some(EditKind::Undo));
@@ -1418,6 +1425,18 @@ impl App {
             }
             return Some(Ok(self.bolt_creation_prompt()));
         }
+        // What the active tool waits for next: the panels show no step hints.
+        let prompt = match self.bench {
+            Bench::Fit | Bench::Cut | Bench::Hole => self.fit_prompt(),
+            Bench::Weld => Some(self.weld_prompt()),
+            Bench::Grid => self.grid_prompt(),
+            Bench::Annotations => self.annotation_prompt(),
+            Bench::Plate | Bench::Beam | Bench::Column | Bench::Brace => self.creation_prompt(),
+            _ => None,
+        };
+        if let Some(prompt) = prompt {
+            return Some(Ok(prompt));
+        }
         self.edit_note
             .as_ref()
             .or(self.views.note.as_ref())
@@ -1577,6 +1596,19 @@ impl App {
                     });
                 });
                 ui.horizontal(|ui| {
+                    // What the active tool waits for, or its last outcome: in the bottom-left
+                    // corner, in one place for every panel, which show no step hints.
+                    if let Some(note) = self.status_note() {
+                        match note {
+                            Ok(message) => {
+                                ui.label(RichText::new(message).size(11.0).color(theme::BRAND));
+                            }
+                            Err(message) => {
+                                ui.label(RichText::new(message).size(11.0).color(palette.error));
+                            }
+                        }
+                        ui.separator();
+                    }
                     let asm_mode = self.selection.assembly_select_mode();
                     if super::switches::scope_button(
                         ui, Icon::Plate, "Select individual parts", !asm_mode,
@@ -1639,18 +1671,6 @@ impl App {
                             RichText::new("Updating the view…").small().color(palette.muted),
                         );
                     }
-                    // What the active editor has to tell, in one place for every panel.
-                    if let Some(note) = self.status_note() {
-                        ui.separator();
-                        match note {
-                            Ok(message) => {
-                                ui.label(RichText::new(message).size(10.0).color(palette.text));
-                            }
-                            Err(message) => {
-                                ui.label(RichText::new(message).size(10.0).color(palette.error));
-                            }
-                        }
-                    }
                     if let Some(error) = &self.error {
                         ui.label(RichText::new(error).small().color(palette.error));
                     }
@@ -1703,8 +1723,6 @@ impl App {
             ("Brace", Bench::Brace),
             ("Weld", Bench::Weld),
             ("Assemblies", Bench::Assembly),
-            ("Fit end", Bench::Fit),
-            ("Cut part", Bench::Cut),
             ("Hole", Bench::Hole),
             ("Bolts", Bench::Bolt),
             ("Bolt holes", Bench::Bolt),
@@ -1737,6 +1755,20 @@ impl App {
                     }
                     self.set_bench(bench);
                 }
+                return true;
+            }
+        }
+        for tool in Detail::ALL {
+            let label = tool.label();
+            if label.to_lowercase().contains(&query)
+                && ui
+                    .add_enabled(
+                        !self.other_command_running(),
+                        egui::Button::new(label).min_size(vec2(ui.available_width(), 30.0)),
+                    )
+                    .clicked()
+            {
+                self.open_detail(tool);
                 return true;
             }
         }
@@ -2528,7 +2560,7 @@ mod tests {
         for (tab, bench, expected_heading) in [
             (RibbonTab::Steel, Bench::Brace, "Brace"),
             (RibbonTab::Steel, Bench::Assembly, "Assemblies"),
-            (RibbonTab::Steel, Bench::Cut, "Cut & split part"),
+            (RibbonTab::Edit, Bench::Cut, "Cut by line"),
             (RibbonTab::Steel, Bench::Hole, "Bolt / part holes"),
             (RibbonTab::Manage, Bench::Numbering, "Numbering"),
             (RibbonTab::Manage, Bench::Reference, "USD references"),
