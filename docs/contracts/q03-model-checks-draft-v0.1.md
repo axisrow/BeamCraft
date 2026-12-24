@@ -1046,10 +1046,10 @@ does not carry at all, as the derived rule judges them (section 15.5):
    The stored value is the rule's own: no finding, and the record is `recomputed`. It is not: one
    finding `DERIVED_VALUE_STALE` (`fail`) with the rule, the inputs, where they were read from
    and both values, and the record is `stale`. The rule does not answer — it is no longer pinned
-   (`rule_unpinned`), or it refuses the recorded inputs, the result or the value now
-   (`rule_refused`), a number the standard leaves to the design calculation among them: the same
-   rule token with status `unknown`, its message naming what is missing, and the record is
-   `unjudged`. A record that cannot be judged is never green and never a wrong red.
+   (`rule_unpinned`), or it refuses the recorded inputs or the result now (`rule_refused`), a
+   number the standard leaves to the design calculation among them: the same rule token with
+   status `unknown`, its message naming what is missing, and the record is `unjudged`. A record
+   that cannot be judged is never green and never a wrong red.
 2. *Compare with the geometry.* The derived rule (`DERIVED_MISMATCH`) judges each recorded value
    on the target's final evaluated body, with its measures, its tolerances and its `unknown`
    cases unchanged.
@@ -1064,11 +1064,15 @@ an agent runs the two commands side by side.
 `contact_tolerance_mm`, `counts` for the two rules, `coverage`, one page of `findings` and
 `next_offset`. The coverage places every record of the scope in exactly one bucket —
 `recomputed`, `stale` or `unjudged` — and carries the three totals and one row per record: its
-id, its target, its bucket and the reason token of an unjudged one. A finding of the audit names
-the target and then the record. Of a stale size `measured_mm` is the value the rule derives and
-`required_mm` the stored one; of a stale point the message names both points and `measured_mm`
-is their distance. Pagination affects only the findings page. Exit codes are those of section
-8.2. The audit reports and replaces nothing: a record is model data (section 4.1).
+id, its target, its bucket and the reason token of an unjudged one. A `DERIVED_VALUE_STALE`
+finding names the target and then the record. A `DERIVED_MISMATCH` finding is the derived rule's
+own finding, unchanged (section 15.5): it names the target, and the record in its `basis`. Of a
+stale size `measured_mm` is the value the rule derives and `required_mm` the stored one; of a
+stale point the message names both points and `measured_mm` is their distance. Pagination
+affects only the findings page. Exit codes are those of section 8.2, so a red audit is a
+completed check and not a refusal: inside an open batch it abandons nothing, and a task script
+that carries it is not a refused script. The audit reports and replaces nothing: a record is
+model data (section 4.1).
 
 **Recorded ceilings.**
 

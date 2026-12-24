@@ -494,7 +494,7 @@ pub enum Audited {
     /// The rule derives another value, or one of the other form: the recorded one is not its own.
     Stale(Derived),
     /// The rule does not answer the recorded derivation: it is not pinned, or it refuses the
-    /// recorded inputs, the result or the recorded value.
+    /// recorded inputs or the result. A value the rule does not derive is `Stale`, never this.
     Unanswered(Refused),
 }
 

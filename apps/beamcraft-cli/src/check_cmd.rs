@@ -277,6 +277,17 @@ pub fn execute(args: &[OsString]) -> (Json, u8) {
     }
 }
 
+/// Whether a reply is a completed check of a check command, `check-model` or
+/// `check-calculations`: it may carry exit 2 for a red result and is then not a refusal
+/// (contract section 8.2). The session and `run-script` tell a red check from a refused command
+/// by this, never by the exit code alone.
+pub(crate) fn completed_check(json: &Json) -> bool {
+    matches!(
+        json.get("outcome").and_then(Json::string),
+        Ok("model_checked") | Ok("calculations_checked")
+    )
+}
+
 /// The revision a check command audits, with its scope and page options: `check-model` and
 /// `check-calculations` take the same ones.
 struct Target {

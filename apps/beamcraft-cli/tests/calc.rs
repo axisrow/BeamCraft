@@ -16,6 +16,11 @@
 )]
 
 use crate::support::{self, Scripted, at, list, text};
+use beamcraft_host::{
+    ids::IdSource,
+    revision::{ExpectedBase, LayerEntry, NoFault, RevisionDraft, RevisionStore, Uuid7},
+    storage::BlobStore,
+};
 use beamcraft_json::{Json, Limits};
 use std::process::Command;
 
@@ -973,8 +978,8 @@ fn a_point_the_body_does_not_give_stays_unknown() {
 
 // The audit of the recorded calculations (issue 858, contract 15.6): `check-calculations` on the
 // same stores. `record-create` refuses a stale stored value before anything is stored, so the
-// verdict on a stale value is the engine's unit suite's; the binary carries the recompute of
-// correct records and the comparison with the geometry.
+// stale and the unjudged verdicts reach the binary through a record edited behind the
+// calculator's back and committed by the raw door.
 
 /// The `check-calculations` reply for a store: red exits 2, which is a completed audit.
 fn audit(store: &str, extra: &[&str]) -> (i32, Json) {
@@ -986,6 +991,53 @@ fn audit(store: &str, extra: &[&str]) -> (i32, Json) {
 /// How many records of the scope landed in one bucket of the audit.
 fn landed(reply: &Json, bucket: &str) -> u64 {
     at(at(reply, &["coverage"]), &[bucket]).unsigned().unwrap()
+}
+
+/// Commits a new head whose layers are the head's with `edit` applied to their text, and no
+/// content verification: the raw `commit-revision` door, the way a layer edited outside
+/// BeamCraft arrives (contract 15.6).
+fn tamper(store: &str, edit: impl Fn(&str, String) -> String) {
+    let store = RevisionStore::new(BlobStore::new(store).unwrap());
+    let head = store.open().unwrap();
+    let content = head.manifest().content();
+    let mut ids = IdSource::system();
+    let mut entries = Vec::new();
+    for entry in content.entries() {
+        let original = String::from_utf8(head.layer_bytes(entry.name()).unwrap()).unwrap();
+        let edited = edit(entry.name(), original);
+        store.blobs().publish(edited.as_bytes()).unwrap();
+        entries
+            .push(LayerEntry::from_bytes(entry.name(), entry.role(), edited.as_bytes()).unwrap());
+    }
+    let draft = RevisionDraft {
+        project: content.project().clone(),
+        workspace: content.workspace().clone(),
+        revision: Uuid7::parse(&ids.next_id().unwrap().to_string()).unwrap(),
+        op: Uuid7::parse(&ids.next_id().unwrap().to_string()).unwrap(),
+        workspace_generation: content.workspace_generation() + 1,
+        schema: content.schema(),
+        root_layer: content.root_layer().to_owned(),
+        entries,
+    };
+    store
+        .commit_with(
+            &draft,
+            &ExpectedBase::Revision(head.info().revision().clone()),
+            None,
+            &mut NoFault,
+        )
+        .unwrap();
+}
+
+/// The edit of the stored record: `from` becomes `to` in the authored layer.
+fn stored<'a>(from: &'a str, to: &'a str) -> impl Fn(&str, String) -> String + 'a {
+    move |name, text| {
+        if name == "authored.usda" {
+            text.replace(from, to)
+        } else {
+            text
+        }
+    }
 }
 
 #[rustfmt::skip]
@@ -1039,6 +1091,8 @@ fn the_audit_recomputes_the_roof_and_catches_the_hand_made_geometry() {
             .find(|finding| text(&list(finding, "elements")[0], "id") == target)
             .unwrap_or_else(|| panic!("no finding for {target}: {audited:?}"));
         assert_eq!((text(finding, "rule").as_str(), text(finding, "status").as_str()), ("DERIVED_MISMATCH", "fail"));
+        // The derived rule's own finding: the target alone, with the record in its basis.
+        assert_eq!(list(finding, "elements").len(), 1);
         close(at(finding, &["measured_mm"]).float().unwrap(), gap);
         let (message, basis) = (text(finding, "message"), text(finding, "basis"));
         assert!(message.contains(&shown(wanted)) && message.contains("mm from the recorded point"), "{message}");
@@ -1128,4 +1182,75 @@ fn a_record_with_no_body_to_be_judged_on_stays_unknown_under_the_audit() {
     let finding = &list(&audited, "findings")[0];
     assert_eq!(list(finding, "missing_inputs")[0].string().unwrap(), "target_unresolved");
     assert_eq!(text(&list(finding, "elements")[0], "id"), ghost);
+}
+
+#[rustfmt::skip]
+#[test]
+fn a_stale_stored_value_is_one_stale_finding_and_the_audit_is_red() {
+    let f = Fixture::new();
+    let store = f.project();
+    let steel = material(&f, &store);
+    f.script(&store, &[tube_line(&store, &steel, ""), derived_line(&store, TUBE, "140")]);
+    // A value the body still meets, so the derived rule stays silent: 140.5 against the rule's
+    // 140. The model check is green on it; only the audit sees what the record became.
+    tamper(&store, stored("bim:record:requiredMm = 140.0", "bim:record:requiredMm = 140.5"));
+    assert_eq!(text(&f.check(&store), "status"), "green");
+    let (exit, audited) = audit(&store, &[]);
+    assert_eq!(exit, 2);
+    assert_eq!(text(&audited, "status"), "red", "{audited:?}");
+    assert_eq!(rule_count(&audited, "DERIVED_VALUE_STALE", "fail"), 1);
+    assert_eq!(rule_count(&audited, "DERIVED_MISMATCH", "fail"), 0);
+    assert_eq!((landed(&audited, "recomputed"), landed(&audited, "stale"), landed(&audited, "unjudged")), (0, 1, 0));
+    let row = &list(at(&audited, &["coverage"]), "records")[0];
+    assert_eq!((text(row, "id").as_str(), text(row, "bucket").as_str()), (DERIVED, "stale"));
+    let finding = &list(&audited, "findings")[0];
+    // The target with its label, then the record with its own; both values.
+    let elements = list(finding, "elements");
+    assert_eq!(elements.len(), 2);
+    assert_eq!((text(&elements[0], "id").as_str(), text(&elements[0], "name").as_str()), (TUBE, "tube"));
+    assert_eq!((text(&elements[1], "id").as_str(), text(&elements[1], "name").as_str()), (DERIVED, "tube_along_x"));
+    assert_eq!(
+        (at(finding, &["measured_mm"]).float().unwrap(), at(finding, &["required_mm"]).float().unwrap()),
+        (140.0, 140.5)
+    );
+    let (message, basis) = (text(finding, "message"), text(finding, "basis"));
+    assert!(message.contains("140.5 mm") && message.contains("140 mm"), "{message}");
+    for part in ["section-frame", "x_extent_mm", "p1=0,0,0; p2=0,0,3000; h=180; b=140", READ_FROM] {
+        assert!(basis.contains(part), "{part} is missing from {basis}");
+    }
+    // The hand-made 180 of the issue: the value is stale, and the body misses it too.
+    tamper(&store, stored("bim:record:requiredMm = 140.5", "bim:record:requiredMm = 180.0"));
+    let (exit, audited) = audit(&store, &[]);
+    assert_eq!(exit, 2);
+    assert_eq!(
+        (rule_count(&audited, "DERIVED_VALUE_STALE", "fail"), rule_count(&audited, "DERIVED_MISMATCH", "fail"), at(&audited, &["findings_total"]).unsigned().unwrap()),
+        (1, 1, 2)
+    );
+    assert_eq!(landed(&audited, "stale"), 1);
+}
+
+#[rustfmt::skip]
+#[test]
+fn a_record_whose_rule_is_no_longer_pinned_is_unjudged_and_the_audit_is_unknown() {
+    let f = Fixture::new();
+    let store = f.project();
+    let steel = material(&f, &store);
+    f.script(&store, &[tube_line(&store, &steel, ""), derived_line(&store, TUBE, "140")]);
+    tamper(&store, stored("bim:record:rule = \"section-frame\"", "bim:record:rule = \"stiffener\""));
+    let (exit, audited) = audit(&store, &[]);
+    assert_eq!(exit, 0);
+    assert_eq!(text(&audited, "status"), "unknown", "{audited:?}");
+    assert_eq!(rule_count(&audited, "DERIVED_VALUE_STALE", "unknown"), 1);
+    // The body still meets the stored value: only the value is unjudged.
+    assert_eq!(rule_count(&audited, "DERIVED_MISMATCH", "unknown"), 0);
+    assert_eq!((landed(&audited, "recomputed"), landed(&audited, "stale"), landed(&audited, "unjudged")), (0, 0, 1));
+    let row = &list(at(&audited, &["coverage"]), "records")[0];
+    assert_eq!((text(row, "bucket").as_str(), text(row, "reason").as_str()), ("unjudged", "rule_unpinned"));
+    let finding = &list(&audited, "findings")[0];
+    assert_eq!(list(finding, "missing_inputs")[0].string().unwrap(), "rule_unpinned");
+    // Nothing was measured; the stored value stays the requirement.
+    assert_eq!(at(finding, &["required_mm"]).float().unwrap(), 140.0);
+    assert_eq!(finding.get("measured_mm").unwrap(), &Json::Null);
+    let message = text(finding, "message");
+    assert!(message.contains("no rule is pinned") && message.contains("140 mm"), "{message}");
 }

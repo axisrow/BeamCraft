@@ -840,9 +840,11 @@ pub fn check_calculations(
             body_of(inspection, target, true).or_else(|| body_of(inspection, target, false))
         })
         .collect();
-    // What the rule derives now, then what the body measures against it. The audit's findings
-    // name the record they judge, so every record lands in one bucket below.
-    let mut findings: Vec<Finding> = check::derivation_findings(inputs, &scope, &model_elements)
+    // What the rule derives now, then what the body measures against it. A finding about a
+    // stored value (`DERIVED_VALUE_STALE`) names the target and then its record, which places
+    // that record in one bucket below. A `DERIVED_MISMATCH` finding is the derived rule's own,
+    // as under `check_model`: the target alone, with the record in its basis.
+    let mut findings: Vec<Finding> = check::stored_value_findings(inputs, &scope, &model_elements)
         .into_iter()
         .map(|finding| audited_finding(finding, inspection))
         .collect();
@@ -921,8 +923,8 @@ pub fn check_calculations(
     })
 }
 
-/// A finding of the audit as the report carries it: an element the checked revision names by a
-/// label keeps it, so a record shows its own beside its target.
+/// A finding about a stored value as the report carries it: an element the checked revision
+/// names by a label keeps it, so the record shows its own beside its target.
 fn audited_finding(finding: check::ConnectivityFinding, inspection: &Inspection) -> Finding {
     let mut finding = recorded_finding(finding, inspection);
     for (id, name) in &mut finding.elements {

@@ -1672,7 +1672,7 @@ fn required_bound(required_mm: f64, tolerance_mm: f64) -> NamedBound {
 /// Why a recorded derivation is unjudged, as its finding names it: the rule is no longer pinned.
 const RULE_UNPINNED: &str = "rule_unpinned";
 /// Why a recorded derivation is unjudged, as its finding names it: the rule refuses the recorded
-/// inputs, the result or the value now.
+/// inputs or the result now.
 const RULE_REFUSED: &str = "rule_refused";
 
 /// A derived value as the message of a finding shows it: a length in millimetres, or a point.
@@ -1683,16 +1683,16 @@ fn shown(value: Derived) -> String {
     }
 }
 
-/// The audit of the recorded derivations (contract section 15.6, `check-calculations`). The
+/// The audit of the stored values (contract section 15.6, `check-calculations`). The
 /// calculator runs every recorded rule of the scope over its recorded inputs again, as
 /// `record-create` did before the value was stored. A stored value that is the rule's own is no
 /// finding. One that is not — moved by hand, or left behind by a rule that changed — is one
 /// `DERIVED_VALUE_STALE` finding with the rule, the inputs and both values. A rule that does not
 /// answer the record, because it is no longer pinned or refuses the record now, is `unknown`
 /// with what is missing named: never green, never a wrong red. Only the value is audited here;
-/// what the target's body measures against it is [`derived_findings`]. Every finding names the
-/// target and then its record.
-pub fn derivation_findings(
+/// what the target's body measures against it is [`derived_findings`], whose findings are not
+/// this function's. Every finding of this audit names the target and then its record.
+pub fn stored_value_findings(
     inputs: &RecordedInputs,
     scope: &[ElementId],
     model_elements: &[ElementId],
@@ -3990,7 +3990,7 @@ mod tests {
     /// model of the ids `model`.
     fn audited(inputs: RecordedInputs, scope: &[u8], model: &[u8]) -> Vec<ConnectivityFinding> {
         let ids = |ns: &[u8]| ns.iter().map(|n| id(*n)).collect::<Vec<_>>();
-        derivation_findings(&inputs, &ids(scope), &ids(model))
+        stored_value_findings(&inputs, &ids(scope), &ids(model))
     }
 
     #[test]

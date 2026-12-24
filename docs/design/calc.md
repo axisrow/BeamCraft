@@ -40,7 +40,7 @@ beamcraft check-calculations --store ROOT [--revision UUID] [--element UUID] [--
 | `beamcraft_commands::record` | `derivation` is the calculator's verdict on a recorded derivation; `create_record` refuses a derivation the calculator refuses, so the engine API keeps the guarantee without the CLI. |
 | `steel::engine::check` `derived_findings` | The `DERIVED_MISMATCH` rule. A size judges the extent of the target's final evaluated body along the recorded axis against the recorded size. A point is read by `axis_end` or `line_exit` and judged by its distance from the recorded point. Both go through the recorded tolerance and the near-threshold rule. |
 | `steel::engine::calc` `audited` | [`verified`] as a verdict instead of a refusal: the stored value is the rule's own (`Current`), the rule derives another value (`Stale`), or the rule does not answer the record (`Unanswered`, with the calculator's refusal). |
-| `steel::engine::check` `derivation_findings` | The audit of the stored values. Each recorded rule runs again over its recorded inputs; a value that is not the rule's own is one `DERIVED_VALUE_STALE` finding with both values, and a rule that does not answer is the same token as `unknown` with what is missing named. |
+| `steel::engine::check` `stored_value_findings` | The audit of the stored values. Each recorded rule runs again over its recorded inputs; a value that is not the rule's own is one `DERIVED_VALUE_STALE` finding with both values, and a rule that does not answer is the same token as `unknown` with what is missing named. |
 | `beamcraft_commands::check` `check_calculations` | `check-calculations`: the audit of the stored values and the `DERIVED_MISMATCH` rule over the same records, in the shape of a `check-model` report whose coverage has one row and one bucket per record. |
 | Registry | `Route::Calc`, family `calc`, and the `derived_requirement` kind of `record-create` (help, `COMMANDS.md`). `check-calculations` rides `Route::Check` with the options of `check-model`. |
 | Q03 contract | Section 15: the rules, the pinned clauses of SP 16.13330.2017 with their retrieval, and a correction to source S2. Section 15.5: the recorded derived requirement, its size and its point. Section 15.6: the audit. |
@@ -148,9 +148,15 @@ Decisions of the audit:
 - **The same scope as the derived rule.** A record is audited when its target is in the scope or
   absent from the model; a target the model carries and a subtree check omits is outside it. One
   predicate decides for both findings, so a record is never in one and out of the other.
-- **A finding names the target and then the record.** The first element is the part, as under
-  every finding of the derived rule; the second is the record, with its label, so a reply can be
-  followed without `record-list`.
+- **A `DERIVED_VALUE_STALE` finding names the target and then the record.** The first element
+  is the part, as under every finding of the derived rule; the second is the record, with its
+  label, so a reply can be followed without `record-list`. A `DERIVED_MISMATCH` finding stays
+  the derived rule's own finding, as under `check-model`: the target alone, with the record in
+  its basis, so one rule token keeps one shape in both commands.
+- **A red audit is a completed check, not a refusal.** The session and `run-script` tell a red
+  check from a refused command by the check outcomes, `model_checked` and
+  `calculations_checked`, never by the exit code alone: a red audit inside an open batch
+  abandons nothing.
 
 ## The numbers of the issue
 
@@ -245,7 +251,7 @@ axis ends.
 - `steel::engine::calc::tests`, `audited`: `Current` for the rule's own size and point, `Stale`
   for the hand-made 180 and for a point moved, `Unanswered` for a rule that is not pinned, a
   design calculation and a missing input.
-- `steel::engine::check::tests`, `derivation_findings`: a stored size the rule does not derive
+- `steel::engine::check::tests`, `stored_value_findings`: a stored size the rule does not derive
   is one `DERIVED_VALUE_STALE` finding with both values, the rule, the inputs and the record,
   and the rule's own value is no finding; a stored point likewise, with both points and their
   distance; a rule that no longer answers is `unknown` with `rule_unpinned` or `rule_refused`
@@ -257,8 +263,18 @@ axis ends.
   record; a store whose two tubes clash is green under the audit and red under `check-model`;
   the findings page and `--element` narrow the reply while the status, counts and coverage stay
   whole; a record whose target is no part is `unknown` (`target_unresolved`); a store without
-  records is green and says so. `record-create` refuses a stale value before anything is
-  stored, so the verdict on a stale value is the engine suite's.
+  records is green and says so. The stale and the unjudged verdicts reach the binary through a
+  record edited in the authored layer and committed by the raw door: 140.5 where the rule
+  derives 140 leaves `check-model` green and the audit red with one `DERIVED_VALUE_STALE`
+  finding, both values, the record's own label as the second element and the row `stale`; the
+  hand-made 180 is stale and missed by the body, two findings for one record; a rule id that is
+  no longer pinned is `unknown` (`rule_unpinned`), the row `unjudged`, and the exit 0.
+- `apps/beamcraft-cli` `tests/task_checks.rs`: a red audit inside an open batch abandons
+  nothing — the write after it is still a drafted one and `batch-commit` lands — and a task
+  script that carries it is not a refused script.
+- Both ways, for the audit: with the two session sites back on the literal `model_checked` and
+  the audit's own call removed, those three suites fail — the session answers `batch_abandoned`,
+  `element_updated` and `rejected`; the stale store exits 0; the unpinned rule is `green`.
 - Both ways: with the derived rule disabled in the command layer the two negative suites fail
   (the rolled body stays green, the unresolved target is not reported) and the positive ones
   pass; with the calculator's verdict disabled the hand-made 180 is recorded and its suite
