@@ -38,7 +38,7 @@ use beamcraft_layer_engine::authored::{
     Change, MARK_BASIS, MARK_NUMBER, MARK_SERIES, Mark as LayerMark, Prepare, schema_identity,
     validate_layers,
 };
-use beamcraft_layer_engine::{Control, OpenRequest, Reader, Value};
+use beamcraft_layer_engine::{Control, OpenRequest, Prim, Reader, Value};
 use beamcraft_model::command::CommandError;
 use beamcraft_model::error::ErrorCode;
 use beamcraft_model::id::ElementId;
@@ -118,8 +118,16 @@ fn marks_of(
     let mut reader = Reader::default();
     let opened = reader.open(request.clone(), control)?;
     let prims = read_prims(&reader, &opened.context, control)?;
+    marks_of_prims(&prims)
+}
+
+/// The marks of the validated prims of an opened stage, for a reader that holds no live store:
+/// the drawing export reads them from the document's own pinned source archive (fork issue
+/// 825). The stage must have passed the layer engine's structural validation, whose mark rules
+/// refuse a damaged record, so it is never read as "unnumbered".
+pub(crate) fn marks_of_prims(prims: &[Prim]) -> Result<Vec<StoredMark>, Refusal> {
     let mut marks = Vec::new();
-    for prim in &prims {
+    for prim in prims {
         let Some(id) = prim
             .element_id
             .as_deref()
