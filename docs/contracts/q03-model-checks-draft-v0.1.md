@@ -878,8 +878,8 @@ Added 2026-12-18 by slice 1 of [#858](https://github.com/axisrow/BeamCraft/issue
 section 1 keeps its meaning — the product invents nothing — and gains a second source beside the
 recorded requirement: **a derivation by a pinned rule from stated inputs**. `calc` is read-only:
 it changes no model and records nothing. The derived requirement as a `record-create` kind and
-`check-model` against it are section 15.5 (added 2026-12-19); the `check-calculations` audit and
-the rest of the `model` skill remain open. The design note is
+`check-model` against it are section 15.5 (added 2026-12-19); the audit `check-calculations` is
+section 15.6 (added 2026-12-25); the rest of the `model` skill remains open. The design note is
 [`docs/design/calc.md`](../design/calc.md).
 
 ### 15.1 Rules
@@ -970,7 +970,8 @@ and a value the rule does not derive are refused; the last refusal names both va
 records a value it has already computed, and the product proves it to be the rule's own: a
 number computed by hand, or copied from another calculation, never becomes a requirement. The
 stored value is then the recorded requirement (rule 2 of section 1): `check-model` compares the
-model with it and never recomputes or replaces it.
+model with it and never recomputes or replaces it, and `check-calculations` recomputes it,
+reports a value that is no longer the rule's own and replaces nothing (section 15.6).
 
 **The check.** A size: `DERIVED_MISMATCH` measures the extent of the target's final evaluated
 body along the recorded world axis — the difference between its largest and smallest coordinates
@@ -1022,6 +1023,60 @@ line meets no surface of the body, or the classification cannot prove the crossi
 - A size is stored as the size slice stored it, with its axis and its value and no measure
   attribute, and reads as it did. A point is stored with `bim:record:measure` and
   `bim:record:requiredPointMm`, and no axis.
-- Not delivered: `check-calculations`, the audit that recomputes every derived value against the
-  authored geometry and lists a dimension without a basis; the `model` skill; every other
-  measure.
+- Not delivered: the list of a dimension without a basis — the audit of section 15.6 covers
+  records, and a dimension with no record is not listed; the `model` skill; every other measure.
+
+### 15.6 The audit of the recorded calculations
+
+Added 2026-12-25 by the next slice of [#858](https://github.com/axisrow/BeamCraft/issues/858).
+The calculator verifies a recorded value when the record is created (section 15.5) and, until
+this section, never again: a stored value that was no longer what its rule derives was judged as
+it lay. `check-calculations` closes that. It is a read command with the options of `check-model`
+(section 8.1) and audits the recorded derived requirements of the checked revision — nothing
+else.
+
+```text
+check-calculations --store ROOT [--revision UUID] [--element UUID] [--offset N] [--limit N]
+```
+
+**What it does**, for every derived requirement whose target is in the scope or that the model
+does not carry at all, as the derived rule judges them (section 15.5):
+
+1. *Recompute.* The calculator runs the recorded rule over the recorded inputs, as admission did.
+   The stored value is the rule's own: no finding, and the record is `recomputed`. It is not: one
+   finding `DERIVED_VALUE_STALE` (`fail`) with the rule, the inputs, where they were read from
+   and both values, and the record is `stale`. The rule does not answer — it is no longer pinned
+   (`rule_unpinned`), or it refuses the recorded inputs, the result or the value now
+   (`rule_refused`), a number the standard leaves to the design calculation among them: the same
+   rule token with status `unknown`, its message naming what is missing, and the record is
+   `unjudged`. A record that cannot be judged is never green and never a wrong red.
+2. *Compare with the geometry.* The derived rule (`DERIVED_MISMATCH`) judges each recorded value
+   on the target's final evaluated body, with its measures, its tolerances and its `unknown`
+   cases unchanged.
+
+No other rule runs: no clash rule, no completeness rule, no connectivity rule, no corner-cut
+rule. `PART_CLASH` is the expensive part of `check-model` and says nothing about a calculation;
+an agent runs the two commands side by side.
+
+**The reply** has the shape of a `check-model` reply (section 8.1): `outcome`
+`calculations_checked`, the checked revision and its manifest digest, the scope (`mode`,
+`element`, and `records`: how many derived requirements it holds), `status`,
+`contact_tolerance_mm`, `counts` for the two rules, `coverage`, one page of `findings` and
+`next_offset`. The coverage places every record of the scope in exactly one bucket —
+`recomputed`, `stale` or `unjudged` — and carries the three totals and one row per record: its
+id, its target, its bucket and the reason token of an unjudged one. A finding of the audit names
+the target and then the record. Of a stale size `measured_mm` is the value the rule derives and
+`required_mm` the stored one; of a stale point the message names both points and `measured_mm`
+is their distance. Pagination affects only the findings page. Exit codes are those of section
+8.2. The audit reports and replaces nothing: a record is model data (section 4.1).
+
+**Recorded ceilings.**
+
+- `record-create` cannot store a stale value: it runs the calculator first. A stale value arises
+  when a rule changes under a stored record, or through the raw `commit-revision` door, which
+  validates the shape of a record and not its derivation.
+- A dimension with no record is not listed: the inventory of an element's dimensions without a
+  basis is not delivered.
+- A value a rule of a standard derives is recomputed like any other; what its measure reads on
+  the body is still an extent along an axis or a point (section 15.5), and no measure reads a
+  weld leg or a bolt distance.
