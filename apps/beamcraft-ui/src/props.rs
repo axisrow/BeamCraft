@@ -144,7 +144,7 @@ pub struct Details {
     pub shared_definition: Option<(String, usize)>,
     /// The engine's quantities.
     pub quantities: Quantities,
-    /// The part's cuts, fittings, chamfers and holes, from the worker's reading (#851).
+    /// The part's cuts, fittings, chamfers and holes, from the worker's reading (Apibim-com/BeamCraft#851).
     pub fabrication: Vec<part_view::Fabrication>,
 }
 

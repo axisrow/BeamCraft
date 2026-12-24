@@ -983,7 +983,7 @@ fn fabrication_through_the_worker_matches_the_cli_and_keeps_refused_edits_atomic
     );
     assert_eq!(state(&cli, &native), state(&cli, &hand));
 
-    // The cut is found, offered and edited like an element (#851): a mark on its face, Tab
+    // The cut is found, offered and edited like an element (Apibim-com/BeamCraft#851): a mark on its face, Tab
     // offers it before its part, and the panel changes and removes it through the worker.
     {
         use beamcraft_engine::views::{PickCandidate, RecordKind, pick_candidates, record_marks};

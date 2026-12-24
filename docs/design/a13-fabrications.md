@@ -120,7 +120,7 @@ Limits (the slice's honest boundaries):
   subsequent hole on the obliquely cut plate refuses the same way (the body stops being a
   Z-prism for the cap machinery).
 
-## A beam or column as the tool (#851)
+## A beam or column as the tool (Apibim-com/BeamCraft#851)
 
 `cut-by-part` and `fit-end-to-part` take any part as the tool, not only a plate. A straight
 beam or column (`steel::engine::fabricate::MemberTool`) is built the way its own body is:
@@ -157,7 +157,7 @@ cut edge's nearest point and midpoint exactly like a plate cut edge. The Limits:
 * Record kinds that add no prism walls (plane cuts, fits, chamfers) name no cut edges; their
   cap corners keep the cap-corner amendment's names.
 
-## Working with cuts in the window (#851)
+## Working with cuts in the window (Apibim-com/BeamCraft#851)
 
 * **Coordinates.** The window picks in world millimetres; the worker turns a picked plane or
   line into the part's own frame with the part's placement before it calls the command, so a

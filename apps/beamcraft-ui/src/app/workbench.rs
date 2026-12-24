@@ -47,9 +47,9 @@ pub(crate) enum Bench {
     Weld,
     /// Trim a part's end flush with a plate (A13); the fit-end-to-part command.
     Fit,
-    /// Cut or split a part by another part or by a plane (#851).
+    /// Cut or split a part by another part or by a plane (Apibim-com/BeamCraft#851).
     Cut,
-    /// Add or remove a round or rectangular hole in a part (#851).
+    /// Add or remove a round or rectangular hole in a part (Apibim-com/BeamCraft#851).
     Hole,
     /// Cut a bent plate with a directional pass (A10); the cut-by-pass command.
     Pass,
