@@ -588,7 +588,14 @@ fn run(args: &[OsString], candidates: &mut Vec<Json>) -> Run<Json> {
         "define-profile" => DEFINE_PROFILE_OPTIONS,
         "define-fastener" => DEFINE_FASTENER_OPTIONS,
         "inspect-elements" => &["--store", "--element", "--offset", "--limit"],
-        "definitions" => &["--store", "--name", "--offset", "--limit"],
+        "definitions" => &[
+            "--store",
+            "--name",
+            "--offset",
+            "--limit",
+            "--used-by-offset",
+            "--used-by-limit",
+        ],
         _ => return Err(invalid("unknown command")),
     };
     if !tail.len().is_multiple_of(2) {
@@ -4477,18 +4484,85 @@ pub(crate) const MAX_PAGE: usize = 256;
 
 /// `--offset` (default 0) and `--limit` (default 64, at most 256, at least 1) of a listing.
 pub(crate) fn page_of(options: &BTreeMap<&str, &str>) -> Run<(usize, usize)> {
+    page_under(
+        options,
+        ("--offset", "--limit"),
+        (
+            "--offset and --limit are unsigned integers",
+            "--limit is between 1 and 256",
+        ),
+    )
+}
+
+/// The offset (default 0) and the limit (default 64, at most 256, at least 1) of one paged
+/// list, read under its own option names and refused with its own messages.
+fn page_under(
+    options: &BTreeMap<&str, &str>,
+    (offset_key, limit_key): (&str, &str),
+    (not_a_number, out_of_range): (&'static str, &'static str),
+) -> Run<(usize, usize)> {
     let number = |key: &str, default: usize| {
         options.get(key).map_or(Ok(default), |text| {
-            text.parse::<usize>()
-                .map_err(|_| invalid("--offset and --limit are unsigned integers"))
+            text.parse::<usize>().map_err(|_| invalid(not_a_number))
         })
     };
-    let (offset, limit) = (number("--offset", 0)?, number("--limit", DEFAULT_PAGE)?);
+    let (offset, limit) = (number(offset_key, 0)?, number(limit_key, DEFAULT_PAGE)?);
     if limit == 0 || limit > MAX_PAGE {
-        return Err(invalid("--limit is between 1 and 256"));
+        return Err(invalid(out_of_range));
     }
     Ok((offset, limit))
 }
+
+/// The page of the users of one definition that a `definitions` listing shows: `None` when
+/// neither `--used-by-offset` nor `--used-by-limit` is given, and every user is listed.
+fn used_by_page_of(options: &BTreeMap<&str, &str>) -> Run<Option<(usize, usize)>> {
+    if !options.contains_key("--used-by-offset") && !options.contains_key("--used-by-limit") {
+        return Ok(None);
+    }
+    page_under(
+        options,
+        ("--used-by-offset", "--used-by-limit"),
+        (
+            "--used-by-offset and --used-by-limit are unsigned integers",
+            "--used-by-limit is between 1 and 256",
+        ),
+    )
+    .map(Some)
+}
+
+/// The users of one definition as a `definitions` entry carries them (issue 865). Unpaged, the
+/// entry lists every user, as it always did. Paged, it lists that page of the users in
+/// element-id order with the exact `used_by_count` and the `used_by_next_offset` of the page
+/// that follows (null on the last one): the pattern of `inspect-elements --offset/--limit`. A
+/// material pinned by about 26,760 plates is over the output budget as one entry, and no page
+/// of definitions can split an entry; a page of users always fits.
+fn used_by_fields(users: &[ElementId], page: Option<(usize, usize)>) -> Vec<(&'static str, Json)> {
+    let listed = |shown: &[ElementId]| {
+        Json::Array(shown.iter().map(|id| Json::text(id.to_string())).collect())
+    };
+    match page {
+        None => vec![("used_by", listed(users))],
+        Some((offset, limit)) => {
+            let shown: Vec<ElementId> = users.iter().skip(offset).take(limit).copied().collect();
+            let next = offset.saturating_add(shown.len());
+            vec![
+                ("used_by", listed(&shown)),
+                ("used_by_count", Json::uint(users.len() as u64)),
+                (
+                    "used_by_next_offset",
+                    if next < users.len() {
+                        Json::uint(next as u64)
+                    } else {
+                        Json::Null
+                    },
+                ),
+            ]
+        }
+    }
+}
+
+/// The refusal of a listing page whose one remaining entry does not fit the output budget.
+const ENTRY_TOO_LARGE: &str = "one listing entry exceeds the output budget";
 
 /// The response of a listing page that fits the shared JSON encoder budgets (1 MiB of text and
 /// the token scratch of the parser): `build(count)` makes the complete response for the first
@@ -4509,10 +4583,25 @@ pub(crate) fn fit_page(
             return Err(Refusal {
                 rule_id: None,
                 code: ErrorCode::LimitExceeded,
-                message: "one listing entry exceeds the output budget",
+                message: ENTRY_TOO_LARGE,
             });
         }
         count = count.div_ceil(2);
+    }
+}
+
+/// A `definitions` page that does not fit keeps its refusal; when the users are not paged the
+/// refusal names their way out, because only the users of a definition grow with the store.
+fn users_way_out(refusal: Refusal, unpaged: bool) -> Refusal {
+    if unpaged && refusal.message == ENTRY_TOO_LARGE {
+        Refusal {
+            message: "one listing entry exceeds the output budget: page the users of a \
+                      definition with the --used-by-offset and --used-by-limit options of \
+                      definitions",
+            ..refusal
+        }
+    } else {
+        refusal
     }
 }
 
@@ -4530,11 +4619,14 @@ pub(crate) fn whole_listing(reply: Json, message: &'static str) -> Run<Json> {
 }
 
 /// The `definitions` reply for `inspection` (also framed by `export-view --with-definitions`).
+/// Every definition lists the plates that pin it in `used_by`; `--used-by-offset` and
+/// `--used-by-limit` page that list instead, with `used_by_count` and `used_by_next_offset`.
 pub(crate) fn definitions_json(
     inspection: &Inspection,
     options: &BTreeMap<&str, &str>,
 ) -> Run<Json> {
     let (offset, limit) = page_of(options)?;
+    let users_page = used_by_page_of(options)?;
     let name = options.get("--name");
     let matching: Vec<_> = inspection
         .definitions
@@ -4551,16 +4643,17 @@ pub(crate) fn definitions_json(
             .skip(offset)
             .take(count)
             .map(|(digest, record)| {
-                let used_by: Vec<Json> = users
-                    .get(*digest)
-                    .map_or(&[][..], Vec::as_slice)
-                    .iter()
-                    .map(|id| Json::text(id.to_string()))
-                    .collect();
                 let Json::Object(mut object) = definition_json(digest, record)? else {
                     return Err(invalid("definition result is not an object"));
                 };
-                object.insert("used_by".into(), Json::Array(used_by));
+                object.extend(
+                    used_by_fields(
+                        users.get(*digest).map_or(&[][..], Vec::as_slice),
+                        users_page,
+                    )
+                    .into_iter()
+                    .map(|(key, value)| (key.to_owned(), value)),
+                );
                 Ok(Json::Object(object))
             })
             .collect::<Run<Vec<_>>>()?;
@@ -4617,6 +4710,7 @@ pub(crate) fn definitions_json(
             ("levels", level_choices_json(inspection)?),
         ]))
     })
+    .map_err(|refusal| users_way_out(refusal, users_page.is_none()))
 }
 
 /// The levels of the model as pickers need them: identity, name and elevation.
@@ -5628,5 +5722,97 @@ mod tests {
         for bad in [("--limit", "0"), ("--limit", "257"), ("--offset", "-1")] {
             assert!(page_of(&options(&[bad])).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn used_by_page_options_are_bounded_and_absent_means_every_user() {
+        let options = |pairs: &[(&'static str, &'static str)]| pairs.iter().copied().collect();
+        assert_eq!(used_by_page_of(&options(&[])).unwrap(), None);
+        // The page of definitions does not page the users.
+        assert_eq!(
+            used_by_page_of(&options(&[("--offset", "5")])).unwrap(),
+            None
+        );
+        assert_eq!(
+            used_by_page_of(&options(&[
+                ("--used-by-offset", "5"),
+                ("--used-by-limit", "256")
+            ]))
+            .unwrap(),
+            Some((5, 256))
+        );
+        assert_eq!(
+            used_by_page_of(&options(&[("--used-by-limit", "4")])).unwrap(),
+            Some((0, 4))
+        );
+        for bad in [
+            ("--used-by-limit", "0"),
+            ("--used-by-limit", "257"),
+            ("--used-by-offset", "-1"),
+            ("--used-by-offset", "x"),
+        ] {
+            assert!(used_by_page_of(&options(&[bad])).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_definition_lists_every_user_until_the_users_are_paged() {
+        // Issue 865: one entry of about 26,760 users is over the output budget, and no page of
+        // definitions can split an entry; a page of users always fits.
+        let id = |n: usize| ElementId::parse(&format!("019a7bf0-0000-7000-8000-{n:012x}")).unwrap();
+        let users: Vec<ElementId> = (0..27_000).map(id).collect();
+        let entry = |page: Option<(usize, usize)>| {
+            Json::Object(
+                used_by_fields(&users, page)
+                    .into_iter()
+                    .map(|(key, value)| (key.to_owned(), value))
+                    .collect(),
+            )
+        };
+        // Unpaged: every user and no paging field; the entry alone is over the budget.
+        let whole = entry(None);
+        assert_eq!(whole.get("used_by").unwrap().array().unwrap().len(), 27_000);
+        assert!(whole.get("used_by_count").is_err());
+        assert!(whole.encode(&Limits::DEFAULT).is_err());
+        // That refusal names the way out only while the users are not paged.
+        let too_large = || Refusal {
+            rule_id: None,
+            code: ErrorCode::LimitExceeded,
+            message: ENTRY_TOO_LARGE,
+        };
+        let named = users_way_out(too_large(), true);
+        assert_eq!(named.code, ErrorCode::LimitExceeded);
+        assert!(
+            named
+                .message
+                .contains("--used-by-offset and --used-by-limit"),
+            "{}",
+            named.message
+        );
+        assert_eq!(users_way_out(too_large(), false).message, ENTRY_TOO_LARGE);
+        // The first page, the last one, and an offset past the end.
+        let first = entry(Some((0, DEFAULT_PAGE)));
+        assert!(first.encode(&Limits::DEFAULT).is_ok());
+        assert_eq!(
+            first.get("used_by").unwrap().array().unwrap().len(),
+            DEFAULT_PAGE
+        );
+        assert_eq!(first.get("used_by_count").unwrap().unsigned(), Ok(27_000));
+        assert_eq!(
+            first.get("used_by_next_offset").unwrap().unsigned(),
+            Ok(DEFAULT_PAGE as u64)
+        );
+        let last = entry(Some((26_944, 64)));
+        assert_eq!(last.get("used_by").unwrap().array().unwrap().len(), 56);
+        assert_eq!(*last.get("used_by_next_offset").unwrap(), Json::Null);
+        let beyond = entry(Some((27_000, 64)));
+        assert!(beyond.get("used_by").unwrap().array().unwrap().is_empty());
+        assert_eq!(*beyond.get("used_by_next_offset").unwrap(), Json::Null);
+        // A page follows the element ids, as the whole list does.
+        let second = entry(Some((1, 1)));
+        let shown = second.get("used_by").unwrap().array().unwrap()[0]
+            .string()
+            .unwrap();
+        assert_eq!(shown, id(1).to_string());
     }
 }
