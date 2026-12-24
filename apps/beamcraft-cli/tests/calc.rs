@@ -1022,6 +1022,10 @@ fn the_audit_recomputes_the_roof_and_catches_the_hand_made_geometry() {
     assert_eq!(rule_count(&audited, "DERIVED_VALUE_STALE", "fail"), 0);
     assert_eq!(rule_count(&audited, "DERIVED_MISMATCH", "fail"), 4);
     assert_eq!(at(&audited, &["findings_total"]).unsigned().unwrap(), 4);
+    // check-model on the same roof carries the clashes too; the audit carries none of them.
+    let checked = f.check(&store);
+    assert!(clashes(&checked) >= 1, "{checked:?}");
+    assert!(audited.get("counts").unwrap().get("PART_CLASH").is_err());
     // One finding per record, with the rule, the inputs, the provenance and both values: the
     // same four check-model gives.
     for (index, (target, rule, wanted, gap)) in [
