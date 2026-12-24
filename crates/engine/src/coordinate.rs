@@ -140,7 +140,7 @@ pub fn typed_step(
     }
     let input = input.trim();
     if let Some(axis) = input.as_bytes().first().map(u8::to_ascii_uppercase)
-        && matches!(axis, b'X' | b'Y' | b'Z')
+        && matches!(axis, b'X'..=b'Z')
     {
         let value = input
             .get(1..)

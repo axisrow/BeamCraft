@@ -1584,6 +1584,179 @@ pub fn pick_visible_except(
     Ok(None)
 }
 
+/// What a click can select under the pointer, nearest first (#851): Tab steps through them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PickCandidate {
+    /// A whole part.
+    Part(ElementId),
+    /// A fabrication record of a part, named by the ordinal in its face ids.
+    Record {
+        /// The part that owns the record.
+        part: ElementId,
+        /// What kind of record it is.
+        kind: RecordKind,
+        /// The record's ordinal on its part.
+        ordinal: u16,
+    },
+}
+
+/// The two record families a cut face can belong to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordKind {
+    /// A plane record: plane and line cuts, fittings, chamfers (`cut:f.p<n>`).
+    Plane,
+    /// A through-cut record: holes, polygon and part cuts (`cut:f.h<n>`).
+    Through,
+}
+
+impl PickCandidate {
+    /// The part the candidate is, or belongs to.
+    pub const fn part(&self) -> ElementId {
+        match self {
+            Self::Part(id) | Self::Record { part: id, .. } => *id,
+        }
+    }
+}
+
+/// The record a cut face role names: `f.p3` is plane record 3, `f.h7.s0` through-cut 7.
+fn record_of(role: &str) -> Option<(RecordKind, u16)> {
+    let (kind, rest) = if let Some(rest) = role.strip_prefix("f.p") {
+        (RecordKind::Plane, rest)
+    } else {
+        (RecordKind::Through, role.strip_prefix("f.h")?)
+    };
+    let digits = rest.split('.').next()?;
+    Some((kind, digits.parse().ok()?))
+}
+
+/// One marker point per fabrication record of `element`: the area-weighted centre of the
+/// first face that record created, in world millimetres. The window draws a clickable mark
+/// there, so a cut is found without a pick on its face. An element without named features has
+/// none; records whose faces were all cut away have none either.
+pub fn record_marks(
+    snapshot: &ViewSnapshot,
+    element: &ElementId,
+) -> Vec<(RecordKind, u16, [f64; 3])> {
+    use crate::query::feature::{
+        BodyKind, FeatureGeometry, FeatureKind, list_features, lookup_feature,
+    };
+    let Ok(features) = list_features(snapshot, element) else {
+        return Vec::new();
+    };
+    let mut marks: Vec<(RecordKind, u16, [f64; 3])> = Vec::new();
+    for id in features {
+        if id.kind() != FeatureKind::Face || id.body() != BodyKind::Cut {
+            continue;
+        }
+        let Some((kind, ordinal)) = record_of(id.role()) else {
+            continue;
+        };
+        if marks.iter().any(|(k, o, _)| *k == kind && *o == ordinal) {
+            continue;
+        }
+        let Ok(found) = lookup_feature(snapshot, &id.to_string()) else {
+            continue;
+        };
+        let centre = match found.world {
+            FeatureGeometry::Face { corners, .. } => {
+                let mut sum = [0.0; 3];
+                for corner in corners {
+                    for (s, c) in sum.iter_mut().zip(corner) {
+                        *s += c / 4.0;
+                    }
+                }
+                Some(sum)
+            }
+            FeatureGeometry::Surface { triangles, .. } => {
+                let mut sum = [0.0; 3];
+                let mut total = 0.0;
+                for &[[ax, ay, az], [bx, by, bz], [cx, cy, cz]] in &triangles {
+                    let [ux, uy, uz] = [bx - ax, by - ay, bz - az];
+                    let [wx, wy, wz] = [cx - ax, cy - ay, cz - az];
+                    let [nx, ny, nz] = [uy * wz - uz * wy, uz * wx - ux * wz, ux * wy - uy * wx];
+                    let area = (nx * nx + ny * ny + nz * nz).sqrt();
+                    let centre = [ax + bx + cx, ay + by + cy, az + bz + cz];
+                    for (s, c) in sum.iter_mut().zip(centre) {
+                        *s += area * c / 3.0;
+                    }
+                    total += area;
+                }
+                (total > 0.0).then(|| sum.map(|s| s / total))
+            }
+            _ => None,
+        };
+        if let Some(centre) = centre.filter(|c| c.iter().all(|v| v.is_finite())) {
+            marks.push((kind, ordinal, centre));
+        }
+    }
+    marks
+}
+
+/// Everything a click can select along the ray, nearest first: each visible part once, and
+/// before a part the record whose face the ray hits first, when it hits a cut face. Hidden
+/// parts, parts outside the view, the display cut and back faces are skipped exactly as
+/// [`pick_visible_except`] skips them, so the first candidate is what a plain click picks
+/// (a section face aside, which belongs to its part).
+#[allow(clippy::too_many_arguments)]
+pub fn pick_candidates(
+    snapshot: &ViewSnapshot,
+    view: Option<&ModelView>,
+    origin: [f64; 3],
+    direction: [f64; 3],
+    selection: SelectionFilter,
+    hidden: &BTreeSet<ElementId>,
+    cut: Option<&Clipping>,
+    with_records: bool,
+) -> Result<Vec<PickCandidate>, CommandError> {
+    use crate::query::feature::{BodyKind, FeatureKind};
+    use crate::query::pick::{MAX_HITS, PickQuery, RayPick, pick};
+    if let Some(view) = view {
+        view.validate()?;
+    }
+    let planes = kept_planes(cut);
+    let mut query = RayPick::new(origin, direction, vec![FeatureKind::Face]);
+    query.max_hits = MAX_HITS;
+    query.selection = selection;
+    let hits = pick(snapshot, &PickQuery::Ray(query))
+        .map_err(|e| CommandError::new(e.f04_code(), "views.pick", "the view pick failed"))?;
+    let mut out: Vec<PickCandidate> = Vec::new();
+    for hit in &hits.hits {
+        let shown = !hidden.contains(&hit.element_id)
+            && snapshot
+                .element(&hit.element_id)
+                .is_some_and(|e| view.is_none_or(|v| v.shows_kind(e.kind)));
+        if hit.back_facing
+            || !shown
+            || !kept_by(&planes, hit.point_world_mm)
+            || !view.is_none_or(|v| v.contains(hit.point_world_mm))
+            || out.iter().any(|c| c.part() == hit.element_id)
+        {
+            continue;
+        }
+        let record = hit
+            .feature_id
+            .as_ref()
+            .filter(|f| with_records && f.body() == BodyKind::Cut)
+            .and_then(|f| record_of(f.role()));
+        if let Some((kind, ordinal)) = record {
+            out.push(PickCandidate::Record {
+                part: hit.element_id,
+                kind,
+                ordinal,
+            });
+        }
+        out.push(PickCandidate::Part(hit.element_id));
+    }
+    if hits.truncated && out.is_empty() {
+        return Err(CommandError::new(
+            ErrorCode::LimitExceeded,
+            "views.pick",
+            "the view pick exceeds the hit budget",
+        ));
+    }
+    Ok(out)
+}
+
 /// The first face hit along a ray that `cut` keeps, where no [`ModelView`] limits the pick (the
 /// free 3D view): the same skip a window cut applies to the drawn fragments (V15), so picking
 /// sees what the picture shows. An invalid cut keeps every hit, like [`crate::view_clipping`]
@@ -1714,6 +1887,16 @@ fn kept_by(planes: &[ClipPlane], point: [f64; 3]) -> bool {
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cut_face_role_names_its_record() {
+        assert_eq!(record_of("f.p3"), Some((RecordKind::Plane, 3)));
+        assert_eq!(record_of("f.h7.s0"), Some((RecordKind::Through, 7)));
+        assert_eq!(record_of("f.h0.w0.s0"), Some((RecordKind::Through, 0)));
+        assert_eq!(record_of("f.x0"), None);
+        assert_eq!(record_of("f.p"), None);
+    }
+
     use beamcraft_model::grid::{DrawnGridLine, GridFamily, RegularGridFamily};
 
     fn id(n: u64) -> Uuid7 {

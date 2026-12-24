@@ -1318,6 +1318,60 @@ enum SnapOrigin {
     Construction,
 }
 
+/// Joins the unnamed crease segments that continue each other in a straight line: a cap
+/// edge is cut into pieces wherever the triangulation met it, but the user sees, and snaps to
+/// the midpoint of, the whole edge. A named corner always ends a segment.
+fn merge_collinear(
+    mut edges: Vec<[V3; 2]>,
+    corners: &std::collections::BTreeSet<[u64; 3]>,
+) -> Vec<[V3; 2]> {
+    let bits = |p: V3| p.map(|v| if v == 0.0 { 0 } else { v.to_bits() });
+    let straight = |a: V3, m: V3, b: V3| {
+        let (u, w) = (sub(m, a), sub(b, m));
+        let cross = [
+            u[1] * w[2] - u[2] * w[1],
+            u[2] * w[0] - u[0] * w[2],
+            u[0] * w[1] - u[1] * w[0],
+        ];
+        let along = u[0] * w[0] + u[1] * w[1] + u[2] * w[2];
+        along > 0.0 && norm(cross) <= 1e-9 * norm(u) * norm(w)
+    };
+    // Bounded: each pass joins one pair or stops, and there are fewer passes than segments.
+    for _ in 0..edges.len() {
+        let mut at: std::collections::BTreeMap<[u64; 3], Vec<usize>> =
+            std::collections::BTreeMap::new();
+        for (i, [a, b]) in edges.iter().enumerate() {
+            at.entry(bits(*a)).or_default().push(i);
+            at.entry(bits(*b)).or_default().push(i);
+        }
+        let joint = at.iter().find_map(|(point, ids)| {
+            let [i, j] = ids.as_slice() else {
+                return None;
+            };
+            if corners.contains(point) {
+                return None;
+            }
+            let (ei, ej) = (edges.get(*i)?, edges.get(*j)?);
+            // Orient both through the shared point: `far_i -> m -> far_j`.
+            let (far_i, m) = if bits(ei[1]) == *point {
+                (ei[0], ei[1])
+            } else {
+                (ei[1], ei[0])
+            };
+            let far_j = if bits(ej[0]) == *point { ej[1] } else { ej[0] };
+            straight(far_i, m, far_j).then_some((*i, *j, [far_i, far_j]))
+        });
+        let Some((i, j, joined)) = joint else {
+            break;
+        };
+        let (low, high) = (i.min(j), i.max(j));
+        edges.swap_remove(high);
+        edges.swap_remove(low);
+        edges.push(joined);
+    }
+    edges
+}
+
 /// Pinned construction-coordinate context. Source/type gates apply before truncation.
 #[derive(Clone, Copy)]
 pub struct SnapContext<'a> {
@@ -1614,14 +1668,17 @@ fn snap_bodies(
     let mut truncated = false;
     let mut skipped = Vec::new();
     for entry in snapshot.elements() {
+        // `geometry` marks a point of the body itself; an unnamed crease edge of a cut body
+        // is geometry without a FeatureId.
         let mut push = |kind,
                         feature_id: Option<FeatureId>,
                         axis_parameter,
-                        point: V3|
+                        point: V3,
+                        geometry: bool|
          -> Result<(), ViewError> {
             if !context.allows(
                 kind,
-                if feature_id.is_some() {
+                if geometry {
                     SnapOrigin::Geometry
                 } else {
                     SnapOrigin::Reference
@@ -1651,9 +1708,60 @@ fn snap_bodies(
             Ok(())
         };
         if let Some(features) = NamedFeatures::world(snapshot, entry) {
+            // The crease edges no FeatureId names (a cut cap's own edges, a wall edge running
+            // from a cap corner to the far end) still bound the body the user sees, so they
+            // snap as geometry without an id, and so do their unnamed ends.
+            let key = |[a, b]: [V3; 2]| {
+                let bits = |p: V3| p.map(|v| if v == 0.0 { 0 } else { v.to_bits() });
+                let (a, b) = (bits(a), bits(b));
+                if a <= b { [a, b] } else { [b, a] }
+            };
+            let named: std::collections::BTreeSet<_> =
+                features.edges.iter().map(|edge| key(edge.ends)).collect();
+            let mut corners: std::collections::BTreeSet<_> = features
+                .vertices
+                .iter()
+                .map(|(_, p)| p.map(|v| if v == 0.0 { 0 } else { v.to_bits() }))
+                .collect();
+            let mut unnamed = std::collections::BTreeSet::new();
+            let unnamed_edges: Vec<[V3; 2]> = features
+                .faces
+                .iter()
+                .flat_map(|face| face.boundary.iter().copied())
+                .filter(|ends| !named.contains(&key(*ends)) && unnamed.insert(key(*ends)))
+                .collect();
+            let unnamed_edges = merge_collinear(unnamed_edges, &corners);
             if query.kinds.contains(&SnapKind::Vertex) {
                 for (id, point) in features.vertices {
-                    push(SnapKind::Vertex, Some(id), None, point)?;
+                    push(SnapKind::Vertex, Some(id), None, point, true)?;
+                }
+                for point in unnamed_edges.iter().flatten() {
+                    if corners.insert(point.map(|v| if v == 0.0 { 0 } else { v.to_bits() })) {
+                        push(SnapKind::Vertex, None, None, *point, true)?;
+                    }
+                }
+            }
+            for [a, b] in unnamed_edges {
+                if query.kinds.contains(&SnapKind::Perpendicular)
+                    && let Some((point, s)) = context
+                        .from
+                        .and_then(|from| perpendicular_foot(from, a, b, context.line_projection))
+                {
+                    push(SnapKind::Perpendicular, None, Some(s), point, true)?;
+                }
+                if query.kinds.contains(&SnapKind::Midpoint) {
+                    push(
+                        SnapKind::Midpoint,
+                        None,
+                        Some(0.5),
+                        scale(add(a, b), 0.5),
+                        true,
+                    )?;
+                }
+                if query.kinds.contains(&SnapKind::Edge)
+                    && let Some((point, s)) = closest_in_plane(p, a, b, &line_context)
+                {
+                    push(SnapKind::Edge, None, Some(s), point, true)?;
                 }
             }
             for edge in features.edges {
@@ -1668,6 +1776,7 @@ fn snap_bodies(
                         Some(edge.id.clone()),
                         Some(s),
                         point,
+                        true,
                     )?;
                 }
                 if query.kinds.contains(&SnapKind::Midpoint) {
@@ -1676,12 +1785,13 @@ fn snap_bodies(
                         Some(edge.id.clone()),
                         Some(0.5),
                         scale(add(a, b), 0.5),
+                        true,
                     )?;
                 }
                 if query.kinds.contains(&SnapKind::Edge)
                     && let Some((point, s)) = closest_in_plane(p, a, b, &line_context)
                 {
-                    push(SnapKind::Edge, Some(edge.id), Some(s), point)?;
+                    push(SnapKind::Edge, Some(edge.id), Some(s), point, true)?;
                 }
             }
             continue;
@@ -1695,7 +1805,7 @@ fn snap_bodies(
                 let id = features
                     .id(FeatureKind::Vertex, role)
                     .ok_or_else(uncertain)?;
-                push(SnapKind::Vertex, Some(id), None, *v)?;
+                push(SnapKind::Vertex, Some(id), None, *v, true)?;
             }
         }
         for role in 0..12 {
@@ -1706,7 +1816,13 @@ fn snap_bodies(
                     .from
                     .and_then(|from| perpendicular_foot(from, a, b, context.line_projection))
             {
-                push(SnapKind::Perpendicular, Some(id.clone()), Some(s), point)?;
+                push(
+                    SnapKind::Perpendicular,
+                    Some(id.clone()),
+                    Some(s),
+                    point,
+                    true,
+                )?;
             }
             if query.kinds.contains(&SnapKind::Midpoint) {
                 push(
@@ -1714,12 +1830,13 @@ fn snap_bodies(
                     Some(id.clone()),
                     Some(0.5),
                     scale(add(a, b), 0.5),
+                    true,
                 )?;
             }
             if query.kinds.contains(&SnapKind::Edge)
                 && let Some((point, s)) = closest_in_plane(p, a, b, &line_context)
             {
-                push(SnapKind::Edge, Some(id), Some(s), point)?;
+                push(SnapKind::Edge, Some(id), Some(s), point, true)?;
             }
         }
         if features.body == BodyKind::Member && !seen.contains(&entry.id) {
@@ -1727,13 +1844,13 @@ fn snap_bodies(
             let start = features.face_centre(4).ok_or_else(uncertain)?;
             let end = features.face_centre(5).ok_or_else(uncertain)?;
             if query.kinds.contains(&SnapKind::AxisEnd) {
-                push(SnapKind::AxisEnd, None, Some(0.0), start)?;
-                push(SnapKind::AxisEnd, None, Some(1.0), end)?;
+                push(SnapKind::AxisEnd, None, Some(0.0), start, false)?;
+                push(SnapKind::AxisEnd, None, Some(1.0), end, false)?;
             }
             if query.kinds.contains(&SnapKind::Axis)
                 && let Some((point, s)) = closest_in_plane(p, start, end, &line_context)
             {
-                push(SnapKind::Axis, None, Some(s), point)?;
+                push(SnapKind::Axis, None, Some(s), point, false)?;
             }
             if query.kinds.contains(&SnapKind::Center) || query.kinds.contains(&SnapKind::Midpoint)
             {
@@ -1742,7 +1859,7 @@ fn snap_bodies(
                 } else {
                     SnapKind::Midpoint
                 };
-                push(kind, None, Some(0.5), scale(add(start, end), 0.5))?;
+                push(kind, None, Some(0.5), scale(add(start, end), 0.5), false)?;
             }
         }
         if candidates.len() > KEEP {

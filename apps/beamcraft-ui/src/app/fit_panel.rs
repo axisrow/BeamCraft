@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Apibim
 
 //! Part fittings, cuts, splits and holes (#851):
-//! - `Bench::Fit`: trim a part's end flush with a plate (`fit-end-to-part`, A13).
+//! - `Bench::Fit`: trim a part's end at a line picked in the view (`fit-end-to-line`) or flush
+//!   with another part (`fit-end-to-part`, A13).
 //! - `Bench::Cut`: cut a part by another part (`cut-by-part`), cut by a plane (`cut-by-plane`),
 //!   split a part (`split-part`) or combine two parts (`combine-parts`).
 //! - `Bench::Hole`: create a round or rectangular through-hole (`add-hole`) or remove one
@@ -13,36 +14,158 @@ use crate::command;
 use crate::edit::{Ray, pick_point_in};
 use crate::tools::ToolError;
 use beamcraft_commands::worker::{
-    CuttingPlane, FabricatePart, FabricationEdit, HoleInput, PartFabrication, fabricate_part_at,
+    CuttingLine, CuttingPlane, CuttingPolygon, FabricatePart, FabricationEdit, FittingLine,
+    HoleInput, PartFabrication, fabricate_part_at,
 };
 use beamcraft_host::control::Cancellation;
 use beamcraft_model::id::{ElementId, OpId};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use steel::model::command::KeepSide;
 
+/// One Detailing tool of the ribbon: each opens its bench in one sub-mode, so the operation is
+/// one click away instead of behind a mode list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Detail {
+    /// Trim part ends at two picked points.
+    FitLine,
+    /// Trim a part end flush with another part.
+    FitPart,
+    /// Cut parts at two picked points and a side.
+    CutLine,
+    /// Cut a part with another part's body.
+    CutPart,
+    /// Cut parts by a plane of three picked points and a side.
+    CutPlane,
+    /// Cut parts with the prism of a polygon picked in the view.
+    CutPolygon,
+    /// Chamfer the corner of a part end at the edge clicked.
+    ChamferEnd,
+    /// Split parts in two at a line of two points.
+    Split,
+    /// Combine two parts into one.
+    Combine,
+}
+
+impl Detail {
+    /// Every tool in ribbon order.
+    pub(crate) const ALL: [Self; 9] = [
+        Self::FitLine,
+        Self::FitPart,
+        Self::CutLine,
+        Self::CutPart,
+        Self::CutPlane,
+        Self::CutPolygon,
+        Self::ChamferEnd,
+        Self::Split,
+        Self::Combine,
+    ];
+
+    /// The ribbon caption, also the panel's title.
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::FitLine => "Fit by line",
+            Self::FitPart => "Fit to part",
+            Self::CutLine => "Cut by line",
+            Self::CutPart => "Cut by part",
+            Self::CutPlane => "Cut by plane",
+            Self::CutPolygon => "Cut by polygon",
+            Self::ChamferEnd => "Chamfer end",
+            Self::Split => "Split",
+            Self::Combine => "Combine",
+        }
+    }
+
+    /// The ribbon tooltip.
+    pub(crate) const fn hint(self) -> &'static str {
+        match self {
+            Self::FitLine => {
+                "Trim the ends of one or more parts at a line of two points; the part's middle \
+                 stays"
+            }
+            Self::FitPart => "Trim a part end flush with a plate, beam or column",
+            Self::CutLine => {
+                "Cut one or more parts at a line of two points; click the side to remove"
+            }
+            Self::CutPart => "Cut a part with the body of another part",
+            Self::CutPlane => {
+                "Cut one or more parts by the plane of a face you point at; click the side to \
+                 remove"
+            }
+            Self::ChamferEnd => {
+                "Chamfer the corner of a beam or column end: click a side face near the end"
+            }
+            Self::CutPolygon => {
+                "Cut a polygon out of one or more parts, seen along the view; it may cross a \
+                 part's edge"
+            }
+            Self::Split => {
+                "Split one or more parts in two at a line of two points, seen along the view"
+            }
+            Self::Combine => "Merge two collinear beams, or two plates in one plane, into one",
+        }
+    }
+
+    /// The ribbon glyph.
+    pub(crate) const fn icon(self) -> crate::theme::Icon {
+        use crate::theme::Icon;
+        match self {
+            Self::FitLine | Self::FitPart => Icon::End,
+            Self::CutLine | Self::CutPart | Self::CutPolygon => Icon::Cut,
+            Self::CutPlane | Self::ChamferEnd => Icon::CutPlane,
+            Self::Split => Icon::Middle,
+            Self::Combine => Icon::Plus,
+        }
+    }
+
+    /// The bench the tool works on.
+    pub(crate) const fn bench(self) -> super::workbench::Bench {
+        use super::workbench::Bench;
+        match self {
+            Self::FitLine | Self::FitPart => Bench::Fit,
+            _ => Bench::Cut,
+        }
+    }
+
+    /// Whether the tool picks parts first and then its points: a line of two, or the three
+    /// points of a plane.
+    pub(crate) const fn is_line(self) -> bool {
+        matches!(
+            self,
+            Self::FitLine | Self::CutLine | Self::CutPlane | Self::CutPolygon | Self::Split
+        )
+    }
+}
+
+/// Sub-mode of the Fit bench (`Bench::Fit`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum FitMode {
+    /// `fit-end-to-line`: the parts, then two points. The default: in a plan or elevation two
+    /// points on the face to fit to are what there is to pick.
+    #[default]
+    ByLine,
+    /// `fit-end-to-part`: the part, then the part it fits to.
+    ToPart,
+}
+
 /// Sub-mode of the Cut bench (`Bench::Cut`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum CutMode {
-    /// `cut-by-part`: boolean cut by a tool part.
+    /// `cut-by-line`: two points and the side to remove, picked in the view. The default: in a
+    /// plan or elevation two points are often all there is to pick.
     #[default]
+    ByLine,
+    /// `cut-by-part`: boolean cut by a tool part.
     ByPart,
     /// `cut-by-plane`: half-space plane cut.
     ByPlane,
+    /// `cut-by-polygon`: the prism of a polygon picked in the view.
+    ByPolygon,
+    /// An end chamfer: a `cut-by-plane` through two legs at the clicked end edge.
+    Chamfer,
     /// `split-part`: split one part across a plane into two parts.
     Split,
     /// `combine-parts`: merge two colinear/coplanar parts into one.
     Combine,
-}
-
-impl CutMode {
-    pub(crate) const fn label(self) -> &'static str {
-        match self {
-            Self::ByPart => "Cut by part",
-            Self::ByPlane => "Cut by plane",
-            Self::Split => "Split part",
-            Self::Combine => "Combine parts",
-        }
-    }
 }
 
 /// Sub-mode of the Hole bench (`Bench::Hole`).
@@ -67,14 +190,40 @@ impl HoleKind {
     }
 }
 
+/// The axes of the picked members, read off the accepted revision so the start and end
+/// handles stay visible while a part is fitted, cut or drilled.
+pub(crate) struct EndsRead {
+    /// The picks and the snapshot the read belongs to.
+    key: String,
+    cancel: Cancellation,
+    pending: Option<Receiver<Vec<crate::edit::MemberAxis>>>,
+    axes: Vec<crate::edit::MemberAxis>,
+}
+
+impl Drop for EndsRead {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
 /// The Fit, Cut and Hole benches' state between frames.
 pub(crate) struct Panel {
     /// The part to trim, cut or drill: a beam, a column or a plate.
     pub(crate) part: Option<String>,
     /// The tool part (`fit-end-to-part`, `cut-by-part`, `combine-parts`).
     pub(crate) tool: Option<String>,
+    /// Sub-mode when on `Bench::Fit`.
+    pub(crate) fit_mode: FitMode,
     /// Sub-mode when on `Bench::Cut`.
     pub(crate) cut_mode: CutMode,
+    /// The parts a line fit or line cut acts on: each takes its own record of the same plane.
+    pub(crate) parts: Vec<String>,
+    /// Whether the parts of a line tool are chosen and the clicks now place the line.
+    pub(crate) parts_done: bool,
+    /// The outline of the picked parts, keyed by the picks and the snapshot.
+    pub(super) highlight: (String, Vec<[[f64; 3]; 2]>),
+    /// The start and end points of the picked members, read in the background.
+    pub(super) ends: Option<EndsRead>,
     /// Plane point `[X, Y, Z]` in mm for `cut-by-plane` / `split-part`, or 3D hole point.
     pub(crate) point: [String; 3],
     /// Plane normal or hole axis direction `[X, Y, Z]`.
@@ -83,6 +232,12 @@ pub(crate) struct Panel {
     pub(crate) keep: String,
     /// `--new-name` for `split-part`.
     pub(crate) split_name: String,
+    /// The end chamfer's two legs in mm: along the part, and into the end face.
+    pub(crate) chamfer: [String; 2],
+    /// Points picked so far for a line cut, world millimetres.
+    pub(crate) line: Vec<[f64; 3]>,
+    /// The sight direction of the second line point.
+    pub(crate) line_axis: [f64; 3],
     /// Sub-mode when on `Bench::Hole`.
     pub(crate) hole_kind: HoleKind,
     /// Local `[X, Y]` in mm for plate holes.
@@ -94,6 +249,8 @@ pub(crate) struct Panel {
     /// Operation ID for `remove-hole` or `remove-cut`.
     pub(crate) remove_op_id: String,
     pub(super) commit_job: Option<Receiver<Result<String, ToolError>>>,
+    /// How many revisions the running many-part batch made, set by its thread.
+    pub(super) batch_revisions: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// The last outcome, shown in the status bar.
     pub(crate) note: Option<Result<String, String>>,
 }
@@ -103,17 +260,26 @@ impl Panel {
         Self {
             part: None,
             tool: None,
+            fit_mode: FitMode::default(),
             cut_mode: CutMode::default(),
+            parts: Vec::new(),
+            parts_done: false,
+            highlight: (String::new(), Vec::new()),
+            ends: None,
             point: ["0".into(), "0".into(), "0".into()],
             normal: ["0".into(), "0".into(), "1".into()],
             keep: "positive".into(),
             split_name: "Split part".into(),
+            chamfer: ["20".into(), "20".into()],
+            line: Vec::new(),
+            line_axis: [0.0, 0.0, 1.0],
             hole_kind: HoleKind::default(),
             local_xy: ["100".into(), "100".into()],
             diameter: "22".into(),
             rect_wh: ["60".into(), "40".into()],
             remove_op_id: String::new(),
             commit_job: None,
+            batch_revisions: Default::default(),
             note: None,
         }
     }
@@ -126,6 +292,9 @@ impl Panel {
     pub(super) fn clear_placement(&mut self) {
         self.part = None;
         self.tool = None;
+        self.parts.clear();
+        self.parts_done = false;
+        self.line.clear();
     }
 }
 
@@ -153,6 +322,38 @@ fn positive_num(label: &str, text: &str) -> Result<f64, String> {
         return Err(format!("{label}: enter a positive number of millimetres."));
     }
     Ok(v)
+}
+
+/// The status line of a batch over parts: every part done, some done with the failures named,
+/// or the first failure when none was done. A partial batch still reloads the model.
+fn batch_outcome(
+    verb: &str,
+    total: usize,
+    failed: Vec<(String, ToolError)>,
+) -> Result<String, ToolError> {
+    let done = total.saturating_sub(failed.len());
+    if failed.is_empty() {
+        return Ok(match total {
+            1 => format!("{verb} 1 part. Pick the next parts, or press Esc."),
+            n => format!("{verb} {n} parts. Pick the next parts, or press Esc."),
+        });
+    }
+    let missed = failed
+        .iter()
+        .map(|(label, error)| format!("{label}: {}", error.message))
+        .collect::<Vec<_>>()
+        .join("; ");
+    if done == 0 {
+        let code = failed
+            .first()
+            .map_or("INVALID_ARGUMENT".to_owned(), |(_, error)| {
+                error.code.clone()
+            });
+        return Err(ToolError::local(&code, missed));
+    }
+    Ok(format!(
+        "{verb} {done} of {total} parts. Not changed: {missed}"
+    ))
 }
 
 impl Panel {
@@ -242,7 +443,415 @@ impl Panel {
     }
 }
 
+/// Which point-picking tool is active: it acts on every picked part once its points are in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LineTool {
+    /// `fit-end-to-line` on every picked part.
+    Fit,
+    /// `cut-by-line` on every picked part.
+    Cut,
+    /// `cut-by-plane` in the plane of a picked face on every picked part.
+    Plane,
+    /// `split-part` at a line of two points on every picked part.
+    Split,
+    /// `cut-by-polygon` with a polygon of three or more points on every picked part.
+    Polygon,
+}
+
+impl LineTool {
+    /// How many points the tool picks before it acts or asks for the side.
+    pub(crate) const fn points(self) -> usize {
+        match self {
+            Self::Plane => 1,
+            Self::Polygon => usize::MAX,
+            _ => 2,
+        }
+    }
+
+    /// Whether a last click names the side to remove.
+    pub(crate) const fn picks_side(self) -> bool {
+        matches!(self, Self::Cut | Self::Plane)
+    }
+}
+
+/// The plane of an end chamfer: a part whose vertices are `vertices` (world), clicked at
+/// `point` on a side face with outward unit `normal`. The part's axis is its longest extent
+/// across the normal; the end is the one nearer the click. The chamfer plane runs along the
+/// edge where that side face meets the end, through the points `along` back from the end on
+/// the side face and `into` in from the side face on the end, and keeps the part's body.
+pub(crate) fn end_chamfer_plane(
+    vertices: &[[f64; 3]],
+    point: [f64; 3],
+    normal: [f64; 3],
+    along: f64,
+    into: f64,
+) -> Result<CuttingPlane, &'static str> {
+    let unit = |v: [f64; 3]| {
+        let length = dot(v, v).sqrt();
+        (length.is_finite() && length > 1e-12).then(|| v.map(|x| x / length))
+    };
+    let n = unit(normal).ok_or("Click a side face of the part near its end.")?;
+    if vertices.len() < 4 {
+        return Err("The part's geometry is not loaded yet.");
+    }
+    let count = vertices.len() as f64;
+    let centre: [f64; 3] = std::array::from_fn(|k| {
+        vertices
+            .iter()
+            .map(|v| v.get(k).copied().unwrap_or(0.0))
+            .sum::<f64>()
+            / count
+    });
+    // The longest extent of the part, by power iteration on the spread of its vertices,
+    // started from the box diagonal so no axis is favoured.
+    let mut axis = unit([0.577, 0.578, 0.579]).ok_or("The chamfer is degenerate.")?;
+    for _ in 0..64 {
+        let mut next = [0.0; 3];
+        for v in vertices {
+            let rel = sub(*v, centre);
+            let weight = dot(rel, axis);
+            for (slot, r) in next.iter_mut().zip(rel) {
+                *slot += r * weight;
+            }
+        }
+        match unit(next) {
+            Some(better) => axis = better,
+            None => break,
+        }
+    }
+    if dot(sub(point, centre), axis) < 0.0 {
+        axis = axis.map(|x| -x);
+    }
+    if dot(n, axis).abs() > 0.3 {
+        return Err("Click a side face near the end, not the end face itself.");
+    }
+    let reach = vertices
+        .iter()
+        .map(|v| dot(*v, axis))
+        .fold(f64::NEG_INFINITY, f64::max);
+    // The edge point level with the click, on the end plane.
+    let back = reach - dot(point, axis);
+    let step =
+        |p: [f64; 3], d: [f64; 3], t: f64| [p[0] + d[0] * t, p[1] + d[1] * t, p[2] + d[2] * t];
+    let edge = step(point, axis, back);
+    let on_side = step(edge, axis, -along);
+    let on_end = step(edge, n, -into);
+    let run = cross(n, axis);
+    let mut chamfer = unit(cross(sub(on_end, on_side), run)).ok_or("The chamfer is degenerate.")?;
+    if dot(chamfer, sub(edge, on_side)) < 0.0 {
+        chamfer = chamfer.map(|x| -x);
+    }
+    Ok(CuttingPlane {
+        point_mm: on_side,
+        normal: chamfer,
+        keep: KeepSide::Negative,
+    })
+}
+
+/// The unit normal of the plane through a line and a sight direction, `None` when the line
+/// runs along the sight.
+pub(crate) fn line_normal(a: [f64; 3], b: [f64; 3], axis: [f64; 3]) -> Option<[f64; 3]> {
+    let u = sub(b, a);
+    let n = cross(u, axis);
+    let length = dot(n, n).sqrt();
+    let scale = dot(u, u).sqrt() * dot(axis, axis).sqrt();
+    (length.is_finite() && scale > 0.0 && length > 1e-6 * scale).then(|| n.map(|x| x / length))
+}
+
+/// A square of the plane through `point` with unit `normal`, centred on the point, for the
+/// preview of a plane cut; `None` for a zero or non-finite normal.
+pub(crate) fn plane_preview(point: [f64; 3], normal: [f64; 3]) -> Option<[[f64; 3]; 4]> {
+    const HALF_MM: f64 = 600.0;
+    let length = dot(normal, normal).sqrt();
+    if !length.is_finite() || length <= 1e-9 {
+        return None;
+    }
+    let n = normal.map(|x| x / length);
+    // Any direction off the normal gives the square's first side.
+    let [nx, ny, _] = n;
+    let off = if nx.abs() < 0.9 {
+        [1.0, 0.0, 0.0]
+    } else if ny.abs() < 0.9 {
+        [0.0, 1.0, 0.0]
+    } else {
+        [0.0, 0.0, 1.0]
+    };
+    let u = cross(n, off);
+    let u = u.map(|x| x / dot(u, u).sqrt());
+    let v = cross(n, u);
+    let at = |su: f64, sv: f64| -> [f64; 3] {
+        std::array::from_fn(|i| {
+            point.get(i).copied().unwrap_or(0.0)
+                + HALF_MM
+                    * (su * u.get(i).copied().unwrap_or(0.0)
+                        + sv * v.get(i).copied().unwrap_or(0.0))
+        })
+    };
+    Some([at(-1.0, -1.0), at(1.0, -1.0), at(1.0, 1.0), at(-1.0, 1.0)])
+}
+
+fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    let [ax, ay, az] = a;
+    let [bx, by, bz] = b;
+    [ax - bx, ay - by, az - bz]
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    let [ax, ay, az] = a;
+    let [bx, by, bz] = b;
+    [ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx]
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let [ax, ay, az] = a;
+    let [bx, by, bz] = b;
+    ax * bx + ay * by + az * bz
+}
+
 impl App {
+    /// The active line tool, if the bench is in one.
+    pub(crate) fn line_tool(&self) -> Option<LineTool> {
+        use super::workbench::Bench;
+        match self.bench {
+            Bench::Fit if self.fit.fit_mode == FitMode::ByLine => Some(LineTool::Fit),
+            Bench::Cut if self.fit.cut_mode == CutMode::ByLine => Some(LineTool::Cut),
+            Bench::Cut if self.fit.cut_mode == CutMode::ByPlane => Some(LineTool::Plane),
+            Bench::Cut if self.fit.cut_mode == CutMode::Split => Some(LineTool::Split),
+            Bench::Cut if self.fit.cut_mode == CutMode::ByPolygon => Some(LineTool::Polygon),
+            _ => None,
+        }
+    }
+
+    /// Whether the clicks of a line tool still choose its parts.
+    pub(crate) fn fit_picking_parts(&self) -> bool {
+        self.line_tool().is_some() && !self.fit.parts_done
+    }
+
+    /// Whether `detail` is the open ribbon tool.
+    pub(crate) fn detail_active(&self, detail: Detail) -> bool {
+        use super::workbench::Bench;
+        match detail {
+            Detail::FitLine => self.bench == Bench::Fit && self.fit.fit_mode == FitMode::ByLine,
+            Detail::FitPart => self.bench == Bench::Fit && self.fit.fit_mode == FitMode::ToPart,
+            Detail::CutLine => self.bench == Bench::Cut && self.fit.cut_mode == CutMode::ByLine,
+            Detail::CutPart => self.bench == Bench::Cut && self.fit.cut_mode == CutMode::ByPart,
+            Detail::CutPlane => self.bench == Bench::Cut && self.fit.cut_mode == CutMode::ByPlane,
+            Detail::CutPolygon => {
+                self.bench == Bench::Cut && self.fit.cut_mode == CutMode::ByPolygon
+            }
+            Detail::ChamferEnd => self.bench == Bench::Cut && self.fit.cut_mode == CutMode::Chamfer,
+            Detail::Split => self.bench == Bench::Cut && self.fit.cut_mode == CutMode::Split,
+            Detail::Combine => self.bench == Bench::Cut && self.fit.cut_mode == CutMode::Combine,
+        }
+    }
+
+    /// Opens a Detailing tool. A line tool takes the parts already selected (a box selection
+    /// included) and goes straight to the line; with nothing selected the clicks pick parts
+    /// first, finished by a middle click or Enter.
+    pub(crate) fn open_detail(&mut self, detail: Detail) {
+        let selected: Vec<String> = self
+            .selection_ids()
+            .into_iter()
+            .filter(|id| self.is_part(id))
+            .collect();
+        self.set_bench(detail.bench());
+        if self.bench != detail.bench() {
+            return;
+        }
+        match detail {
+            Detail::FitLine => self.fit.fit_mode = FitMode::ByLine,
+            Detail::FitPart => self.fit.fit_mode = FitMode::ToPart,
+            Detail::CutLine => self.fit.cut_mode = CutMode::ByLine,
+            Detail::CutPart => self.fit.cut_mode = CutMode::ByPart,
+            Detail::CutPlane => self.fit.cut_mode = CutMode::ByPlane,
+            Detail::CutPolygon => self.fit.cut_mode = CutMode::ByPolygon,
+            Detail::ChamferEnd => self.fit.cut_mode = CutMode::Chamfer,
+            Detail::Split => self.fit.cut_mode = CutMode::Split,
+            Detail::Combine => self.fit.cut_mode = CutMode::Combine,
+        }
+        self.fit.note = None;
+        if detail.is_line() {
+            self.fit.parts_done = !selected.is_empty();
+            self.fit.parts = selected;
+        } else {
+            self.fit.part = selected.first().cloned();
+        }
+    }
+
+    /// Whether `id` names a beam, column, brace or plate of the loaded model.
+    fn is_part(&self, id: &str) -> bool {
+        use beamcraft_engine::ElementKind;
+        self.loaded
+            .as_ref()
+            .zip(ElementId::parse(id).ok())
+            .and_then(|(loaded, id)| loaded.snapshot.element(&id).map(|e| e.kind))
+            .is_some_and(|kind| {
+                !matches!(kind, ElementKind::Grid)
+                    && kind.as_token() != "bolt_group"
+                    && kind.as_token() != "weld"
+            })
+    }
+
+    /// Ends the part picking of a line tool: the next clicks place the line. `true` when the
+    /// press was taken.
+    pub(crate) fn finish_fit_parts(&mut self) -> bool {
+        if self.line_tool() == Some(LineTool::Polygon) && self.fit.parts_done {
+            // Middle click or Enter closes the polygon and cuts.
+            if self.fit.line.len() >= 3 {
+                self.commit_polygon();
+            } else {
+                self.fit.note = Some(Err("A polygon needs at least three corners.".into()));
+            }
+            return true;
+        }
+        if !self.fit_picking_parts() {
+            return false;
+        }
+        if self.fit.parts.is_empty() {
+            self.fit.note = Some(Err("Pick at least one part first.".into()));
+            return true;
+        }
+        self.fit.parts_done = true;
+        self.fit.note = None;
+        true
+    }
+
+    /// Adds the parts of an area to a line tool's picks; Shift takes them out instead.
+    pub(super) fn fit_area_pick(&mut self, hits: Vec<String>, shift: bool) {
+        let hits: Vec<String> = hits.into_iter().filter(|id| self.is_part(id)).collect();
+        for id in hits {
+            match self.fit.parts.iter().position(|p| *p == id) {
+                Some(at) if shift => {
+                    self.fit.parts.remove(at);
+                }
+                Some(_) => {}
+                None => self.fit.parts.push(id),
+            }
+        }
+        self.fit.note = None;
+    }
+
+    /// Outlines the picked parts of the Fit, Cut and Hole benches, as the Bolt bench does, and
+    /// marks the start and end points of the picked members (of the selection when nothing is
+    /// picked, as after a cut), as the Select bench shows them.
+    pub(super) fn paint_fit_parts(
+        &mut self,
+        ui: &egui::Ui,
+        rect: egui::Rect,
+        view: &crate::camera::View,
+    ) {
+        let Some(loaded) = &self.loaded else {
+            return;
+        };
+        let ids: Vec<String> = self
+            .fit
+            .parts
+            .iter()
+            .chain(self.fit.part.iter())
+            .chain(self.fit.tool.iter())
+            .cloned()
+            .collect();
+        let token = loaded.snapshot.token().as_str().to_owned();
+        let origin = loaded.summary.origin_mm;
+        let painter = ui.painter_at(rect);
+        if !ids.is_empty() {
+            let key = format!("{}|{token}", ids.join(","));
+            if self.fit.highlight.0 != key {
+                let edges = ids
+                    .iter()
+                    .flat_map(|id| super::work_area::selection_edges(&loaded.snapshot, id))
+                    .collect();
+                self.fit.highlight = (key, edges);
+            }
+            super::draw_selection(&painter, rect, view, origin, &self.fit.highlight.1, None);
+        }
+        let ends: Vec<String> = if ids.is_empty() {
+            self.selection_ids()
+                .into_iter()
+                .filter(|id| self.is_part(id))
+                .take(100)
+                .collect()
+        } else {
+            ids
+        };
+        if ends.is_empty() {
+            return;
+        }
+        self.poll_fit_ends(format!("{}|{token}", ends.join(",")), ends);
+        // The start and end points of each picked member, as the Select bench shows them.
+        let axes = self
+            .fit
+            .ends
+            .as_ref()
+            .map_or(&[][..], |read| &read.axes[..]);
+        for axis in axes {
+            for end in [crate::edit::AxisEnd::Start, crate::edit::AxisEnd::End] {
+                let Some(pos) = super::contour_grips::project(&axis.world(end), origin, view, rect)
+                else {
+                    continue;
+                };
+                let square = egui::Rect::from_center_size(pos, egui::Vec2::splat(7.0));
+                painter.rect_filled(square, 1.0, egui::Color32::WHITE);
+                painter.rect_stroke(
+                    square,
+                    1.0,
+                    egui::Stroke::new(1.5, crate::theme::BRAND),
+                    egui::StrokeKind::Outside,
+                );
+            }
+        }
+    }
+
+    /// Starts or collects the background read of the picked members' axes for `key`.
+    fn poll_fit_ends(&mut self, key: String, ids: Vec<String>) {
+        if let Some(read) = &mut self.fit.ends
+            && read.key == key
+        {
+            if let Some(pending) = &read.pending {
+                match pending.try_recv() {
+                    Ok(axes) => {
+                        read.axes = axes;
+                        read.pending = None;
+                    }
+                    Err(TryRecvError::Empty) => {}
+                    Err(TryRecvError::Disconnected) => read.pending = None,
+                }
+            }
+            return;
+        }
+        // The old handles stay drawn until the new read lands, so a cut does not blink them.
+        let axes = self
+            .fit
+            .ends
+            .take()
+            .map(|mut read| std::mem::take(&mut read.axes))
+            .unwrap_or_default();
+        let cancel = Cancellation::default();
+        let (tx, rx) = channel();
+        let store = self.source.store.clone();
+        let job_cancel = cancel.clone();
+        let started = std::thread::Builder::new()
+            .name("beamcraft-fit-ends".into())
+            .spawn(move || {
+                let Ok(worker) = command::model_worker() else {
+                    return;
+                };
+                let axes = ids
+                    .iter()
+                    .filter_map(|id| command::lookup(&worker, &store, id, &job_cancel).ok())
+                    .filter_map(|details| details.member_axis())
+                    .collect();
+                let _ = tx.send(axes);
+            })
+            .is_ok();
+        self.fit.ends = Some(EndsRead {
+            key,
+            cancel,
+            pending: started.then_some(rx),
+            axes,
+        });
+    }
+
     /// The first click picks the part to trim, the second the plate. Only what the active view
     /// shows can be picked, and the selection switches apply, as they do to selection.
     pub(crate) fn fit_click(&mut self, ray: Ray) {
@@ -265,26 +874,45 @@ impl App {
             .map_err(|e| ToolError::local("PICK_REFUSED", e.to_string())),
             None => pick_point_in(&loaded.snapshot, &ray).map(|opt| opt.map(|(pt, id)| (id, pt))),
         };
+        if self.line_tool().is_some() {
+            if self.fit.parts_done {
+                self.line_click(ray);
+                return;
+            }
+            // Picking parts: a click toggles the part under the pointer.
+            match picked {
+                Ok(Some((id, _))) => {
+                    match self.fit.parts.iter().position(|p| *p == id) {
+                        Some(at) => {
+                            self.fit.parts.remove(at);
+                        }
+                        None => self.fit.parts.push(id),
+                    }
+                    self.fit.note = None;
+                }
+                Ok(None) => {
+                    self.fit.note = Some(Err("No part was hit; aim at a model face.".into()));
+                }
+                Err(error) => self.fit.note = Some(Err(error.to_string())),
+            }
+            return;
+        }
         match picked {
             Ok(Some((id, pt))) => {
                 let snapped_pt = self.creation_point(ray, false).unwrap_or(pt);
+                if self.bench == super::workbench::Bench::Cut
+                    && self.fit.cut_mode == CutMode::Chamfer
+                {
+                    // One click on a side face near the end is the whole chamfer.
+                    self.chamfer_click(&id, ray);
+                    return;
+                }
                 if self.bench == super::workbench::Bench::Hole {
                     self.fit.part = Some(id);
                     self.fit.point = snapped_pt.map(|v| format!("{:.1}", v));
-                    self.fit.note = Some(Ok(
-                        "Part and hole point picked. Adjust parameters and click Create hole."
-                            .into(),
-                    ));
-                    return;
-                }
-                if self.bench == super::workbench::Bench::Cut
-                    && matches!(self.fit.cut_mode, CutMode::ByPlane | CutMode::Split)
-                {
-                    self.fit.part = Some(id);
-                    self.fit.point = snapped_pt.map(|v| format!("{:.1}", v));
-                    self.fit.note = Some(Ok(
-                        "Part and plane point picked. Set normal and click Apply.".into(),
-                    ));
+                    self.fit.note = None;
+                    // The part and the point are all a hole needs: it is made at once.
+                    self.start_hole_commit();
                     return;
                 }
                 if self.fit.part.as_deref() == Some(id.as_str()) {
@@ -307,6 +935,322 @@ impl App {
             }
             Ok(None) => self.fit.note = Some(Err("No part was hit; aim at a model face.".into())),
             Err(error) => self.fit.note = Some(Err(error.to_string())),
+        }
+    }
+
+    /// Chamfers the end of part `id` at the edge nearest the side-face point under `ray`.
+    fn chamfer_click(&mut self, id: &str, ray: Ray) {
+        let legs: Option<Vec<f64>> = self
+            .fit
+            .chamfer
+            .iter()
+            .map(|text| {
+                text.trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite() && *v > 0.0)
+            })
+            .collect();
+        let Some([along, into]) = legs
+            .as_deref()
+            .map(|l| [l.first().copied(), l.get(1).copied()])
+        else {
+            self.fit.note = Some(Err("Chamfer: enter two lengths above zero.".into()));
+            return;
+        };
+        let (Some(along), Some(into)) = (along, into) else {
+            self.fit.note = Some(Err("Chamfer: enter two lengths above zero.".into()));
+            return;
+        };
+        let Some((point, normal)) = self.face_plane(ray) else {
+            self.fit.note = Some(Err("Click a side face of the part near its end.".into()));
+            return;
+        };
+        let Some(vertices) = self.world_vertices(id) else {
+            self.fit.note = Some(Err("The part's geometry is not loaded yet.".into()));
+            return;
+        };
+        let prepared = end_chamfer_plane(&vertices, point, normal, along, into)
+            .map_err(str::to_owned)
+            .and_then(|plane| {
+                ElementId::parse(id)
+                    .map(|target| (target, FabricationEdit::CutPlane(plane)))
+                    .map_err(|error| error.to_string())
+            });
+        self.fit.part = Some(id.to_owned());
+        self.run_fit_job(prepared, "End chamfered.");
+    }
+
+    /// The world positions of a part's mesh vertices, from the loaded snapshot.
+    fn world_vertices(&self, id: &str) -> Option<Vec<[f64; 3]>> {
+        let loaded = self.loaded.as_ref()?;
+        let entry = loaded.snapshot.element(&ElementId::parse(id).ok()?)?;
+        let mesh = loaded.snapshot.mesh_at(entry.full.mesh_slot)?;
+        let bytes = mesh.bytes();
+        let count = usize::try_from(mesh.vertex_count()).ok()?;
+        let mut out = Vec::with_capacity(count);
+        for index in 0..count {
+            let at = 32 + index * 24;
+            let mut local = [0.0; 3];
+            for (k, slot) in local.iter_mut().enumerate() {
+                let raw = bytes.get(at + k * 8..at + k * 8 + 8)?;
+                *slot = f64::from_le_bytes(raw.try_into().ok()?);
+            }
+            let rotated = beamcraft_engine::solid::rotate_vector(local, entry.orientation_xyzw);
+            out.push(std::array::from_fn(|k| {
+                rotated.get(k).copied().unwrap_or(0.0)
+                    + entry.placement_mm.get(k).copied().unwrap_or(0.0)
+            }));
+        }
+        Some(out)
+    }
+
+    /// The typed plane of a plane cut as point and unit normal, when it reads.
+    pub(crate) fn fit_plane_typed(&self) -> Option<([f64; 3], [f64; 3])> {
+        let plane = self.fit.cutting_plane().ok()?;
+        Some((plane.point_mm, plane.normal))
+    }
+
+    /// The plane of the part face under `ray`: the hit point and the face's outward normal.
+    /// Only what the active view shows is hit, as for every pick.
+    pub(crate) fn face_plane(&self, ray: Ray) -> Option<([f64; 3], [f64; 3])> {
+        let loaded = self.loaded.as_ref()?;
+        let filter = beamcraft_engine::query::pick::SelectionFilter::ALL;
+        let hit = match self.views.active_view() {
+            Some(view) => beamcraft_engine::views::pick_visible_except(
+                &loaded.snapshot,
+                view,
+                ray.origin,
+                ray.direction,
+                filter,
+                &std::collections::BTreeSet::new(),
+                self.cut.as_ref(),
+                false,
+            ),
+            None => beamcraft_engine::views::pick_kept(
+                &loaded.snapshot,
+                ray.origin,
+                ray.direction,
+                filter,
+                self.cut.as_ref(),
+                false,
+            ),
+        }
+        .ok()??;
+        Some((hit.point_world_mm, hit.normal_world?))
+    }
+
+    /// The clicks after the parts of a point-picking tool: its points (two for a line, three
+    /// for a plane), then for a cut the side to remove. A fit keeps each part's middle and a
+    /// split keeps both halves, so they act on their last point.
+    fn line_click(&mut self, ray: Ray) {
+        let Some(tool) = self.line_tool() else {
+            return;
+        };
+        if tool == LineTool::Plane && self.fit.line.is_empty() {
+            // The plane of the face under the pointer; the typed plane follows it, so it can
+            // still be adjusted before the side click or Apply.
+            match self.face_plane(ray) {
+                Some((point, normal)) => {
+                    self.fit.line.push(point);
+                    self.fit.point = point.map(|v| format!("{v:.1}"));
+                    self.fit.normal = normal.map(|v| format!("{v:.4}"));
+                    self.fit.note = None;
+                }
+                None => {
+                    self.fit.note = Some(Err("Point at a face of a part to take its plane.".into()))
+                }
+            }
+            return;
+        }
+        if self.fit.line.len() < tool.points() {
+            match self.creation_point(ray, false) {
+                // Clicking the first corner again closes the polygon.
+                Ok(point)
+                    if tool == LineTool::Polygon
+                        && self.fit.line.len() >= 3
+                        && self.fit.line.first().is_some_and(|first| {
+                            dot(sub(point, *first), sub(point, *first)) <= 1e-6
+                        }) =>
+                {
+                    self.commit_polygon();
+                    return;
+                }
+                Ok(point) => {
+                    self.fit.line.push(point);
+                    self.fit.line_axis = ray.direction;
+                    self.fit.note = None;
+                }
+                Err(error) => {
+                    self.fit.note = Some(Err(error.to_string()));
+                    return;
+                }
+            }
+            if self.fit.line.len() < tool.points() {
+                return;
+            }
+            if tool.picks_side() {
+                return;
+            }
+        }
+        let edit = match (tool, self.fit.line.as_slice()) {
+            (LineTool::Fit, [a, b]) => FabricationEdit::FitLine(FittingLine {
+                point_a_mm: *a,
+                point_b_mm: *b,
+                axis: self.fit.line_axis,
+            }),
+            // The plane holds the sight lines, so any point ahead on this ray names the side.
+            (LineTool::Cut, [a, b]) => FabricationEdit::CutLine(CuttingLine {
+                point_a_mm: *a,
+                point_b_mm: *b,
+                axis: self.fit.line_axis,
+                remove_mm: std::array::from_fn(|i| {
+                    ray.origin.get(i).copied().unwrap_or(0.0)
+                        + 1000.0 * ray.direction.get(i).copied().unwrap_or(0.0)
+                }),
+            }),
+            (LineTool::Split, [a, b]) => {
+                let Some(normal) = line_normal(*a, *b, self.fit.line_axis) else {
+                    self.fit.line.pop();
+                    self.fit.note = Some(Err(
+                        "The line runs along the view; pick a second point to the side.".into(),
+                    ));
+                    return;
+                };
+                let name = self.fit.split_name.trim();
+                if name.is_empty() {
+                    self.fit.line.clear();
+                    self.fit.note = Some(Err("New part name: enter a name first.".into()));
+                    return;
+                }
+                FabricationEdit::Part(PartFabrication::Split {
+                    name: name.to_owned(),
+                    plane: CuttingPlane {
+                        point_mm: *a,
+                        normal,
+                        keep: KeepSide::Positive,
+                    },
+                })
+            }
+            // The side click is a point on the model: the part keeps the other side.
+            (LineTool::Plane, [_]) => {
+                let mut plane = match self.fit.cutting_plane() {
+                    Ok(plane) => plane,
+                    Err(message) => {
+                        self.fit.note = Some(Err(message));
+                        return;
+                    }
+                };
+                let side = match self.creation_point(ray, false) {
+                    Ok(point) => dot(sub(point, plane.point_mm), plane.normal),
+                    Err(error) => {
+                        self.fit.note = Some(Err(error.to_string()));
+                        return;
+                    }
+                };
+                if !side.is_finite() || side.abs() <= 1e-3 * dot(plane.normal, plane.normal).sqrt()
+                {
+                    self.fit.note = Some(Err(
+                        "That point is on the plane; click clearly on the side to remove.".into(),
+                    ));
+                    return;
+                }
+                plane.keep = if side > 0.0 {
+                    KeepSide::Negative
+                } else {
+                    KeepSide::Positive
+                };
+                FabricationEdit::CutPlane(plane)
+            }
+            _ => return,
+        };
+        self.run_line_batch(tool, edit);
+    }
+
+    /// Cuts every picked part with the prism of the picked polygon, along the view.
+    fn commit_polygon(&mut self) {
+        let edit = FabricationEdit::CutPolygon(CuttingPolygon {
+            points_mm: self.fit.line.clone(),
+            axis: self.fit.line_axis,
+        });
+        self.run_line_batch(LineTool::Polygon, edit);
+    }
+
+    /// Runs `edit` on every picked part of the point-picking tool `tool`.
+    fn run_line_batch(&mut self, tool: LineTool, edit: FabricationEdit) {
+        let mut jobs = Vec::with_capacity(self.fit.parts.len());
+        for id in &self.fit.parts {
+            match ElementId::parse(id) {
+                Ok(target) => jobs.push((target, self.part_label(id), edit.clone())),
+                Err(error) => {
+                    self.fit.note = Some(Err(error.to_string()));
+                    return;
+                }
+            }
+        }
+        let verb = match tool {
+            LineTool::Fit => "Fitted",
+            LineTool::Cut | LineTool::Plane | LineTool::Polygon => "Cut",
+            LineTool::Split => "Split",
+        };
+        self.run_fit_batch(jobs, verb);
+    }
+
+    /// Applies one edit to every picked part, each as its own record of the same plane. A part
+    /// the plane misses is reported and the others still take theirs.
+    fn run_fit_batch(
+        &mut self,
+        jobs: Vec<(ElementId, String, FabricationEdit)>,
+        verb: &'static str,
+    ) {
+        if self.other_command_running() {
+            self.fit.note = Some(Err(
+                "another command is running; wait for it to finish.".into()
+            ));
+            return;
+        }
+        if jobs.is_empty() {
+            self.fit.note = Some(Err("Pick at least one part first.".into()));
+            return;
+        }
+        let store = self.source.store.clone();
+        let actor = self.source.actor.clone();
+        let (tx, rx) = channel();
+        let revisions = std::sync::Arc::clone(&self.fit.batch_revisions);
+        revisions.store(0, std::sync::atomic::Ordering::SeqCst);
+        let spawned = std::thread::Builder::new()
+            .name("beamcraft-fit-cut-batch".into())
+            .spawn(move || {
+                let result = (|| {
+                    let worker = command::model_worker()?;
+                    let total = jobs.len();
+                    let mut failed: Vec<(String, ToolError)> = Vec::new();
+                    for (target, label, edit) in jobs {
+                        let control = command::control_for(Cancellation::default())?;
+                        let request = FabricatePart {
+                            store: store.clone(),
+                            actor: actor.clone(),
+                            target,
+                            edit,
+                        };
+                        if let Err(error) = fabricate_part_at(&worker, request, &control) {
+                            failed.push((label, ToolError::from(error)));
+                        }
+                    }
+                    revisions.store(
+                        total.saturating_sub(failed.len()),
+                        std::sync::atomic::Ordering::SeqCst,
+                    );
+                    batch_outcome(verb, total, failed)
+                })();
+                let _ = tx.send(result);
+            });
+        match spawned {
+            Ok(_) => {
+                self.fit.commit_job = Some(rx);
+                self.fit.note = None;
+            }
+            Err(_) => self.fit.note = Some(Err("The command could not be started.".into())),
         }
     }
 
@@ -372,6 +1316,8 @@ impl App {
     pub(crate) fn start_cut_commit(&mut self) {
         let fit = &self.fit;
         let (request, message) = match fit.cut_mode {
+            // Commits on its third click, not from the action bar.
+            CutMode::ByLine | CutMode::ByPolygon | CutMode::Chamfer => return,
             CutMode::ByPart => (
                 fit.with_tool(
                     "Pick the part to cut, then the cutting part.",
@@ -380,32 +1326,20 @@ impl App {
                 ),
                 "Part cut applied.",
             ),
-            CutMode::ByPlane => (
-                (|| {
-                    Ok((
-                        fit.target("Pick the part to cut in the view.")?,
-                        FabricationEdit::CutPlane(fit.cutting_plane()?),
-                    ))
-                })(),
-                "Plane cut applied.",
-            ),
-            CutMode::Split => (
-                (|| {
-                    let target = fit.target("Pick the part to split in the view.")?;
-                    let name = fit.split_name.trim();
-                    if name.is_empty() {
-                        return Err("New name: enter a name for the second part.".into());
+            // Point-picking tools: a split acts on its second point; a plane cut on its side
+            // click, or from the action bar with the typed plane.
+            CutMode::Split => return,
+            CutMode::ByPlane => {
+                let edit = match fit.cutting_plane() {
+                    Ok(plane) => FabricationEdit::CutPlane(plane),
+                    Err(message) => {
+                        self.fit.note = Some(Err(message));
+                        return;
                     }
-                    Ok((
-                        target,
-                        FabricationEdit::Part(PartFabrication::Split {
-                            name: name.to_owned(),
-                            plane: fit.cutting_plane()?,
-                        }),
-                    ))
-                })(),
-                "Part split into two parts.",
-            ),
+                };
+                self.run_line_batch(LineTool::Plane, edit);
+                return;
+            }
             CutMode::Combine => (
                 fit.with_tool(
                     "Pick the main (survivor) part, then the part to combine into it.",
@@ -439,14 +1373,35 @@ impl App {
         self.fit.commit_job = None;
         if self.bench == super::workbench::Bench::Fit
             || (self.bench == super::workbench::Bench::Cut
-                && matches!(self.fit.cut_mode, CutMode::ByPart | CutMode::Combine))
+                && matches!(
+                    self.fit.cut_mode,
+                    CutMode::ByPart
+                        | CutMode::Combine
+                        | CutMode::ByLine
+                        | CutMode::ByPlane
+                        | CutMode::ByPolygon
+                        | CutMode::Split
+                ))
         {
             self.fit.clear_placement();
         }
         match result {
             Ok(msg) => {
+                if self.bench == super::workbench::Bench::Select {
+                    self.props_note = Some(Ok(msg.clone()));
+                }
                 self.fit.note = Some(Ok(msg));
                 self.reload();
+                // A many-part batch is one undo step while nothing else changes the model.
+                let made = self
+                    .fit
+                    .batch_revisions
+                    .swap(0, std::sync::atomic::Ordering::SeqCst);
+                self.history_group = (made > 1).then_some(super::HistoryGroup {
+                    count: made,
+                    undo: true,
+                    at: self.reloads,
+                });
             }
             Err(error) => {
                 if error.code == "OUTCOME_UNKNOWN" {
@@ -459,6 +1414,10 @@ impl App {
 
     /// Bottom action bar for `Bench::Fit`.
     pub(crate) fn fit_actions(&mut self, ui: &mut egui::Ui) {
+        if self.line_tool().is_some() {
+            self.line_tool_actions(ui);
+            return;
+        }
         let busy = self.fit.busy() || self.other_command_running();
         let can_apply = !busy && self.fit.part.is_some() && self.fit.tool.is_some();
         let done = crate::kit::actions(ui, "Fit end", can_apply, "Cancel", busy);
@@ -471,13 +1430,140 @@ impl App {
         }
     }
 
+    /// Bottom action bar of a line tool: while parts are picked, the primary action goes on to
+    /// the line, as a middle click does; the line itself commits from the view.
+    fn line_tool_actions(&mut self, ui: &mut egui::Ui) {
+        let busy = self.fit.busy() || self.other_command_running();
+        let picking = self.fit_picking_parts();
+        // Once the parts are in, a plane cut also applies the typed plane from here.
+        let typed_plane = !picking && self.line_tool() == Some(LineTool::Plane);
+        let (label, can) = if typed_plane {
+            ("Apply cut", !busy && !self.fit.parts.is_empty())
+        } else {
+            let label = match self.line_tool() {
+                Some(LineTool::Plane) => "Pick the plane",
+                Some(LineTool::Polygon) => "Pick the polygon",
+                _ => "Pick the line",
+            };
+            (label, !busy && picking && !self.fit.parts.is_empty())
+        };
+        let done = crate::kit::actions(ui, label, can, "Cancel", busy);
+        if done.primary {
+            if typed_plane {
+                self.start_cut_commit();
+            } else {
+                self.finish_fit_parts();
+            }
+        }
+        if done.cancel {
+            self.fit.clear_placement();
+            self.set_bench(super::workbench::Bench::Select);
+        }
+    }
+
+    /// What the Fit, Cut or Hole tool waits for next, for the status bar.
+    pub(crate) fn fit_prompt(&self) -> Option<&'static str> {
+        use super::workbench::Bench;
+        if let Some(tool) = self.line_tool() {
+            return Some(match (self.fit.parts_done, self.fit.line.len(), tool) {
+                (false, _, _) => {
+                    "Click parts or drag a box around them (Shift takes them out), then \
+                     middle-click or press Enter."
+                }
+                (true, 0, LineTool::Plane) => {
+                    "Point at a face of a part: its plane is shown. Click to take it."
+                }
+                (true, 0, LineTool::Polygon) => "Click the first corner of the polygon.",
+                (true, 1 | 2, LineTool::Polygon) => "Click the next corner.",
+                (true, _, LineTool::Polygon) => {
+                    "Click the next corner; click the first corner, middle-click or press Enter \
+                     to cut."
+                }
+                (true, 0, _) => "Click the first point of the line.",
+                (true, 1, LineTool::Fit) => {
+                    "Click the second point: each part's end is trimmed at the line and its \
+                     middle stays."
+                }
+                (true, 1, LineTool::Split) => {
+                    "Click the second point: each part is split at the line, seen along the \
+                     view."
+                }
+                (true, 1, LineTool::Cut) => "Click the second point.",
+                (true, _, _) => "Click the side to remove.",
+            });
+        }
+        let first = self.fit.part.is_none();
+        Some(match (self.bench, self.fit.cut_mode) {
+            (Bench::Fit, _) if first => "Click the beam, column or plate whose end is trimmed.",
+            (Bench::Fit, _) => {
+                "Click the part the end fits to; the nearer end is trimmed flush with its face."
+            }
+            (Bench::Cut, CutMode::Chamfer) => {
+                "Click a side face of a beam or column near its end: the corner at that edge is \
+                 chamfered."
+            }
+            (Bench::Cut, CutMode::Combine) if first => "Click the main part.",
+            (Bench::Cut, CutMode::Combine) => "Click the part to merge into it.",
+            (Bench::Cut, _) if first => "Click the part to cut.",
+            (Bench::Cut, _) => "Click the cutting part.",
+            (Bench::Hole, _) => "Click the part to drill: the hole goes where you click.",
+            _ => return None,
+        })
+    }
+
+    /// The parts section of a line tool: the picks by name and a reset.
+    fn line_tool_section(&mut self, ui: &mut egui::Ui) {
+        use crate::kit;
+        kit::section(ui, "line-tool", "Parts", true, |ui| {
+            let labels: Vec<String> = self
+                .fit
+                .parts
+                .iter()
+                .map(|id| self.part_label(id))
+                .collect();
+            if labels.is_empty() {
+                kit::prop_info(ui, "Parts", None, "—");
+            }
+            for (index, label) in labels.iter().enumerate() {
+                kit::prop_info(ui, if index == 0 { "Parts" } else { "" }, Some(label), "");
+            }
+            let any = !self.fit.parts.is_empty() || !self.fit.line.is_empty();
+            kit::prop_row(ui, "", |ui| {
+                if ui
+                    .add_enabled(any && !self.fit.busy(), egui::Button::new("Clear picks"))
+                    .clicked()
+                {
+                    self.fit.clear_placement();
+                }
+            });
+            if self.fit.parts_done {
+                kit::prop_row(ui, "", |ui| {
+                    if ui
+                        .add_enabled(!self.fit.busy(), egui::Button::new("Change parts"))
+                        .clicked()
+                    {
+                        self.fit.parts_done = false;
+                        self.fit.line.clear();
+                    }
+                });
+            }
+        });
+    }
+
     /// Bottom action bar for `Bench::Cut`.
     pub(crate) fn cut_part_actions(&mut self, ui: &mut egui::Ui) {
+        if self.line_tool().is_some() {
+            self.line_tool_actions(ui);
+            return;
+        }
         let busy = self.fit.busy() || self.other_command_running();
         let primary = match self.fit.cut_mode {
-            CutMode::ByPart | CutMode::ByPlane => "Apply cut",
+            CutMode::ByPart | CutMode::ByPlane | CutMode::ByLine | CutMode::ByPolygon => {
+                "Apply cut"
+            }
             CutMode::Split => "Split part",
             CutMode::Combine => "Combine",
+            CutMode::Chamfer => "Chamfer",
         };
         let can_apply = !busy && self.fit.part.is_some();
         let done = crate::kit::actions(ui, primary, can_apply, "Cancel", busy);
@@ -507,29 +1593,18 @@ impl App {
     /// The inspector panel of the Fit end bench (`Bench::Fit`).
     pub(crate) fn fit_panel(&mut self, ui: &mut egui::Ui) {
         use crate::kit;
-        let palette = crate::theme::Palette::current(ui);
         ui.set_max_width(ui.available_width());
-        kit::type_box(ui, crate::theme::Icon::End, "Fit end to part");
+        if self.fit.fit_mode == FitMode::ByLine {
+            kit::type_box(ui, Detail::FitLine.icon(), Detail::FitLine.label());
+            self.line_tool_section(ui);
+            return;
+        }
+        kit::type_box(ui, Detail::FitPart.icon(), Detail::FitPart.label());
+        let part = self.fit.part.as_deref().map(|id| self.part_label(id));
+        let tool = self.fit.tool.as_deref().map(|id| self.part_label(id));
         kit::section(ui, "fit", "Parts", true, |ui| {
-            kit::prop_info(ui, "Part to trim", self.fit.part.as_deref(), "Click a part");
-            kit::prop_info(
-                ui,
-                "Fit to plate",
-                self.fit.tool.as_deref(),
-                "Click a plate",
-            );
-            kit::prop_row(ui, "", |ui| {
-                ui.label(
-                    egui::RichText::new(if self.fit.part.is_none() {
-                        "Click the beam, column or plate whose end is trimmed."
-                    } else {
-                        "Click the plate the end fits to; the end nearer the plate is trimmed \
-                         flush with its nearest face."
-                    })
-                    .size(11.0)
-                    .color(palette.muted),
-                );
-            });
+            kit::prop_info(ui, "Part to trim", part.as_deref(), "—");
+            kit::prop_info(ui, "Fit to", tool.as_deref(), "—");
             kit::prop_row(ui, "", |ui| {
                 if ui
                     .add_enabled(
@@ -547,30 +1622,52 @@ impl App {
     /// The inspector panel of the Cut & Split bench (`Bench::Cut`).
     pub(crate) fn cut_part_panel(&mut self, ui: &mut egui::Ui) {
         use crate::kit;
-        use crate::theme::Icon;
         ui.set_max_width(ui.available_width());
-        kit::type_box(ui, Icon::Cut, "Cut & split part");
+        let detail = match self.fit.cut_mode {
+            CutMode::ByLine => Detail::CutLine,
+            CutMode::ByPart => Detail::CutPart,
+            CutMode::ByPlane => Detail::CutPlane,
+            CutMode::ByPolygon => Detail::CutPolygon,
+            CutMode::Chamfer => Detail::ChamferEnd,
+            CutMode::Split => Detail::Split,
+            CutMode::Combine => Detail::Combine,
+        };
+        kit::type_box(ui, detail.icon(), detail.label());
+        match detail {
+            Detail::CutLine | Detail::CutPolygon => {
+                self.line_tool_section(ui);
+                return;
+            }
+            Detail::Split => {
+                self.line_tool_section(ui);
+                kit::section(ui, "split-part", "New part", true, |ui| {
+                    super::field(ui, "Name", &mut self.fit.split_name);
+                });
+                return;
+            }
+            Detail::CutPlane => {
+                self.line_tool_section(ui);
+                self.typed_plane_section(ui);
+                return;
+            }
+            Detail::ChamferEnd => {
+                kit::section(ui, "chamfer-end", "Chamfer", true, |ui| {
+                    let [along, into] = &mut self.fit.chamfer;
+                    super::field(ui, "Along the part, mm", along);
+                    super::field(ui, "Into the end, mm", into);
+                });
+                return;
+            }
+            _ => {}
+        }
         if self.fit.part.is_none()
             && let Some(sel) = self.editor.selected()
         {
             self.fit.part = Some(sel.id.clone());
         }
+        let part = self.fit.part.as_deref().map(|id| self.part_label(id));
+        let tool = self.fit.tool.as_deref().map(|id| self.part_label(id));
         kit::section(ui, "cut-part", "Operation", true, |ui| {
-            kit::prop_row(ui, "Mode", |ui| {
-                egui::ComboBox::from_id_salt("cut-part-mode")
-                    .width((ui.available_width() - kit::FIT).max(80.0))
-                    .selected_text(self.fit.cut_mode.label())
-                    .show_ui(ui, |ui| {
-                        for mode in [
-                            CutMode::ByPart,
-                            CutMode::ByPlane,
-                            CutMode::Split,
-                            CutMode::Combine,
-                        ] {
-                            ui.selectable_value(&mut self.fit.cut_mode, mode, mode.label());
-                        }
-                    });
-            });
             kit::prop_info(
                 ui,
                 if self.fit.cut_mode == CutMode::Combine {
@@ -578,10 +1675,15 @@ impl App {
                 } else {
                     "Target part"
                 },
-                self.fit.part.as_deref(),
-                "Click a part in view",
+                part.as_deref(),
+                "—",
             );
             match self.fit.cut_mode {
+                CutMode::ByLine
+                | CutMode::ByPlane
+                | CutMode::ByPolygon
+                | CutMode::Split
+                | CutMode::Chamfer => {}
                 CutMode::ByPart | CutMode::Combine => {
                     kit::prop_info(
                         ui,
@@ -590,35 +1692,38 @@ impl App {
                         } else {
                             "Cutting part"
                         },
-                        self.fit.tool.as_deref(),
-                        "Click second part",
-                    );
-                }
-                CutMode::ByPlane | CutMode::Split => {
-                    if self.fit.cut_mode == CutMode::Split {
-                        super::field(ui, "New part name", &mut self.fit.split_name);
-                    }
-                    for (label, val) in ["Point X, mm", "Point Y, mm", "Point Z, mm"]
-                        .into_iter()
-                        .zip(&mut self.fit.point)
-                    {
-                        super::field(ui, label, val);
-                    }
-                    for (label, val) in ["Normal X", "Normal Y", "Normal Z"]
-                        .into_iter()
-                        .zip(&mut self.fit.normal)
-                    {
-                        super::field(ui, label, val);
-                    }
-                    super::creation_panel::token_combo(
-                        ui,
-                        "cut-keep-side",
-                        "Keep side",
-                        &mut self.fit.keep,
-                        &[("positive", "Positive"), ("negative", "Negative")],
+                        tool.as_deref(),
+                        "—",
                     );
                 }
             }
+        });
+    }
+
+    /// The plane of a plane cut: filled in by the three picked points, and open to typing.
+    /// The side click decides the side; Apply cut uses Keep side.
+    fn typed_plane_section(&mut self, ui: &mut egui::Ui) {
+        use crate::kit;
+        kit::section(ui, "cut-plane", "Plane", true, |ui| {
+            for (label, val) in ["Point X, mm", "Point Y, mm", "Point Z, mm"]
+                .into_iter()
+                .zip(&mut self.fit.point)
+            {
+                super::field(ui, label, val);
+            }
+            for (label, val) in ["Normal X", "Normal Y", "Normal Z"]
+                .into_iter()
+                .zip(&mut self.fit.normal)
+            {
+                super::field(ui, label, val);
+            }
+            super::creation_panel::token_combo(
+                ui,
+                "cut-keep-side",
+                "Keep side",
+                &mut self.fit.keep,
+                &[("positive", "Positive"), ("negative", "Negative")],
+            );
         });
     }
 
@@ -635,12 +1740,7 @@ impl App {
             self.fit.part = Some(sel.id.clone());
         }
         kit::section(ui, "hole", "Create hole", true, |ui| {
-            kit::prop_info(
-                ui,
-                "Target part",
-                self.fit.part.as_deref(),
-                "Click a part in view",
-            );
+            kit::prop_info(ui, "Target part", self.fit.part.as_deref(), "—");
             kit::prop_row(ui, "Shape", |ui| {
                 egui::ComboBox::from_id_salt("hole-shape-kind")
                     .width((ui.available_width() - kit::FIT).max(80.0))
@@ -730,6 +1830,175 @@ mod tests {
                 .unwrap_err(),
             "distinct"
         );
+    }
+
+    #[test]
+    fn a_batch_over_parts_names_what_it_did_not_change() {
+        let refused = |message: &str| ToolError::local("UNSUPPORTED_GEOMETRY", message);
+        assert_eq!(
+            batch_outcome("Cut", 3, Vec::new()).unwrap(),
+            "Cut 3 parts. Pick the next parts, or press Esc."
+        );
+        assert_eq!(
+            batch_outcome(
+                "Fitted",
+                2,
+                vec![("Beam · 0000f1".into(), refused("misses"))]
+            )
+            .unwrap(),
+            "Fitted 1 of 2 parts. Not changed: Beam · 0000f1: misses"
+        );
+        let none = batch_outcome("Cut", 1, vec![("Plate · 0000e5".into(), refused("misses"))])
+            .unwrap_err();
+        assert_eq!(none.code, "UNSUPPORTED_GEOMETRY");
+        assert_eq!(none.message, "Plate · 0000e5: misses");
+    }
+
+    #[test]
+    fn each_detailing_tool_opens_its_mode_and_a_line_tool_picks_parts_first() {
+        let Some(mut app) = super::super::tests::headless() else {
+            return;
+        };
+        for tool in Detail::ALL {
+            app.open_detail(tool);
+            assert_eq!(app.bench, tool.bench(), "{tool:?}");
+            assert!(app.detail_active(tool), "{tool:?}");
+            assert_eq!(
+                Detail::ALL
+                    .iter()
+                    .filter(|t| app.detail_active(**t))
+                    .count(),
+                1,
+                "{tool:?} must be the only active tool"
+            );
+            assert_eq!(app.line_tool().is_some(), tool.is_line(), "{tool:?}");
+        }
+        app.open_detail(Detail::CutLine);
+        // Nothing was selected: the clicks pick parts, and finishing needs one.
+        assert!(app.fit_picking_parts());
+        assert!(app.finish_fit_parts());
+        assert!(app.fit_picking_parts());
+        assert!(matches!(app.fit.note, Some(Err(_))));
+        app.fit.parts = vec![A.to_owned(), B.to_owned()];
+        assert!(app.finish_fit_parts());
+        assert!(!app.fit_picking_parts());
+        assert!(app.picking_point());
+        app.open_detail(Detail::CutPlane);
+        assert_eq!(app.line_tool(), Some(LineTool::Plane));
+        assert_eq!(LineTool::Plane.points(), 1);
+        assert!(LineTool::Plane.picks_side() && !LineTool::Split.picks_side());
+        // Another tool starts clean.
+        app.open_detail(Detail::FitLine);
+        assert!(app.fit.parts.is_empty());
+        assert!(app.fit_picking_parts());
+        assert!(!app.picking_point());
+    }
+
+    #[test]
+    fn a_polygon_cut_closes_on_enter_once_it_has_three_corners() {
+        let Some(mut app) = super::super::tests::headless() else {
+            return;
+        };
+        app.open_detail(Detail::CutPolygon);
+        assert_eq!(app.line_tool(), Some(LineTool::Polygon));
+        assert!(!LineTool::Polygon.picks_side());
+        app.fit.parts = vec![A.to_owned()];
+        assert!(app.finish_fit_parts());
+        assert!(app.picking_point());
+        app.fit.line = vec![[0.0, 0.0, 0.0], [100.0, 0.0, 0.0]];
+        app.fit.line_axis = [0.0, 0.0, -1.0];
+        // Two corners are no polygon: Enter explains and keeps the picks.
+        assert!(app.finish_fit_parts());
+        assert!(matches!(app.fit.note, Some(Err(_))));
+        assert_eq!(app.fit.line.len(), 2);
+        assert!(app.fit.commit_job.is_none());
+        app.fit.line.push([100.0, 100.0, 0.0]);
+        assert!(app.finish_fit_parts());
+        assert!(app.fit.commit_job.is_some(), "{:?}", app.fit.note);
+    }
+
+    #[test]
+    fn an_end_chamfer_cuts_the_clicked_edge_by_its_two_legs() {
+        // A box beam along X, 0..1000, 100 wide (Y) and 200 high (Z).
+        let mut vertices = Vec::new();
+        for x in [0.0, 1000.0] {
+            for y in [-50.0, 50.0] {
+                for z in [-100.0, 100.0] {
+                    vertices.push([x, y, z]);
+                }
+            }
+        }
+        let plane = end_chamfer_plane(&vertices, [990.0, 10.0, 100.0], [0.0, 0.0, 1.0], 20.0, 30.0)
+            .unwrap();
+        let side = |p: [f64; 3]| dot(sub(p, plane.point_mm), plane.normal);
+        assert!(side([980.0, 0.0, 100.0]).abs() < 1e-9);
+        assert!(side([1000.0, 0.0, 70.0]).abs() < 1e-9);
+        // The corner goes, the body stays.
+        assert!(side([1000.0, 0.0, 100.0]) > 0.0);
+        assert!(side([500.0, 0.0, 0.0]) < 0.0);
+        assert_eq!(plane.keep, KeepSide::Negative);
+        // The start end, clicked on the -Y side face.
+        let start =
+            end_chamfer_plane(&vertices, [5.0, -50.0, 0.0], [0.0, -1.0, 0.0], 20.0, 30.0).unwrap();
+        let side = |p: [f64; 3]| dot(sub(p, start.point_mm), start.normal);
+        assert!(side([0.0, -50.0, 0.0]) > 0.0);
+        assert!(side([20.0, -50.0, 0.0]).abs() < 1e-9);
+        assert!(side([0.0, -20.0, 0.0]).abs() < 1e-9);
+        // The end face itself names no edge.
+        assert!(
+            end_chamfer_plane(&vertices, [1000.0, 0.0, 0.0], [1.0, 0.0, 0.0], 20.0, 30.0).is_err()
+        );
+    }
+
+    #[test]
+    fn a_many_part_batch_undoes_as_one_step_until_something_else_changes() {
+        use super::super::HistoryGroup;
+        let Some(mut app) = super::super::tests::headless() else {
+            return;
+        };
+        let at = app.reloads;
+        app.history_group = Some(HistoryGroup {
+            count: 3,
+            undo: true,
+            at,
+        });
+        app.step_history(true);
+        // The three revisions go back together; the next step of the group is their redo.
+        assert_eq!(
+            app.history_group,
+            Some(HistoryGroup {
+                count: 3,
+                undo: false,
+                at: at + 1,
+            })
+        );
+        assert!(app.edit_job.is_some());
+        // Once anything else reloaded the model the group is stale: one revision per step.
+        app.edit_job = None;
+        app.editor.finish();
+        app.reloads += 2;
+        app.step_history(false);
+        assert_eq!(app.history_group.map(|g| g.undo), Some(false));
+        assert_eq!(app.history_group.map(|g| g.at), Some(at + 1));
+    }
+
+    #[test]
+    fn picked_points_name_the_cutting_plane() {
+        // A split line drawn across a beam in an elevation (looking along +Y) is a plane
+        // across the beam; a line along the sight names none.
+        let n = line_normal([1500.0, 0.0, 0.0], [1500.0, 0.0, 300.0], [0.0, 1.0, 0.0]).unwrap();
+        assert!((n[0].abs() - 1.0).abs() < 1e-12);
+        assert!(line_normal([0.0; 3], [0.0, 50.0, 0.0], [0.0, 1.0, 0.0]).is_none());
+        // The preview square of a face plane lies in it, around the picked point.
+        for normal in [[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.6, 0.0, 0.8]] {
+            let quad = plane_preview([100.0, 200.0, 300.0], normal).unwrap();
+            for p in quad {
+                let d = sub(p, [100.0, 200.0, 300.0]);
+                assert!(dot(d, normal).abs() < 1e-9, "{normal:?}");
+                assert!((dot(d, d).sqrt() - 600.0 * 2f64.sqrt()).abs() < 1e-6);
+            }
+        }
+        assert!(plane_preview([0.0; 3], [0.0; 3]).is_none());
     }
 
     #[test]

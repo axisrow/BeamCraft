@@ -174,6 +174,11 @@ impl App {
         {
             return true;
         }
+        if (response.clicked_by(egui::PointerButton::Middle) || enter_finish)
+            && self.finish_fit_parts()
+        {
+            return true;
+        }
         if self.beam_mode && finish_click {
             self.set_bench(Bench::Select);
             return true;
@@ -224,20 +229,44 @@ impl App {
     }
 
     /// Whether the pointer is picking a point outside plate and member placement: a copy or
-    /// move by two points, the two points of a bolt group, a hole location, a cut/split plane
-    /// point, or a leader endpoint.
+    /// move by two points, the two points of a bolt group, a hole location, the points of a
+    /// line or plane tool, or a leader endpoint.
     pub(super) fn picking_point(&self) -> bool {
         self.two_point.is_some()
             || self.bolt_picking_point()
             || self.bench == super::workbench::Bench::Hole
-            || (self.bench == super::workbench::Bench::Cut
-                && matches!(
-                    self.fit.cut_mode,
-                    super::fit_panel::CutMode::ByPlane | super::fit_panel::CutMode::Split
-                ))
+            || (self.line_tool().is_some() && self.fit.parts_done)
             || (self.bench == super::workbench::Bench::Annotations
                 && self.annotation.tool == super::annotation_panel::Tool::Leader
                 && self.annotation.leader_end.is_none())
+    }
+
+    /// What the plate, beam, column or brace tool waits for next, for the status bar.
+    pub(crate) fn creation_prompt(&self) -> Option<&'static str> {
+        use super::workbench::Bench;
+        match self.bench {
+            Bench::Plate if self.tools.plate.by_size => Some(
+                "Click the centre of the plate (Ctrl+click a reference point, aim, type an offset \
+                 and press Enter). Width runs along the work plane's X, length along its Y.",
+            ),
+            Bench::Plate => Some(
+                "Pick the contour vertices (aim, type a length and press Enter). Enter, \
+                 right-click or wheel-click creates the plate.",
+            ),
+            Bench::Column if self.beam.start().is_none() => Some(
+                "Click the base point (Ctrl+click a reference point, aim, type an offset and \
+                 press Enter). The top follows the level or height.",
+            ),
+            Bench::Beam | Bench::Column | Bench::Brace if self.beam.start().is_some() => Some(
+                "Pick the end point, or aim, type a length and press Enter. Right-click ends \
+                 the tool.",
+            ),
+            Bench::Beam | Bench::Brace => Some(
+                "Pick the start point (Ctrl+click a reference point for an offset), then the \
+                 end point.",
+            ),
+            _ => None,
+        }
     }
 
     pub(super) fn creation_point(
@@ -1509,49 +1538,116 @@ impl App {
         ui.add_enabled_ui(!busy, |ui| {
             match self.tools.active {
                 ToolKind::Plate => {
-                    crate::kit::type_header(ui, crate::theme::Icon::Plate, "Plate", |ui| preset_combo(ui, &mut self.tools));
+                    crate::kit::type_header(ui, crate::theme::Icon::Plate, "Plate", |ui| {
+                        preset_combo(ui, &mut self.tools)
+                    });
                     crate::kit::section(ui, "plate", "Part", true, |ui| {
                         field(ui, "Name", &mut self.tools.plate.name);
                         super::class_field(ui, &mut self.tools.plate.class);
                         field(ui, "Thickness, mm", &mut self.tools.plate.thickness);
-                        token_combo(ui, "plate-thickness-side", "Thickness from", &mut self.tools.plate.thickness_side, THICKNESS_SIDES);
-                        choice_combo(ui, "plate-material", "Material", &mut self.tools.plate.material, &self.tools.definitions.materials, false);
+                        token_combo(
+                            ui,
+                            "plate-thickness-side",
+                            "Thickness from",
+                            &mut self.tools.plate.thickness_side,
+                            THICKNESS_SIDES,
+                        );
+                        choice_combo(
+                            ui,
+                            "plate-material",
+                            "Material",
+                            &mut self.tools.plate.material,
+                            &self.tools.definitions.materials,
+                            false,
+                        );
                     });
                     crate::kit::section(ui, "plate", "Numbering series", false, |ui| {
                         field(ui, "Part prefix", &mut self.numbering.plate_prefix);
                         field(ui, "Start number", &mut self.numbering.plate_start);
                     });
                     crate::kit::section(ui, "plate", "Placement", true, |ui| {
-                    crate::kit::prop_choice(ui, "plate-mode", "Shape", &mut self.tools.plate.by_size, &[(false, "By contour"), (true, "By size")]);
-                    if self.tools.plate.by_size {
-                        field(ui, "Width, mm", &mut self.tools.plate.width);
-                        field(ui, "Length, mm", &mut self.tools.plate.length);
-                        ui.label("Click the centre of the plate (or Ctrl+click a reference point, aim, type offset + Enter). Width runs along the work plane's X, length along its Y.");
-                    } else {
-                    ui.label("Pick contour vertices in 3D (Ctrl+click sets a reference point for offset). Aim, type a length and press Enter to add a point. O toggles orthogonal X/Y/Z. Enter without a length, right-click, wheel-click or Finish creates the plate.");
-                    ui.checkbox(&mut self.selection.orthogonal,"Orthogonal X/Y/Z (O)");
-                    ui.label(format!("{} vertices", self.plate_draft.points().len()));
-                    // Wrapped: three actions exceed the panel's width, and an unwrapped row
-                    // would squeeze the last button into a letter-per-line column.
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.add_enabled(self.plate_draft.points().len() >= 3, egui::Button::new("Finish plate")).clicked() { self.finish_plate(); }
-                        if ui.add_enabled(!self.plate_draft.points().is_empty(), egui::Button::new("Remove last point")).clicked() { self.plate_draft.back(); }
-                        if ui.add_enabled(self.plate_draft.points().len() >= 3, egui::Button::new("Reverse direction")).clicked() { self.plate_draft.reverse(); }
-                    });
-                    crate::kit::fold(ui, "plate", "Precise point · work-plane mm", false, |ui| {
-                        for (axis, text) in ["X", "Y"].into_iter().zip(&mut self.plate_input) { field(ui, axis, text); }
-                        if ui.button("Add point").clicked() {
-                            let numbers = self.plate_input.clone().map(|s| s.parse::<f64>().ok());
-                            if let [Some(x),Some(y)] = numbers {
-                                let point = self.tools.plane.map_or(Ok([x,y,0.0]), |plane| plane.to_world([x,y,0.0]));
-                                match point {
-                                    Ok(point) => if let Err(e) = self.plate_draft.push(point) { self.tool_note = Some(Err(e.to_string())); },
-                                    Err(e) => self.tool_note = Some(Err(e.message.into())),
+                        crate::kit::prop_choice(
+                            ui,
+                            "plate-mode",
+                            "Shape",
+                            &mut self.tools.plate.by_size,
+                            &[(false, "By contour"), (true, "By size")],
+                        );
+                        if self.tools.plate.by_size {
+                            field(ui, "Width, mm", &mut self.tools.plate.width);
+                            field(ui, "Length, mm", &mut self.tools.plate.length);
+                        } else {
+                            ui.checkbox(&mut self.selection.orthogonal, "Orthogonal X/Y/Z (O)");
+                            ui.label(format!("{} vertices", self.plate_draft.points().len()));
+                            // Wrapped: three actions exceed the panel's width, and an unwrapped row
+                            // would squeeze the last button into a letter-per-line column.
+                            ui.horizontal_wrapped(|ui| {
+                                if ui
+                                    .add_enabled(
+                                        self.plate_draft.points().len() >= 3,
+                                        egui::Button::new("Finish plate"),
+                                    )
+                                    .clicked()
+                                {
+                                    self.finish_plate();
                                 }
-                            } else { self.tool_note = Some(Err("Enter finite X and Y coordinates.".into())); }
+                                if ui
+                                    .add_enabled(
+                                        !self.plate_draft.points().is_empty(),
+                                        egui::Button::new("Remove last point"),
+                                    )
+                                    .clicked()
+                                {
+                                    self.plate_draft.back();
+                                }
+                                if ui
+                                    .add_enabled(
+                                        self.plate_draft.points().len() >= 3,
+                                        egui::Button::new("Reverse direction"),
+                                    )
+                                    .clicked()
+                                {
+                                    self.plate_draft.reverse();
+                                }
+                            });
+                            crate::kit::fold(
+                                ui,
+                                "plate",
+                                "Precise point · work-plane mm",
+                                false,
+                                |ui| {
+                                    for (axis, text) in
+                                        ["X", "Y"].into_iter().zip(&mut self.plate_input)
+                                    {
+                                        field(ui, axis, text);
+                                    }
+                                    if ui.button("Add point").clicked() {
+                                        let numbers =
+                                            self.plate_input.clone().map(|s| s.parse::<f64>().ok());
+                                        if let [Some(x), Some(y)] = numbers {
+                                            let point =
+                                                self.tools.plane.map_or(Ok([x, y, 0.0]), |plane| {
+                                                    plane.to_world([x, y, 0.0])
+                                                });
+                                            match point {
+                                                Ok(point) => {
+                                                    if let Err(e) = self.plate_draft.push(point) {
+                                                        self.tool_note = Some(Err(e.to_string()));
+                                                    }
+                                                }
+                                                Err(e) => {
+                                                    self.tool_note = Some(Err(e.message.into()))
+                                                }
+                                            }
+                                        } else {
+                                            self.tool_note = Some(Err(
+                                                "Enter finite X and Y coordinates.".into(),
+                                            ));
+                                        }
+                                    }
+                                },
+                            );
                         }
-                    });
-                    }
                     });
                 }
                 ToolKind::Member => {
@@ -1566,27 +1662,49 @@ impl App {
                     };
                     crate::kit::type_header(ui, icon, kind, |ui| preset_combo(ui, &mut self.tools));
                     crate::kit::section(ui, "member", "Part", true, |ui| {
-                    field(ui, "Name", &mut self.tools.member.name);
-                    super::class_field(ui, &mut self.tools.member.class);
-                    if super::profile_row(
-                        ui,
-                        "member-profile",
-                        &mut self.tools.member.profile,
-                        &self.tools.definitions.profiles,
-                        true,
-                    ) {
-                        self.open_profile_catalog(super::profile_catalog::ProfileTarget::MemberTool);
-                    }
-                    choice_combo(ui, "member-material", "Material", &mut self.tools.member.material, &self.tools.definitions.materials, false);
-                    if column {
-                        let levels: Vec<crate::tools::Choice> = self.tools.definitions.levels.iter().map(|l| crate::tools::Choice {
-                            label: format!("{} · {} mm", l.name, l.elevation_mm),
-                            digest: l.id.clone(),
-                            rect_mm: None,
-                        }).collect();
-                        field(ui, "Height, mm", &mut self.tools.member.height);
-                        choice_combo(ui, "column-top-level", "Top level", &mut self.tools.member.top_level, &levels, false);
-                    }
+                        field(ui, "Name", &mut self.tools.member.name);
+                        super::class_field(ui, &mut self.tools.member.class);
+                        if super::profile_row(
+                            ui,
+                            "member-profile",
+                            &mut self.tools.member.profile,
+                            &self.tools.definitions.profiles,
+                            true,
+                        ) {
+                            self.open_profile_catalog(
+                                super::profile_catalog::ProfileTarget::MemberTool,
+                            );
+                        }
+                        choice_combo(
+                            ui,
+                            "member-material",
+                            "Material",
+                            &mut self.tools.member.material,
+                            &self.tools.definitions.materials,
+                            false,
+                        );
+                        if column {
+                            let levels: Vec<crate::tools::Choice> = self
+                                .tools
+                                .definitions
+                                .levels
+                                .iter()
+                                .map(|l| crate::tools::Choice {
+                                    label: format!("{} · {} mm", l.name, l.elevation_mm),
+                                    digest: l.id.clone(),
+                                    rect_mm: None,
+                                })
+                                .collect();
+                            field(ui, "Height, mm", &mut self.tools.member.height);
+                            choice_combo(
+                                ui,
+                                "column-top-level",
+                                "Top level",
+                                &mut self.tools.member.top_level,
+                                &levels,
+                                false,
+                            );
+                        }
                     });
                     crate::kit::section(ui, "member", "Numbering series", false, |ui| {
                         if column {
@@ -1600,42 +1718,66 @@ impl App {
                     crate::kit::section(ui, "member", "Position", true, |ui| {
                         let member = &mut self.tools.member;
                         field(ui, "Rotation, °", &mut member.roll);
-                        token_combo(ui, "member-plane", "On plane", &mut member.plane, &[("left", "Left"), ("centre", "Middle"), ("right", "Right")]);
+                        token_combo(
+                            ui,
+                            "member-plane",
+                            "On plane",
+                            &mut member.plane,
+                            &[("left", "Left"), ("centre", "Middle"), ("right", "Right")],
+                        );
                         field(ui, "On plane offset, mm", &mut member.plane_offset);
-                        token_combo(ui, "member-depth", "At depth", &mut member.depth, &[("front", "Front"), ("centre", "Middle"), ("back", "Behind")]);
+                        token_combo(
+                            ui,
+                            "member-depth",
+                            "At depth",
+                            &mut member.depth,
+                            &[("front", "Front"), ("centre", "Middle"), ("back", "Behind")],
+                        );
                         field(ui, "At depth offset, mm", &mut member.depth_offset);
                         field(ui, "Start offset, mm", &mut member.start_offset);
                         field(ui, "End offset, mm", &mut member.end_offset);
                     });
                     crate::kit::section(ui, "member", "Placement", true, |ui| {
-                    ui.label(if column && self.beam.start().is_none() { "Click the base point (or Ctrl+click a reference point, aim, type offset + Enter). Top follows level or height." } else if self.beam.start().is_some() { "Aim, type a length in mm and press Enter, or pick the end point. Ctrl+click sets a reference point. O toggles orthogonal X/Y/Z." } else { "Pick the start point (or Ctrl+click a reference point for offset), then the end point in the model view." });
-                    if ui.button("Pick new points").clicked() {
-                        self.beam.reset(); self.beam_mode = true; self.beam_hover = None;
-                        self.distance_input.clear(); self.distance_aim = None;
-                        self.clear_ghost();
-                    }
-                    ui.label("Right-click or wheel-click ends this tool.");
-                    if self.tools.definitions.profiles.is_empty()
-                        && ui.button("Open Profile Catalogue…").clicked()
-                    {
-                        self.open_profile_catalog(super::profile_catalog::ProfileTarget::MemberTool);
-                    }
-                    crate::kit::fold(ui, "member", "Precise placement", false, |ui| {
-                        for (label, point) in [("Start (mm)", &mut self.tools.member.start), ("End (mm)", &mut self.tools.member.end)] {
-                            ui.label(label); super::point_fields(ui, point);
+                        if ui.button("Pick new points").clicked() {
+                            self.beam.reset();
+                            self.beam_mode = true;
+                            self.beam_hover = None;
+                            self.distance_input.clear();
+                            self.distance_aim = None;
+                            self.clear_ghost();
                         }
-                        field(ui, "Start expression", &mut self.tools.member.start_input);
-                        field(ui, "End expression", &mut self.tools.member.end_input);
-                    });
+                        if self.tools.definitions.profiles.is_empty()
+                            && ui.button("Open Profile Catalogue…").clicked()
+                        {
+                            self.open_profile_catalog(
+                                super::profile_catalog::ProfileTarget::MemberTool,
+                            );
+                        }
+                        crate::kit::fold(ui, "member", "Precise placement", false, |ui| {
+                            for (label, point) in [
+                                ("Start (mm)", &mut self.tools.member.start),
+                                ("End (mm)", &mut self.tools.member.end),
+                            ] {
+                                ui.label(label);
+                                super::point_fields(ui, point);
+                            }
+                            field(ui, "Start expression", &mut self.tools.member.start_input);
+                            field(ui, "End expression", &mut self.tools.member.end_input);
+                        });
                     });
                 }
             }
             // The form draws its own "Work plane" section; wrapping it again nested one
             // collapsible inside another of the same name.
             match self.plane_form.show(ui) {
-                Ok(Some(crate::work_plane::Action::Apply(plane))) => self.install_plane(Some(plane)),
+                Ok(Some(crate::work_plane::Action::Apply(plane))) => {
+                    self.install_plane(Some(plane))
+                }
                 Ok(Some(crate::work_plane::Action::Clear)) => self.install_plane(None),
-                Ok(Some(crate::work_plane::Action::PickFace)) => { self.install_plane(self.tools.plane); self.plane_pick = true; },
+                Ok(Some(crate::work_plane::Action::PickFace)) => {
+                    self.install_plane(self.tools.plane);
+                    self.plane_pick = true;
+                }
                 Err(error) => self.tool_note = Some(Err(error.to_string())),
                 _ => {}
             }

@@ -461,13 +461,6 @@ impl App {
                         .color(palette.text),
                     );
                 });
-                ui.label(
-                    egui::RichText::new(
-                        "Click any row below to highlight its parts or assemblies in the 3D view before applying.",
-                    )
-                    .size(11.0)
-                    .color(palette.muted),
-                );
                 ui.add_space(4.0);
                 ui.separator();
 

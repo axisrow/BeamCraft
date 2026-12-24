@@ -106,7 +106,7 @@ fn plate_row(inspection: &Inspection, marks: &[StoredMark], record: &PlateRecord
         material: material_label(inspection, record.authored.material),
         length_mm: None,
         // The net face area: the volume is the face area times the thickness (holes included).
-        area_mm2: (thickness > 0.0).then(|| record.quantities.volume_mm3 / thickness),
+        area_mm2: (thickness > 0.0).then_some(record.quantities.volume_mm3 / thickness),
         volume_mm3: record.quantities.volume_mm3,
         mass_kg: record.quantities.mass_kg,
     })
@@ -175,7 +175,7 @@ fn member_row(inspection: &Inspection, marks: &[StoredMark], record: &MemberReco
         material: material_label(inspection, record.authored.material),
         length_mm: (length > 0.0).then_some(length),
         // The net area of the detailed outline: the volume is that area times the axis length.
-        area_mm2: (length > 0.0).then(|| record.quantities.volume_mm3 / length),
+        area_mm2: (length > 0.0).then_some(record.quantities.volume_mm3 / length),
         volume_mm3: record.quantities.volume_mm3,
         mass_kg: record.quantities.mass_kg,
     })

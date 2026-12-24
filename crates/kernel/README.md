@@ -590,6 +590,31 @@ third-party code, crate, test or data and no commercial-product material was con
 no copied asset. Its inputs were the repository's own kernel code and documents named in the
 task, and the public mathematics above.
 
+## Convex subtraction (`ops::convex_subtract`)
+
+`convex_subtract(body, planes, ordinal, piece)` removes a convex cutter (the intersection of
+the closed half-spaces `normal . (p - point) <= 0`, at most 48 planes) from a certified
+single-shell body of any shape. It serves the cuts the G09 pilot refuses: cuts that cross the
+outline, end inside material or follow an earlier oblique cut. A non-convex cutter is several
+calls, one per convex piece.
+
+* **Split.** Each triangle is split by each plane in turn. Sides come from the exact plane
+  predicate, crossing points from the correctly rounded exact intersection. Points are keyed
+  by edge and plane, so neighbours share them and no T-junction arises.
+* **Contact.** A face lying in a cutter plane counts as if the cutter were moved off it by an
+  infinitesimal amount: outward when the faces look the same way, inward when they look at
+  each other. A plane with both kinds of contact is refused (`plane.coplanar_face`).
+* **Caps.** Kept section edges inside each cutter face are chained, then closed along the
+  face outline through its corners (three-plane points, one per triple, shared by the three
+  caps). A face with no section edge is in the body or not by ray parity. Loops are grouped
+  into outer loops and holes, so a cap can have several pieces, and triangulated by G05.
+* **Seal.** As every operation: canonicalised, parsed back, certified by G06. A result in
+  several pieces (`result.shells`), a cutter that misses (`plane.outside`) or that takes the
+  whole body (`plane.empty`) is refused. Caps are `cut:f.g<ordinal>.<piece>-<plane>`.
+
+Tests: `tests/g15_subtract.rs` (corner notch, edge cope, blind pocket, flush and touching
+contact, a cut through, an oblique corner, I-beam copes and flange notches, composition).
+
 ## P03: straight member (`member` module)
 
 `straight_member(StraightMember { start, end, width_mm, height_mm, roll_rad })` builds the F06

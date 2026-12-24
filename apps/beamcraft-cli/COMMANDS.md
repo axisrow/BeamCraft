@@ -440,6 +440,16 @@ fit-end-to-part --store ROOT --id UUID --operation-id UUID --tool UUID [--op-id 
     [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
+### fit-end-to-line
+
+write.
+
+```text
+fit-end-to-line --store ROOT --id UUID --operation-id UUID --point-a X,Y,Z --point-b X,Y,Z
+    --axis X,Y,Z [--op-id UUID] [--revision-id UUID] [--actor-id UUID] [--project-id UUID]
+    [--workspace-id UUID] [--timeout-ms MS] [--cancel-after-ms MS]
+```
+
 ### chamfer-part
 
 write.

@@ -31,6 +31,8 @@ pub enum OpKind {
     Ruled,
     /// A plate with vertically offset contour vertices.
     PlateCornerOffsets,
+    /// A convex cutter subtracted from a body.
+    ConvexSubtract,
 }
 
 /// An uncertified candidate in operation-local numbering.

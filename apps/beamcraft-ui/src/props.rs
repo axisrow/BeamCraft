@@ -144,6 +144,8 @@ pub struct Details {
     pub shared_definition: Option<(String, usize)>,
     /// The engine's quantities.
     pub quantities: Quantities,
+    /// The part's cuts, fittings, chamfers and holes, from the worker's reading (#851).
+    pub fabrication: Vec<part_view::Fabrication>,
 }
 
 impl From<part_view::Part> for Details {
@@ -153,6 +155,7 @@ impl From<part_view::Part> for Details {
         });
         let quantities = part.quantities;
         let mut details = Self {
+            fabrication: part.fabrication,
             id: part.id.to_string(),
             kind: String::new(),
             revision: part.revision.into(),
@@ -395,6 +398,7 @@ fn parse_details(id: &str, exit_code: Option<i32>, stdout: &[u8]) -> Result<Deta
             }
         }
         return Ok(Details {
+            fabrication: Vec::new(),
             id: id.to_owned(),
             kind,
             revision,

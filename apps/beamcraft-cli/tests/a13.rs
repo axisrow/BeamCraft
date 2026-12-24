@@ -346,7 +346,7 @@ fn a_polygon_cut_is_a_cut_record_not_a_hole() {
         authored.contains("steel:hole:kinds = [\"polygon_cut\"]"),
         "{authored}"
     );
-    // A polygon crossing the outline is refused by the replay and publishes nothing.
+    // A polygon wholly outside the plate cuts nothing: refused, nothing published.
     let kind = f.rejected(
         "cut-by-polygon",
         &[
@@ -355,7 +355,7 @@ fn a_polygon_cut_is_a_cut_record_not_a_hole() {
             "--operation-id",
             OP_B,
             "--polygon",
-            "900,100;900,200;1100,200;1100,100",
+            "1100,100;1100,200;1200,200;1200,100",
         ],
     );
     assert_eq!(kind, "INVALID_ARGUMENT");
@@ -380,6 +380,47 @@ fn a_polygon_cut_is_a_cut_record_not_a_hole() {
     let (_, undone) = f.run_in(&draft, "inspect-elements", &[]);
     // The undo reverts only the draft's own cut; the head's record stays.
     assert!((first_plate_volume(&undone) - 4_900_000.0).abs() <= 1e-6);
+}
+
+#[test]
+fn a_polygon_crossing_the_plate_edge_notches_it() {
+    let f = Fixture::new();
+    let created = f.plate(&[]);
+    let element = text(at(&created, &["plate"]), "element_id");
+    // A 100 x 100 square half over the edge x = 1000 removes 50 x 100 of the 10 mm plate.
+    let cut = f.ok(
+        "cut-by-polygon",
+        &[
+            "--id",
+            &element,
+            "--operation-id",
+            OP_A,
+            "--polygon",
+            "950,100;950,200;1050,200;1050,100",
+        ],
+    );
+    let volume = f.volume_of(&cut, "element");
+    assert!(
+        (volume - (5_000_000.0 - 50_000.0)).abs() <= 1e-6,
+        "{volume}"
+    );
+    // A second notch over a corner composes with the first.
+    let cut = f.ok(
+        "cut-by-polygon",
+        &[
+            "--id",
+            &element,
+            "--operation-id",
+            OP_B,
+            "--polygon",
+            "-50,-50;-50,50;50,50;50,-50",
+        ],
+    );
+    let volume = f.volume_of(&cut, "element");
+    assert!(
+        (volume - (5_000_000.0 - 50_000.0 - 25_000.0)).abs() <= 1e-6,
+        "{volume}"
+    );
 }
 
 #[test]
@@ -1605,4 +1646,463 @@ fn an_oblique_part_cut_leans_against_a_plate_and_keeps_the_volume() {
         &["--id", &element, "--operation-id", OP_B, "--tool", &flat],
     );
     assert_eq!(kind, "UNSUPPORTED_GEOMETRY");
+}
+
+#[test]
+fn a_column_cuts_a_beam_and_a_beam_end_fits_to_a_column() {
+    let f = Fixture::new();
+    // Square hollow sections with exact walls: a 200 x 200 x 10 beam along X over 0..3000
+    // (gross 7600 mm2 x 3000 mm) and 100 x 100 x 10 columns standing through z -1000..1000.
+    let digest_of = |h: &str, t: &str| {
+        let profile = f.ok(
+            "define-profile",
+            &["--family", "rhs", "--h", h, "--b", h, "--t", t, "--r", "0"],
+        );
+        text(at(&profile, &["definition"]), "digest")
+    };
+    let (beam_profile, column_profile) = (digest_of("200", "10"), digest_of("100", "10"));
+    let member = |start: &str, end: &str, digest: &str, id: &str| {
+        let created = f.ok(
+            "create-member",
+            &[
+                "--start",
+                start,
+                "--end",
+                end,
+                "--profile-digest",
+                digest,
+                "--new-id",
+                id,
+            ],
+        );
+        text(at(&created, &["member"]), "element_id")
+    };
+    let beam = member(
+        "0,0,0",
+        "3000,0,0",
+        &beam_profile,
+        "01b00000-0000-7000-8000-0000000000f1",
+    );
+    let column = member(
+        "1500,0,-1000",
+        "1500,0,1000",
+        &column_profile,
+        "01b00000-0000-7000-8000-0000000000f2",
+    );
+    // The column's outer 100 x 100 outline goes through the beam's top and bottom walls.
+    let cut = f.ok(
+        "cut-by-part",
+        &["--id", &beam, "--operation-id", OP_A, "--tool", &column],
+    );
+    let net = f.volume_of(&cut, "element");
+    let expected = 22_800_000.0 - 2.0 * 100.0 * 100.0 * 10.0;
+    assert!((net - expected).abs() <= 1e-3, "{net} vs {expected}");
+    assert!(
+        f.authored_text()
+            .contains("steel:mhole:kinds = [\"part_cut\"]")
+    );
+    // A second column at the beam's far end: the beam end is fitted to its facing side at
+    // x = 2950, so 2950 mm of the beam stay.
+    let end_column = member(
+        "3000,0,-1000",
+        "3000,0,1000",
+        &column_profile,
+        "01b00000-0000-7000-8000-0000000000f3",
+    );
+    let fit = f.ok(
+        "fit-end-to-part",
+        &["--id", &beam, "--operation-id", OP_B, "--tool", &end_column],
+    );
+    let fitted = f.volume_of(&fit, "element");
+    let expected = 7600.0 * 2950.0 - 2.0 * 100.0 * 100.0 * 10.0;
+    assert!((fitted - expected).abs() <= 1e-3, "{fitted} vs {expected}");
+    // A fresh process reopens the same body.
+    let reopened = member_volume(&f.inspected(), &beam);
+    assert!((reopened - expected).abs() <= 1e-3, "{reopened}");
+}
+
+#[test]
+fn a_fit_to_a_line_keeps_the_middle_of_the_part_at_either_end() {
+    let f = Fixture::new();
+    // A 200 x 200 x 10 square hollow section along X over 0..3000: 7600 mm2 of section.
+    let profile = f.ok(
+        "define-profile",
+        &[
+            "--family", "rhs", "--h", "200", "--b", "200", "--t", "10", "--r", "0",
+        ],
+    );
+    let digest = text(at(&profile, &["definition"]), "digest");
+    let created = f.ok(
+        "create-member",
+        &[
+            "--start",
+            "0,0,0",
+            "--end",
+            "3000,0,0",
+            "--profile-digest",
+            &digest,
+            "--new-id",
+            "01b00000-0000-7000-8000-0000000000f4",
+        ],
+    );
+    let beam = text(at(&created, &["member"]), "element_id");
+    // Picked in an elevation looking along +Y: the line runs up the face at x = 2950. No side is
+    // named; the beam's middle (x = 1500) decides that the far end goes.
+    let fit = f.ok(
+        "fit-end-to-line",
+        &[
+            "--id",
+            &beam,
+            "--operation-id",
+            OP_A,
+            "--point-a",
+            "2950,-500,300",
+            "--point-b",
+            "2950,-500,-300",
+            "--axis",
+            "0,1,0",
+        ],
+    );
+    let fitted = f.volume_of(&fit, "element");
+    assert!((fitted - 7600.0 * 2950.0).abs() <= 1e-3, "{fitted}");
+    // The same command at the near end, the line drawn the other way round: the start goes.
+    let near = f.ok(
+        "fit-end-to-line",
+        &[
+            "--id",
+            &beam,
+            "--operation-id",
+            OP_B,
+            "--point-a",
+            "50,-500,-300",
+            "--point-b",
+            "50,-500,300",
+            "--axis",
+            "0,1,0",
+        ],
+    );
+    let both = f.volume_of(&near, "element");
+    assert!((both - 7600.0 * 2900.0).abs() <= 1e-3, "{both}");
+    // A line through the middle names no end.
+    let kind = f.rejected(
+        "fit-end-to-line",
+        &[
+            "--id",
+            &beam,
+            "--operation-id",
+            "01b00000-0000-7000-8000-0000000000a3",
+            "--point-a",
+            "1500,-500,-300",
+            "--point-b",
+            "1500,-500,300",
+            "--axis",
+            "0,1,0",
+        ],
+    );
+    assert_eq!(kind, "INVALID_ARGUMENT");
+}
+
+#[test]
+fn a_cut_member_still_snaps_to_its_long_edges_and_cap_corners() {
+    let f = Fixture::new();
+    let profile = f.ok(
+        "define-profile",
+        &[
+            "--family", "rhs", "--h", "150", "--b", "150", "--t", "8", "--r", "0",
+        ],
+    );
+    let digest = text(at(&profile, &["definition"]), "digest");
+    let created = f.ok(
+        "create-member",
+        &[
+            "--start",
+            "0,0,0",
+            "--end",
+            "3000,0,0",
+            "--profile-digest",
+            &digest,
+        ],
+    );
+    let beam = text(at(&created, &["member"]), "element_id");
+    // An oblique end cut: the long wall edges now run from a cap corner to the far end, and the
+    // cap's own edges have no FeatureId either. Both still bound the body the user sees.
+    f.ok(
+        "cut-by-plane",
+        &[
+            "--id",
+            &beam,
+            "--operation-id",
+            OP_A,
+            "--point",
+            "2800,0,0",
+            "--normal",
+            "1,0,0.3",
+            "--keep",
+            "negative",
+        ],
+    );
+    let snap = |point: &str, kinds: &str| -> Vec<(String, Vec<f64>)> {
+        let reply = f.ok(
+            "snap",
+            &["--point", point, "--radius", "5", "--kinds", kinds],
+        );
+        at(&reply, &["candidates"])
+            .array()
+            .unwrap()
+            .iter()
+            .map(|c| {
+                (
+                    text(c, "kind"),
+                    at(c, &["point_world_mm"])
+                        .array()
+                        .unwrap()
+                        .iter()
+                        .map(|v| v.float().unwrap())
+                        .collect(),
+                )
+            })
+            .collect()
+    };
+    // The middle of the top front long edge (y = -75, z = 75).
+    let on_edge = snap("1000,-75,75", "edge");
+    assert!(
+        on_edge
+            .iter()
+            .any(|(kind, p)| kind == "edge" && (p[0] - 1000.0).abs() < 1e-6),
+        "{on_edge:?}"
+    );
+    // The cap corner at y = -75, z = 75 lies where the plane meets that edge:
+    // x + 0.3 z = 2800 + 0 gives x = 2777.5.
+    let corner = snap("2777.5,-75,75", "vertex");
+    assert!(!corner.is_empty(), "{corner:?}");
+    // A cap edge (the top one, between the two top corners) offers its midpoint.
+    let cap = snap("2777.5,0,75", "midpoint");
+    assert!(
+        cap.iter()
+            .any(|(kind, p)| kind == "midpoint" && p[1].abs() < 1e-6),
+        "{cap:?}"
+    );
+}
+
+#[test]
+fn a_split_member_halves_start_and_end_at_the_split() {
+    let f = Fixture::new();
+    let profile = f.ok(
+        "define-profile",
+        &[
+            "--family", "rhs", "--h", "150", "--b", "150", "--t", "8", "--r", "0",
+        ],
+    );
+    let digest = text(at(&profile, &["definition"]), "digest");
+    let axis = |reply: &Json, key: &str| -> Vec<Vec<f64>> {
+        at(reply, &[key, "axis_points_mm"])
+            .array()
+            .unwrap()
+            .iter()
+            .map(|p| {
+                p.array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.float().unwrap())
+                    .collect()
+            })
+            .collect()
+    };
+    let cuts = |reply: &Json, key: &str| at(reply, &[key, "cuts"]).array().unwrap().len();
+    let split = |normal: &str, new_id: &str, op: &str| -> Json {
+        let created = f.ok(
+            "create-member",
+            &[
+                "--start",
+                "0,0,0",
+                "--end",
+                "3000,0,0",
+                "--profile-digest",
+                &digest,
+            ],
+        );
+        let beam = text(at(&created, &["member"]), "element_id");
+        f.ok(
+            "split-part",
+            &[
+                "--id",
+                &beam,
+                "--new-id",
+                new_id,
+                "--new-name",
+                "Other half",
+                "--operation-id",
+                op,
+                "--point",
+                "1000,0,0",
+                "--normal",
+                normal,
+                "--keep",
+                "negative",
+            ],
+        )
+    };
+    // A square split: two members end to end, each with its own axis and no cut record.
+    let square = split("1,0,0", "019a7bf0-0000-7000-8000-00000000c001", OP_A);
+    assert_eq!(axis(&square, "kept"), [[0.0, 0.0, 0.0], [1000.0, 0.0, 0.0]]);
+    assert_eq!(
+        axis(&square, "created"),
+        [[1000.0, 0.0, 0.0], [3000.0, 0.0, 0.0]]
+    );
+    assert_eq!((cuts(&square, "kept"), cuts(&square, "created")), (0, 0));
+    let (kept, created) = (
+        f.volume_of(&square, "kept"),
+        f.volume_of(&square, "created"),
+    );
+    assert!(
+        (created - 2.0 * kept).abs() <= 1e-6 * created,
+        "{kept} {created}"
+    );
+    // An oblique split also ends each axis at the split point; the solids keep the old
+    // halves through their end offsets and the split record.
+    let oblique = split("1,0,0.3", "019a7bf0-0000-7000-8000-00000000c002", OP_B);
+    assert_eq!(
+        axis(&oblique, "kept"),
+        [[0.0, 0.0, 0.0], [1000.0, 0.0, 0.0]]
+    );
+    assert_eq!(
+        axis(&oblique, "created"),
+        [[1000.0, 0.0, 0.0], [3000.0, 0.0, 0.0]]
+    );
+    assert_eq!((cuts(&oblique, "kept"), cuts(&oblique, "created")), (1, 1));
+    let total = f.volume_of(&oblique, "kept") + f.volume_of(&oblique, "created");
+    assert!((total - (kept + created)).abs() <= 1e-6 * total, "{total}");
+}
+
+#[test]
+fn a_column_cuts_the_end_of_a_beam_that_runs_into_it() {
+    // A beam ending at the column's centre line: the column's web takes the last 5 mm of
+    // the beam, a cut that ends inside the beam (the column stops at its own length) and so
+    // replays as a convex subtraction, not a through hole.
+    let f = Fixture::new();
+    let beam_profile = f.ok(
+        "define-profile",
+        &[
+            "--family", "i_shape", "--h", "300", "--b", "150", "--tw", "7.1", "--tf", "10.7",
+            "--r", "0",
+        ],
+    );
+    let column_profile = f.ok(
+        "define-profile",
+        &[
+            "--family", "i_shape", "--h", "300", "--b", "300", "--tw", "10", "--tf", "19", "--r",
+            "0",
+        ],
+    );
+    let beam = f.ok(
+        "create-member",
+        &[
+            "--start",
+            "0,0,3000",
+            "--end",
+            "3000,0,3000",
+            "--profile-digest",
+            &text(at(&beam_profile, &["definition"]), "digest"),
+        ],
+    );
+    let column = f.ok(
+        "create-member",
+        &[
+            "--kind",
+            "column",
+            "--start",
+            "3000,0,0",
+            "--end",
+            "3000,0,4000",
+            "--profile-digest",
+            &text(at(&column_profile, &["definition"]), "digest"),
+        ],
+    );
+    let beam_id = text(at(&beam, &["member"]), "element_id");
+    let before = f.volume_of(&beam, "member");
+    let cut = f.ok(
+        "cut-by-part",
+        &[
+            "--id",
+            &beam_id,
+            "--operation-id",
+            OP_A,
+            "--tool",
+            &text(at(&column, &["member"]), "element_id"),
+        ],
+    );
+    let after = f.volume_of(&cut, "element");
+    // The beam section (sharp corners) over the 5 mm half web of the column.
+    let area = 2.0 * 150.0 * 10.7 + (300.0 - 2.0 * 10.7) * 7.1;
+    assert!(
+        (before - after - area * 5.0).abs() < 1e-3,
+        "{before} {after}"
+    );
+}
+
+#[test]
+fn two_plates_side_by_side_combine_into_one_outline() {
+    let f = Fixture::new();
+    let first = f.plate(&[]);
+    let second = f.ok(
+        "create-plate",
+        &[
+            "--width",
+            "500",
+            "--length",
+            "200",
+            "--thickness",
+            "10",
+            "--translation",
+            "1000,100,0",
+        ],
+    );
+    let survivor = text(at(&first, &["plate"]), "element_id");
+    let combined = f.ok(
+        "combine-parts",
+        &[
+            "--survivor",
+            &survivor,
+            "--consumed",
+            &text(at(&second, &["plate"]), "element_id"),
+            "--operation-id",
+            OP_A,
+        ],
+    );
+    let volume = f.volume_of(&combined, "element");
+    assert!(
+        (volume - (5_000_000.0 + 1_000_000.0)).abs() < 1e-6,
+        "{volume}"
+    );
+    let points = at(&combined, &["element", "contour_points_mm"])
+        .array()
+        .unwrap()
+        .len();
+    assert_eq!(points, 8);
+    // A plate of another thickness does not combine.
+    let thick = f.ok(
+        "create-plate",
+        &[
+            "--width",
+            "100",
+            "--length",
+            "100",
+            "--thickness",
+            "20",
+            "--translation",
+            "0,500,0",
+        ],
+    );
+    let refused = f.rejected(
+        "combine-parts",
+        &[
+            "--survivor",
+            &survivor,
+            "--consumed",
+            &text(at(&thick, &["plate"]), "element_id"),
+            "--operation-id",
+            OP_B,
+        ],
+    );
+    assert_eq!(refused, "INVALID_ARGUMENT");
 }

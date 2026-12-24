@@ -340,23 +340,13 @@ impl App {
 
         kit::section(ui, "asm", "Create assembly", true, |ui| {
             super::field(ui, "Name", &mut self.assembly.name);
-            kit::prop_info(
-                ui,
-                "1. Main part",
-                self.assembly.main_part.as_deref(),
-                "Click main part in view",
-            );
+            kit::prop_info(ui, "1. Main part", self.assembly.main_part.as_deref(), "—");
             let count_text = if self.assembly.parts.is_empty() {
                 None
             } else {
                 Some(format!("{} picked", self.assembly.parts.len()))
             };
-            kit::prop_info(
-                ui,
-                "2. Secondary",
-                count_text.as_deref(),
-                "Click parts in view",
-            );
+            kit::prop_info(ui, "2. Secondary", count_text.as_deref(), "—");
             kit::prop_row(ui, "", |ui| {
                 ui.horizontal(|ui| {
                     if let Some(sel) = selected_element.as_deref()

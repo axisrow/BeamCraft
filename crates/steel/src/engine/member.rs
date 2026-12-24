@@ -883,34 +883,35 @@ pub fn evaluate_member(
                 let axis_length_mm = frame.scale().axis_length_mm() + length_delta_mm;
                 // The cuts replace both the mesh and the analytic volume with the certified replay
                 // result; without one the P-Mass `area x length` volume stands.
-                let (solid, cut_volumes) = if authored.cuts.is_empty()
-                    && authored.hole_records.is_empty()
-                {
-                    (SolidMesh::from_box(&result), None)
-                } else {
-                    let body = Body::from_plate(&result).map_err(|f: OpFailure| map_cut(&f))?;
-                    let gross_mesh_mm3 = SolidMesh::from_box(&result).volume_mm3();
-                    let (solid, cut_body) =
-                        replay_cuts_with_body(&body, SolidMesh::from_box(&result), &authored.cuts)?;
-                    let solid = if authored.hole_records.is_empty() {
-                        solid
+                let (solid, cut_volumes) =
+                    if authored.cuts.is_empty() && authored.hole_records.is_empty() {
+                        (SolidMesh::from_box(&result), None)
                     } else {
-                        let body = cut_body.unwrap_or(body);
-                        crate::engine::member_hole::replay_member_holes(
-                            &frame.frame(),
-                            authored.axis_points_mm.first().copied().unwrap_or([0.0; 3]),
-                            &body,
-                            &authored.hole_records,
-                        )?
+                        let body = Body::from_plate(&result).map_err(|f: OpFailure| map_cut(&f))?;
+                        let gross_mesh_mm3 = SolidMesh::from_box(&result).volume_mm3();
+                        // The hole records first, over the straight prism the kernel's
+                        // member-hole operation serves, then the plane cuts over the holed body:
+                        // a cut end is no longer a prism cap, but the plane cut takes any
+                        // certified single-shell body (the plates replay in the same order).
+                        let (base, body) = if authored.hole_records.is_empty() {
+                            (SolidMesh::from_box(&result), body)
+                        } else {
+                            crate::engine::member_hole::replay_member_holes(
+                                &frame.frame(),
+                                authored.axis_points_mm.first().copied().unwrap_or([0.0; 3]),
+                                &body,
+                                &authored.hole_records,
+                            )?
+                        };
+                        let (solid, _) = replay_cuts_with_body(&body, base, &authored.cuts)?;
+                        // The measured rule of the plate volumes: the removed volume is the mesh
+                        // before the operations minus the mesh after them, and the net anchors to
+                        // the P-Mass gross. The gross box is exact, so this is the certified mesh
+                        // net of the box members.
+                        let removed_mm3 = gross_mesh_mm3 - solid.volume_mm3();
+                        let gross_mm3 = section_area_mm2 * axis_length_mm;
+                        (solid, Some((gross_mm3 - removed_mm3, removed_mm3)))
                     };
-                    // The measured rule of the plate volumes: the removed volume is the mesh
-                    // before the operations minus the mesh after them, and the net anchors to
-                    // the P-Mass gross. The gross box is exact, so this is the certified mesh
-                    // net of the box members.
-                    let removed_mm3 = gross_mesh_mm3 - solid.volume_mm3();
-                    let gross_mm3 = section_area_mm2 * axis_length_mm;
-                    (solid, Some((gross_mm3 - removed_mm3, removed_mm3)))
-                };
                 (
                     solid,
                     axis_length_mm,
@@ -941,8 +942,8 @@ pub fn evaluate_member(
                         None,
                     )
                 } else {
-                    // The same certified replay as the rectangle: the cuts first, then the
-                    // hole records over the cut body, through the member's own frame.
+                    // The same certified replay as the rectangle: the hole records first,
+                    // through the member's own frame, then the cuts over the holed body.
                     let frame =
                         MemberFrame::new(start, end, width_mm, height_mm, authored.roll_rad)
                             .map_err(|_| {
@@ -954,22 +955,20 @@ pub fn evaluate_member(
                             })?;
                     let gross_mesh_mm3 =
                         crate::engine::solid_mesh::from_section(&result).volume_mm3();
-                    let (solid, cut_body) = replay_cuts_with_body(
-                        result.body(),
-                        crate::engine::solid_mesh::from_section(&result),
-                        &authored.cuts,
-                    )?;
-                    let solid = if authored.hole_records.is_empty() {
-                        solid
+                    let (base, body) = if authored.hole_records.is_empty() {
+                        (
+                            crate::engine::solid_mesh::from_section(&result),
+                            result.body().clone(),
+                        )
                     } else {
-                        let body = cut_body.unwrap_or_else(|| result.body().clone());
                         crate::engine::member_hole::replay_member_holes(
                             &frame.frame(),
                             authored.axis_points_mm.first().copied().unwrap_or([0.0; 3]),
-                            &body,
+                            result.body(),
                             &authored.hole_records,
                         )?
                     };
+                    let (solid, _) = replay_cuts_with_body(&body, base, &authored.cuts)?;
                     // The measured rule of the plate volumes: the removed volume is the mesh
                     // before the operations minus the mesh after them, and the net anchors to
                     // the P-Mass gross. Both meshes belong to the faceted outline, so the drop

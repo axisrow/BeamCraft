@@ -229,21 +229,28 @@ impl AuthoredPlate {
     }
 
     /// The replay-order through cuts with their prism axes: `(0, 0, 1)` for the vertical
-    /// kinds and the record's own axis for a part cut (A13, epic #556 slice 2).
-    pub fn hole_prisms_in_replay_order(&self) -> Vec<(Vec<[f64; 2]>, [f64; 3])> {
+    /// kinds and the record's own axis for a part cut (A13, epic #556 slice 2). The flag is
+    /// set for a cut (a polygon or part cut), which may cross the plate outline.
+    pub fn hole_prisms_in_replay_order(&self) -> Vec<HolePrism> {
         let mut holes = self
             .holes_mm
             .iter()
-            .map(|polygon| (polygon.clone(), [0.0, 0.0, 1.0]))
+            .map(|polygon| (polygon.clone(), [0.0, 0.0, 1.0], false))
             .collect::<Vec<_>>();
-        holes.extend(
-            self.hole_records
-                .iter()
-                .map(|r| (r.polygon_mm.clone(), r.axis_direction_mm)),
-        );
+        holes.extend(self.hole_records.iter().map(|r| {
+            (
+                r.polygon_mm.clone(),
+                r.axis_direction_mm,
+                r.kind != crate::model::command::HoleKind::Hole,
+            )
+        }));
         holes
     }
 }
+
+/// One replayed through cut of a plate: its polygon, its prism axis, and whether it is a cut
+/// (a polygon or part cut, which may cross the outline) rather than a hole.
+pub type HolePrism = (Vec<[f64; 2]>, [f64; 3], bool);
 
 /// Status of one quantity (F04 section 5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1072,11 +1079,23 @@ fn map_operation(failure: &OpFailure) -> CommandError {
 
 /// The engine's typed refusal for a plane cut that the kernel would not apply.
 pub(crate) fn map_cut(failure: &OpFailure) -> CommandError {
-    let message = match failure.code {
-        OpCode::OpNoEffect => "the cutting plane misses the element entirely",
-        OpCode::OpUnsupported => {
-            "the cutting plane is tangent to the element or its scope is unsupported"
+    use beamcraft_kernel::ops::OpDefect;
+    let message = match (failure.code, failure.defect) {
+        (OpCode::OpNoEffect, _) => "the cutting plane misses the element entirely",
+        (OpCode::OpUnsupported, OpDefect::PlaneTangent) => {
+            "the cutting plane only touches the element; move it into the material"
         }
+        (OpCode::OpUnsupported, OpDefect::PlaneCoplanarFace) => {
+            "the cutting plane lies on a face of the element; move it into the material"
+        }
+        (OpCode::OpUnsupported, OpDefect::SectionMultiple) => {
+            "the cutting plane crosses the element in separate pieces; cut each piece \
+             with its own plane"
+        }
+        (OpCode::OpUnsupported, OpDefect::SectionPinched | OpDefect::SectionOpen) => {
+            "the cutting plane runs through an edge or corner of the element; move it slightly"
+        }
+        (OpCode::OpUnsupported, _) => "the cut section through the element is not supported",
         _ => "the plane cut failed",
     };
     CommandError::new(failure.code.f04_code(), "cut", message)
@@ -1140,12 +1159,16 @@ fn apply_holes_and_cut(
     base: SolidMesh,
     thickness_mm: f64,
     offset_mm: f64,
-    holes: &[(Vec<[f64; 2]>, [f64; 3])],
+    holes: &[HolePrism],
     cuts: &[CutRecord],
 ) -> Result<SolidMesh, CommandError> {
     let mut body = body().map_err(|f| map_operation(&f))?;
     let mut last = None;
-    for (ordinal, (hole, axis)) in holes.iter().enumerate() {
+    // Once a cut was replayed as a convex subtraction the body is no longer a plain prism, so
+    // the later holes take the same path.
+    let mut general = false;
+    for (ordinal, (hole, axis, cut)) in holes.iter().enumerate() {
+        let may_fall_back = *cut || general;
         let cavity = Cavity::polygon(hole.iter().map(|[x, y]| Point2::new(*x, *y)).collect());
         let ordinal = u16::try_from(ordinal).map_err(|_| {
             CommandError::new(ErrorCode::LimitExceeded, "holes_mm", "too many holes")
@@ -1159,7 +1182,14 @@ fn apply_holes_and_cut(
                 offset_mm + thickness_mm + CUTTER_OVERSHOOT_MM,
                 ordinal,
             );
-            through_hole(&body, &cutter).map_err(|f| map_operation(&f))?
+            match through_hole(&body, &cutter) {
+                Ok(applied) => applied,
+                Err(f) if may_fall_back => {
+                    general = true;
+                    prism_fallback(&body, hole, *axis, offset_mm, thickness_mm, ordinal, f)?
+                }
+                Err(f) => return Err(map_operation(&f)),
+            }
         } else {
             let dz = axis[2];
             let cutter = HoleCutter::oblique(
@@ -1169,7 +1199,14 @@ fn apply_holes_and_cut(
                 (offset_mm + thickness_mm + CUTTER_OVERSHOOT_MM) / dz,
                 ordinal,
             );
-            oblique_through_hole(&body, &cutter).map_err(|f| map_operation(&f))?
+            match oblique_through_hole(&body, &cutter) {
+                Ok(applied) => applied,
+                Err(f) if may_fall_back => {
+                    general = true;
+                    prism_fallback(&body, hole, *axis, offset_mm, thickness_mm, ordinal, f)?
+                }
+                Err(f) => return Err(map_operation(&f)),
+            }
         };
         body = applied.body().clone();
         last = Some(applied);
@@ -1184,6 +1221,35 @@ fn apply_holes_and_cut(
     match last {
         Some(applied) => Ok(SolidMesh::from_operation(&applied)),
         None => Ok(base),
+    }
+}
+
+/// Replays a plate cut the certified through hole refuses (it crosses the outline, or the
+/// plate was cut obliquely before) as a convex subtraction of its prism; when that fails too
+/// the original refusal stands.
+fn prism_fallback(
+    body: &Body,
+    polygon: &[[f64; 2]],
+    axis: [f64; 3],
+    offset_mm: f64,
+    thickness_mm: f64,
+    ordinal: u16,
+    failure: OpFailure,
+) -> Result<beamcraft_kernel::ops::OpResult, CommandError> {
+    let frame = crate::kernel::convex_cut::PrismFrame {
+        origin: [0.0; 3],
+        u: [1.0, 0.0, 0.0],
+        v: [0.0, 1.0, 0.0],
+        axis,
+        range: Some((
+            [0.0, 0.0, 1.0],
+            offset_mm - CUTTER_OVERSHOOT_MM,
+            offset_mm + thickness_mm + CUTTER_OVERSHOOT_MM,
+        )),
+    };
+    match crate::kernel::convex_cut::subtract_prism(body, polygon, &frame, ordinal) {
+        Some(Ok(result)) => Ok(result),
+        _ => Err(map_operation(&failure)),
     }
 }
 

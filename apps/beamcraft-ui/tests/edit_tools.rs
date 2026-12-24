@@ -875,7 +875,7 @@ fn a_lost_reply_after_a_committed_array_resolves_by_operation_identity() {
 #[test]
 fn fabrication_through_the_worker_matches_the_cli_and_keeps_refused_edits_atomic() {
     use beamcraft_commands::worker::{
-        CuttingPlane, FabricatePart, FabricationEdit, HoleInput, fabricate_part_at,
+        CuttingLine, CuttingPlane, FabricatePart, FabricationEdit, HoleInput, fabricate_part_at,
     };
     use beamcraft_host::control::Control;
     use beamcraft_model::id::{ElementId, OpId};
@@ -977,6 +977,151 @@ fn fabrication_through_the_worker_matches_the_cli_and_keeps_refused_edits_atomic
             "500,0,0",
             "--normal",
             "1,0,0",
+            "--keep",
+            "positive",
+        ],
+    );
+    assert_eq!(state(&cli, &native), state(&cli, &hand));
+
+    // The cut is found, offered and edited like an element (#851): a mark on its face, Tab
+    // offers it before its part, and the panel changes and removes it through the worker.
+    {
+        use beamcraft_engine::views::{PickCandidate, RecordKind, pick_candidates, record_marks};
+        let snapshot = support::load_store(&native).unwrap();
+        let a = ElementId::parse(A).unwrap();
+        let marks = record_marks(&snapshot, &a);
+        assert_eq!(marks.len(), 1, "{marks:?}");
+        let (kind, ordinal, at) = marks[0];
+        assert_eq!(kind, RecordKind::Plane);
+        assert!((at[0] - 500.0).abs() < 1e-6, "{at:?}");
+        let under = pick_candidates(
+            &snapshot,
+            None,
+            [-1000.0, 250.0, 5.0],
+            [1.0, 0.0, 0.0],
+            SelectionFilter::ALL,
+            &Default::default(),
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            under,
+            vec![
+                PickCandidate::Record {
+                    part: a,
+                    kind,
+                    ordinal
+                },
+                PickCandidate::Part(a),
+                PickCandidate::Part(ElementId::parse(B).unwrap()),
+            ]
+        );
+        let without = pick_candidates(
+            &snapshot,
+            None,
+            [-1000.0, 250.0, 5.0],
+            [1.0, 0.0, 0.0],
+            SelectionFilter::ALL,
+            &Default::default(),
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(without.first(), Some(&PickCandidate::Part(a)));
+
+        let part = beamcraft_commands::worker::part_details_at(
+            &worker,
+            &native.to_string_lossy(),
+            a,
+            &control,
+        )
+        .unwrap();
+        let record = part.fabrication.iter().find(|r| r.is_plane()).unwrap();
+        assert_eq!(record.ordinal, ordinal);
+        let id = OpId::parse(&record.operation_id).unwrap();
+        apply(FabricationEdit::UpdateCut {
+            operation_id: id,
+            plane: CuttingPlane {
+                point_mm: [400.0, 0.0, 0.0],
+                normal: [1.0, 0.0, 0.0],
+                keep: KeepSide::Positive,
+            },
+        })
+        .unwrap();
+        ok(
+            &cli,
+            &[
+                "update-cut",
+                "--store",
+                s(&hand),
+                "--id",
+                A,
+                "--operation-id",
+                "019a7bf0-0000-7000-8000-00000000b002",
+                "--point",
+                "400,0,0",
+                "--normal",
+                "1,0,0",
+                "--keep",
+                "positive",
+            ],
+        );
+        assert_eq!(state(&cli, &native), state(&cli, &hand));
+        apply(FabricationEdit::RemoveCut(id)).unwrap();
+        ok(
+            &cli,
+            &[
+                "remove-cut",
+                "--store",
+                s(&hand),
+                "--id",
+                A,
+                "--operation-id",
+                "019a7bf0-0000-7000-8000-00000000b002",
+            ],
+        );
+        assert_eq!(state(&cli, &native), state(&cli, &hand));
+        assert_eq!(state(&cli, &native), original);
+    }
+
+    // Plate B starts at X 3000: the window picks in world coordinates, the command stores
+    // the part's own.
+    let line = CuttingLine {
+        point_a_mm: [3500.0, 0.0, 10.0],
+        point_b_mm: [3500.0, 500.0, 10.0],
+        axis: [0.0, 0.0, -1.0],
+        remove_mm: [3900.0, 250.0, 1000.0],
+    };
+    fabricate_part_at(
+        &worker,
+        FabricatePart {
+            store: native.clone(),
+            actor: None,
+            target: ElementId::parse(B).unwrap(),
+            edit: FabricationEdit::CutLine(line),
+        },
+        &control,
+    )
+    .unwrap();
+    // The same cut in B's own frame. The plane normal is (b - a) x axis = -X, so removing
+    // the +X side keeps the positive half.
+    ok(
+        &cli,
+        &[
+            "cut-by-line",
+            "--store",
+            s(&hand),
+            "--id",
+            B,
+            "--operation-id",
+            "019a7bf0-0000-7000-8000-00000000b003",
+            "--point-a",
+            "500,0,10",
+            "--point-b",
+            "500,500,10",
+            "--axis",
+            "0,0,-1",
             "--keep",
             "positive",
         ],

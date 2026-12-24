@@ -54,7 +54,8 @@ pub use element::{
     copy_part_at, copy_selection_at, delete_element_at, delete_selection_at,
 };
 pub use fabrication::{
-    CuttingPlane, FabricatePart, FabricationEdit, HoleInput, PartFabrication, fabricate_part_at,
+    CuttingLine, CuttingPlane, CuttingPolygon, FabricatePart, FabricationEdit, FittingLine,
+    HoleInput, PartFabrication, fabricate_part_at,
 };
 pub use filters::matching_elements_at;
 pub use grid::{

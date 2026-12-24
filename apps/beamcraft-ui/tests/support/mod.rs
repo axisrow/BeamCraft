@@ -10,8 +10,15 @@ use std::path::{Path, PathBuf};
 /// configuration: without an explicit `BEAMCRAFT_CONFIG_DIR` the settings resolve to the
 /// real profile, where sibling workers' local runs leave recent entries that decide test
 /// outcomes ([issue 841](https://github.com/axisrow/BeamCraft/issues/841)). A machine
-/// without a real configuration (CI, a fresh account) is never failed.
+/// without a real configuration (CI, a fresh account) is never failed: a CI runner is a
+/// fresh account by definition, and a test booted earlier in the same process may have
+/// created the default directory there already, so the guard decides only on real local
+/// machines (`CI` set) or with an explicit `BEAMCRAFT_CONFIG_DIR`.
 pub fn isolated_config() {
+    let on_ci = std::env::var_os("CI").is_some_and(|value| !value.is_empty());
+    if on_ci {
+        return;
+    }
     let unset = std::env::var_os("BEAMCRAFT_CONFIG_DIR").is_none_or(|value| value.is_empty());
     if unset
         && session::settings::default_dir().is_some_and(|dir| dir.try_exists().unwrap_or(false))
