@@ -605,152 +605,6 @@ fn parse_coordinate(text: &str) -> Result<f64, GridExpressionError> {
     Ok(if value == 0.0 { 0.0 } else { value })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn sample_grid() -> Grid {
-        Grid {
-            id: ElementId::parse("01990000-0000-7000-8000-000000000001").unwrap(),
-            name: "Main".to_owned(),
-            translation_mm: [0.0, 0.0],
-            orientation_zw: [0.0, 1.0],
-            u: GridFamily::Regular(RegularGridFamily {
-                expression: "0".to_owned(),
-                labels: vec!["1".to_owned()],
-                axis_ids: vec![ElementId::parse("01990000-0000-7000-8000-000000000002").unwrap()],
-                span_mm: [-2000.0, 2000.0],
-                positions_mm: vec![0.0],
-            }),
-            v: GridFamily::Drawn(Vec::new()),
-        }
-    }
-
-    #[test]
-    fn stored_records_must_agree_with_their_source_expression() {
-        let mut grid = sample_grid();
-        assert!(grid.validate().is_ok());
-        if let GridFamily::Regular(family) = &mut grid.u {
-            family.positions_mm = vec![5.0];
-        }
-        assert_eq!(
-            grid.validate().unwrap_err().code,
-            ErrorCode::InvalidArgument
-        );
-        let mut grid = sample_grid();
-        grid.translation_mm[0] = f64::INFINITY;
-        assert_eq!(
-            grid.validate().unwrap_err().code,
-            ErrorCode::NonFiniteNumber
-        );
-        let mut grid = sample_grid();
-        if let GridFamily::Regular(family) = &mut grid.u {
-            family.axis_ids.clear();
-        }
-        assert_eq!(
-            grid.validate().unwrap_err().code,
-            ErrorCode::InvalidArgument
-        );
-    }
-
-    #[test]
-    fn repeated_axes_and_labels_are_rejected_across_families() {
-        let mut grid = sample_grid();
-        grid.v = grid.u.clone();
-        assert_eq!(grid.validate().unwrap_err().code, ErrorCode::DuplicateId);
-        if let GridFamily::Regular(family) = &mut grid.v {
-            family.axis_ids =
-                vec![ElementId::parse("01990000-0000-7000-8000-000000000003").unwrap()];
-        }
-        assert_eq!(
-            grid.validate().unwrap_err().code,
-            ErrorCode::InvalidArgument
-        );
-    }
-
-    #[test]
-    fn expands_and_normalizes_regular_expressions() {
-        assert_eq!(
-            parse_grid_expression("0, 5*6000").unwrap(),
-            (
-                "0 5*6000".to_owned(),
-                vec![0.0, 6000.0, 12000.0, 18000.0, 24000.0, 30000.0]
-            )
-        );
-        assert_eq!(
-            parse_grid_expression("1000 2*4500 6000").unwrap().1,
-            vec![1000.0, 5500.0, 10000.0, 16000.0]
-        );
-        assert_eq!(parse_grid_expression("0").unwrap().1, vec![0.0]);
-    }
-
-    #[test]
-    fn rejects_bad_spacing_overflow_and_oversized_expressions() {
-        for expression in ["", "0 0", "0 -1", "0 201*5", "0 nan", "0 *5"] {
-            assert!(parse_grid_expression(expression).is_err(), "{expression:?}");
-        }
-    }
-
-    #[test]
-    fn validates_unicode_labels_and_expands_helpers() {
-        assert_eq!(
-            parse_grid_labels("А Б Г-1 1/2", 4).unwrap(),
-            ["А", "Б", "Г-1", "1/2"]
-        );
-        assert!(parse_grid_labels("A a", 2).is_ok());
-        assert!(parse_grid_labels("A A", 2).is_err());
-        assert_eq!(
-            parse_grid_labels("A, B C C ? unused", 3).unwrap(),
-            ["A", "B", "C"]
-        );
-        assert_eq!(parse_grid_labels("A B", 3).unwrap(), ["A", "B", "C"]);
-        assert_eq!(parse_grid_labels("", 3), Err(GridLabelError::Count));
-        assert_eq!(
-            parse_grid_labels("A A C D", 3),
-            Err(GridLabelError::Duplicate)
-        );
-        assert_eq!(
-            parse_grid_labels(&"A ".repeat(8193), 1),
-            Err(GridLabelError::Limit)
-        );
-        assert_eq!(
-            generate_grid_labels("alpha", 4, None, None, GridLabelOrder::Ascending).unwrap(),
-            ["A", "B", "C", "D"]
-        );
-        assert_eq!(
-            generate_grid_labels("alpha", 3, Some("Y"), None, GridLabelOrder::Ascending).unwrap(),
-            ["Y", "Z", "AA"]
-        );
-        assert_eq!(
-            generate_grid_labels("numeric", 3, Some("2"), Some(2), GridLabelOrder::Descending)
-                .unwrap(),
-            ["6", "4", "2"]
-        );
-    }
-
-    #[test]
-    fn incomplete_labels_continue_without_renaming_explicit_axes() {
-        for (input, expected) in [
-            ("1 2", vec!["1", "2", "3", "4"]),
-            ("009", vec!["009", "010", "011", "012"]),
-            ("Y Z", vec!["Y", "Z", "AA", "AB"]),
-            ("y z", vec!["y", "z", "aa", "ab"]),
-            ("А Б", vec!["А", "Б", "В", "Г"]),
-            ("Э Ю Я", vec!["Э", "Ю", "Я", "АА"]),
-            ("а б", vec!["а", "б", "в", "г"]),
-            ("Г-1", vec!["Г-1", "Г-2", "Г-3", "Г-4"]),
-            ("A C B", vec!["A", "C", "B", "D"]),
-            ("中", vec!["中", "中-1", "中-2", "中-3"]),
-        ] {
-            assert_eq!(parse_grid_labels(input, 4).unwrap(), expected, "{input}");
-        }
-        assert!(parse_grid_labels("9999999999999999", 2).is_err());
-        assert!(parse_grid_labels("ZZZZZZZZZZZZZZZZ", 2).is_err());
-        assert_eq!(parse_grid_labels("1", 400).unwrap().len(), 400);
-        assert_eq!(parse_grid_labels("1", 401), Err(GridLabelError::Limit));
-    }
-}
-
 /// T01.1 creation request. Every new line identity is supplied explicitly for exact replay.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CreateGrid {
@@ -971,5 +825,151 @@ impl CopyGrid {
                 "copy request exceeds the encoding cap",
             )
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_grid() -> Grid {
+        Grid {
+            id: ElementId::parse("01990000-0000-7000-8000-000000000001").unwrap(),
+            name: "Main".to_owned(),
+            translation_mm: [0.0, 0.0],
+            orientation_zw: [0.0, 1.0],
+            u: GridFamily::Regular(RegularGridFamily {
+                expression: "0".to_owned(),
+                labels: vec!["1".to_owned()],
+                axis_ids: vec![ElementId::parse("01990000-0000-7000-8000-000000000002").unwrap()],
+                span_mm: [-2000.0, 2000.0],
+                positions_mm: vec![0.0],
+            }),
+            v: GridFamily::Drawn(Vec::new()),
+        }
+    }
+
+    #[test]
+    fn stored_records_must_agree_with_their_source_expression() {
+        let mut grid = sample_grid();
+        assert!(grid.validate().is_ok());
+        if let GridFamily::Regular(family) = &mut grid.u {
+            family.positions_mm = vec![5.0];
+        }
+        assert_eq!(
+            grid.validate().unwrap_err().code,
+            ErrorCode::InvalidArgument
+        );
+        let mut grid = sample_grid();
+        grid.translation_mm[0] = f64::INFINITY;
+        assert_eq!(
+            grid.validate().unwrap_err().code,
+            ErrorCode::NonFiniteNumber
+        );
+        let mut grid = sample_grid();
+        if let GridFamily::Regular(family) = &mut grid.u {
+            family.axis_ids.clear();
+        }
+        assert_eq!(
+            grid.validate().unwrap_err().code,
+            ErrorCode::InvalidArgument
+        );
+    }
+
+    #[test]
+    fn repeated_axes_and_labels_are_rejected_across_families() {
+        let mut grid = sample_grid();
+        grid.v = grid.u.clone();
+        assert_eq!(grid.validate().unwrap_err().code, ErrorCode::DuplicateId);
+        if let GridFamily::Regular(family) = &mut grid.v {
+            family.axis_ids =
+                vec![ElementId::parse("01990000-0000-7000-8000-000000000003").unwrap()];
+        }
+        assert_eq!(
+            grid.validate().unwrap_err().code,
+            ErrorCode::InvalidArgument
+        );
+    }
+
+    #[test]
+    fn expands_and_normalizes_regular_expressions() {
+        assert_eq!(
+            parse_grid_expression("0, 5*6000").unwrap(),
+            (
+                "0 5*6000".to_owned(),
+                vec![0.0, 6000.0, 12000.0, 18000.0, 24000.0, 30000.0]
+            )
+        );
+        assert_eq!(
+            parse_grid_expression("1000 2*4500 6000").unwrap().1,
+            vec![1000.0, 5500.0, 10000.0, 16000.0]
+        );
+        assert_eq!(parse_grid_expression("0").unwrap().1, vec![0.0]);
+    }
+
+    #[test]
+    fn rejects_bad_spacing_overflow_and_oversized_expressions() {
+        for expression in ["", "0 0", "0 -1", "0 201*5", "0 nan", "0 *5"] {
+            assert!(parse_grid_expression(expression).is_err(), "{expression:?}");
+        }
+    }
+
+    #[test]
+    fn validates_unicode_labels_and_expands_helpers() {
+        assert_eq!(
+            parse_grid_labels("А Б Г-1 1/2", 4).unwrap(),
+            ["А", "Б", "Г-1", "1/2"]
+        );
+        assert!(parse_grid_labels("A a", 2).is_ok());
+        assert!(parse_grid_labels("A A", 2).is_err());
+        assert_eq!(
+            parse_grid_labels("A, B C C ? unused", 3).unwrap(),
+            ["A", "B", "C"]
+        );
+        assert_eq!(parse_grid_labels("A B", 3).unwrap(), ["A", "B", "C"]);
+        assert_eq!(parse_grid_labels("", 3), Err(GridLabelError::Count));
+        assert_eq!(
+            parse_grid_labels("A A C D", 3),
+            Err(GridLabelError::Duplicate)
+        );
+        assert_eq!(
+            parse_grid_labels(&"A ".repeat(8193), 1),
+            Err(GridLabelError::Limit)
+        );
+        assert_eq!(
+            generate_grid_labels("alpha", 4, None, None, GridLabelOrder::Ascending).unwrap(),
+            ["A", "B", "C", "D"]
+        );
+        assert_eq!(
+            generate_grid_labels("alpha", 3, Some("Y"), None, GridLabelOrder::Ascending).unwrap(),
+            ["Y", "Z", "AA"]
+        );
+        assert_eq!(
+            generate_grid_labels("numeric", 3, Some("2"), Some(2), GridLabelOrder::Descending)
+                .unwrap(),
+            ["6", "4", "2"]
+        );
+    }
+
+    #[test]
+    fn incomplete_labels_continue_without_renaming_explicit_axes() {
+        for (input, expected) in [
+            ("1 2", vec!["1", "2", "3", "4"]),
+            ("009", vec!["009", "010", "011", "012"]),
+            ("Y Z", vec!["Y", "Z", "AA", "AB"]),
+            ("y z", vec!["y", "z", "aa", "ab"]),
+            ("А Б", vec!["А", "Б", "В", "Г"]),
+            ("Э Ю Я", vec!["Э", "Ю", "Я", "АА"]),
+            ("а б", vec!["а", "б", "в", "г"]),
+            ("Г-1", vec!["Г-1", "Г-2", "Г-3", "Г-4"]),
+            ("A C B", vec!["A", "C", "B", "D"]),
+            ("中", vec!["中", "中-1", "中-2", "中-3"]),
+        ] {
+            assert_eq!(parse_grid_labels(input, 4).unwrap(), expected, "{input}");
+        }
+        assert!(parse_grid_labels("9999999999999999", 2).is_err());
+        assert!(parse_grid_labels("ZZZZZZZZZZZZZZZZ", 2).is_err());
+        assert_eq!(parse_grid_labels("1", 400).unwrap().len(), 400);
+        assert_eq!(parse_grid_labels("1", 401), Err(GridLabelError::Limit));
     }
 }
