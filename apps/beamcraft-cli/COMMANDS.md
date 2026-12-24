@@ -191,8 +191,8 @@ define-fastener --store ROOT --fastener-library FILE --designation TEXT [--name 
 read.
 
 ```text
-definitions --store ROOT [--name TEXT] [--offset N] [--limit N] [--timeout-ms MS]
-    [--cancel-after-ms MS]
+definitions --store ROOT [--name TEXT] [--offset N] [--limit N] [--used-by-offset N]
+    [--used-by-limit N] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ## library

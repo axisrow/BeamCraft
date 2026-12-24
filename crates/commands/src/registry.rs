@@ -576,6 +576,8 @@ pub const COMMANDS: &[Command] = &[
             opt("--name", "TEXT"),
             opt("--offset", "N"),
             opt("--limit", "N"),
+            opt("--used-by-offset", "N"),
+            opt("--used-by-limit", "N"),
         ],
     ),
     entry(

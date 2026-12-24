@@ -237,7 +237,10 @@ Density (greater than zero, at most 1,000,000 kg/m3) and rectangle dimensions (0
 mm) are admitted with the F04 codes (`NON_FINITE_NUMBER`, `LIMIT_EXCEEDED`, `INVALID_ARGUMENT`)
 before anything is written. `definitions` opens the verified head in a fresh process, re-admits
 every definition, recomputes its digest from the stored values (a layer edited after publication is
-`INTEGRITY_ERROR`) and lists digest, kind, values and the plates that pin it. A pinned digest that
+`INTEGRITY_ERROR`) and lists digest, kind, values and the plates that pin it. `--offset` and `--limit`
+page the definitions; `--used-by-offset` and `--used-by-limit` page the plates of every listed
+definition instead, with `used_by_count` and `used_by_next_offset`, for a definition that more
+plates pin than the output budget holds (issue 865). A pinned digest that
 is not in the model is `NOT_FOUND`; one that names a profile is `INVALID_ARGUMENT`.
 
 Limits: no catalogue, designation lookup or environment default; the physical material carries no display appearance (a separate reference and signature
