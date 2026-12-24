@@ -20,8 +20,8 @@ use beamcraft_host::ledger::{
 };
 use beamcraft_host::revision::{
     BaseRef, CommitOutcome, CommitPoint, Content, EvidencePin, ExpectedBase, Injected, LayerEntry,
-    LayerRole, Manifest, REPLAY_LOOKBACK, RevisionDraft, RevisionError, RevisionInfo, RevisionStore,
-    Uuid7,
+    LayerRole, Manifest, REPLAY_LOOKBACK, RevisionDraft, RevisionError, RevisionInfo,
+    RevisionStore, Uuid7,
 };
 use beamcraft_host::storage::{BlobStore, StorageError};
 use beamcraft_model::{
@@ -1021,9 +1021,8 @@ fn a_small_delta_protects_new_layer_and_evidence_without_relisting_the_base() {
     let new_digest = new_layer.digest();
     two.entries.push(new_layer);
     // Two entries can reference the same blob; its protection need only be listed once.
-    two.entries.push(
-        LayerEntry::from_bytes("new-copy.usda", LayerRole::Derived, layer_bytes).unwrap(),
-    );
+    two.entries
+        .push(LayerEntry::from_bytes("new-copy.usda", LayerRole::Derived, layer_bytes).unwrap());
     let evidence_bytes = b"operation evidence";
     store.blobs().publish(evidence_bytes).unwrap();
     let evidence = EvidencePin::new(
@@ -1076,7 +1075,11 @@ fn a_reused_only_revision_still_records_a_nonempty_l1_intent() {
     let scan = fx.scan();
     let (_, intent) = scan.open_intents().next().unwrap();
     assert_eq!(intent.blobs.len(), 1);
-    assert!(one.entries.iter().any(|entry| entry.digest() == intent.blobs[0]));
+    assert!(
+        one.entries
+            .iter()
+            .any(|entry| entry.digest() == intent.blobs[0])
+    );
     let live = store.recover(RecoveryPolicy::live(3600)).unwrap();
     assert_eq!(live.in_flight, vec![id(202)]);
     assert_eq!(live.unreferenced.unwrap().total, 0);
