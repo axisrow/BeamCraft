@@ -11,9 +11,10 @@
 
 use crate::support;
 
-use support::{at, text};
+use support::{Scripted, at, list, text};
 
 use beamcraft_json::{Json, Limits};
+use std::path::Path;
 use std::process::Command;
 
 const USER: &str = "01890a5d-ac96-774b-b9cc-aaaaaaaaaaaa";
@@ -78,6 +79,31 @@ impl Fixture {
             USER,
         ]);
         (published, dir, id)
+    }
+    /// A forked workspace with a second plate at (1000, 0, 600): the two parts of a group.
+    fn pair(&self, name: &str) -> (String, String, String) {
+        let (_published, dir, first) = self.forked(name);
+        let second = text(
+            at(
+                &self.edit(
+                    &dir,
+                    &[
+                        "create-plate",
+                        "--width",
+                        "1000",
+                        "--length",
+                        "500",
+                        "--thickness",
+                        "10",
+                        "--translation",
+                        "1000,0,600",
+                    ],
+                ),
+                &["plate"],
+            ),
+            "element_id",
+        );
+        (dir, first, second)
     }
     fn edit(&self, dir: &str, args: &[&str]) -> Json {
         let mut all = vec![args[0], "--store", dir];
@@ -762,6 +788,263 @@ fn a_polar_array_rotates_each_copy_about_the_axis() {
             "100",
         ]),
         "INVALID_ARGUMENT"
+    );
+}
+
+/// The `[x, y, z]` translation of an element reply is `expected`, to a micron.
+fn placed(element: &Json, expected: [f64; 3]) -> bool {
+    translation(element)
+        .iter()
+        .zip(expected)
+        .all(|(value, wanted)| (value - wanted).abs() < 1e-6)
+}
+
+fn ids_of(elements: &[Json]) -> Vec<String> {
+    elements
+        .iter()
+        .map(|element| text(element, "element_id"))
+        .collect()
+}
+
+#[test]
+fn a_linear_array_of_several_sources_is_one_revision_and_one_undo_step() {
+    // #854: one array-linear over a group. Two plates of a workspace are arrayed by the same
+    // step in one command: the reply names every source, the group is one revision, and one
+    // undo step takes every copy back.
+    let f = Fixture::new();
+    let (dir, first, second) = f.pair("group");
+    let line = [
+        "array-linear",
+        "--id",
+        &format!("{first},{second}"),
+        "--count",
+        "2",
+        "--direction",
+        "1,0,0",
+        "--spacing",
+        "1500",
+    ];
+    let before = f.edit(&dir, &["open-revision"]);
+    let sequence = text(&before, "sequence").parse::<u64>().unwrap();
+    let arrayed = f.edit(&dir, &line);
+    assert_eq!(text(&arrayed, "outcome"), "element_arrayed", "{arrayed:?}");
+    // The reply names the group, not one source.
+    assert!(
+        arrayed.get("source_id").is_err(),
+        "the reply names the group, not one source: {arrayed:?}"
+    );
+    let sources: Vec<String> = list(&arrayed, "source_ids")
+        .iter()
+        .map(|source| source.string().unwrap().to_owned())
+        .collect();
+    assert_eq!(sources, [first.clone(), second.clone()]);
+    // Two steps for each source, in source order: 2500 and 4000 along +X, on each plate's row.
+    let copies = list(&arrayed, "elements");
+    assert_eq!(copies.len(), 4);
+    for (copy, expected) in copies.iter().zip([
+        [2500.0, 0.0, 0.0],
+        [4000.0, 0.0, 0.0],
+        [2500.0, 0.0, 600.0],
+        [4000.0, 0.0, 600.0],
+    ]) {
+        assert!(placed(copy, expected), "{copy:?}");
+    }
+    assert_eq!(f.plates(&dir).len(), 6);
+    let after = f.edit(&dir, &["open-revision"]);
+    assert_eq!(
+        text(&after, "sequence"),
+        sequence.checked_add(1).unwrap().to_string(),
+        "one revision for the whole group"
+    );
+    // One undo step removes every copy.
+    f.undo(&dir);
+    let plates = f.plates(&dir);
+    assert_eq!(plates.len(), 2);
+    assert_eq!(text(&plates[0], "element_id"), first);
+}
+
+#[test]
+fn a_group_array_retries_by_its_operation_id_and_refuses_whole() {
+    // #854: the group is one operation. The same command under the same `--op-id` replays with
+    // the same copies and writes nothing; other content under that id is reuse; a source that
+    // is not in the store refuses the whole group before anything is written. The polar array
+    // keeps one source.
+    let f = Fixture::new();
+    let (dir, first, second) = f.pair("group-retry");
+    let group = format!("{first},{second}");
+    let op = "019a7bf0-0000-7000-8000-0000000005a1";
+    let step = ["--count", "1", "--direction", "1,0,0", "--spacing", "1500"];
+    let mut line = vec!["array-linear", "--id", &group, "--op-id", op];
+    line.extend_from_slice(&step);
+    let arrayed = f.edit(&dir, &line);
+    assert_eq!(text(&arrayed, "outcome"), "element_arrayed", "{arrayed:?}");
+    let copies = ids_of(list(&arrayed, "elements"));
+    let head = || text(&f.edit(&dir, &["open-revision"]), "sequence");
+    let sequence = head();
+    // The same request replays: the same copies, no new revision.
+    let replay = f.edit(&dir, &line);
+    assert_eq!(
+        text(&replay, "outcome"),
+        "element_array_replayed",
+        "{replay:?}"
+    );
+    assert_eq!(ids_of(list(&replay, "elements")), copies);
+    assert_eq!(head(), sequence);
+    // Other content under the same operation id is reuse.
+    let mut one = vec![
+        "array-linear",
+        "--store",
+        &dir,
+        "--id",
+        &first,
+        "--op-id",
+        op,
+    ];
+    one.extend_from_slice(&step);
+    assert_eq!(f.code(&one), "OP_ID_REUSE");
+    // A source that is not in the store refuses the whole group; nothing is written.
+    let unknown = format!("{first},019a7bf0-0000-7000-8000-0000000005a2");
+    let mut missing = vec!["array-linear", "--store", &dir, "--id", &unknown];
+    missing.extend_from_slice(&step);
+    assert_eq!(f.code(&missing), "NOT_FOUND");
+    assert_eq!(f.plates(&dir).len(), 4);
+    assert_eq!(head(), sequence);
+    // The polar array keeps one source.
+    assert_eq!(
+        f.code(&[
+            "array-polar",
+            "--store",
+            &dir,
+            "--id",
+            &group,
+            "--count",
+            "1",
+            "--point",
+            "0,0,0",
+            "--axis",
+            "0,0,1",
+            "--angle",
+            QUARTER
+        ]),
+        "INVALID_ID"
+    );
+}
+
+#[test]
+fn ten_members_of_an_assembly_array_over_sixteen_axes_in_one_revision() {
+    // #854's acceptance line: one command arrays an assembly of ten members over sixteen axes.
+    // The assembly, its ten members and their attachments are one batch; the array names the
+    // ten members and makes 160 copies in the next revision, one for the whole group. The
+    // copies are independent duplicates and join no assembly (DV-REL-011).
+    let f = Fixture::new();
+    let published = f.dir("truss");
+    std::fs::create_dir_all(&published).unwrap();
+    let profile = text(
+        at(
+            &f.ok(&[
+                "define-profile",
+                "--store",
+                &published,
+                "--width",
+                "200",
+                "--height",
+                "300",
+            ]),
+            &["definition"],
+        ),
+        "digest",
+    );
+    let assembly = "019a7bf0-0000-7000-8000-0000000006a1";
+    let members: Vec<String> = (1..=10u32)
+        .map(|n| format!("019a7bf0-0000-7000-8000-0000000006{n:02x}"))
+        .collect();
+    let mut lines = vec![
+        Scripted::ok(&["batch-open"]),
+        Scripted::ok(&[
+            "create-assembly",
+            "--store",
+            &published,
+            "--name",
+            "Frame",
+            "--new-id",
+            assembly,
+        ]),
+    ];
+    for (index, id) in members.iter().enumerate() {
+        let z = format!("0,0,{}", (index + 1) * 600);
+        lines.push(Scripted::ok(&[
+            "create-member",
+            "--store",
+            &published,
+            "--new-id",
+            id,
+            "--profile-digest",
+            &profile,
+            "--start",
+            "0,0,0",
+            "--end",
+            "6000,0,0",
+            "--kind",
+            "beam",
+            "--translation",
+            &z,
+        ]));
+        lines.push(Scripted::ok(&[
+            "attach-to-assembly",
+            "--store",
+            &published,
+            "--id",
+            id,
+            "--assembly-id",
+            assembly,
+        ]));
+    }
+    lines.push(Scripted::ok(&["batch-commit"]));
+    lines.push(Scripted::ok(&[
+        "array-linear",
+        "--store",
+        &published,
+        "--id",
+        &members.join(","),
+        "--count",
+        "16",
+        "--direction",
+        "0,1,0",
+        "--spacing",
+        "6000",
+    ]));
+    let replies = f.shared.script(Path::new(&published), &lines);
+    let arrayed = replies.last().unwrap();
+    assert_eq!(text(arrayed, "outcome"), "element_arrayed", "{arrayed:?}");
+    let sources: Vec<String> = list(arrayed, "source_ids")
+        .iter()
+        .map(|source| source.string().unwrap().to_owned())
+        .collect();
+    assert_eq!(sources, members);
+    let copies = list(arrayed, "elements");
+    assert_eq!(copies.len(), 160);
+    let distinct: std::collections::BTreeSet<String> = ids_of(copies).into_iter().collect();
+    assert_eq!(distinct.len(), 160, "no copy is duplicated");
+    // Source order, then array order: the first source's first copy, the second source's
+    // first copy, and the last source's last copy.
+    for (copy, expected) in [
+        (copies.first().unwrap(), [0.0, 6000.0, 600.0]),
+        (copies.get(16).unwrap(), [0.0, 6000.0, 1200.0]),
+        (copies.last().unwrap(), [0.0, 96000.0, 6000.0]),
+    ] {
+        assert!(placed(copy, expected), "{copy:?}");
+    }
+    // One revision for the whole group: the profile, the batch and the array.
+    let inspected = f.ok(&["inspect-elements", "--store", &published, "--limit", "1"]);
+    assert_eq!(at(&inspected, &["member_count"]).unsigned().unwrap(), 170);
+    assert_eq!(text(at(&inspected, &["revision"]), "sequence"), "3");
+    let assemblies = f.ok(&["assemblies", "--store", &published]);
+    let listed = list(&assemblies, "assemblies");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(
+        list(&listed[0], "parts").len(),
+        10,
+        "the copies join no assembly"
     );
 }
 
