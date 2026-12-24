@@ -14,9 +14,10 @@ pub(super) const HELP: &str = concat!(
     "material and operations share the canonical source definition; edits affect the whole group. ",
     "Identity, placement, name, level and other relationships stay per instance. Deleting a ",
     "definition owner with linked instances is refused; delete its instances first.\n",
-    "Arrays (T03): array-linear --store ROOT --id UUID --count N --direction X,Y,Z --spacing MM ",
+    "Arrays (T03): array-linear --store ROOT --id UUID[,UUID...] --count N --direction X,Y,Z --spacing MM ",
     "[--name TEXT] and array-polar --store ROOT --id UUID --count N --point X,Y,Z --axis X,Y,Z --angle RAD ",
     "(N independent copies of the source at the stepped placements, created in one revision so ",
     "one undo step takes every copy back; each copy mints fresh identities and operation records ",
-    "and keeps the source's level; the source is only read)\n",
+    "and keeps the source's level; the source is only read; array-linear with several sources ",
+    "arrays every one of them by the same step in one revision)\n",
 );

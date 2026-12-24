@@ -188,6 +188,20 @@ afterwards and reporting element ids, the new `sequence` and the quantities from
 
 `copy-element` and `delete-element` also exist (see `apps/beamcraft-cli/README.md`, P05/P08).
 
+## 7. Repeat a group of parts at one step
+
+One `array-linear` repeats a whole group and lands it as one revision:
+
+```sh
+beamcraft array-linear --store STORE --id UUID,UUID --count N --direction X,Y,Z --spacing MM --op-id OP_ID
+```
+
+`--id` names the parts comma-separated (a part of an assembly by its own id; `assemblies` lists
+them). Every part moves by the same step, so the group keeps its shape. The reply carries
+`source_ids` and every copy in `elements`, in source order then array order; pass `--op-id` from
+`id-new` so a retry replays. The copies are independent duplicates: they join no assembly, and a
+bolt group or a weld among the ids refuses the whole command. `array-polar` takes one `--id`.
+
 ## Apply it to the request
 
 Model BeamCraft elements exactly as described in the request.
