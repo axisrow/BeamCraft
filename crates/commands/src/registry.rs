@@ -1109,7 +1109,7 @@ pub const COMMANDS: &[Command] = &[
         Ids::Common,
         &[
             req("--store", "ROOT"),
-            req("--id", "UUID"),
+            req("--id", "UUID[,UUID...]"),
             req("--count", "N"),
             req("--direction", "X,Y,Z"),
             req("--spacing", "MM"),

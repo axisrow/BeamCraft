@@ -15,7 +15,7 @@ beamcraft update-element --store ROOT --id UUID --move-from P --move-to P
 beamcraft update-element --store ROOT --id UUID --rotate-about P --rotate-axis V --rotate-angle RAD
 beamcraft update-element --store ROOT --id UUID --mirror-point P --mirror-normal V
 beamcraft copy-element   --store ROOT --id UUID --copy-from P --copy-to P
-beamcraft array-linear   --store ROOT --id UUID --count N --direction V --spacing MM
+beamcraft array-linear   --store ROOT --id UUID[,UUID...] --count N --direction V --spacing MM
 beamcraft array-polar    --store ROOT --id UUID --count N --point P --axis V --angle RAD
 ```
 
@@ -25,7 +25,7 @@ beamcraft array-polar    --store ROOT --id UUID --count N --point P --axis V --a
 | `beamcraft_engine::transform` | `rotate_placement` (world-axis rotation composed on the placement side), `mirror_placement` (`R' = A·R·L`, `t' = A·t + c` through a local body symmetry `L`), `mirror_plate_local` (side flip + reflected cuts), `mirror_member_local` (reflected two-point path + cuts + re-encoded section position and roll), `array_placements` and the array copy builders over the P05 copy rules. |
 | `beamcraft_engine::update` | The patch applies the relative fields: a rotate or a move stays placement-only; a mirror is a shape effect (the side, the cuts and a straight member's path are re-encoded, so the body is rebuilt). |
 | `beamcraft_commands::edit` | A mirror authors `Change::ThicknessSide` (plates) and `Change::Cuts` (either kind) beside the mesh. A relative transform replays exactly when the head is still the revision the operation itself committed; any later edit is `OP_ID_REUSE`. |
-| `beamcraft_commands::array` | One batch: every copy is an independent P05-style duplicate with fresh identities, freshly minted records and the source's level, authored and verified in a single revision (one undo step). The declared footprint is the union of the per-copy footprints and is checked against the layer engine's write set; unsupported source links refuse with `DEPENDENCY_CONFLICT` (DV-REL-011). |
+| `beamcraft_commands::array` | One batch: every copy is an independent P05-style duplicate with fresh identities, freshly minted records and the source's level, authored and verified in a single revision (one undo step). The declared footprint is the union of the per-copy footprints and is checked against the layer engine's write set; unsupported source links refuse with `DEPENDENCY_CONFLICT` (DV-REL-011). A group of sources is `array_selection`: one array per source inside one batch, so the group is one revision too (#854). |
 
 ## Decisions
 
@@ -72,19 +72,33 @@ beamcraft array-polar    --store ROOT --id UUID --count N --point P --axis V --a
   (its element links do not carry over, DV-REL-011), as for a copy.
 - An array is one revision: the batch authors every copy at once and the strict verifier
   checks the whole write set, so one undo step takes every copy back (tested).
+- A group of sources is one command (#854, 2026-12-25): `array-linear --id UUID,UUID` arrays
+  every source by the same step inside one batch and publishes the whole group as one revision,
+  the way `copy-element` copies a selection. The per-source operation and revision identities
+  derive from the caller's operation id, so a retry rebuilds the same request; one source stays
+  the plain array, and a source named twice is arrayed once. A refusal of any source refuses the
+  group and publishes nothing. The copies join no assembly, also when the sources are assembly
+  members. Two budgets bound a group as they bound any write: the reply lists every copy, so
+  300 member copies answer in full and 310 land with the short `committed` line of the reply
+  budget (400 plate copies do too); the footprint budget of the batch (4 096 entries) passes
+  five sources of 100 plate copies and refuses six whole. `array-polar` keeps one source.
 - The quantity records of a copy are the source's body remapped to the copy's identity; the
   level link follows every copy (tested end to end through the `levels` listing).
 
 ## Evidence
 
-`apps/beamcraft-cli/tests/transform.rs` (6 end-to-end tests): a rotation turns the placement,
+`apps/beamcraft-cli/tests/transform.rs` (12 end-to-end tests): a rotation turns the placement,
 replays from the head revision and is one undo step, and refuses an absolute placement field
 in the same patch; a plate mirror re-encodes the side and the cut, rebuilds the body, and
 leaves the published base untouched by the draft; a member mirror reflects the path and a
 polybeam refuses; a linear array of a level-assigned plate creates the copies at the stepped
 placements with the level link on each, shares the body, and one undo removes them all; a
 polar array rotates each copy about the axis and refuses a zero angle or direction; the
-two-point move and copy equal the vector forms and are exclusive with them. Engine unit tests
+two-point move and copy equal the vector forms and are exclusive with them; since #854, a
+linear array of several sources names the group, is one revision and one undo step; a group
+retries by its operation id and refuses whole; ten members of an assembly array over sixteen
+axes into 160 copies of one revision, and `session.rs` carries the group line inside a batch.
+Engine unit tests
 cover the quaternion, mirror and array math and the patch effects; `update.rs` covers the
 patch-level side flip and the polybeam refusal.
 
@@ -93,4 +107,6 @@ patch-level side flip and the polybeam refusal.
 - Mirrored-profile definitions for sections without a height symmetry (the honesty limit
   above).
 - Arrays that instance a shared definition (P11 follow-up).
+- A group `array-polar`, a mirror over several sources, and naming an assembly by its own id:
+  the command names the parts, and `assemblies` lists them (#854).
 - A GUI entry point: the UI calls the same commands (V05.2 covers select and move today).

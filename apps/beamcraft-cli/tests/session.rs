@@ -564,3 +564,85 @@ fn a_session_line_takes_inline_options_and_a_definition_operation_id() {
     );
     assert_eq!(store.sequence(), 3);
 }
+
+#[test]
+fn a_group_array_line_carries_one_array_per_source_in_one_batch_revision() {
+    // #854: one `array-linear` line over two sources inside a batch. The line is one intent:
+    // it answers `element_arrayed` naming both sources, the batch carries it as one array per
+    // source, and the commit publishes one revision for the whole group.
+    let (_root, store) = fresh();
+    let root = store.arg();
+    let (a, c) = (
+        "019a8540-0000-7000-8000-0000000000a1",
+        "019a8540-0000-7000-8000-0000000000a2",
+    );
+    for (id, x) in [(a, "0"), (c, "500")] {
+        let created = store.run(&[
+            "create-plate",
+            "--store",
+            &root,
+            "--new-id",
+            id,
+            "--width",
+            "100",
+            "--length",
+            "50",
+            "--thickness",
+            "10",
+            "--translation",
+            &format!("{x},0,0"),
+        ]);
+        assert_eq!(Session::outcome(&created), "plate_created", "{created:?}");
+    }
+    let mut session = Session::start(&store);
+    assert_eq!(Session::outcome(&session.ask("batch-open")), "batch_opened");
+    let drafted = session.ask(&format!(
+        "array-linear --store {root} --id {a},{c} --count 1 --direction 1,0,0 --spacing 600 --op-id 019a8540-0000-7000-8000-0000000000b1"
+    ));
+    assert_eq!(Session::outcome(&drafted), "element_arrayed", "{drafted:?}");
+    let sources: Vec<&str> = list(&drafted, "source_ids")
+        .iter()
+        .map(|source| source.string().unwrap())
+        .collect();
+    assert_eq!(sources, [a, c]);
+    // Each source plus the same 600 mm.
+    let places: Vec<Vec<f64>> = list(&drafted, "elements")
+        .iter()
+        .map(|copy| {
+            at(copy, &["placement", "translation_mm"])
+                .array()
+                .unwrap()
+                .iter()
+                .map(|value| value.float().unwrap())
+                .collect()
+        })
+        .collect();
+    assert_eq!(places, [[600.0, 0.0, 0.0], [1100.0, 0.0, 0.0]]);
+    assert_eq!(
+        store.sequence(),
+        2,
+        "nothing between the brackets hits the disk"
+    );
+    let committed = session.ask("batch-commit --op-id 019a8540-0000-7000-8000-0000000000b9");
+    assert_eq!(
+        Session::outcome(&committed),
+        "batch_committed",
+        "{committed:?}"
+    );
+    assert_eq!(
+        Session::scalar(&committed, "commands"),
+        "2",
+        "the batch carries one array per source"
+    );
+    drop(session);
+    // One revision for the whole group: the two sources and their two copies.
+    assert_eq!(store.sequence(), 3);
+    let head = store.run(&["inspect-elements", "--store", &root]);
+    let plates = list(&head, "plates");
+    let distinct: std::collections::BTreeSet<String> = plates
+        .iter()
+        .map(|plate| text(plate, "element_id"))
+        .collect();
+    assert_eq!(plates.len(), 4);
+    assert_eq!(distinct.len(), 4, "no element is duplicated");
+}
