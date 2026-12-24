@@ -1657,7 +1657,7 @@ impl App {
             if placing && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab)) {
                 self.snap_cycle = self.snap_cycle.wrapping_add(1);
             }
-            // Off a placement, Tab steps through what a click would select (#851).
+            // Off a placement, Tab steps through what a click would select (Apibim-com/BeamCraft#851).
             let pointer = response.hover_pos();
             self.drop_moved_cycle(pointer);
             if !placing

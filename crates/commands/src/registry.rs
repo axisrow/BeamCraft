@@ -576,6 +576,8 @@ pub const COMMANDS: &[Command] = &[
             opt("--name", "TEXT"),
             opt("--offset", "N"),
             opt("--limit", "N"),
+            opt("--used-by-offset", "N"),
+            opt("--used-by-limit", "N"),
         ],
     ),
     entry(
@@ -1109,7 +1111,7 @@ pub const COMMANDS: &[Command] = &[
         Ids::Common,
         &[
             req("--store", "ROOT"),
-            req("--id", "UUID"),
+            req("--id", "UUID[,UUID...]"),
             req("--count", "N"),
             req("--direction", "X,Y,Z"),
             req("--spacing", "MM"),

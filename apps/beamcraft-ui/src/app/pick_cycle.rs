@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // SPDX-FileCopyrightText: 2026 Apibim
 
-//! Choosing what a click selects, and the cut records of parts (#851):
+//! Choosing what a click selects, and the cut records of parts (Apibim-com/BeamCraft#851):
 //! - Tab over a resting pointer steps through everything under it, nearest first: the cut
 //!   or hole whose face is hit, the part, then the parts behind. A click selects the one
 //!   offered; moving the pointer starts again from the nearest.

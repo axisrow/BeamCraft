@@ -332,6 +332,125 @@ fn used_by_lists_the_plates_that_pin_a_material_in_element_order_on_every_page()
 }
 
 #[test]
+fn used_by_is_paged_on_request_with_its_count_and_the_next_offset() {
+    // Issue 865: a definition pinned by about 26,760 plates is over the output budget as one
+    // entry, and no page of definitions can split an entry. The users get a page of their own.
+    let f = Fixture::new();
+    let a = digest_of(&f.ok("define-material", &["--density", STEEL, "--name", "A"]));
+    let b = digest_of(&f.ok("define-material", &["--density", "7800", "--name", "B"]));
+    let unused = digest_of(&f.ok("define-material", &["--density", "2700", "--name", "U"]));
+    // Created out of id order: the pages follow the element ids.
+    let id = |n: u8| format!("019a7bf0-0000-7000-8000-0000000000{n:02x}");
+    for (n, material) in [(0x30, &a), (0x10, &b), (0x20, &a), (0x50, &a)] {
+        let args = [
+            "--new-id".to_owned(),
+            id(n),
+            "--material-digest".to_owned(),
+            material.clone(),
+        ];
+        f.plate(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    }
+    // What the page shows, how many users there are, and where the next page starts.
+    type Entry = (Vec<String>, u64, Option<u64>);
+    let entries = |listed: &Json| -> Vec<(String, Entry)> {
+        at(listed, &["definitions"])
+            .array()
+            .unwrap()
+            .iter()
+            .map(|d| {
+                let ids = at(d, &["used_by"])
+                    .array()
+                    .unwrap()
+                    .iter()
+                    .map(|i| i.string().unwrap().to_owned())
+                    .collect();
+                let next = match at(d, &["used_by_next_offset"]) {
+                    Json::Null => None,
+                    next => Some(next.unsigned().unwrap()),
+                };
+                (
+                    text(d, "digest"),
+                    (ids, at(d, &["used_by_count"]).unsigned().unwrap(), next),
+                )
+            })
+            .collect()
+    };
+    let of = |listed: &Json, digest: &String| -> Option<Entry> {
+        entries(listed)
+            .into_iter()
+            .find(|(d, _)| d == digest)
+            .map(|(_, entry)| entry)
+    };
+    // The second page of one user.
+    let second = f.ok(
+        "definitions",
+        &["--used-by-offset", "1", "--used-by-limit", "1"],
+    );
+    assert_eq!(entries(&second).len(), 3);
+    for (digest, (ids, count, next)) in entries(&second) {
+        let expected = match digest.as_str() {
+            d if d == a => (vec![id(0x30)], 3, Some(2)),
+            d if d == b => (Vec::new(), 1, None),
+            _ => (Vec::new(), 0, None),
+        };
+        assert_eq!((ids, count, next), expected, "{digest}");
+    }
+    // The last page, and a limit alone pages from the first user.
+    let last = f.ok(
+        "definitions",
+        &["--used-by-offset", "2", "--used-by-limit", "1"],
+    );
+    assert_eq!(of(&last, &a), Some((vec![id(0x50)], 3, None)), "{last:?}");
+    let four = f.ok("definitions", &["--used-by-limit", "4"]);
+    assert_eq!(
+        of(&four, &a),
+        Some((vec![id(0x20), id(0x30), id(0x50)], 3, None)),
+        "{four:?}"
+    );
+    assert!(entries(&four).iter().any(|(d, _)| *d == unused));
+    // An offset past the end is an empty last page.
+    let beyond = f.ok("definitions", &["--used-by-offset", "9"]);
+    assert_eq!(of(&beyond, &a), Some((Vec::new(), 3, None)), "{beyond:?}");
+    // The page of definitions and the page of users work side by side.
+    let named = f.ok("definitions", &["--name", "A", "--used-by-offset", "1"]);
+    assert_eq!(at(&named, &["page_size"]).unsigned(), Ok(1));
+    assert_eq!(
+        of(&named, &a),
+        Some((vec![id(0x30), id(0x50)], 3, None)),
+        "{named:?}"
+    );
+
+    // Without the options nothing changes: the whole list, and no paging fields.
+    let whole = f.ok("definitions", &[]);
+    let listed = at(&whole, &["definitions"]).array().unwrap();
+    assert!(
+        listed
+            .iter()
+            .all(|d| { d.get("used_by_count").is_err() && d.get("used_by_next_offset").is_err() })
+    );
+    let entry = listed.iter().find(|d| text(d, "digest") == a).unwrap();
+    let ids = at(entry, &["used_by"])
+        .array()
+        .unwrap()
+        .iter()
+        .map(|i| i.string().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(ids, vec![id(0x20), id(0x30), id(0x50)], "{whole:?}");
+    for extra in [
+        vec!["--used-by-limit", "0"],
+        vec!["--used-by-limit", "257"],
+        vec!["--used-by-offset", "-1"],
+        vec!["--used-by-offset", "x"],
+    ] {
+        assert_eq!(
+            f.rejected("definitions", &extra),
+            "INVALID_ARGUMENT",
+            "{extra:?}"
+        );
+    }
+}
+
+#[test]
 fn a_definition_is_immutable_and_publishing_it_again_writes_nothing() {
     let f = Fixture::new();
     let first = f.ok("define-profile", &["--width", "200", "--height", "300"]);

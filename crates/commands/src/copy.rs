@@ -440,7 +440,14 @@ pub struct CopiedSelection {
     pub changed_layers: Vec<String>,
 }
 
-fn derived_selection_uuid(op_id: OpId, tag: &[u8], index: usize) -> Result<ModelUuid7, Refusal> {
+/// The identity a multi-element operation derives from its own operation id: the operation,
+/// revision and element identities of its per-element parts, so a retry rebuilds the same
+/// request. The tag names what is derived, `index` which element.
+pub(crate) fn derived_selection_uuid(
+    op_id: OpId,
+    tag: &[u8],
+    index: usize,
+) -> Result<ModelUuid7, Refusal> {
     let mut seed = Vec::with_capacity(48);
     seed.extend_from_slice(b"BeamCraft/P05/CopySelection/v1\0");
     seed.extend_from_slice(op_id.as_bytes());

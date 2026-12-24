@@ -1584,7 +1584,7 @@ pub fn pick_visible_except(
     Ok(None)
 }
 
-/// What a click can select under the pointer, nearest first (#851): Tab steps through them.
+/// What a click can select under the pointer, nearest first (Apibim-com/BeamCraft#851): Tab steps through them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PickCandidate {
     /// A whole part.

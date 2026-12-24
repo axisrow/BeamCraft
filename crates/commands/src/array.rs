@@ -9,8 +9,10 @@
 //! is the union of the per-copy copy footprints and is checked against the layer engine's own
 //! write set. Honesty limits: the copies join no assembly and take no connections (DV-REL-011),
 //! as a single copy; a shared-definition source duplicates independently, it does not instance.
+//! A group of sources (`array_selection`) is one array per source inside one batch, so the
+//! whole group is one revision too.
 
-use crate::copy::{PartRecord, creation_changes, not_found};
+use crate::copy::{PartRecord, creation_changes, derived_selection_uuid, not_found};
 use crate::definition::material_lookup;
 use crate::plate::{decode, evaluate_decoded, prior_op_with, replay_summary};
 use crate::publication::{PublicationTail, prepare_and_publish};
@@ -28,7 +30,7 @@ use session::pipeline::{
     open_base, summarize,
 };
 use steel::engine::transaction::PriorOp;
-use steel::model::command::ArrayElements;
+use steel::model::command::{ArrayElements, ArrayStep};
 
 /// Reserves identities for an admitted number of copies.
 pub fn array_ids(
@@ -56,18 +58,19 @@ pub struct ArrayRequest {
     pub command: ArrayElements,
 }
 
-/// Result of `array_elements`.
+/// Result of `array_elements` and `array_selection`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Arrayed {
     /// True when the same operation was already committed and nothing was written.
     pub replayed: bool,
-    /// The copies, in array order.
+    /// The copies, in array order (of every source, in source order, for a group).
     pub elements: Vec<PartRecord>,
     /// The revision that holds the result.
     pub revision: RevisionSummary,
-    /// The declared footprint; `None` for a replay.
+    /// The declared footprint; `None` for a replay and for a group, whose footprint is the
+    /// batch commit's own.
     pub footprint: Option<Footprint>,
-    /// Names of the layers whose bytes changed (empty for a replay).
+    /// Names of the layers whose bytes changed (empty for a replay and for a group).
     pub changed_layers: Vec<String>,
 }
 
@@ -322,5 +325,165 @@ pub fn array_elements(
         revision: summarize(&committed.info),
         footprint: Some(footprint),
         changed_layers,
+    })
+}
+
+/// Inputs of one `array-linear` call over several source parts (#854): one array per source
+/// at the shared step, published together as one revision.
+#[derive(Debug, Clone)]
+pub struct ArraySelectionRequest {
+    /// The logical operation: the retry key of the whole group and the seed its per-source
+    /// operations are derived from.
+    pub op_id: OpId,
+    /// Identity of the revision this call creates.
+    pub revision_id: RevisionId,
+    /// The acting user (trusted context).
+    pub actor: Uuid7,
+    /// Project of a store that has no revision yet; an array in such a store is `NOT_FOUND`.
+    pub project: ProjectId,
+    /// Workspace of a store that has no revision yet.
+    pub workspace: WorkspaceId,
+    /// The source parts, in the order the caller named them.
+    pub source_ids: Vec<ElementId>,
+    /// Identities of the copies of every source, in array order: one list per source.
+    pub new_ids: Vec<Vec<ElementId>>,
+    /// Label of every copy; the source label when `None`.
+    pub name: Option<String>,
+    /// The placement rule between neighbouring copies, the same for every source.
+    pub step: ArrayStep,
+}
+
+/// Arrays every source of a group by the same step and publishes the whole group as one
+/// revision, or replays the operation.
+///
+/// The pattern of `copy_selection`: one `array_elements` per source inside one batch — the
+/// caller's open draft when there is one, else an owned batch committed here under the caller's
+/// operation id — with the per-source operation and revision identities derived from that id,
+/// so a retry rebuilds the same request. One source is the plain single array under the
+/// caller's own operation id. A refusal of any source refuses the group: an owned batch is
+/// abandoned whole and nothing partial is published.
+pub fn array_selection(
+    store: &RevisionStore,
+    request: &ArraySelectionRequest,
+    hook: &mut dyn CommitHook,
+) -> Result<Arrayed, Refusal> {
+    if request.source_ids.is_empty() {
+        return Err(CommandError::new(
+            ErrorCode::InvalidArgument,
+            "source_ids",
+            "at least one source element is required",
+        )
+        .into());
+    }
+    if request.new_ids.len() != request.source_ids.len() {
+        return Err(CommandError::new(
+            ErrorCode::InvalidArgument,
+            "new_ids",
+            "one list of copy identities per source is required",
+        )
+        .into());
+    }
+    let plan: Vec<(&ElementId, &[ElementId])> = request
+        .source_ids
+        .iter()
+        .zip(request.new_ids.iter().map(Vec::as_slice))
+        .collect();
+    let array_of =
+        |op_id: OpId, revision_id: RevisionId, source_id: ElementId, new_ids: &[ElementId]| {
+            ArrayRequest {
+                op_id,
+                revision_id,
+                actor: request.actor.clone(),
+                project: request.project,
+                workspace: request.workspace,
+                command: ArrayElements {
+                    source_id,
+                    name: request.name.clone(),
+                    new_ids: new_ids.to_vec(),
+                    step: request.step,
+                },
+            }
+        };
+    if let [(source, new_ids)] = plan.as_slice() {
+        return array_elements(
+            store,
+            &array_of(request.op_id, request.revision_id, **source, new_ids),
+            hook,
+        );
+    }
+
+    let mut owned_batch = if session::draft::is_open() {
+        None
+    } else {
+        let mut session = crate::batch::BatchSession::new(store);
+        session.open()?;
+        Some(session)
+    };
+
+    let mut all_replayed = true;
+    let mut elements = Vec::new();
+    for (index, &(source, new_ids)) in plan.iter().enumerate() {
+        let arrayed = array_elements(
+            store,
+            &array_of(
+                OpId::from_uuid(derived_selection_uuid(request.op_id, b"array_op", index)?),
+                RevisionId::from_uuid(derived_selection_uuid(request.op_id, b"array_rev", index)?),
+                *source,
+                new_ids,
+            ),
+            &mut beamcraft_host::revision::NoFault,
+        )?;
+        all_replayed &= arrayed.replayed;
+        elements.extend(arrayed.elements);
+    }
+
+    let (replayed, revision) = if let Some(mut session) = owned_batch.take() {
+        if all_replayed {
+            session.abandon();
+            let (current_head, _) = load_base(store, &request.project, &request.workspace)?;
+            (
+                true,
+                summarize(
+                    current_head
+                        .as_ref()
+                        .ok_or_else(|| integrity("a replayed group array has no head revision"))?
+                        .info(),
+                ),
+            )
+        } else {
+            let batch_control = beamcraft_host::control::Control::new(
+                Some(120_000),
+                beamcraft_host::control::Cancellation::default(),
+            )
+            .map_err(|error| Refusal::new(error.code, error.message()))?;
+            let committed =
+                session.commit(request.op_id, &request.revision_id, &batch_control, hook)?;
+            (
+                matches!(
+                    committed.committed.outcome,
+                    beamcraft_host::revision::CommitOutcome::Replayed
+                ),
+                summarize(&committed.committed.info),
+            )
+        }
+    } else {
+        let (_, draft_base) = load_base(store, &request.project, &request.workspace)?;
+        (
+            all_replayed,
+            RevisionSummary {
+                revision_id: request.revision_id.to_string(),
+                manifest_digest: draft_base.digest,
+                sequence: 0,
+                details: None,
+            },
+        )
+    };
+
+    Ok(Arrayed {
+        replayed,
+        elements,
+        revision,
+        footprint: None,
+        changed_layers: Vec::new(),
     })
 }
