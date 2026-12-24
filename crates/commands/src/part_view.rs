@@ -152,7 +152,7 @@ pub struct Quantities {
     pub density_kg_m3: Option<f64>,
 }
 
-/// One cut, fitting, chamfer or hole of a part, as stored on it (#851).
+/// One cut, fitting, chamfer or hole of a part, as stored on it (Apibim-com/BeamCraft#851).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Fabrication {
     /// Record identity: the `--operation-id` of `update-cut`, `remove-cut` and `remove-hole`.

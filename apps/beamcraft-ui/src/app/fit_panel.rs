@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // SPDX-FileCopyrightText: 2026 Apibim
 
-//! Part fittings, cuts, splits and holes (#851):
+//! Part fittings, cuts, splits and holes (Apibim-com/BeamCraft#851):
 //! - `Bench::Fit`: trim a part's end at a line picked in the view (`fit-end-to-line`) or flush
 //!   with another part (`fit-end-to-part`, A13).
 //! - `Bench::Cut`: cut a part by another part (`cut-by-part`), cut by a plane (`cut-by-plane`),
