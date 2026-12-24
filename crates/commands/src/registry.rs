@@ -971,6 +971,21 @@ pub const COMMANDS: &[Command] = &[
     entry(
         Route::Plate,
         "edit",
+        "fit-end-to-line",
+        Access::Write,
+        Ids::Common,
+        &[
+            req("--store", "ROOT"),
+            req("--id", "UUID"),
+            req("--operation-id", "UUID"),
+            req("--point-a", "X,Y,Z"),
+            req("--point-b", "X,Y,Z"),
+            req("--axis", "X,Y,Z"),
+        ],
+    ),
+    entry(
+        Route::Plate,
+        "edit",
         "chamfer-part",
         Access::Write,
         Ids::Common,

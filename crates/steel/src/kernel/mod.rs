@@ -8,6 +8,8 @@
 //! the seal) is geometry for any discipline. `docs/design/platform-and-steel.md` says how this
 //! module becomes a crate of its own.
 
+/// Prism cuts replayed as convex subtractions.
+pub mod convex_cut;
 pub mod fastener;
 pub mod member;
 pub mod member_hole;

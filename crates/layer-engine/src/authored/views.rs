@@ -8,7 +8,7 @@
 //! a placed camera, and every BeamCraft-specific fact rides on `bim:view:*` attributes.
 //!
 //! This module is the closed profile of the views layer:
-//! [`VIEWS_SCHEMA_DESCRIPTOR`](crate::authored::views::VIEWS_SCHEMA_DESCRIPTOR) fixes the
+//! [the views schema descriptor](crate::authored::views::VIEWS_SCHEMA_DESCRIPTOR) fixes the
 //! field/type mappings and bounds, [`bytes()`](crate::authored::views::bytes) produces its
 //! canonical layer text and [`read_layer()`](crate::authored::views::read_layer) reads the
 //! camera prims and the empty-folder record back. The layer's mapping identity is its own

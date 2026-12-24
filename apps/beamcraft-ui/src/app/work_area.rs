@@ -1556,6 +1556,23 @@ impl App {
                     palette,
                 );
             }
+            {
+                let planes = cut
+                    .as_ref()
+                    .and_then(|clip| clip.effective().ok())
+                    .unwrap_or_default();
+                let painter = ui.painter_at(response.rect);
+                let palette = crate::theme::Palette::current(ui);
+                self.paint_record_marks(
+                    &painter,
+                    response.rect,
+                    &view,
+                    l.summary.origin_mm,
+                    &planes,
+                    palette,
+                );
+                self.paint_cut_grip(&painter, response.rect, &view, palette);
+            }
             // Draw the assembly MAIN badge last (after all selection edges and grips) offset
             // cleanly with a leader line so wireframe lines never cross through the label.
             if ids.len() > 1
@@ -1626,7 +1643,8 @@ impl App {
         }
         let grip_hold = point_hold
             || (!swallow
-                && (self.member_grip_input(ui, response, view)
+                && (self.cut_grip_input(ui, response, view)
+                    | self.member_grip_input(ui, response, view)
                     | self.contour_input(ui, response, view)
                     | self.bolt_grip_input(ui, response, view)));
         // Tab steps through the snap candidates under a resting pointer while a point is being
@@ -1638,6 +1656,22 @@ impl App {
             }
             if placing && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab)) {
                 self.snap_cycle = self.snap_cycle.wrapping_add(1);
+            }
+            // Off a placement, Tab steps through what a click would select (#851).
+            let pointer = response.hover_pos();
+            self.drop_moved_cycle(pointer);
+            if !placing
+                && self.focus_click_selects()
+                && let Some(pos) = pointer
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab))
+                && let Some(ndc) = ndc_of(
+                    [pos.x, pos.y],
+                    [response.rect.min.x, response.rect.min.y],
+                    [response.rect.width(), response.rect.height()],
+                )
+                && let Some(ray) = ray_through(view, ndc, self.view_origin())
+            {
+                self.cycle_pick(pos, ray);
             }
         }
         let finished_creation = !grip_hold && self.finish_creation_gesture(response, view);
@@ -1665,10 +1699,12 @@ impl App {
         // Area selection (Tekla): a left drag on the Select bench draws a rectangle. Left to
         // right takes what lies wholly inside, right to left what it touches. Ctrl adds, Shift
         // toggles, no modifier replaces. Only the mouse preset: on a trackpad a left drag orbits.
+        // The line tools pick their parts with the same rectangle.
+        let fit_parts = self.fit_picking_parts();
         if !swallow
             && !grip_hold
             && self.preset == super::Preset::Mouse
-            && self.focus_click_selects()
+            && (self.focus_click_selects() || fit_parts)
         {
             if response.drag_started_by(egui::PointerButton::Primary) {
                 self.area_start = response.interact_pointer_pos();
@@ -1690,7 +1726,26 @@ impl App {
                 if released || !down {
                     self.area_start = None;
                     if area.width() > 3.0 && area.height() > 3.0 {
-                        self.area_select(area, response.rect, view, crossing, ctrl, shift);
+                        if fit_parts {
+                            let hits = self.loaded.as_ref().map_or_else(Vec::new, |loaded| {
+                                let shown = self.views.active_view();
+                                area_hits(
+                                    &loaded.snapshot,
+                                    response.rect,
+                                    view,
+                                    loaded.summary.origin_mm,
+                                    area,
+                                    crossing,
+                                    |kind| {
+                                        *kind != beamcraft_engine::ElementKind::Grid
+                                            && shown.is_none_or(|v| v.shows_kind(*kind))
+                                    },
+                                )
+                            });
+                            self.fit_area_pick(hits, shift);
+                        } else {
+                            self.area_select(area, response.rect, view, crossing, ctrl, shift);
+                        }
                     }
                 } else {
                     paint_area(ui, response.rect, area, crossing);
@@ -1746,6 +1801,12 @@ impl App {
         if self.bench == workbench::Bench::Bolt && !self.bolt.parts.is_empty() {
             self.paint_bolt_parts(ui, response.rect, view);
         }
+        if matches!(
+            self.bench,
+            workbench::Bench::Fit | workbench::Bench::Cut | workbench::Bench::Hole
+        ) {
+            self.paint_fit_parts(ui, response.rect, view);
+        }
         // The Bolt bench previews the row and the holes the form would commit: the engine
         // decides over the snapshot, the paint projects (V19 slice 3). Display only.
         if self.bench == workbench::Bench::Bolt
@@ -1766,17 +1827,15 @@ impl App {
             && let Some(origin_mm) = self.loaded.as_ref().map(|l| l.summary.origin_mm)
         {
             self.paint_distance_entry(ui, response.rect);
-            let hover_hit = response
-                .hover_pos()
-                .and_then(|pos| {
-                    ndc_of(
-                        [pos.x, pos.y],
-                        [response.rect.min.x, response.rect.min.y],
-                        [response.rect.width(), response.rect.height()],
-                    )
-                    .and_then(|ndc| ray_through(view, ndc, origin_mm))
-                })
-                .and_then(|ray| self.creation_hit(ray, false).ok());
+            let hover_ray = response.hover_pos().and_then(|pos| {
+                ndc_of(
+                    [pos.x, pos.y],
+                    [response.rect.min.x, response.rect.min.y],
+                    [response.rect.width(), response.rect.height()],
+                )
+                .and_then(|ndc| ray_through(view, ndc, origin_mm))
+            });
+            let hover_hit = hover_ray.and_then(|ray| self.creation_hit(ray, false).ok());
             if let Some((point, _)) = hover_hit {
                 self.member_cursor = Some(point);
             } else {
@@ -1785,11 +1844,90 @@ impl App {
             self.paint_ctrl_reference(ui, response.rect, view, hover_hit.map(|(p, _)| p));
             // The rubber band runs from the first point of a two-point pick: a copy or move,
             // or the row line of a bolt group.
-            let band_from = self.two_point.as_ref().and_then(|t| t.from).or_else(|| {
-                self.bolt_picking_point()
-                    .then_some(self.bolt.point1)
-                    .flatten()
-            });
+            let line_tool = self.line_tool().filter(|_| self.fit.parts_done);
+            let band_from = self
+                .two_point
+                .as_ref()
+                .and_then(|t| t.from)
+                .or_else(|| {
+                    self.bolt_picking_point()
+                        .then_some(self.bolt.point1)
+                        .flatten()
+                })
+                .or_else(|| {
+                    line_tool
+                        .filter(|tool| self.fit.line.len() < tool.points())
+                        .and_then(|_| self.fit.line.last().copied())
+                });
+            // The points already fixed, joined, and the plane of a plane cut once it has its
+            // three: a cut then marks the side the next click removes at the pointer.
+            // A plane cut shows the plane it took, or before that the plane of the face under
+            // the pointer.
+            let plane_shown = (line_tool == Some(super::fit_panel::LineTool::Plane))
+                .then(|| match self.fit.line.first() {
+                    Some(_) => self.fit_plane_typed(),
+                    None => hover_ray.and_then(|ray| self.face_plane(ray)),
+                })
+                .flatten();
+            if let Some(tool) = line_tool
+                && (!self.fit.line.is_empty() || plane_shown.is_some())
+            {
+                let painter = ui.painter_at(response.rect);
+                let red = Stroke::new(2.0, egui::Color32::from_rgb(230, 70, 70));
+                let fixed: Vec<_> = self
+                    .fit
+                    .line
+                    .iter()
+                    .filter_map(|p| crate::grid::project(*p, response.rect, view, origin_mm))
+                    .collect();
+                for pair in fixed.windows(2) {
+                    if let [pa, pb] = pair {
+                        painter.line_segment([*pa, *pb], red);
+                    }
+                }
+                for p in &fixed {
+                    painter.circle_filled(*p, 3.5, red.color);
+                }
+                // A polygon shows the edge that will close it.
+                if tool == super::fit_panel::LineTool::Polygon
+                    && fixed.len() >= 2
+                    && let (Some(first), Some(last)) = (fixed.first(), fixed.last())
+                {
+                    painter.add(egui::Shape::dashed_line(&[*last, *first], red, 6.0, 4.0));
+                }
+                if let Some((point, normal)) = plane_shown
+                    && let Some(quad) = super::fit_panel::plane_preview(point, normal)
+                {
+                    let corners: Option<Vec<_>> = quad
+                        .iter()
+                        .map(|p| crate::grid::project(*p, response.rect, view, origin_mm))
+                        .collect();
+                    if let Some(corners) = corners {
+                        painter.add(egui::Shape::convex_polygon(
+                            corners.clone(),
+                            egui::Color32::from_rgba_unmultiplied(230, 70, 70, 40),
+                            Stroke::NONE,
+                        ));
+                        let mut ring = corners;
+                        if let Some(first) = ring.first().copied() {
+                            ring.push(first);
+                        }
+                        painter.add(egui::Shape::dashed_line(&ring, red, 6.0, 4.0));
+                    }
+                }
+                if tool.picks_side()
+                    && self.fit.line.len() >= tool.points()
+                    && let Some(pos) = response.hover_pos()
+                {
+                    painter.text(
+                        pos + vec2(14.0, -14.0),
+                        egui::Align2::LEFT_BOTTOM,
+                        "click: remove this side",
+                        egui::FontId::proportional(11.5),
+                        red.color,
+                    );
+                }
+            }
             if let Some(from) = band_from
                 && let Some(start) = crate::grid::project(from, response.rect, view, origin_mm)
             {
@@ -1988,6 +2126,26 @@ impl App {
 
     /// Ordinary selection is reached only when the active tool does not own the click.
     fn select_in_pane(&mut self, draw: &PaneDraw, pos: egui::Pos2, ray: Ray, ctrl: bool) {
+        // What Tab offered at this spot, then a cut mark, come before the ordinary pick.
+        if let Some(candidate) = self.take_cycled(pos) {
+            self.select_candidate(candidate, ray, ctrl);
+            return;
+        }
+        if let Some((part, kind, ordinal)) =
+            self.hit_record_mark(draw.response.rect, &draw.view, pos)
+        {
+            self.select_candidate(
+                beamcraft_engine::views::PickCandidate::Record {
+                    part,
+                    kind,
+                    ordinal,
+                },
+                ray,
+                ctrl,
+            );
+            return;
+        }
+        self.picked_record = None;
         let shown = self.views.active_view();
         if self.grids_shown()
             && shown.is_none_or(|v| v.shows_kind(beamcraft_engine::ElementKind::Grid))

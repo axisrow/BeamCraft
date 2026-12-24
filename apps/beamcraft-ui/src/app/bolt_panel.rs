@@ -1968,6 +1968,10 @@ impl App {
         self.distance_aim = None;
         self.tool_note = None;
         self.bolt.note = None;
+        // Both points are all a new group needs: it is made at once.
+        if self.bolt.point2.is_some() && self.bolt.edit_target.is_none() {
+            self.start_bolt_commit();
+        }
         Ok(())
     }
 
@@ -2038,7 +2042,7 @@ impl App {
     }
 
     /// A short readable name of a picked part: its kind and the head of its identity.
-    fn part_label(&self, id: &str) -> String {
+    pub(super) fn part_label(&self, id: &str) -> String {
         let kind = self
             .loaded
             .as_ref()

@@ -23,6 +23,7 @@ mod member_grips;
 mod numbering_panel;
 mod part_properties;
 mod pass_panel;
+mod pick_cycle;
 mod point_selection;
 mod profile_catalog;
 mod reference_panel;
@@ -124,6 +125,17 @@ struct Loaded {
     uploaded: Uploaded,
 }
 
+/// Revisions made by one many-part Detailing batch: undone, then redone, as one step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HistoryGroup {
+    /// How many revisions the batch made.
+    pub(crate) count: usize,
+    /// Whether the next step of the group is an undo (else a redo).
+    pub(crate) undo: bool,
+    /// The reload count at which the group is still the latest change.
+    pub(crate) at: u64,
+}
+
 /// A copy or move by two points in progress (Ctrl+C / Ctrl+M).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct TwoPoint {
@@ -196,6 +208,24 @@ pub struct App {
     /// Which of the snap candidates under the cursor applies: Tab steps to the next one, a
     /// pointer move returns to the first (the strongest).
     pub(crate) snap_cycle: usize,
+    /// Tab over a resting pointer on the Select bench: what a click takes (#851).
+    pick_cycle: Option<pick_cycle::PickCycle>,
+    /// A part id the next selection reads instead of picking (from the Tab cycle or a mark).
+    forced_pick: Option<String>,
+    /// The selected cut or hole record: part, record family, ordinal.
+    picked_record: Option<(
+        beamcraft_engine::ElementId,
+        beamcraft_engine::views::RecordKind,
+        u16,
+    )>,
+    /// The record panel's fields.
+    record_form: pick_cycle::RecordForm,
+    /// Cut and hole marks of the snapshot on screen.
+    record_marks: pick_cycle::RecordMarks,
+    /// The drag of the selected plane cut's arrow grip.
+    cut_drag: Option<pick_cycle::CutDrag>,
+    /// Whether the views show the cut marks and offer records to Tab (a view setting).
+    pub(crate) show_cuts: bool,
     plate_input: [String; 2],
     plane_form: crate::work_plane::Form,
     plane_pick: bool,
@@ -210,6 +240,11 @@ pub struct App {
     refresh_error: Option<String>,
     editor: Editor,
     edit_job: Option<EditJob>,
+    /// Model reloads started so far; a history group is valid only while nothing else
+    /// reloaded the model after it.
+    reloads: u64,
+    /// The revisions of the last many-part Detailing batch, undone and redone as one step.
+    history_group: Option<HistoryGroup>,
     select_job: Option<SelectJob>,
     select_epoch: Epoch,
     /// The result of the last select, edit, undo or redo.
@@ -1363,6 +1398,13 @@ impl App {
             distance_aim: None,
             ctrl_reference: None,
             snap_cycle: 0,
+            pick_cycle: None,
+            forced_pick: None,
+            picked_record: None,
+            record_form: Default::default(),
+            record_marks: Default::default(),
+            cut_drag: None,
+            show_cuts: true,
             plate_input: ["0".into(), "0".into()],
             plane_form: crate::work_plane::Form::default(),
             plane_pick: false,
@@ -1380,6 +1422,8 @@ impl App {
             refresh_error: None,
             editor: Editor::default(),
             edit_job: None,
+            reloads: 0,
+            history_group: None,
             select_job: None,
             select_epoch: Epoch::default(),
             edit_note: None,
@@ -1533,6 +1577,7 @@ impl App {
     /// applied by `poll_reload`. A refresh asked for while one runs is queued, so it still reads
     /// the store after whatever just changed it.
     fn reload(&mut self) {
+        self.reloads = self.reloads.wrapping_add(1);
         if self.reload_job.is_some() {
             self.reload_queued = true;
             return;
@@ -2012,11 +2057,16 @@ impl App {
             return;
         }
         let stats = Arc::clone(&self.stats);
+        let forced = self.forced_pick.take();
         let spawned = std::thread::Builder::new()
             .name("beamcraft-pick".into())
             .spawn(move || {
                 let _read = stats.select_reads.track();
                 let picked = command::model_worker().and_then(|worker| {
+                    if let Some(id) = forced {
+                        let details = command::lookup(&worker, &store, &id, &cancel);
+                        return Ok(Some(command::Selected::from_details(id, details)));
+                    }
                     command::select(
                         &worker,
                         &store,
@@ -2236,6 +2286,50 @@ impl App {
     }
 
     /// Runs one edit command on a worker thread; the editor is already marked busy.
+    /// Undo (`true`) or redo: the revisions of the last many-part Detailing batch go as one
+    /// step while nothing else changed the model since; anything else is one revision.
+    pub(crate) fn step_history(&mut self, undo: bool) {
+        let kind = if undo { EditKind::Undo } else { EditKind::Redo };
+        let group = self
+            .history_group
+            .filter(|g| g.undo == undo && g.at == self.reloads && g.count > 1);
+        let Some(group) = group else {
+            self.start_edit(Some(kind));
+            return;
+        };
+        if self.source.read_only() || self.other_command_running() {
+            self.start_edit(Some(kind));
+            return;
+        }
+        let target = Target {
+            store: &self.source.store,
+            workspace: self.source.workspace.as_deref(),
+        };
+        let edit = match self.editor.begin_direct(kind, target) {
+            Ok(Some(edit)) => edit,
+            Ok(None) => return,
+            Err(e) => {
+                self.edit_note = Some(Err(e.to_string()));
+                return;
+            }
+        };
+        // The finished steps reload the model once, which the group expects next.
+        self.history_group = Some(HistoryGroup {
+            count: group.count,
+            undo: !undo,
+            at: self.reloads.wrapping_add(1),
+        });
+        let count = group.count;
+        self.spawn_edit_task(true, move || {
+            let worker = command::model_worker()?;
+            let mut last = None;
+            for _ in 0..count {
+                last = Some(command::commit_edit(&worker, edit.clone())?);
+            }
+            last.ok_or_else(|| ToolError::local("INVALID_ARGUMENT", "nothing to step"))
+        });
+    }
+
     fn spawn_edit(&mut self, edit: crate::edit::Edit) {
         self.spawn_edit_task(false, move || {
             command::commit_edit(&command::model_worker()?, edit)
@@ -2569,9 +2663,9 @@ impl App {
                 (redo, undo)
             });
             if redo {
-                self.start_edit(Some(EditKind::Redo));
+                self.step_history(false);
             } else if undo {
-                self.start_edit(Some(EditKind::Undo));
+                self.step_history(true);
             }
             // Ctrl+C copies and Ctrl+M moves the selection by two picked points. The window
             // turns Ctrl+C into a Copy event, so both forms count.
@@ -3160,6 +3254,9 @@ impl App {
             }
             return;
         };
+        if self.record_panel(ui) {
+            ui.add_space(crate::kit::SPACE_S);
+        }
         let state = self.props.state();
         if let Some(id) = self.props.selected().map(str::to_owned)
             && self
@@ -3239,65 +3336,6 @@ impl App {
                 first.make_ascii_uppercase();
             }
             crate::kit::type_box(ui, icon, &kind);
-            if let Some(asm) = self.assembly_for_part(&details.id).cloned() {
-                crate::kit::section(ui, "part", "Assembly", true, |ui| {
-                    crate::kit::prop_info(ui, "Assembly", Some(&asm.name), "—");
-                    let role = if asm.main.as_deref() == Some(details.id.as_str()) {
-                        "Main part"
-                    } else {
-                        "Secondary part"
-                    };
-                    crate::kit::prop_info(ui, "Role", Some(role), "—");
-                    let count = format!("{} part(s)", asm.parts.len());
-                    crate::kit::prop_info(ui, "Members", Some(&count), "—");
-                    crate::kit::prop_row(ui, "", |ui| {
-                        ui.horizontal(|ui| {
-                            if ui.button("Select assembly").clicked() {
-                                self.select_assembly_row(&asm);
-                            }
-                            if ui.button("Open Assemblies").clicked() {
-                                self.assembly.selected_assembly = Some(asm.id.clone());
-                                self.set_bench(workbench::Bench::Assembly);
-                            }
-                        });
-                    });
-                });
-            }
-            if let Ok(part_id) = ElementId::parse(&details.id) {
-                let attached: Vec<(String, String, bool)> = self
-                    .bolt
-                    .groups
-                    .iter()
-                    .filter(|group| group.parts.contains(&part_id))
-                    .map(|group| {
-                        (
-                            group.id.to_string(),
-                            group.name.clone(),
-                            group.spec.hole_mode == "only",
-                        )
-                    })
-                    .collect();
-                if !attached.is_empty() {
-                    let mut pick_group = None;
-                    crate::kit::section(ui, "part", "Bolt & hole groups", true, |ui| {
-                        for (gid, gname, hole_only) in &attached {
-                            let kind_label = if *hole_only { "Holes" } else { "Bolts" };
-                            crate::kit::prop_row(ui, kind_label, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(gname);
-                                    if ui.small_button("Select").clicked() {
-                                        pick_group = Some((gid.clone(), gname.clone()));
-                                    }
-                                });
-                            });
-                        }
-                    });
-                    if let Some((gid, gname)) = pick_group {
-                        self.select_bolt_group(&gid, &gname);
-                        return;
-                    }
-                }
-            }
             let base = self.props.baseline().clone();
             let open_profile = ui
                 .add_enabled_ui(editable && !busy, |ui| {
@@ -3377,6 +3415,78 @@ impl App {
                     crate::kit::prop_value(ui, label, &value, unit);
                 }
             });
+            // Where a beam or column starts and ends, in world millimetres, read from the
+            // accepted revision: a split or a fit moves them, and this is where they are read.
+            if let Some(axis) = details.member_axis() {
+                crate::kit::section(ui, "part", "Start and end points", true, |ui| {
+                    for (label, end) in [
+                        ("Start", crate::edit::AxisEnd::Start),
+                        ("End", crate::edit::AxisEnd::End),
+                    ] {
+                        let [x, y, z] = axis.world(end).map(display_round);
+                        crate::kit::prop_value(ui, label, &format!("{x}, {y}, {z}"), Some("mm"));
+                    }
+                    let [sx, sy, sz] = axis.world(crate::edit::AxisEnd::Start);
+                    let [ex, ey, ez] = axis.world(crate::edit::AxisEnd::End);
+                    let length = ((ex - sx).powi(2) + (ey - sy).powi(2) + (ez - sz).powi(2)).sqrt();
+                    crate::kit::prop_value(ui, "Length", &display_round(length), Some("mm"));
+                });
+            }
+            // What the part belongs to comes last, after its own properties: each link is a row
+            // whose value is a button that selects it, as in the Visibility rows.
+            if let Some(asm) = self.assembly_for_part(&details.id).cloned() {
+                let mut select = false;
+                let mut open = false;
+                crate::kit::section(ui, "part", "Assembly", true, |ui| {
+                    select = crate::kit::prop_button(ui, "Assembly", &asm.name);
+                    let role = if asm.main.as_deref() == Some(details.id.as_str()) {
+                        "Main part"
+                    } else {
+                        "Secondary part"
+                    };
+                    crate::kit::prop_info(ui, "Role", Some(role), "—");
+                    let count = format!("{} part(s)", asm.parts.len());
+                    crate::kit::prop_info(ui, "Members", Some(&count), "—");
+                    open = crate::kit::prop_button(ui, "Edit", "Open Assemblies");
+                });
+                if select {
+                    self.select_assembly_row(&asm);
+                }
+                if open {
+                    self.assembly.selected_assembly = Some(asm.id.clone());
+                    self.set_bench(workbench::Bench::Assembly);
+                }
+            }
+            if let Ok(part_id) = ElementId::parse(&details.id) {
+                let attached: Vec<(String, String, bool)> = self
+                    .bolt
+                    .groups
+                    .iter()
+                    .filter(|group| group.parts.contains(&part_id))
+                    .map(|group| {
+                        (
+                            group.id.to_string(),
+                            group.name.clone(),
+                            group.spec.hole_mode == "only",
+                        )
+                    })
+                    .collect();
+                if !attached.is_empty() {
+                    let mut pick_group = None;
+                    crate::kit::section(ui, "part", "Bolt & hole groups", true, |ui| {
+                        for (gid, gname, hole_only) in &attached {
+                            let kind_label = if *hole_only { "Holes" } else { "Bolts" };
+                            if crate::kit::prop_button(ui, kind_label, gname) {
+                                pick_group = Some((gid.clone(), gname.clone()));
+                            }
+                        }
+                    });
+                    if let Some((gid, gname)) = pick_group {
+                        self.select_bolt_group(&gid, &gname);
+                        return;
+                    }
+                }
+            }
             if !editable {
                 ui.label("Editing is off until the properties are current.");
             }
@@ -4803,6 +4913,7 @@ impl eframe::App for App {
         self.poll_annotations();
         self.poll_weld();
         self.poll_fit();
+        self.refresh_record_marks();
         self.poll_pass();
         self.poll_bolt();
         self.poll_assembly();
@@ -8142,6 +8253,9 @@ pub(crate) mod tests {
         };
         assert!(pinned.is_ok(), "{:?}", pinned.err());
         // Browse without changing the form, then explicitly accept the selected definition.
+        // The catalogues sit on the Manage tab.
+        let tab = app.ribbon_tab;
+        app.ribbon_tab = super::workbench::RibbonTab::Manage;
         let catalog_button = frame(&mut app, vec![])
             .into_iter()
             .find(|(text, _)| text == "Bolt catalogue")
@@ -8149,6 +8263,7 @@ pub(crate) mod tests {
             .1;
         frame(&mut app, click(catalog_button));
         assert!(app.bolt_catalog.open);
+        app.ribbon_tab = tab;
         frame(&mut app, vec![]);
         let row = frame(&mut app, vec![])
             .into_iter()
@@ -8249,6 +8364,12 @@ pub(crate) mod tests {
             vec![egui::Event::PointerMoved(project([400.0, 250.0, 0.0]))],
         );
         assert_eq!(app.member_cursor, Some([400.0, 250.0, 0.0]));
+        // The group's settings come first: the second point creates it at once.
+        app.bolt.name = "Bolts 1".into();
+        app.bolt.library = library.to_string_lossy().into_owned();
+        app.bolt.designation = "SYN-BOLT-12x50".into();
+        app.bolt.offset_start = "50".into();
+        app.bolt.spacings = "150".into();
         viewport_frame(&mut app, vec![egui::Event::Text("250".into())]);
         assert_eq!(app.distance_input, "250");
         viewport_frame(
@@ -8263,60 +8384,10 @@ pub(crate) mod tests {
         );
         assert_eq!(app.bolt.point2, Some([400.0, 250.0, 0.0]));
         assert!(app.distance_input.is_empty());
-        for kind in beamcraft_engine::query::pick::SnapKind::ALL {
-            app.selection.set_snap(kind, false);
-        }
-        app.bolt.name = "Bolts 1".into();
-        app.bolt.library = library.to_string_lossy().into_owned();
-        app.bolt.designation = "SYN-BOLT-12x50".into();
-        app.bolt.offset_start = "50".into();
-        app.bolt.spacings = "150".into();
-        // The preview: the listing loads, the form's designation fetches its definition by the
-        // read-only `show-library`, and the draft carries the row the engine decides — the
-        // same bearings the commit below stores.
-        // A named library file overrides the project's catalogue; its designation is listed
-        // by hand here, as the catalogue would list it.
-        app.bolt.entries = vec!["SYN-BOLT-12x50".into()];
-        frame(&mut app, vec![]);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while app.bolt.spec.is_none() && std::time::Instant::now() < deadline {
-            app.poll_bolt();
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        let draft = app
-            .bolt_draft()
-            .expect("the filled form previews its row over the loaded snapshot");
-        assert_eq!(
-            draft.bearings_mm,
-            // The head seats on the top face of the stack (the work plane's side), whatever
-            // height the points were picked at; the shank runs down through both plates.
-            vec![[200.0, 250.0, 20.0], [350.0, 250.0, 20.0]],
-            "the preview carries the bearings the commit stores"
+        assert!(
+            app.bolt.commit_job.is_some(),
+            "the second point starts the commit"
         );
-        // One generated hole per bearing on every plate, at the plates' mid-planes; the
-        // polygon's centroid sits on the bearing within the round polygon's own rounding.
-        assert_eq!(draft.holes_mm.len(), 4);
-        for ring in &draft.holes_mm {
-            let centre_x = ring.iter().map(|p| p[0]).sum::<f64>() / ring.len() as f64;
-            assert!(
-                (centre_x - 200.0).abs() < 1e-6 || (centre_x - 350.0).abs() < 1e-6,
-                "on a bearing, got {centre_x}"
-            );
-            let centre_z = ring.iter().map(|p| p[2]).sum::<f64>() / ring.len() as f64;
-            assert!(
-                (centre_z - 5.0).abs() < 1e-9 || (centre_z - 15.0).abs() < 1e-9,
-                "at the plate's mid-plane, got {centre_z}"
-            );
-        }
-        // The panel's Create bolts button starts the same `create-bolt-group` a user types.
-        let labels = frame(&mut app, vec![]);
-        let create = labels
-            .iter()
-            .find(|(text, _)| text == "Create bolts")
-            .map(|(_, pos)| *pos)
-            .unwrap_or_else(|| panic!("the Bolt bench shows Create bolts, got {:?}", labels));
-        frame(&mut app, click(create));
-        assert!(app.bolt.commit_job.is_some(), "the click starts the commit");
         let wait = |app: &mut App| {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
             while app.bolt.commit_job.is_some() && std::time::Instant::now() < deadline {
@@ -8449,19 +8520,13 @@ pub(crate) mod tests {
         app.bolt_click(side);
         app.bolt_click(ray(500.0, 250.0));
         assert!(app.finish_bolt_parts());
-        app.bolt_click(ray(150.0, 250.0));
-        app.bolt_click(ray(400.0, 250.0));
         // A lone 0 is one bolt per row; a zero inside a list is refused.
         app.bolt.spacings = "0 80".into();
-        let create_now = frame(&mut app, vec![])
-            .iter()
-            .find(|(text, _)| text == "Create bolts")
-            .map(|(_, pos)| *pos)
-            .expect("the Bolt bench still shows Create bolts");
-        frame(&mut app, click(create_now));
+        app.bolt_click(ray(150.0, 250.0));
+        app.bolt_click(ray(400.0, 250.0));
         assert!(
             app.bolt.commit_job.is_some(),
-            "the click starts the refused commit"
+            "the second point starts the refused commit"
         );
         wait(&mut app);
         let refused = match &app.bolt.note {
@@ -8562,8 +8627,6 @@ pub(crate) mod tests {
         app.bolt_click(side);
         assert_eq!(app.bolt.parts, vec![a.clone()]);
         assert!(app.finish_bolt_parts(), "1 part finishes cleanly");
-        app.bolt_click(ray(150.0, 120.0));
-        app.bolt_click(ray(400.0, 120.0));
         // A hole group names no fastener: only the hole diameter is given.
         app.bolt.library.clear();
         app.bolt.designation.clear();
@@ -8587,12 +8650,14 @@ pub(crate) mod tests {
                 "{unwanted}"
             );
         }
-        let create_holes = shown
-            .iter()
-            .find(|(text, _)| text == "Create holes")
-            .map(|(_, pos)| *pos)
-            .expect("the Bolt holes mode shows Create holes");
-        frame(&mut app, click(create_holes));
+        assert!(
+            shown.iter().any(|(text, _)| text == "Create holes"),
+            "the Bolt holes mode shows Create holes"
+        );
+        // The second point creates the group with the settings above.
+        app.bolt_click(ray(150.0, 120.0));
+        app.bolt_click(ray(400.0, 120.0));
+        assert!(app.bolt.commit_job.is_some());
         wait(&mut app);
         assert!(matches!(app.bolt.note, Some(Ok(_))), "{:?}", app.bolt.note);
         let groups_after = run(&store, &["bolts"]);
@@ -10399,7 +10464,9 @@ pub(crate) mod tests {
         app.place_grid_line(ray);
         assert_eq!(app.grid_line.points[1], ["1503", "2002"]);
         assert_eq!(app.grid_line.click, None);
-        assert!(app.grid_job.is_none());
+        // The end point is all a drawn line needs: it is saved at once.
+        assert!(app.grid_job.is_some() || app.grid_note.is_some());
+        app.grid_job = None;
         assert_eq!(app.loaded.as_ref().unwrap().snapshot.token(), &token);
         app.grid_line.click = Some(false);
         app.set_bench(super::workbench::Bench::Select);
@@ -12066,6 +12133,7 @@ pub(crate) mod tests {
             contour: Some(contour),
         };
         let details = crate::props::Details {
+            fabrication: Vec::new(),
             id: plate.id.clone(),
             kind: plate.kind.clone(),
             revision: crate::props::RevisionStamp {

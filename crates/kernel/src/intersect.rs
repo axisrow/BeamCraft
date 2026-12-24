@@ -301,8 +301,8 @@ pub(crate) fn overlap_beyond_shared(
         [] => triangles_meet(p, ta, tb),
         [(i, j)] => {
             let (Some(&[a1, a2]), Some(&[b1, b2])) = (
-                rest(ta, &[*i])?.as_slice().first_chunk::<2>(),
-                rest(tb, &[*j])?.as_slice().first_chunk::<2>(),
+                rest(ta, &[*i])?.first_chunk::<2>(),
+                rest(tb, &[*j])?.first_chunk::<2>(),
             ) else {
                 return Err(PredError::Range);
             };

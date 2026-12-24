@@ -68,9 +68,9 @@ use steel::engine::quantity::{Freshness, is_superseded_algorithm};
 use steel::model::command::{
     AddHole, BendPlate, BendRecord, BendSpec, ChamferPart, CombineParts, CornerStyle,
     CornerTreatment, CreateLoftedPlate, CreatePlate, CreatePolybeam, CreateStraightMember,
-    CutByLine, CutByPart, CutByPass, CutByPlane, CutByPolygon, CutRecord, FitEndToPart, HoleExtent,
-    HoleSpec, KeepSide, MAX_HOLES, MemberKind, PlateCorner, PlateSide, SectionDepthPosition,
-    SectionPlacement, SectionPlanePosition, SplitPart,
+    CutByLine, CutByPart, CutByPass, CutByPlane, CutByPolygon, CutRecord, FitEndToLine,
+    FitEndToPart, HoleExtent, HoleSpec, KeepSide, MAX_HOLES, MemberKind, PlateCorner, PlateSide,
+    SectionDepthPosition, SectionPlacement, SectionPlanePosition, SplitPart,
 };
 use steel::model::command::{
     ArrayElements, ArrayStep, CopyElement, ElementMirror, ElementPatch, ElementRotate, MemberPatch,
@@ -360,6 +360,7 @@ a13_options!(
     "--axis",
     "--keep"
 );
+a13_options!(A13_FIT_LINE_OPTIONS_ALL, "--point-a", "--point-b", "--axis");
 a13_options!(
     A13_POLYGON_OPTIONS_ALL,
     "--polygon",
@@ -571,6 +572,7 @@ fn run(args: &[OsString], candidates: &mut Vec<Json>) -> Run<Json> {
         "cut-by-polygon" => A13_POLYGON_OPTIONS_ALL,
         "cut-by-part" => A13_PART_OPTIONS_ALL,
         "fit-end-to-part" => A13_FIT_OPTIONS_ALL,
+        "fit-end-to-line" => A13_FIT_LINE_OPTIONS_ALL,
         "chamfer-part" => A13_CHAMFER_OPTIONS_ALL,
         "split-part" => A13_SPLIT_OPTIONS_ALL,
         "combine-parts" => A13_COMBINE_OPTIONS_ALL,
@@ -654,6 +656,7 @@ fn run(args: &[OsString], candidates: &mut Vec<Json>) -> Run<Json> {
         "cut-by-polygon" => a13_command(&store, "cut-by-polygon", &options),
         "cut-by-part" => a13_command(&store, "cut-by-part", &options),
         "fit-end-to-part" => a13_command(&store, "fit-end-to-part", &options),
+        "fit-end-to-line" => a13_command(&store, "fit-end-to-line", &options),
         "chamfer-part" => a13_command(&store, "chamfer-part", &options),
         "split-part" => a13_command(&store, "split-part", &options),
         "combine-parts" => a13_command(&store, "combine-parts", &options),
@@ -2042,6 +2045,17 @@ fn a13_command(store: &RevisionStore, name: &str, options: &BTreeMap<&str, &str>
             target_id: element("--id")?,
             operation_id,
             tool_id: element("--tool")?,
+        }),
+        "fit-end-to-line" => A13Command::FitLine(FitEndToLine {
+            target_id: element("--id")?,
+            operation_id,
+            point_a_mm: translation(
+                given("--point-a").ok_or_else(|| invalid("--point-a is required"))?,
+            )?,
+            point_b_mm: translation(
+                given("--point-b").ok_or_else(|| invalid("--point-b is required"))?,
+            )?,
+            axis: translation(given("--axis").ok_or_else(|| invalid("--axis is required"))?)?,
         }),
         "chamfer-part" => {
             let index = given("--vertex-index")

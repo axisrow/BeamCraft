@@ -2,17 +2,23 @@
 // SPDX-FileCopyrightText: 2026 Apibim
 
 use super::{ChangedElement, Failure, Reply, Request, exchange, unknown_outcome};
-use crate::cut::{A13Command, A13Request, CutRequest, a13_record, cut_by_plane_record};
+use crate::cut::{
+    A13Command, A13Request, CutRequest, RemoveCutRequest, a13_record, cut_by_plane_record,
+    part_placement, remove_cut_record, update_cut_record,
+};
 use crate::hole::{AddHoleRequest, RemoveHoleRequest, add_hole_command, remove_hole_command};
 use crate::project::creation::fresh_id;
 use beamcraft_host::{control::Control, revision::NoFault};
+use beamcraft_model::command::CommandError;
+use beamcraft_model::error::ErrorCode;
 use beamcraft_model::id::{ElementId, OpId};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use session::Refusal;
 use std::path::{Path, PathBuf};
+use steel::engine::bolt::{to_local_point, to_local_vector};
 use steel::model::command::{
-    AddHole, CombineParts, CutByPart, CutByPlane, FitEndToPart, HoleExtent, HoleSpec, KeepSide,
-    MemberHole, RemoveHole, SplitPart,
+    AddHole, CombineParts, CutByLine, CutByPart, CutByPlane, FitEndToLine, FitEndToPart,
+    HoleExtent, HoleSpec, KeepSide, MemberHole, RemoveCut, RemoveHole, SplitPart,
 };
 
 #[derive(Serialize, Deserialize)]
@@ -25,13 +31,76 @@ enum Half {
 /// A cutting or splitting plane and the material retained by the target.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct CuttingPlane {
-    /// A point on the plane in millimetres.
+    /// A point on the plane in world millimetres.
     pub point_mm: [f64; 3],
-    /// Normal pointing toward the positive half-space.
+    /// World normal pointing toward the positive half-space.
     pub normal: [f64; 3],
     /// Side of the plane retained by the target.
     #[serde(with = "Half")]
     pub keep: KeepSide,
+}
+
+/// A polygon cut as picked in the window, all in world coordinates: the prism of the polygon
+/// along the sight direction.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CuttingPolygon {
+    /// The polygon's points, millimetres, in picking order.
+    pub points_mm: Vec<[f64; 3]>,
+    /// The sight direction the polygon is swept along.
+    pub axis: [f64; 3],
+}
+
+/// A line cut as picked in the window, all in world coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CuttingLine {
+    /// First point of the line, millimetres.
+    pub point_a_mm: [f64; 3],
+    /// Second point of the line, millimetres.
+    pub point_b_mm: [f64; 3],
+    /// The sight direction: the cutting plane contains the line and this direction.
+    pub axis: [f64; 3],
+    /// Any point on the side of the plane to remove, millimetres.
+    pub remove_mm: [f64; 3],
+}
+
+impl CuttingLine {
+    /// The half to keep: the one away from the point to remove.
+    fn keep(&self) -> Result<KeepSide, Refusal> {
+        let d: [f64; 3] = std::array::from_fn(|i| {
+            self.point_b_mm.get(i).copied().unwrap_or(0.0)
+                - self.point_a_mm.get(i).copied().unwrap_or(0.0)
+        });
+        let [dx, dy, dz] = d;
+        let [ax, ay, az] = self.axis;
+        let [rx, ry, rz] = self.remove_mm;
+        let [px, py, pz] = self.point_a_mm;
+        let side = (dy * az - dz * ay) * (rx - px)
+            + (dz * ax - dx * az) * (ry - py)
+            + (dx * ay - dy * ax) * (rz - pz);
+        if side > 0.0 {
+            Ok(KeepSide::Negative)
+        } else if side < 0.0 {
+            Ok(KeepSide::Positive)
+        } else {
+            Err(Refusal::from(CommandError::new(
+                ErrorCode::InvalidArgument,
+                "cut_by_line",
+                "pick a point clearly to one side of the cutting line",
+            )))
+        }
+    }
+}
+
+/// A fitting line as picked in the window, in world coordinates: the end is trimmed at the plane
+/// through the line and the sight direction, keeping the part's middle.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct FittingLine {
+    /// First point of the line, millimetres.
+    pub point_a_mm: [f64; 3],
+    /// Second point of the line, millimetres.
+    pub point_b_mm: [f64; 3],
+    /// The sight direction: the plane contains the line and this direction.
+    pub axis: [f64; 3],
 }
 
 /// One through-hole in a plate or member.
@@ -119,8 +188,24 @@ pub enum FabricationEdit {
     Part(PartFabrication),
     /// Cuts the target by a plane.
     CutPlane(CuttingPlane),
+    /// Cuts the target along a picked line.
+    CutLine(CuttingLine),
+    /// Cuts the target with the prism of a picked polygon.
+    CutPolygon(CuttingPolygon),
+    /// Fits the target's end to a picked line.
+    FitLine(FittingLine),
     /// Authors one new hole.
     AddHole(HoleInput),
+    /// Replaces a plane record (cut, fitting, chamfer) with a plane in the part's own frame.
+    UpdateCut {
+        /// The record to replace.
+        #[serde(serialize_with = "write_op", deserialize_with = "read_op")]
+        operation_id: OpId,
+        /// The new plane, part-local millimetres (as the record stores it).
+        plane: CuttingPlane,
+    },
+    /// Removes a plane record (cut, fitting, chamfer).
+    RemoveCut(#[serde(serialize_with = "write_op", deserialize_with = "read_op")] OpId),
     /// Removes the hole with the supplied record identity.
     RemoveHole(#[serde(serialize_with = "write_op", deserialize_with = "read_op")] OpId),
 }
@@ -171,6 +256,7 @@ pub(super) fn commit(request: FabricatePart) -> Result<(Reply, Vec<u8>), Refusal
     let store = crate::view::open_store(&request.store)?;
     let context = super::element::mutation_context(request.actor.as_deref())?;
     let target_id = request.target;
+    let placement = || part_placement(&store, &context.project, &context.workspace, target_id);
     let (revision, replayed) = match request.edit {
         FabricationEdit::Part(edit) => {
             let operation_id = OpId::from_uuid(fresh_id()?);
@@ -185,15 +271,18 @@ pub(super) fn commit(request: FabricatePart) -> Result<(Reply, Vec<u8>), Refusal
                     operation_id,
                     tool_id,
                 }),
-                PartFabrication::Split { name, plane } => A13Command::Split(SplitPart {
-                    target_id,
-                    operation_id,
-                    new_id: ElementId::from_uuid(fresh_id()?),
-                    new_name: name,
-                    point_mm: plane.point_mm,
-                    normal: plane.normal,
-                    keep: plane.keep,
-                }),
+                PartFabrication::Split { name, plane } => {
+                    let frame = placement()?;
+                    A13Command::Split(SplitPart {
+                        target_id,
+                        operation_id,
+                        new_id: ElementId::from_uuid(fresh_id()?),
+                        new_name: name,
+                        point_mm: to_local_point(&frame, plane.point_mm),
+                        normal: to_local_vector(&frame, plane.normal),
+                        keep: plane.keep,
+                    })
+                }
                 PartFabrication::Combine(consumed_id) => A13Command::Combine(CombineParts {
                     survivor_id: target_id,
                     consumed_id,
@@ -214,12 +303,85 @@ pub(super) fn commit(request: FabricatePart) -> Result<(Reply, Vec<u8>), Refusal
             )?;
             (change.revision, change.replayed)
         }
+        FabricationEdit::CutPolygon(polygon) => {
+            let command = crate::cut::polygon_cut_command(
+                &store,
+                &context.project,
+                &context.workspace,
+                target_id,
+                OpId::from_uuid(fresh_id()?),
+                &polygon.points_mm,
+                polygon.axis,
+            )?;
+            let change = a13_record(
+                &store,
+                &A13Request {
+                    op_id: context.op_id,
+                    revision_id: context.revision_id,
+                    actor: context.actor,
+                    project: context.project,
+                    workspace: context.workspace,
+                    command: A13Command::Polygon(command),
+                },
+                &mut NoFault,
+            )?;
+            (change.revision, change.replayed)
+        }
+        FabricationEdit::CutLine(line) => {
+            let keep = line.keep()?;
+            let frame = placement()?;
+            let command = A13Command::Line(CutByLine {
+                target_id,
+                operation_id: OpId::from_uuid(fresh_id()?),
+                point_a_mm: to_local_point(&frame, line.point_a_mm),
+                point_b_mm: to_local_point(&frame, line.point_b_mm),
+                axis: to_local_vector(&frame, line.axis),
+                keep,
+            });
+            let change = a13_record(
+                &store,
+                &A13Request {
+                    op_id: context.op_id,
+                    revision_id: context.revision_id,
+                    actor: context.actor,
+                    project: context.project,
+                    workspace: context.workspace,
+                    command,
+                },
+                &mut NoFault,
+            )?;
+            (change.revision, change.replayed)
+        }
+        FabricationEdit::FitLine(line) => {
+            let frame = placement()?;
+            let command = A13Command::FitLine(FitEndToLine {
+                target_id,
+                operation_id: OpId::from_uuid(fresh_id()?),
+                point_a_mm: to_local_point(&frame, line.point_a_mm),
+                point_b_mm: to_local_point(&frame, line.point_b_mm),
+                axis: to_local_vector(&frame, line.axis),
+            });
+            let change = a13_record(
+                &store,
+                &A13Request {
+                    op_id: context.op_id,
+                    revision_id: context.revision_id,
+                    actor: context.actor,
+                    project: context.project,
+                    workspace: context.workspace,
+                    command,
+                },
+                &mut NoFault,
+            )?;
+            (change.revision, change.replayed)
+        }
         FabricationEdit::CutPlane(plane) => {
+            let frame = placement()?;
             let command = CutByPlane {
                 target_id,
                 operation_id: OpId::from_uuid(fresh_id()?),
-                point_mm: plane.point_mm,
-                normal: plane.normal,
+                point_mm: to_local_point(&frame, plane.point_mm),
+                normal: to_local_vector(&frame, plane.normal),
                 keep: plane.keep,
             };
             let change = cut_by_plane_record(
@@ -251,6 +413,48 @@ pub(super) fn commit(request: FabricatePart) -> Result<(Reply, Vec<u8>), Refusal
                     project: context.project,
                     workspace: context.workspace,
                     command,
+                },
+                &mut NoFault,
+            )?;
+            (change.revision, change.replayed)
+        }
+        FabricationEdit::UpdateCut {
+            operation_id,
+            plane,
+        } => {
+            let change = update_cut_record(
+                &store,
+                &CutRequest {
+                    op_id: context.op_id,
+                    revision_id: context.revision_id,
+                    actor: context.actor,
+                    project: context.project,
+                    workspace: context.workspace,
+                    command: CutByPlane {
+                        target_id,
+                        operation_id,
+                        point_mm: plane.point_mm,
+                        normal: plane.normal,
+                        keep: plane.keep,
+                    },
+                },
+                &mut NoFault,
+            )?;
+            (change.revision, change.replayed)
+        }
+        FabricationEdit::RemoveCut(operation_id) => {
+            let change = remove_cut_record(
+                &store,
+                &RemoveCutRequest {
+                    op_id: context.op_id,
+                    revision_id: context.revision_id,
+                    actor: context.actor,
+                    project: context.project,
+                    workspace: context.workspace,
+                    command: RemoveCut {
+                        target_id,
+                        operation_id,
+                    },
                 },
                 &mut NoFault,
             )?;

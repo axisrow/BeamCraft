@@ -152,6 +152,49 @@ pub struct Quantities {
     pub density_kg_m3: Option<f64>,
 }
 
+/// One cut, fitting, chamfer or hole of a part, as stored on it (#851).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Fabrication {
+    /// Record identity: the `--operation-id` of `update-cut`, `remove-cut` and `remove-hole`.
+    pub operation_id: String,
+    /// `plane` for plane records (cuts by plane or line, fittings, chamfers, split ends);
+    /// `hole`, `polygon_cut` or `part_cut` for through records.
+    pub kind: String,
+    /// The ordinal its faces carry (`cut:f.p<n>` for a plane record, `cut:f.h<n>` else).
+    pub ordinal: u16,
+    /// A plane record's point, normal and kept side, in the part's own frame.
+    pub plane: Option<([f64; 3], [f64; 3], bool)>,
+}
+
+impl Fabrication {
+    /// Whether this is a plane record rather than a through record.
+    pub fn is_plane(&self) -> bool {
+        self.kind == "plane"
+    }
+}
+
+fn plane_records(cuts: &[steel::model::command::CutRecord]) -> impl Iterator<Item = Fabrication> {
+    cuts.iter().map(|cut| Fabrication {
+        operation_id: cut.operation_id.to_string(),
+        kind: "plane".into(),
+        ordinal: cut.ordinal,
+        plane: Some((
+            cut.point_mm,
+            cut.normal,
+            cut.keep == steel::model::command::KeepSide::Positive,
+        )),
+    })
+}
+
+fn through_record(operation_id: String, kind: &str, ordinal: usize) -> Fabrication {
+    Fabrication {
+        operation_id,
+        kind: kind.into(),
+        ordinal: u16::try_from(ordinal).unwrap_or(u16::MAX),
+        plane: None,
+    }
+}
+
 /// Properties of one part pinned to an accepted revision.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Part {
@@ -180,6 +223,8 @@ pub struct Part {
     pub geometry: Geometry,
     /// Values and freshness reported by the verified evaluation.
     pub quantities: Quantities,
+    /// The part's cuts, fittings, chamfers and holes, in record order.
+    pub fabrication: Vec<Fabrication>,
 }
 
 /// A mass at the shared display precision of the properties panel and CLI reports.
@@ -226,10 +271,11 @@ pub fn shared_definition(
 
 /// Projects the accepted part into the fields needed for editing and inspection.
 pub fn read(inspection: &Inspection, id: ElementId) -> Result<Part, Refusal> {
-    let (name, class, placement, material, geometry, quantities) = if let Some(plate) = inspection
-        .plates
-        .iter()
-        .find(|plate| plate.authored.id == id)
+    let (name, class, placement, material, geometry, quantities, fabrication) = if let Some(plate) =
+        inspection
+            .plates
+            .iter()
+            .find(|plate| plate.authored.id == id)
     {
         let authored = &plate.authored;
         let contour =
@@ -274,6 +320,15 @@ pub fn read(inspection: &Inspection, id: ElementId) -> Result<Part, Refusal> {
                 contour,
             },
             &plate.quantities,
+            plane_records(&authored.cuts)
+                .chain(authored.hole_records.iter().map(|record| {
+                    through_record(
+                        record.operation_id.to_string(),
+                        record.kind.as_str(),
+                        record.ordinal,
+                    )
+                }))
+                .collect::<Vec<_>>(),
         )
     } else if let Some(member) = inspection
         .members
@@ -295,6 +350,15 @@ pub fn read(inspection: &Inspection, id: ElementId) -> Result<Part, Refusal> {
                 section_placement: authored.section_placement.map(SectionPosition::from),
             },
             &member.quantities,
+            plane_records(&authored.cuts)
+                .chain(authored.hole_records.iter().map(|record| {
+                    through_record(
+                        record.operation_id.to_string(),
+                        record.kind.as_str(),
+                        record.ordinal,
+                    )
+                }))
+                .collect::<Vec<_>>(),
         )
     } else {
         return Err(Refusal::new(
@@ -327,6 +391,7 @@ pub fn read(inspection: &Inspection, id: ElementId) -> Result<Part, Refusal> {
         levels,
         shared_definition: shared_definition(inspection, id)?,
         geometry,
+        fabrication,
         quantities: Quantities {
             volume_mm3: quantities.volume_mm3,
             volume_status: quantities.volume_status.as_str().into(),

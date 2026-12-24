@@ -20,10 +20,10 @@
 use crate::engine::command::AuthoredPlate;
 use crate::engine::copy::{copied_hole, copied_records};
 use crate::engine::cut::{CutByPlaneOutcome, CutTarget, admit_record};
-use crate::engine::member::AuthoredMember;
+use crate::engine::member::{AuthoredMember, ProfileInfo};
 use crate::model::command::{
-    ChamferPart, CombineParts, CutByLine, CutByPart, CutByPolygon, CutRecord, FitEndToPart,
-    HoleKind, HoleRecord, KeepSide, MAX_HOLES, SplitPart,
+    ChamferPart, CombineParts, CutByLine, CutByPart, CutByPolygon, CutRecord, FitEndToLine,
+    FitEndToPart, HoleKind, HoleRecord, KeepSide, MAX_HOLES, SplitPart,
 };
 use beamcraft_engine::footprint::{Entry, Footprint, Group, Target};
 use beamcraft_engine::solid::rotate_vector;
@@ -120,6 +120,60 @@ pub fn cut_by_line(
         next_ordinal,
     )
 }
+
+/// Applies `FitEndToLine`: the plane through the line and the axis, keeping the side that holds
+/// the target's extent midpoint (the reference `FitEndToPart` keeps). A midpoint on the plane
+/// names no end and is refused; whether the plane crosses the target is the replay's decision.
+pub fn fit_end_to_line(
+    command: &FitEndToLine,
+    plate: Option<&AuthoredPlate>,
+    member: Option<&AuthoredMember>,
+    operation_used: &dyn Fn(&OpId) -> bool,
+    next_ordinal: u16,
+) -> Result<CutByPlaneOutcome, CommandError> {
+    command.validate_arguments()?;
+    let (point_mm, normal) = command.plane()?;
+    let (_, _, reference) = fit_reference(
+        plate.filter(|p| p.id == command.target_id),
+        member.filter(|m| m.id == command.target_id),
+    )?
+    .ok_or_else(|| {
+        CommandError::new(
+            ErrorCode::NotFound,
+            "target_id",
+            "the element is not in the head revision",
+        )
+    })?;
+    let side = (reference[0] - point_mm[0]) * normal[0]
+        + (reference[1] - point_mm[1]) * normal[1]
+        + (reference[2] - point_mm[2]) * normal[2];
+    let keep = if side > FIT_SIDE_TOLERANCE_MM {
+        KeepSide::Positive
+    } else if side < -FIT_SIDE_TOLERANCE_MM {
+        KeepSide::Negative
+    } else {
+        return Err(CommandError::new(
+            ErrorCode::InvalidArgument,
+            "fit_end_to_line",
+            "the line passes through the middle of the part; pick it nearer the end to fit",
+        ));
+    };
+    append_plane_record(
+        command.target_id,
+        command.operation_id,
+        point_mm,
+        normal,
+        keep,
+        command.content_fingerprint()?,
+        plate,
+        member,
+        operation_used,
+        next_ordinal,
+    )
+}
+
+/// How far the part's midpoint must lie off a fitting plane for the plane to name an end.
+const FIT_SIDE_TOLERANCE_MM: f64 = 1.0e-6;
 
 /// Appends one derived `plane_cut` record after the shared admission, as `CutByPlane` does.
 #[allow(clippy::too_many_arguments)]
@@ -374,7 +428,7 @@ pub fn cut_by_part(
             CommandError::new(
                 ErrorCode::NotFound,
                 "tool_id",
-                "the tool is not a plate in the head revision",
+                "the tool is not a part in the head revision",
             )
         })?;
     if tool.id == command.target_id {
@@ -427,6 +481,46 @@ fn cut_member_by_part(
     operation_used: &dyn Fn(&OpId) -> bool,
     next_ordinal: u16,
 ) -> Result<PolygonCutOutcome, CommandError> {
+    let contour: Vec<[f64; 3]> = tool
+        .contour_points_mm
+        .iter()
+        .map(|[x, y, _]| local_to_world([*x, *y, 0.0], &tool.placement))
+        .collect();
+    member_part_cut(
+        command,
+        head,
+        PrismTool {
+            id: tool.id,
+            direction: rotate_vector([0.0, 0.0, 1.0], tool.placement.orientation_xyzw),
+            axis_point: tool.placement.translation_mm,
+            contour: &contour,
+            extent: crate::model::command::HoleExtent::Through,
+        },
+        operation_used,
+        next_ordinal,
+    )
+}
+
+/// A tool prism in world coordinates for a member `part_cut` record: the cutting direction
+/// (unit), a point on the prism axis, the tool outline around it and how far the prism
+/// reaches along the direction from that point.
+struct PrismTool<'a> {
+    id: ElementId,
+    direction: [f64; 3],
+    axis_point: [f64; 3],
+    contour: &'a [[f64; 3]],
+    extent: crate::model::command::HoleExtent,
+}
+
+/// Appends a member `part_cut` record for a tool prism given in world coordinates: the shared
+/// body of a plate tool and a beam or column tool.
+fn member_part_cut(
+    command: &CutByPart,
+    head: &AuthoredMember,
+    tool: PrismTool<'_>,
+    operation_used: &dyn Fn(&OpId) -> bool,
+    next_ordinal: u16,
+) -> Result<PolygonCutOutcome, CommandError> {
     if operation_used(&command.operation_id) {
         return Err(CommandError::new(
             ErrorCode::DuplicateId,
@@ -474,7 +568,7 @@ fn cut_member_by_part(
     let origin = start;
     let dot = |u: [f64; 3], v: [f64; 3]| u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
     // The tool normal in element coordinates, then in the member frame.
-    let normal = rotate_vector([0.0, 0.0, 1.0], tool.placement.orientation_xyzw);
+    let normal = tool.direction;
     let (du, dv, dw) = (
         dot(normal, basis[0]),
         dot(normal, basis[1]),
@@ -497,7 +591,7 @@ fn cut_member_by_part(
             dot(element, basis[2]),
         ]
     };
-    let axis_point_mm = resolve(tool.placement.translation_mm);
+    let axis_point_mm = resolve(tool.axis_point);
     // The hole frame in element coordinates: the member axis's projection onto the plane
     // perpendicular to the cut direction, and the direction cross it. Degenerate for a
     // purely axial direction, refused above.
@@ -526,12 +620,11 @@ fn cut_member_by_part(
     ];
     // The tool's contour mapped into the hole frame, relative to the axis point (the
     // replay resolves the axis point back and adds these very offsets).
-    let p0 = tool.placement.translation_mm;
+    let p0 = tool.axis_point;
     let mut polygon: Vec<[f64; 2]> = tool
-        .contour_points_mm
+        .contour
         .iter()
-        .map(|[x, y, _]| {
-            let world = local_to_world([*x, *y, 0.0], &tool.placement);
+        .map(|world| {
             let rel = [world[0] - p0[0], world[1] - p0[1], world[2] - p0[2]];
             [dot(rel, x_hat), dot(rel, y_hat)]
         })
@@ -569,7 +662,7 @@ fn cut_member_by_part(
             kind: crate::model::command::MemberHoleKind::PartCut,
             axis_point_mm,
             axis_direction: [du, dv, dw],
-            extent: crate::model::command::HoleExtent::Through,
+            extent: tool.extent,
             polygon_mm: polygon,
             owner: None,
         });
@@ -719,7 +812,7 @@ pub fn fit_end_to_part(
             CommandError::new(
                 ErrorCode::NotFound,
                 "tool_id",
-                "the tool is not a plate in the head revision",
+                "the tool is not a part in the head revision",
             )
         })?;
     if plate.filter(|p| p.id == command.tool_id).is_some() {
@@ -729,11 +822,46 @@ pub fn fit_end_to_part(
             "a part cannot be fitted to itself",
         ));
     }
-    // The target's extent midpoint decides the nearer tool face: a plate's contour centre at
-    // the mid of its authored thickness band (the phantom slab mid would flip the side
-    // decision for a bottom or middle plate — the tool side of the same audit item already
-    // reads its band, issue 569 items 6-9), a member's axis midpoint.
-    let target = match (plate, member) {
+    let (point_mm, normal, keep) = fit_plane(fit_reference(plate, member)?, tool)?;
+    let mut footprint = Footprint::for_update(command.target_id, false, false, true, false, None)?;
+    // The fit reads the tool's shape inputs: its faces decide the derived plane.
+    footprint = footprint.union(Footprint::from_entries(
+        &[Entry {
+            target: Target::Element(command.tool_id),
+            group: Group::ShapeInputs,
+        }],
+        &[],
+    )?)?;
+    append_plane_record(
+        command.target_id,
+        command.operation_id,
+        point_mm,
+        normal,
+        keep,
+        command.content_fingerprint()?,
+        plate,
+        member,
+        operation_used,
+        next_ordinal,
+    )
+    .map(|mut outcome| {
+        outcome.footprint = footprint;
+        outcome
+    })
+}
+
+/// The target of a fit as its placement, orientation and extent midpoint (target-local).
+type FitReference<'a> = Option<(&'a Placement, [f64; 4], [f64; 3])>;
+
+/// The target's extent midpoint, which decides the nearer tool face: a plate's contour centre
+/// at the mid of its authored thickness band (the phantom slab mid would flip the side
+/// decision for a bottom or middle plate — the tool side of the same audit item already reads
+/// its band, issue 569 items 6-9), a member's axis midpoint.
+fn fit_reference<'a>(
+    plate: Option<&'a AuthoredPlate>,
+    member: Option<&'a AuthoredMember>,
+) -> Result<FitReference<'a>, CommandError> {
+    Ok(match (plate, member) {
         (Some(authored), _) => {
             let (cx, cy) = bbox_center(authored.contour_points_mm.iter().map(|p| [p[0], p[1]]));
             let [low, high] = authored.local_z_band_mm();
@@ -768,32 +896,6 @@ pub fn fit_end_to_part(
             ))
         }
         _ => None,
-    };
-    let (point_mm, normal, keep) = fit_plane(target, tool)?;
-    let mut footprint = Footprint::for_update(command.target_id, false, false, true, false, None)?;
-    // The fit reads the tool's shape inputs: its faces decide the derived plane.
-    footprint = footprint.union(Footprint::from_entries(
-        &[Entry {
-            target: Target::Element(command.tool_id),
-            group: Group::ShapeInputs,
-        }],
-        &[],
-    )?)?;
-    append_plane_record(
-        command.target_id,
-        command.operation_id,
-        point_mm,
-        normal,
-        keep,
-        command.content_fingerprint()?,
-        plate,
-        member,
-        operation_used,
-        next_ordinal,
-    )
-    .map(|mut outcome| {
-        outcome.footprint = footprint;
-        outcome
     })
 }
 
@@ -893,6 +995,406 @@ fn tool_faces(tool: &AuthoredPlate) -> ([f64; 3], [f64; 3], [f64; 3]) {
             )
         }
     }
+}
+
+/// A straight beam or column used as the tool of a cut by part or a fit: its solid as a
+/// prism in world coordinates, built the way the member's own body is — the section outline
+/// around the shifted section origin at the solid's start face, extruded along `Z_m` over the
+/// solid length. Cavities are left out: a hollow tool cuts with its outer outline.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MemberTool {
+    id: ElementId,
+    /// The section origin on the solid's start face, world millimetres.
+    origin_mm: [f64; 3],
+    /// Unit `X_m`, `Y_m` and `Z_m` (the axis) in world coordinates.
+    basis: [[f64; 3]; 3],
+    /// Solid length along `Z_m` in millimetres.
+    length_mm: f64,
+    /// The outline's bounding box in the section plane: low and high corners.
+    bounds_mm: [[f64; 2]; 2],
+    /// The outer section outline in the section plane, millimetres.
+    outline_mm: Vec<[f64; 2]>,
+}
+
+impl MemberTool {
+    /// Builds the tool from the member and its resolved profile. A curved member or a
+    /// polybeam is refused: its solid is no straight prism.
+    pub fn new(member: &AuthoredMember, profile: &ProfileInfo) -> Result<Self, CommandError> {
+        let unsupported = |message: &'static str| {
+            CommandError::new(ErrorCode::UnsupportedGeometry, "tool_id", message)
+        };
+        if member.curved || member.axis_points_mm.len() != 2 {
+            return Err(unsupported(
+                "a curved member or polybeam cannot be a tool; use a straight member or a plate",
+            ));
+        }
+        let (Some(start), Some(end)) =
+            (member.axis_points_mm.first(), member.axis_points_mm.last())
+        else {
+            return Err(unsupported("the tool member has no axis ends"));
+        };
+        let outline_mm: Vec<[f64; 2]> = match profile {
+            ProfileInfo::Rectangle {
+                width_mm,
+                height_mm,
+                ..
+            } => {
+                let (hx, hy) = (width_mm / 2.0, height_mm / 2.0);
+                vec![[-hx, -hy], [hx, -hy], [hx, hy], [-hx, hy]]
+            }
+            ProfileInfo::Section { shape, .. } => crate::kernel::section::outline(
+                shape,
+                crate::kernel::section::Representation::Detailed,
+            )
+            .map_err(|_| unsupported("the tool's section outline could not be built"))?
+            .outer
+            .iter()
+            .map(|p| [p.x, p.y])
+            .collect(),
+        };
+        let mut lo = [f64::INFINITY; 2];
+        let mut hi = [f64::NEG_INFINITY; 2];
+        for [u, v] in &outline_mm {
+            lo = [lo[0].min(*u), lo[1].min(*v)];
+            hi = [hi[0].max(*u), hi[1].max(*v)];
+        }
+        let (width, height) = (hi[0] - lo[0], hi[1] - lo[1]);
+        if !(width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0) {
+            return Err(unsupported("the tool's section outline is empty"));
+        }
+        let point = |p: &[f64; 3]| beamcraft_geom::Point3::new(p[0], p[1], p[2]);
+        let frame = beamcraft_geom::frame::MemberFrame::new(
+            point(start),
+            point(end),
+            width,
+            height,
+            member.roll_rad,
+        )
+        .map_err(|_| unsupported("the tool member's frame could not be built"))?;
+        let axis_length = frame.scale().axis_length_mm();
+        let frame = frame.frame();
+        let vector = |v: &beamcraft_geom::Vec3| [v.x(), v.y(), v.z()];
+        let local = [vector(&frame.x()), vector(&frame.y()), vector(&frame.z())];
+        let section = member.section_placement.unwrap_or_default();
+        let shift = [
+            (local[2], section.start_offset_mm),
+            (
+                local[0],
+                section.plane.half_shift_mm(width) + section.plane_offset_mm,
+            ),
+            (
+                local[1],
+                section.depth.half_shift_mm(height) + section.depth_offset_mm,
+            ),
+        ];
+        let mut origin = *start;
+        for (axis, mm) in shift {
+            origin = [
+                origin[0] + axis[0] * mm,
+                origin[1] + axis[1] * mm,
+                origin[2] + axis[2] * mm,
+            ];
+        }
+        let length_mm = axis_length - section.start_offset_mm + section.end_offset_mm;
+        if !(length_mm.is_finite() && length_mm > 0.0) {
+            return Err(unsupported("the tool member has no length"));
+        }
+        let rotation = member.placement.orientation_xyzw;
+        let tool = Self {
+            id: member.id,
+            origin_mm: local_to_world(origin, &member.placement),
+            basis: local.map(|axis| rotate_vector(axis, rotation)),
+            length_mm,
+            bounds_mm: [lo, hi],
+            outline_mm,
+        };
+        if tool
+            .origin_mm
+            .iter()
+            .chain(tool.basis.iter().flatten())
+            .any(|v| !v.is_finite())
+        {
+            return Err(CommandError::new(
+                ErrorCode::NonFiniteNumber,
+                "tool_id",
+                "value is not finite",
+            ));
+        }
+        Ok(tool)
+    }
+
+    /// The tool member's id.
+    pub const fn id(&self) -> ElementId {
+        self.id
+    }
+
+    /// A point of the section plane `(u, v)` carried `s` millimetres along the axis, in world.
+    fn world(&self, [u, v]: [f64; 2], s: f64) -> [f64; 3] {
+        let [x, y, z] = self.basis;
+        std::array::from_fn(|i| {
+            self.origin_mm.get(i).copied().unwrap_or(0.0)
+                + x.get(i).copied().unwrap_or(0.0) * u
+                + y.get(i).copied().unwrap_or(0.0) * v
+                + z.get(i).copied().unwrap_or(0.0) * s
+        })
+    }
+}
+
+/// Applies `CutByPart` with a straight beam or column as the tool: its section prism over the
+/// tool's own length cuts the target. A member target takes a ranged member `part_cut` record
+/// along the tool axis (a range ending inside material is the kernel's blind-cut refusal); a
+/// plate target takes a plate `part_cut` record whose prism the tool must carry past both
+/// faces. A tool running along a member target's axis is refused, as for a plate tool.
+pub fn cut_by_member(
+    command: &CutByPart,
+    plate: Option<&AuthoredPlate>,
+    member: Option<&AuthoredMember>,
+    tool: &MemberTool,
+    operation_used: &dyn Fn(&OpId) -> bool,
+    next_ordinal: u16,
+) -> Result<PolygonCutOutcome, CommandError> {
+    command.validate_arguments()?;
+    if tool.id != command.tool_id {
+        return Err(CommandError::new(
+            ErrorCode::NotFound,
+            "tool_id",
+            "the tool is not in the head revision",
+        ));
+    }
+    if tool.id == command.target_id {
+        return Err(CommandError::new(
+            ErrorCode::InvalidArgument,
+            "tool_id",
+            "a part cannot cut with itself",
+        ));
+    }
+    if let Some(head) = member.filter(|head| head.id == command.target_id) {
+        let contour: Vec<[f64; 3]> = tool
+            .outline_mm
+            .iter()
+            .map(|p| tool.world(*p, 0.0))
+            .collect();
+        return member_part_cut(
+            command,
+            head,
+            PrismTool {
+                id: tool.id,
+                direction: tool.basis[2],
+                axis_point: tool.origin_mm,
+                contour: &contour,
+                extent: crate::model::command::HoleExtent::Range {
+                    from_mm: 0.0,
+                    to_mm: tool.length_mm,
+                },
+            },
+            operation_used,
+            next_ordinal,
+        );
+    }
+    let head = found_plate(plate, member, command.target_id)?;
+    let (polygon, axis, crosses) = member_tool_prism(head, tool)?;
+    if !crosses {
+        return Err(CommandError::new(
+            ErrorCode::UnsupportedGeometry,
+            "tool_id",
+            "the tool does not cross the target",
+        ));
+    }
+    let (authored, ordinal, footprint) = admit_through_polygon(
+        head,
+        command.operation_id,
+        polygon,
+        HoleKind::PartCut,
+        axis,
+        Some(command.tool_id),
+        operation_used,
+        next_ordinal,
+    )?;
+    Ok(PolygonCutOutcome {
+        authored: AuthoredPart::Plate(authored),
+        ordinal,
+        footprint,
+        fingerprint: command.content_fingerprint()?,
+    })
+}
+
+/// A member tool's prism mapped into a target plate's frame, as [`tool_prism`] maps a plate's:
+/// the clockwise outline projected along the tool axis onto the target's `z = 0`, the unit
+/// axis with a positive z part, and whether every prism line carries tool material past both
+/// faces of the target's band.
+fn member_tool_prism(
+    target: &AuthoredPlate,
+    tool: &MemberTool,
+) -> Result<MappedPrism, CommandError> {
+    let along = rotate_vector(
+        tool.basis[2],
+        quat_conjugate(target.placement.orientation_xyzw),
+    );
+    let axis = if along[2] < 0.0 {
+        [-along[0], -along[1], -along[2]]
+    } else {
+        along
+    };
+    let dz = axis[2];
+    if !dz.is_finite() || dz.abs() <= 1e-6 {
+        return Err(CommandError::new(
+            ErrorCode::UnsupportedGeometry,
+            "tool_id",
+            "the tool's prism never crosses the target's faces",
+        ));
+    }
+    let [low, high] = target.local_z_band_mm();
+    let reach = tool.length_mm * along[2];
+    let mut crosses = true;
+    let mut polygon = Vec::with_capacity(tool.outline_mm.len());
+    for p in &tool.outline_mm {
+        let local = world_to_local(tool.world(*p, 0.0), &target.placement);
+        let (z0, z1) = (local[2], local[2] + reach);
+        crosses &= z0.min(z1) < low - TOOL_REACH_MM && z0.max(z1) > high + TOOL_REACH_MM;
+        let t = local[2] / dz;
+        polygon.push([local[0] - t * axis[0], local[1] - t * axis[1]]);
+    }
+    if polygon.len() > CONTOUR_POINT_CAP {
+        return Err(CommandError::new(
+            ErrorCode::LimitExceeded,
+            "tool_id",
+            "the tool contour exceeds the point cap",
+        )
+        .with_rule("DV-LIM-001"));
+    }
+    let mut area2 = 0.0f64;
+    for (p, q) in polygon.iter().zip(polygon.iter().cycle().skip(1)) {
+        area2 += p[0] * q[1] - q[0] * p[1];
+    }
+    if !area2.is_finite() {
+        return Err(CommandError::new(
+            ErrorCode::NonFiniteNumber,
+            "tool_id",
+            "value is not finite",
+        )
+        .with_rule("DV-ATTR-003"));
+    }
+    if area2 > 0.0 {
+        polygon.reverse();
+    }
+    Ok((polygon, axis, crosses))
+}
+
+/// Applies `FitEndToPart` with a straight beam or column as the tool: the target is trimmed
+/// flush with the side face of the tool's section box that faces the target's extent
+/// midpoint (a beam end against a column flange), keeping the midpoint's side. A midpoint
+/// inside the tool's section box names no face and is refused.
+pub fn fit_end_to_member(
+    command: &FitEndToPart,
+    plate: Option<&AuthoredPlate>,
+    member: Option<&AuthoredMember>,
+    tool: &MemberTool,
+    operation_used: &dyn Fn(&OpId) -> bool,
+    next_ordinal: u16,
+) -> Result<CutByPlaneOutcome, CommandError> {
+    command.validate_arguments()?;
+    if plate.filter(|p| p.id == command.target_id).is_none()
+        && member.filter(|m| m.id == command.target_id).is_none()
+    {
+        return Err(CommandError::new(
+            ErrorCode::NotFound,
+            "target_id",
+            "the element is not in the head revision",
+        ));
+    }
+    if tool.id != command.tool_id {
+        return Err(CommandError::new(
+            ErrorCode::NotFound,
+            "tool_id",
+            "the tool is not in the head revision",
+        ));
+    }
+    if tool.id == command.target_id {
+        return Err(CommandError::new(
+            ErrorCode::InvalidArgument,
+            "tool_id",
+            "a part cannot be fitted to itself",
+        ));
+    }
+    let (point_mm, normal, keep) = member_fit_plane(fit_reference(plate, member)?, tool)?;
+    let mut footprint = Footprint::for_update(command.target_id, false, false, true, false, None)?;
+    footprint = footprint.union(Footprint::from_entries(
+        &[Entry {
+            target: Target::Element(command.tool_id),
+            group: Group::ShapeInputs,
+        }],
+        &[],
+    )?)?;
+    append_plane_record(
+        command.target_id,
+        command.operation_id,
+        point_mm,
+        normal,
+        keep,
+        command.content_fingerprint()?,
+        plate,
+        member,
+        operation_used,
+        next_ordinal,
+    )
+    .map(|mut outcome| {
+        outcome.footprint = footprint;
+        outcome
+    })
+}
+
+/// The side face of a member tool's section box facing the target's extent midpoint, in
+/// target-local coordinates, with the outward normal and the midpoint's side kept.
+fn member_fit_plane(
+    target: Option<(&Placement, [f64; 4], [f64; 3])>,
+    tool: &MemberTool,
+) -> Result<([f64; 3], [f64; 3], KeepSide), CommandError> {
+    let (target_placement, target_orientation, reference) = target.ok_or_else(|| {
+        CommandError::new(
+            ErrorCode::NotFound,
+            "target_id",
+            "the element is not in the head revision",
+        )
+    })?;
+    let reference_world = local_to_world(reference, target_placement);
+    let dot = |u: [f64; 3], v: [f64; 3]| u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
+    let rel = [
+        reference_world[0] - tool.origin_mm[0],
+        reference_world[1] - tool.origin_mm[1],
+        reference_world[2] - tool.origin_mm[2],
+    ];
+    let [x, y, _] = tool.basis;
+    let (u, v) = (dot(rel, x), dot(rel, y));
+    let [[u_lo, v_lo], [u_hi, v_hi]] = tool.bounds_mm;
+    let negate = |a: [f64; 3]| [-a[0], -a[1], -a[2]];
+    // Each side face: its section-plane point, its outward normal and the midpoint's
+    // outward distance from it.
+    let faces = [
+        ([u_hi, 0.0], x, u - u_hi),
+        ([u_lo, 0.0], negate(x), u_lo - u),
+        ([0.0, v_hi], y, v - v_hi),
+        ([0.0, v_lo], negate(y), v_lo - v),
+    ];
+    let Some((at, normal_world, distance)) = faces.into_iter().max_by(|a, b| a.2.total_cmp(&b.2))
+    else {
+        return Err(CommandError::new(
+            ErrorCode::UnsupportedGeometry,
+            "tool_id",
+            "the tool has no side face",
+        ));
+    };
+    if !(distance.is_finite() && distance > 0.0) {
+        return Err(CommandError::new(
+            ErrorCode::UnsupportedGeometry,
+            "target_id",
+            "the target's midpoint lies inside the tool's section; no face to fit to",
+        ));
+    }
+    Ok((
+        world_to_local(tool.world(at, 0.0), target_placement),
+        rotate_vector(normal_world, quat_conjugate(target_orientation)),
+        KeepSide::Positive,
+    ))
 }
 
 /// The centre of the axis-aligned bounding box of the given planar points.
@@ -1110,6 +1612,19 @@ pub fn split_part(
             };
             (AuthoredPart::Plate(kept), AuthoredPart::Plate(created))
         }
+        crate::engine::cut::Found::Member(authored)
+            if let Some(halves) = split_member_axis(authored, &kept_record) =>
+        {
+            let (mut kept, mut created) = halves.members;
+            if halves.oblique {
+                kept.cuts.push(kept_record);
+                created.cuts.push(other_record);
+            }
+            created.cuts = copied_records(&created.cuts, &command.new_id)?;
+            created.id = command.new_id;
+            created.name = command.new_name.clone();
+            (AuthoredPart::Member(kept), AuthoredPart::Member(created))
+        }
         crate::engine::cut::Found::Member(authored) => {
             let mut other_cuts = copied_records(&authored.cuts, &command.new_id)?;
             other_cuts.extend(copied_records(
@@ -1150,6 +1665,120 @@ pub fn split_part(
         ordinal,
         footprint,
         fingerprint: command.content_fingerprint()?,
+    })
+}
+
+/// The two halves of a straight member split by a plane that crosses its axis: the kept half
+/// and the other one, each with its own axis ending where the plane meets the axis, so their
+/// start and end points are those of the new parts.
+struct MemberHalves {
+    /// The kept half, then the other half (still under the target's identity and name).
+    members: (AuthoredMember, AuthoredMember),
+    /// Whether the plane leans off the section plane. Then each solid still reaches the far
+    /// end of the old one through its end offset and takes the split record as a plane cut,
+    /// so the body is exactly the old half; a square split needs neither.
+    oblique: bool,
+}
+
+/// Splits the axis of a straight member at `record`'s plane, or `None` when the member keeps
+/// its whole axis on both halves (a polybeam, a curved or grid-bound member, or a plane that
+/// does not cross the axis between its ends): then both halves are the old member cut.
+///
+/// A square split hands each half the records that lie on its side: a plane cut by where its
+/// plane meets the axis and a member hole by its axis point. A hole the split runs through is
+/// left to both halves, whose replay refuses it. The half that starts at the split point has
+/// its hole records moved back along the axis by the length it lost.
+fn split_member_axis(authored: &AuthoredMember, record: &CutRecord) -> Option<MemberHalves> {
+    if authored.curved || authored.follow.is_some() {
+        return None;
+    }
+    let [start, end] = authored.axis_points_mm.as_slice() else {
+        return None;
+    };
+    let (start, end) = (*start, *end);
+    let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let axis = sub(end, start);
+    let length = dot(axis, axis).sqrt();
+    let normal_length = dot(record.normal, record.normal).sqrt();
+    if !(length > 0.0 && normal_length > 0.0) {
+        return None;
+    }
+    let direction = axis.map(|x| x / length);
+    let normal = record.normal.map(|x| x / normal_length);
+    let along = dot(direction, normal);
+    if along.abs() < 1e-6 {
+        return None;
+    }
+    // Where the plane meets the axis, as a distance from the start.
+    let at = dot(sub(record.point_mm, start), normal) / along;
+    if !(at.is_finite() && at > 1e-3 && at < length - 1e-3) {
+        return None;
+    }
+    let split_point = [
+        start[0] + direction[0] * at,
+        start[1] + direction[1] * at,
+        start[2] + direction[2] * at,
+    ];
+    // Square within a part in a million: the plane is the section plane.
+    let oblique = along.abs() < 1.0 - 1e-6;
+    let placement = authored.section_placement.unwrap_or_default();
+    let mut head = authored.clone();
+    head.axis_points_mm = vec![start, split_point];
+    let mut tail = authored.clone();
+    tail.axis_points_mm = vec![split_point, end];
+    if oblique {
+        // Each solid reaches the old far end, so the plane cut leaves exactly the old half.
+        head.section_placement = Some(crate::model::command::SectionPlacement {
+            end_offset_mm: placement.end_offset_mm + (length - at),
+            ..placement
+        });
+        tail.section_placement = Some(crate::model::command::SectionPlacement {
+            start_offset_mm: placement.start_offset_mm - at,
+            ..placement
+        });
+    } else {
+        // The new ends are square and sit on the axis: an offset of the old ends stays with
+        // the half that keeps that end.
+        head.section_placement = Some(crate::model::command::SectionPlacement {
+            end_offset_mm: 0.0,
+            ..placement
+        })
+        .filter(|placement| !placement.is_default());
+        tail.section_placement = Some(crate::model::command::SectionPlacement {
+            start_offset_mm: 0.0,
+            ..placement
+        })
+        .filter(|placement| !placement.is_default());
+        // The records on each side, by where they meet the axis.
+        let meets = |cut: &CutRecord| -> Option<f64> {
+            let n = dot(cut.normal, cut.normal).sqrt();
+            let along = dot(direction, cut.normal.map(|x| x / n));
+            (n > 0.0 && along.abs() >= 1e-6)
+                .then(|| dot(sub(cut.point_mm, start), cut.normal.map(|x| x / n)) / along)
+        };
+        head.cuts.retain(|cut| meets(cut).is_none_or(|t| t < at));
+        tail.cuts.retain(|cut| meets(cut).is_none_or(|t| t > at));
+        let axial = |hole: &crate::model::command::MemberHoleRecord| hole.axis_point_mm[2];
+        head.hole_records.retain(|hole| axial(hole) < at);
+        tail.hole_records.retain(|hole| axial(hole) > at);
+    }
+    for hole in &mut tail.hole_records {
+        hole.axis_point_mm[2] -= at;
+    }
+    // The kept half is the one on the kept side of the plane.
+    let start_side = dot(sub(start, record.point_mm), normal);
+    let start_kept = match record.keep {
+        KeepSide::Positive => start_side > 0.0,
+        KeepSide::Negative => start_side < 0.0,
+    };
+    Some(MemberHalves {
+        members: if start_kept {
+            (head, tail)
+        } else {
+            (tail, head)
+        },
+        oblique,
     })
 }
 
@@ -1350,6 +1979,251 @@ pub fn combine_parts(
     let footprint = Footprint::for_update(command.survivor_id, false, false, true, true, None)?
         .union(Footprint::for_delete(command.consumed_id)?)?;
     Ok(CombineOutcome {
+        survivor: next,
+        footprint,
+        fingerprint: command.content_fingerprint()?,
+    })
+}
+
+/// A polygon picked in the view, mapped into a cut target's frame: the clockwise polygon and,
+/// for a member, the axis point and direction of the member form of `CutByPolygon`.
+pub type PolygonInTarget = (Vec<[f64; 2]>, Option<([f64; 3], [f64; 3])>);
+
+/// Maps a polygon given in the target's element coordinates, cut along `axis` (element
+/// coordinates, the view direction), into the frame `CutByPolygon` takes: for a plate the
+/// polygon projected along the axis onto the plate plane `z = 0`; for a member the member
+/// frame's axis point (the first polygon point), the axis direction in the section plane and
+/// the polygon in the hole frame. A view along the plate plane or along the member axis names
+/// no cut and is refused.
+pub fn polygon_in_target(
+    plate: Option<&AuthoredPlate>,
+    member: Option<&AuthoredMember>,
+    points: &[[f64; 3]],
+    axis: [f64; 3],
+) -> Result<PolygonInTarget, CommandError> {
+    let refuse = |message| CommandError::new(ErrorCode::UnsupportedGeometry, "polygon_mm", message);
+    let dot = |u: [f64; 3], v: [f64; 3]| u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
+    if points.len() < 3 {
+        return Err(CommandError::new(
+            ErrorCode::InvalidArgument,
+            "polygon_mm",
+            "a polygon needs at least three points",
+        ));
+    }
+    let clockwise = |mut polygon: Vec<[f64; 2]>| {
+        let area: f64 = polygon
+            .iter()
+            .zip(polygon.iter().cycle().skip(1))
+            .map(|(p, q)| p[0] * q[1] - q[0] * p[1])
+            .sum();
+        if area > 0.0 {
+            polygon.reverse();
+        }
+        polygon
+    };
+    let length = dot(axis, axis).sqrt();
+    if !(length.is_finite() && length > 0.0) {
+        return Err(refuse("the view direction is not usable"));
+    }
+    let axis = axis.map(|v| v / length);
+    if plate.is_some() {
+        if axis[2].abs() < 0.2 {
+            return Err(refuse(
+                "look at the plate face, not along the plate, to cut it",
+            ));
+        }
+        let polygon = points
+            .iter()
+            .map(|p| {
+                let t = p[2] / axis[2];
+                [p[0] - axis[0] * t, p[1] - axis[1] * t]
+            })
+            .collect();
+        return Ok((clockwise(polygon), None));
+    }
+    let head = member.ok_or_else(|| {
+        CommandError::new(
+            ErrorCode::NotFound,
+            "target_id",
+            "the element is not in the head revision",
+        )
+    })?;
+    let (Some(start), Some(end)) = (head.axis_points_mm.first(), head.axis_points_mm.get(1)) else {
+        return Err(refuse("member frame could not be built"));
+    };
+    let frame = beamcraft_geom::frame::MemberFrame::new(
+        beamcraft_geom::Point3::new(start[0], start[1], start[2]),
+        beamcraft_geom::Point3::new(end[0], end[1], end[2]),
+        1.0,
+        1.0,
+        head.roll_rad,
+    )
+    .map_err(|_| refuse("member frame could not be built"))?
+    .frame();
+    let row = |v: &beamcraft_geom::Vec3| [v.x(), v.y(), v.z()];
+    let basis = [row(&frame.x()), row(&frame.y()), row(&frame.z())];
+    let (du, dv) = (dot(axis, basis[0]), dot(axis, basis[1]));
+    let transverse = (du * du + dv * dv).sqrt();
+    if transverse < 0.2 {
+        return Err(refuse("look across the member, not along it, to cut it"));
+    }
+    let direction = [du / transverse, dv / transverse, 0.0];
+    let resolve = |p: [f64; 3]| {
+        let e = [p[0] - start[0], p[1] - start[1], p[2] - start[2]];
+        [dot(e, basis[0]), dot(e, basis[1]), dot(e, basis[2])]
+    };
+    let origin = resolve(*points.first().ok_or_else(|| refuse("no points"))?);
+    // The hole frame: x along the member axis, y = direction x axis = (dv, -du, 0).
+    let polygon = points
+        .iter()
+        .map(|p| {
+            let q = resolve(*p);
+            let rel = [q[0] - origin[0], q[1] - origin[1], q[2] - origin[2]];
+            [rel[2], rel[0] * direction[1] - rel[1] * direction[0]]
+        })
+        .collect();
+    Ok((clockwise(polygon), Some((origin, direction))))
+}
+
+/// Everything one accepted plate `CombineParts` produces for the adapter.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlateCombineOutcome {
+    /// The survivor's authored state, its contour the union of the two outlines.
+    pub survivor: AuthoredPlate,
+    /// Declared read and write sets.
+    pub footprint: Footprint,
+    /// Digest of the typed arguments, for replay and reuse decisions.
+    pub fingerprint: ContentDigest,
+}
+
+/// Applies `CombineParts` to two plates: the survivor's contour becomes the union of the two
+/// outlines and the consumed plate is deleted. The plates need the same thickness, thickness
+/// side and material, and must lie in one plane facing the same way with outlines that overlap
+/// or share an edge. The consumed plate may carry no holes, cuts, corner treatments or bends
+/// (they would be lost), and neither plate may be bent; the survivor keeps its own holes and
+/// cuts but no corner treatments, which name contour vertices by position.
+pub fn combine_plates(
+    command: &CombineParts,
+    survivor: Option<&AuthoredPlate>,
+    consumed: Option<&AuthoredPlate>,
+    operation_used: &dyn Fn(&OpId) -> bool,
+) -> Result<PlateCombineOutcome, CommandError> {
+    command.validate_arguments()?;
+    let refuse = |code, message| Err(CommandError::new(code, "consumed_id", message));
+    if operation_used(&command.operation_id) {
+        return Err(CommandError::new(
+            ErrorCode::DuplicateId,
+            "operation_id",
+            "operation record id is already owned",
+        ));
+    }
+    let head = survivor
+        .filter(|authored| authored.id == command.survivor_id)
+        .ok_or_else(|| {
+            CommandError::new(
+                ErrorCode::NotFound,
+                "survivor_id",
+                "the element is not in the head revision",
+            )
+        })?;
+    let other = consumed
+        .filter(|authored| authored.id == command.consumed_id)
+        .ok_or_else(|| {
+            CommandError::new(
+                ErrorCode::NotFound,
+                "consumed_id",
+                "the plate is not in the head revision",
+            )
+        })?;
+    if head.thickness_mm != other.thickness_mm {
+        return refuse(
+            ErrorCode::InvalidArgument,
+            "the two plates have different thicknesses",
+        );
+    }
+    if head.thickness_side != other.thickness_side {
+        return refuse(
+            ErrorCode::InvalidArgument,
+            "the two plates have different thickness sides",
+        );
+    }
+    if head.material != other.material {
+        return refuse(
+            ErrorCode::InvalidArgument,
+            "the two plates have different materials",
+        );
+    }
+    if !head.bends.is_empty() || !other.bends.is_empty() {
+        return refuse(
+            ErrorCode::UnsupportedGeometry,
+            "a bent plate cannot be combined",
+        );
+    }
+    if !head.corners.is_empty() || !other.corners.is_empty() {
+        return refuse(
+            ErrorCode::UnsupportedGeometry,
+            "a plate with corner treatments cannot be combined; remove them first",
+        );
+    }
+    if !other.holes_mm.is_empty() || !other.hole_records.is_empty() || !other.cuts.is_empty() {
+        return refuse(
+            ErrorCode::InvalidArgument,
+            "the consumed plate has holes or cuts, which would be lost",
+        );
+    }
+    if head.contour_points_mm.iter().any(|p| p[2] != 0.0) {
+        return refuse(
+            ErrorCode::UnsupportedGeometry,
+            "only a plate whose contour lies in its own plane z = 0 can be combined",
+        );
+    }
+    let up = |placement: &Placement| rotate_vector([0.0, 0.0, 1.0], placement.orientation_xyzw);
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    if dot(up(&head.placement), up(&other.placement)) < 1.0 - 1e-9 {
+        return refuse(
+            ErrorCode::InvalidArgument,
+            "the two plates do not lie in one plane facing the same way",
+        );
+    }
+    let [x, y, z, w] = head.placement.orientation_xyzw;
+    let inverse = [-x, -y, -z, w];
+    let mut mapped: Vec<[f64; 2]> = Vec::with_capacity(other.contour_points_mm.len());
+    for point in &other.contour_points_mm {
+        let world = local_to_world(*point, &other.placement);
+        let local = rotate_vector(sub(world, head.placement.translation_mm), inverse);
+        if local[2].abs() > 1e-6 {
+            return refuse(
+                ErrorCode::InvalidArgument,
+                "the two plates do not lie in one plane facing the same way",
+            );
+        }
+        mapped.push([local[0], local[1]]);
+    }
+    let own: Vec<[f64; 2]> = head
+        .contour_points_mm
+        .iter()
+        .map(|p| [p[0], p[1]])
+        .collect();
+    let outline = crate::engine::plate_union::union(&own, &mapped).ok_or_else(|| {
+        CommandError::new(
+            ErrorCode::InvalidArgument,
+            "consumed_id",
+            "the two plates must overlap or share an edge, and together make one outline",
+        )
+    })?;
+    if outline.len() > CONTOUR_POINT_CAP {
+        return Err(CommandError::new(
+            ErrorCode::LimitExceeded,
+            "contour_points_mm",
+            "the combined outline has too many points",
+        ));
+    }
+    let mut next = head.clone();
+    next.contour_points_mm = outline.iter().map(|[x, y]| [*x, *y, 0.0]).collect();
+    let footprint = Footprint::for_update(command.survivor_id, false, false, true, false, None)?
+        .union(Footprint::for_delete(command.consumed_id)?)?;
+    Ok(PlateCombineOutcome {
         survivor: next,
         footprint,
         fingerprint: command.content_fingerprint()?,
@@ -1610,7 +2484,7 @@ mod tests {
                 .ordinal,
             1
         );
-        // A polygon crossing the outline is refused by the replay, leaving nothing written.
+        // A polygon crossing the outline notches the plate edge (a convex subtraction).
         let crossing = CutByPolygon {
             operation_id: op(203),
             polygon_mm: square(900.0, 100.0, 200.0),
@@ -1620,7 +2494,8 @@ mod tests {
         let AuthoredPart::Plate(attempted) = attempted.authored else {
             panic!("expected the plate target");
         };
-        assert!(evaluate_plate(&attempted).is_err());
+        let notched = evaluate_plate(&attempted).unwrap();
+        assert!(notched.quantities().volume_mm3 < 5_000_000.0);
         // The plate form on a plate refuses the member frame fields, both together.
         let plate_frame = CutByPolygon {
             axis_point_mm: Some([0.0; 3]),
@@ -2162,6 +3037,159 @@ mod tests {
                 .unwrap_err()
                 .code,
             ErrorCode::InvalidArgument
+        );
+    }
+
+    /// A square rectangle profile for the member-tool tests.
+    fn square_profile(side: f64) -> ProfileInfo {
+        ProfileInfo::Rectangle {
+            width_mm: side,
+            height_mm: side,
+            declared_area_mm2: None,
+        }
+    }
+
+    /// A 300 x 300 beam along +X over 0..3000 and a 100 x 100 column standing through it.
+    fn beam_and_column(column_x: f64) -> (AuthoredMember, AuthoredMember) {
+        let beam = member(6, 3000.0, [0.0; 3], digest(b"beam"));
+        let column = AuthoredMember {
+            kind: crate::model::command::MemberKind::Column,
+            axis_points_mm: vec![[column_x, 0.0, -1000.0], [column_x, 0.0, 1000.0]],
+            ..member(7, 2000.0, [0.0; 3], digest(b"column"))
+        };
+        (beam, column)
+    }
+
+    #[test]
+    fn a_column_cuts_its_section_out_of_a_beam() {
+        let (beam, column) = beam_and_column(1500.0);
+        let tool = MemberTool::new(&column, &square_profile(100.0)).unwrap();
+        let command = CutByPart {
+            target_id: id(6),
+            operation_id: op(231),
+            tool_id: id(7),
+        };
+        let outcome = cut_by_member(&command, None, Some(&beam), &tool, &none, 0).unwrap();
+        let AuthoredPart::Member(cut) = &outcome.authored else {
+            panic!("a member target keeps a member state");
+        };
+        let [record] = cut.hole_records.as_slice() else {
+            panic!("expected one part cut record");
+        };
+        assert_eq!(record.kind, crate::model::command::MemberHoleKind::PartCut);
+        // The column's 100 x 100 section goes through the beam's full 300 mm depth.
+        let body = crate::engine::member::evaluate_member(cut, square_profile(300.0)).unwrap();
+        let gross = 300.0 * 300.0 * 3000.0;
+        assert!(
+            (body.volume_mm3 - (gross - 100.0 * 100.0 * 300.0)).abs() <= 1.0,
+            "volume {}",
+            body.volume_mm3
+        );
+        // The tool's read is declared, and a column running along the beam is refused.
+        assert!(
+            outcome
+                .footprint
+                .reads()
+                .iter()
+                .any(|e| e.target == Target::Element(id(7)))
+        );
+        let along = AuthoredMember {
+            axis_points_mm: vec![[-500.0, 0.0, 0.0], [3500.0, 0.0, 0.0]],
+            ..column.clone()
+        };
+        let along = MemberTool::new(&along, &square_profile(100.0)).unwrap();
+        assert_eq!(
+            cut_by_member(&command, None, Some(&beam), &along, &none, 0)
+                .unwrap_err()
+                .code,
+            ErrorCode::UnsupportedGeometry
+        );
+        // A part never cuts itself.
+        let itself = CutByPart {
+            tool_id: id(6),
+            ..command
+        };
+        let beam_tool = MemberTool::new(&beam, &square_profile(300.0)).unwrap();
+        assert_eq!(
+            cut_by_member(&itself, None, Some(&beam), &beam_tool, &none, 0)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidArgument
+        );
+    }
+
+    #[test]
+    fn a_beam_end_fits_to_the_facing_side_of_a_column() {
+        let (beam, column) = beam_and_column(3000.0);
+        let tool = MemberTool::new(&column, &square_profile(200.0)).unwrap();
+        let command = FitEndToPart {
+            target_id: id(6),
+            operation_id: op(232),
+            tool_id: id(7),
+        };
+        let outcome = fit_end_to_member(&command, None, Some(&beam), &tool, &none, 0).unwrap();
+        let CutTarget::Member(fitted) = &outcome.target else {
+            panic!("expected the member target");
+        };
+        let [record] = fitted.cuts.as_slice() else {
+            panic!("expected one cut record");
+        };
+        // The column face toward the beam is x = 2900; the beam's side is kept.
+        let body = crate::engine::member::evaluate_member(fitted, square_profile(300.0)).unwrap();
+        assert!(
+            (body.volume_mm3 - 300.0 * 300.0 * 2900.0).abs() <= 1.0,
+            "volume {} record {record:?}",
+            body.volume_mm3
+        );
+        // A beam whose midpoint lies inside the column's section names no face.
+        let (beam, column) = beam_and_column(1500.0);
+        let tool = MemberTool::new(&column, &square_profile(200.0)).unwrap();
+        assert_eq!(
+            fit_end_to_member(&command, None, Some(&beam), &tool, &none, 0)
+                .unwrap_err()
+                .code,
+            ErrorCode::UnsupportedGeometry
+        );
+    }
+
+    #[test]
+    fn a_column_cuts_a_plate_it_passes_through() {
+        let source = plate();
+        // The test plate is 1000 x 500 x 10 at the origin; a 20 x 20 column stands through it.
+        let column = AuthoredMember {
+            kind: crate::model::command::MemberKind::Column,
+            axis_points_mm: vec![[50.0, 25.0, -100.0], [50.0, 25.0, 100.0]],
+            ..member(7, 200.0, [0.0; 3], digest(b"column"))
+        };
+        let tool = MemberTool::new(&column, &square_profile(20.0)).unwrap();
+        let command = CutByPart {
+            target_id: id(5),
+            operation_id: op(233),
+            tool_id: id(7),
+        };
+        let gross = evaluate_plate(&source).unwrap().quantities().volume_mm3;
+        let outcome = cut_by_member(&command, Some(&source), None, &tool, &none, 0).unwrap();
+        let AuthoredPart::Plate(cut) = &outcome.authored else {
+            panic!("a plate target keeps a plate state");
+        };
+        let thickness = source.thickness_mm;
+        let body = evaluate_plate(cut).unwrap();
+        assert!(
+            (body.quantities().volume_mm3 - (gross - 20.0 * 20.0 * thickness)).abs() <= 1e-6,
+            "volume {}",
+            body.quantities().volume_mm3
+        );
+        // A column that stops short of the plate does not cross it.
+        let short = AuthoredMember {
+            axis_points_mm: vec![[50.0, 25.0, 100.0], [50.0, 25.0, 300.0]],
+            ..column
+        };
+        let short = MemberTool::new(&short, &square_profile(20.0)).unwrap();
+        assert_eq!(
+            cut_by_member(&command, Some(&source), None, &short, &none, 0)
+                .unwrap_err()
+                .code,
+            ErrorCode::UnsupportedGeometry
         );
     }
 }

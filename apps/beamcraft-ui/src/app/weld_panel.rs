@@ -198,11 +198,24 @@ impl App {
                 }
                 *slot = Some(id);
                 self.weld.note = None;
+                // Both parts are all a weld needs: it is made at once.
+                if self.weld.main.is_some() && self.weld.secondary.is_some() {
+                    self.start_weld_commit();
+                }
             }
             Ok(None) => {
                 self.weld.note = Some(Err("No part was hit; aim at a model face.".into()));
             }
             Err(error) => self.weld.note = Some(Err(error.to_string())),
+        }
+    }
+
+    /// What the weld tool waits for next, for the status bar.
+    pub(crate) fn weld_prompt(&self) -> &'static str {
+        if self.weld.main.is_none() {
+            "Click the main part."
+        } else {
+            "Click the secondary part: the weld is made at once."
         }
     }
 
@@ -293,30 +306,11 @@ impl App {
 
     pub(crate) fn weld_panel(&mut self, ui: &mut egui::Ui) {
         use crate::kit;
-        let palette = crate::theme::Palette::current(ui);
         ui.set_max_width(ui.available_width());
         kit::type_box(ui, crate::theme::Icon::Weld, "Fillet weld");
         kit::section(ui, "weld", "Parts", true, |ui| {
-            kit::prop_info(ui, "Main part", self.weld.main.as_deref(), "Click a part");
-            kit::prop_info(
-                ui,
-                "Secondary part",
-                self.weld.secondary.as_deref(),
-                "Click a part",
-            );
-            kit::prop_row(ui, "", |ui| {
-                ui.label(
-                    egui::RichText::new(
-                        match (self.weld.main.is_some(), self.weld.secondary.is_some()) {
-                            (false, _) => "Click the main part in the model view.",
-                            (true, false) => "Click the secondary part in the model view.",
-                            (true, true) => "Both parts are picked.",
-                        },
-                    )
-                    .size(11.0)
-                    .color(palette.muted),
-                );
-            });
+            kit::prop_info(ui, "Main part", self.weld.main.as_deref(), "—");
+            kit::prop_info(ui, "Secondary part", self.weld.secondary.as_deref(), "—");
             kit::prop_row(ui, "", |ui| {
                 if ui
                     .add_enabled(
