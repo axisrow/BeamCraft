@@ -224,6 +224,25 @@ pub(crate) fn text(json: &Json, key: &str) -> String {
         .to_owned()
 }
 
+/// The bytes of one layer of the head revision, read from the store's blobs. The layer
+/// list is the `open-revision` answer: command replies carry only `layer_count`, never
+/// the list (issue 865).
+pub(crate) fn head_layer(store: &Path, name: &str) -> Vec<u8> {
+    head_layer_where(store, &|l| text(l, "name") == name)
+}
+
+/// [`head_layer`] by a predicate over a layer entry, for callers that pick a derived
+/// layer by its name pattern rather than one fixed name.
+pub(crate) fn head_layer_where(store: &Path, named: &dyn Fn(&Json) -> bool) -> Vec<u8> {
+    let (_, opened) = StoreFixture::run_in(store.to_str().unwrap(), "open-revision", &[]);
+    let digest = list(&opened, "layers")
+        .iter()
+        .find(|l| named(l))
+        .map(|l| text(l, "digest"))
+        .unwrap_or_else(|| panic!("the head lists no matching layer: {opened:?}"));
+    fs::read(store.join("blobs").join(&digest[..2]).join(&digest)).unwrap()
+}
+
 /// The value at a `path` of nested keys, failing the test when a step is absent.
 pub(crate) fn at<'a>(json: &'a Json, path: &[&str]) -> &'a Json {
     path.iter().fold(json, |j, k| j.get(k).unwrap())

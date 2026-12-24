@@ -877,17 +877,13 @@ fn an_undo_of_an_approval_restores_the_earlier_marks() {
         assert_eq!(output.status.code(), Some(0), "{op}");
         beamcraft_json::decode(&output.stdout, &Limits::DEFAULT).unwrap()
     };
+    // The draft store's head layers. The layer list is the `open-revision` answer;
+    // history replies carry only `layer_count` (issue 865).
     let layers = || {
-        list(
-            at(
-                &history("inspect-workspace-history"),
-                &["draft_head", "manifest"],
-            ),
-            "layers",
-        )
-        .iter()
-        .map(|l| (text(l, "name"), text(l, "digest")))
-        .collect::<Vec<_>>()
+        list(&f.ok_in(&dir, "open-revision", &[]), "layers")
+            .iter()
+            .map(|l| (text(l, "name"), text(l, "digest")))
+            .collect::<Vec<_>>()
     };
     let marks = || -> BTreeMap<String, String> {
         list(&f.ok_in(&dir, "inspect-numbering", &[]), "marks")

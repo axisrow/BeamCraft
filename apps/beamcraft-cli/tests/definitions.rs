@@ -71,22 +71,8 @@ impl Fixture {
         args.extend_from_slice(extra);
         self.ok("create-plate", &args)
     }
-    fn layer_text(&self, name: &str, revision: &Json) -> String {
-        let layers = at(revision, &["revision", "manifest", "layers"])
-            .array()
-            .unwrap();
-        let layer = layers
-            .iter()
-            .find(|l| text(l, "name") == name)
-            .expect("layer in manifest");
-        let digest = text(layer, "digest");
-        let path = self
-            .0
-            .join("store")
-            .join("blobs")
-            .join(&digest[..2])
-            .join(&digest);
-        String::from_utf8(fs::read(path).unwrap()).unwrap()
+    fn layer_text(&self, name: &str, _revision: &Json) -> String {
+        String::from_utf8(support::head_layer(&self.0.join("store"), name)).unwrap()
     }
 }
 impl Drop for Fixture {
@@ -202,7 +188,9 @@ fn a_material_with_density_gives_the_plate_a_current_mass_across_processes() {
         "{authored}"
     );
     assert!(!authored.contains("material:binding = </World/Definitions/Materials/"));
-    let layers = at(&created, &["revision", "manifest", "layers"])
+    // The layer list is the `open-revision` answer; command replies carry only
+    // `layer_count` (issue 865).
+    let layers = at(&f.ok("open-revision", &[]), &["layers"])
         .array()
         .unwrap()
         .to_vec();

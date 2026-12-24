@@ -126,27 +126,10 @@ impl Fixture {
         self.ok_in(store, "publish-workspace", &["--workspace-dir", dir])
     }
 
-    /// The SHA-256 blob file of one layer of the revision a publish reply carries.
-    fn layer_of(&self, store: &str, revision: &Json, name: &str) -> Vec<u8> {
-        let layers = at(revision, &["revision", "manifest", "layers"])
-            .array()
-            .unwrap();
-        let digest = layers
-            .iter()
-            .find(|l| text(l, "name") == name)
-            .unwrap_or_else(|| panic!("{name} missing from the revision layers"))
-            .get("digest")
-            .unwrap()
-            .string()
-            .unwrap()
-            .to_owned();
-        fs::read(
-            std::path::Path::new(store)
-                .join("blobs")
-                .join(&digest[..2])
-                .join(&digest),
-        )
-        .unwrap()
+    /// The bytes of one layer of a store's head. The layer list is the `open-revision`
+    /// answer; command replies carry only `layer_count` (issue 865).
+    fn layer_of(&self, store: &str, _revision: &Json, name: &str) -> Vec<u8> {
+        support::head_layer(std::path::Path::new(store), name)
     }
 }
 
@@ -254,6 +237,21 @@ fn an_authorized_scope_publishes_inside_itself_and_preserves_the_rest() {
         &plate_args(km, "KM plate"),
     );
     let km_published = f.publish(&store, wkm.to_str().unwrap());
+    // The KM-side bytes of the byte-for-byte compare below are captured here, right after
+    // this publication: `layer_of` reads the head, and a capture after the KMD publication
+    // would read the KMD head on both sides (issue 865 replies carry no layer list to read
+    // a revision's own bytes from).
+    let km_layers = [
+        "2401-DEMO_KM.usda",
+        "2401-DEMO_K2_KMD.usda",
+        "2401-DEMO_Grids.usda",
+        "2401-DEMO_K1_Grids.usda",
+        "2401-DEMO_K2_Grids.usda",
+        "root.usda",
+    ]
+    .iter()
+    .map(|name| (*name, f.layer_of(&store, &km_published, name)))
+    .collect::<Vec<_>>();
 
     // ...and the KMD/K1 workspace, forked after the KM publication, authors and edits the
     // KMD section with the same module.
@@ -283,18 +281,12 @@ fn an_authorized_scope_publishes_inside_itself_and_preserves_the_rest() {
     let kmd_layer = f.layer_of(&store, &kmd_published, "2401-DEMO_K1_KMD.usda");
     assert!(String::from_utf8_lossy(&kmd_layer).contains("KMD plate renamed"));
     // DV-SCOPE-003 positive: the KM section, the other zone, every grids layer of the other
-    // partitions and the root composition are preserved byte for byte.
-    for name in [
-        "2401-DEMO_KM.usda",
-        "2401-DEMO_K2_KMD.usda",
-        "2401-DEMO_Grids.usda",
-        "2401-DEMO_K1_Grids.usda",
-        "2401-DEMO_K2_Grids.usda",
-        "root.usda",
-    ] {
+    // partitions and the root composition are preserved byte for byte (the KM bytes were
+    // captured before this publication, above).
+    for (name, bytes) in &km_layers {
         assert_eq!(
-            f.layer_of(&store, &km_published, name),
-            f.layer_of(&store, &kmd_published, name),
+            bytes,
+            &f.layer_of(&store, &kmd_published, name),
             "{name} changed"
         );
     }
@@ -719,8 +711,11 @@ fn a_scoped_rebase_keeps_its_receipt_scope_and_stays_usable() {
         "create-plate",
         &plate_args(b, "B plate"),
     );
-    // Workspace A publishes; workspace B rebases onto the moved head.
+    // Workspace A publishes; workspace B rebases onto the moved head. The KM layer of this
+    // head is captured now: `layer_of` reads the head, and the byte-for-byte compare below
+    // needs the baseline from before B's publication (issue 865 replies carry no manifest).
     let before = f.publish(&store, wa.to_str().unwrap());
+    let km_before = f.layer_of(&store, &before, "2401-DEMO_KM.usda");
     let accepted = revision_of(std::path::Path::new(&store));
     let draft = revision_of(&wb);
     let reply = f.ok_in(
@@ -752,7 +747,7 @@ fn a_scoped_rebase_keeps_its_receipt_scope_and_stays_usable() {
     );
     // The scope keeps the KMD/K1 workspace out of the KM section, byte for byte.
     assert_eq!(
-        f.layer_of(&store, &before, "2401-DEMO_KM.usda"),
+        km_before,
         f.layer_of(&store, &published, "2401-DEMO_KM.usda")
     );
 }
@@ -941,6 +936,7 @@ fn a_rebase_carries_the_u12_levels_of_a_holed_plate() {
         &["--id", b, "--hole-round", "250,150,20"],
     );
     let before = f.publish(&store, wa.to_str().unwrap());
+    let km_before = f.layer_of(&store, &before, "2401-DEMO_KM.usda");
     let accepted = revision_of(std::path::Path::new(&store));
     let draft = revision_of(&wb);
     let reply = f.ok_in(
@@ -966,7 +962,7 @@ fn a_rebase_carries_the_u12_levels_of_a_holed_plate() {
             .contains("B plate")
     );
     assert_eq!(
-        f.layer_of(&store, &before, "2401-DEMO_KM.usda"),
+        km_before,
         f.layer_of(&store, &published, "2401-DEMO_KM.usda")
     );
 }

@@ -10,6 +10,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
+use crate::support;
 use beamcraft_json::{Json, Limits};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -66,22 +67,12 @@ impl Fixture {
         let reply = self.ok("define-material", &["--density", density]);
         text(reply.get("definition").unwrap(), "digest")
     }
-    fn authored_text(&self, revision: &Json) -> String {
-        let layers = at(revision, &["revision", "manifest", "layers"])
-            .array()
-            .unwrap();
-        let layer = layers
-            .iter()
-            .find(|l| text(l, "name") == "authored.usda")
-            .unwrap();
-        let digest = text(layer, "digest");
-        let path = self
-            .root
-            .join("store")
-            .join("blobs")
-            .join(&digest[..2])
-            .join(&digest);
-        String::from_utf8(fs::read(path).unwrap()).unwrap()
+    fn authored_text(&self, _revision: &Json) -> String {
+        String::from_utf8(support::head_layer(
+            &self.root.join("store"),
+            "authored.usda",
+        ))
+        .unwrap()
     }
 }
 impl Drop for Fixture {

@@ -4,6 +4,22 @@ Decisions that shape the plan, newest first. Each names its date and, where one 
 document that records it in detail. A later decision overrides an earlier one where they differ.
 Open questions are at the end.
 
+## 2026-12-23
+
+- **Write replies carry `layer_count`, not the layer list; the list is the `open-revision`
+  answer.** Owner decision on the reply-wall slice of
+  [#865](https://github.com/axisrow/BeamCraft/issues/865), taking option (a) of the issue's
+  slice-3 comment: a revision of a U15 store lists one derived layer per element, so the
+  `layers` array a write reply carried grew with the element count and pushed every large
+  write over the shared reply budget (1 MiB of text, 65 536 tokens) near 3,400 elements —
+  the store ceiling the issue measured. The compact revision names `layer_count` beside the
+  unchanged `manifest_digest`; `open-revision` keeps the full list with its schema report,
+  so the detail stays a read, not a default cost. Receivers that read per-layer digests from
+  a command reply (the fork's own tests did) read them from `open-revision` instead; the
+  native UI reads layers in process and never did. The narrower walls of the same slice-3
+  comment — the `definitions` `used_by` list and the 4,096-entry footprint cap of
+  `array-linear` — stay open, as do the read-side reply ceilings and the journal cap.
+
 ## 2026-12-15
 
 - **The USA MC shapes take the Nucor-Yamato catalog's metric names and availability, and

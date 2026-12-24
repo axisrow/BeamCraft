@@ -53,18 +53,6 @@ fn summary(outcome: &str, info: &RevisionInfo) -> Json {
 pub(crate) fn revision_fields(info: &RevisionInfo) -> Vec<(&'static str, Json)> {
     let manifest = info.manifest();
     let content = manifest.content();
-    let layers = content
-        .entries()
-        .iter()
-        .map(|e| {
-            Json::object([
-                ("role", Json::text(e.role().as_str())),
-                ("name", Json::text(e.name())),
-                ("digest", Json::text(e.digest().to_string())),
-                ("size", Json::text(e.size().to_string())),
-            ])
-        })
-        .collect();
     vec![
         ("revision_id", Json::text(info.revision().as_str())),
         ("sequence", Json::text(info.sequence().to_string())),
@@ -99,7 +87,13 @@ pub(crate) fn revision_fields(info: &RevisionInfo) -> Vec<(&'static str, Json)> 
                 ])
             }),
         ),
-        ("layers", Json::Array(layers)),
+        // The compact revision (issue 865): the layer list grows with the element count
+        // and pushed every large write over the reply budget, so a reply names the count;
+        // the full list is the `open-revision` answer, which adds it back below.
+        (
+            "layer_count",
+            Json::text(content.entries().len().to_string()),
+        ),
     ]
 }
 
@@ -240,6 +234,27 @@ pub(crate) fn open(blobs: &BlobStore) -> Result<Json, Result<HostError, (HostErr
     }
     if let Json::Object(entries) = &mut json {
         entries.insert("schema".to_owned(), schema);
+        // The one reply that carries the layer list in full (issue 865): the detail the
+        // compact write replies replaced with `layer_count`.
+        let info = revision.info();
+        let content = info.manifest().content();
+        entries.insert(
+            "layers".to_owned(),
+            Json::Array(
+                content
+                    .entries()
+                    .iter()
+                    .map(|e| {
+                        Json::object([
+                            ("role", Json::text(e.role().as_str())),
+                            ("name", Json::text(e.name())),
+                            ("digest", Json::text(e.digest().to_string())),
+                            ("size", Json::text(e.size().to_string())),
+                        ])
+                    })
+                    .collect(),
+            ),
+        );
     }
     Ok(json)
 }

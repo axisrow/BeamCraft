@@ -429,17 +429,19 @@ fn sha(bytes: &[u8]) -> String {
 fn reference_id(body: &Json) -> String {
     text(at(body, &["reference"]), "id")
 }
-/// The `(name, digest, role)` of every layer of the revision in a command result.
-fn layers(body: &Json) -> Vec<(String, String, String)> {
-    at(body, &["revision", "manifest", "layers"])
+/// The `(name, digest, role)` of every layer of the store's head. The layer list is the
+/// `open-revision` answer: command replies carry only `layer_count` (issue 865).
+fn layers(store: &str) -> Vec<(String, String, String)> {
+    let (_, opened) = support::StoreFixture::run_in(store, "open-revision", &[]);
+    at(&opened, &["layers"])
         .array()
         .unwrap()
         .iter()
         .map(|l| (text(l, "name"), text(l, "digest"), text(l, "role")))
         .collect()
 }
-fn external(body: &Json) -> Vec<(String, String)> {
-    layers(body)
+fn external(store: &str) -> Vec<(String, String)> {
+    layers(store)
         .into_iter()
         .filter(|(_, _, role)| role == "external")
         .map(|(name, digest, _)| (name, digest))
@@ -490,7 +492,7 @@ fn attach_stores_the_foreign_bytes_unchanged_and_the_original_file_is_only_read(
     );
     // The foreign layer is an external manifest entry with exactly the file's digest, and its
     // blob is the file's bytes.
-    let external = external(&body);
+    let external = external(&f.store());
     assert_eq!(external.len(), 1);
     assert_eq!(external[0].1, digest);
     assert_eq!(external[0].0, format!("external/{digest}.usda"));
@@ -570,7 +572,7 @@ fn every_later_save_carries_the_foreign_layer_unchanged() {
     steps.push(("delete-element", f.ok("delete-element", &["--id", &plate])));
     let mut sequences = Vec::new();
     for (what, body) in &steps {
-        let ext = external(body);
+        let ext = external(&f.store());
         assert_eq!(ext, vec![(name.clone(), digest.clone())], "after {what}");
         sequences.push(text(at(body, &["revision"]), "sequence"));
     }
@@ -625,7 +627,7 @@ fn moving_and_correcting_change_only_the_wrapper_and_the_correction_is_explicit(
         .collect();
     assert_eq!(changed, ["authored.usda"]);
     assert_eq!(
-        external(&moved),
+        external(&f.store()),
         vec![(format!("external/{digest}.usda"), digest.clone())]
     );
     let placement = at(&moved, &["reference", "placement"]);
@@ -662,7 +664,7 @@ fn moving_and_correcting_change_only_the_wrapper_and_the_correction_is_explicit(
         digest
     );
     assert_eq!(
-        external(&corrected),
+        external(&f.store()),
         vec![(format!("external/{digest}.usda"), digest.clone())]
     );
     // The move survived the correction.
@@ -818,7 +820,7 @@ fn the_same_bytes_attached_twice_share_one_stored_layer() {
     let b = f.attach(&second, &["--translation", "5000,0,0"]);
     assert!(!a.get("source_reused").unwrap().boolean().unwrap());
     assert!(b.get("source_reused").unwrap().boolean().unwrap());
-    assert_eq!(external(&b).len(), 1);
+    assert_eq!(external(&f.store()).len(), 1);
     let digest = sha(SITE.as_bytes());
     let blobs: Vec<_> = f
         .listing()
@@ -1111,12 +1113,12 @@ fn a_workspace_forks_publishes_and_undoes_with_the_foreign_layer_intact() {
     let draft = f.root.join("draft").to_str().unwrap().to_owned();
     f.ok_in(&published, "create-workspace", &["--workspace-dir", &draft]);
     // The draft is a separate store holding the same foreign bytes.
-    let moved = f.ok_in(
+    f.ok_in(
         &draft,
         "move-reference",
         &["--id", &id, "--translation", "7,8,9"],
     );
-    assert_eq!(external(&moved), vec![(name.clone(), digest.clone())]);
+    assert_eq!(external(&draft), vec![(name.clone(), digest.clone())]);
     let inspected = f.ok_in(&draft, "inspect-reference", &[]);
     assert_eq!(at(&inspected, &["references"]).array().unwrap().len(), 1);
     // The published head has not moved.
@@ -1168,9 +1170,8 @@ fn a_workspace_forks_publishes_and_undoes_with_the_foreign_layer_intact() {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(0));
-    let undone = beamcraft_json::decode(&output.stdout, &Limits::DEFAULT).unwrap();
     assert!(
-        layers(&undone)
+        layers(&draft2)
             .iter()
             .any(|(n, d, r)| *n == name && *d == digest && r == "external")
     );

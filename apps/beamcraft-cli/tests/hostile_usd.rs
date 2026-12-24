@@ -163,12 +163,10 @@ fn unsupported_authored_plates_refuse_even_malformed_partial_derived_opinions() 
         "10",
     ]);
     assert_eq!(code, 0);
-    let (_, inspected, _) = source.run(&["inspect-elements", "--store", &source.store()]);
+    // The layer list is the `open-revision` answer; inspect replies carry only
+    // `layer_count` (issue 865).
+    let (_, inspected, _) = source.run(&["open-revision", "--store", &source.store()]);
     let layer = inspected
-        .get("revision")
-        .unwrap()
-        .get("manifest")
-        .unwrap()
         .get("layers")
         .unwrap()
         .array()
