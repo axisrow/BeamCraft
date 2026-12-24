@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // SPDX-FileCopyrightText: 2026 Apibim
 
-//! T03 adapter: `ArrayElements` for a plate or a member, committed as one revision.
+//! T03 adapter: `ArrayElements` for one part or a linear selection, committed as one revision.
 //!
 //! Every copy is an independent duplicate (a P05 copy rule: fresh identity, freshly minted
 //! operation records, the source's level), and the whole array is authored in one batch, so one
@@ -10,6 +10,7 @@
 //! write set. Honesty limits: the copies join no assembly and take no connections (DV-REL-011),
 //! as a single copy; a shared-definition source duplicates independently, it does not instance.
 
+use crate::CommandContext;
 use crate::copy::{PartRecord, creation_changes, not_found};
 use crate::definition::material_lookup;
 use crate::plate::{decode, evaluate_decoded, prior_op_with, replay_summary};
@@ -24,11 +25,12 @@ use beamcraft_model::error::ErrorCode;
 use beamcraft_model::id::{ElementId, OpId, ProjectId, RevisionId, WorkspaceId};
 use session::Refusal;
 use session::pipeline::{
-    Base, RevisionSummary, control, digest_of, has_head, host_uuid, integrity, load_base,
+    Base, RevisionSummary, base_of, control, digest_of, has_head, host_uuid, integrity, load_base,
     open_base, summarize,
 };
+use std::collections::BTreeSet;
 use steel::engine::transaction::PriorOp;
-use steel::model::command::ArrayElements;
+use steel::model::command::{ArrayElements, ArrayStep};
 
 /// Reserves identities for an admitted number of copies.
 pub fn array_ids(
@@ -84,12 +86,134 @@ pub fn array_elements(
     request: &ArrayRequest,
     hook: &mut dyn CommitHook,
 ) -> Result<Arrayed, Refusal> {
-    let command = &request.command;
-    command.validate_arguments()?;
+    let context = CommandContext {
+        op_id: request.op_id,
+        revision_id: request.revision_id,
+        actor: request.actor.clone(),
+        project: request.project,
+        workspace: request.workspace,
+    };
+    array_commands(
+        store,
+        &context,
+        std::slice::from_ref(&request.command),
+        hook,
+    )
+}
+
+/// Arrays a set of independent sources at the same linear step in one logical operation.
+/// Copies are returned in source order, then step order. The existing per-array copy cap
+/// bounds the entire selection, and a refusal of any source leaves the store unchanged.
+pub fn array_selection(
+    store: &RevisionStore,
+    context: &CommandContext,
+    commands: &[ArrayElements],
+    hook: &mut dyn CommitHook,
+) -> Result<Arrayed, Refusal> {
+    let first = commands
+        .first()
+        .ok_or_else(|| Refusal::invalid("an array needs a source"))?;
+    if !matches!(first.step, ArrayStep::Linear { .. }) {
+        return Err(Refusal::invalid("a group supports only a linear array"));
+    }
+    let count = commands
+        .len()
+        .checked_mul(first.new_ids.len())
+        .unwrap_or(usize::MAX);
+    ArrayElements::validate_count(count)?;
+    let mut identities = BTreeSet::new();
+    for command in commands {
+        command.validate_arguments()?;
+        if command.step != first.step
+            || command.new_ids.len() != first.new_ids.len()
+            || command.name != first.name
+        {
+            return Err(Refusal::invalid(
+                "a group array must share its step, name and copy count",
+            ));
+        }
+        if !identities.insert(command.source_id) {
+            return Err(Refusal::new(
+                ErrorCode::DuplicateId,
+                "an array source repeats",
+            ));
+        }
+    }
+    for id in commands.iter().flat_map(|command| &command.new_ids) {
+        if !identities.insert(*id) {
+            return Err(Refusal::new(
+                ErrorCode::DuplicateId,
+                "an array copy identity repeats or equals a source",
+            ));
+        }
+    }
+    array_commands(store, context, commands, hook)
+}
+
+fn reuse() -> Refusal {
+    CommandError::new(
+        ErrorCode::OpIdReuse,
+        "op_id",
+        "operation id was accepted with different content",
+    )
+    .into()
+}
+
+fn array_commands(
+    store: &RevisionStore,
+    context: &CommandContext,
+    commands: &[ArrayElements],
+    hook: &mut dyn CommitHook,
+) -> Result<Arrayed, Refusal> {
+    let first = commands
+        .first()
+        .ok_or_else(|| integrity("the array has no source"))?;
+    let grouped = commands.len() > 1;
+    // Keep the original single-source fingerprint unchanged; the group fingerprint binds
+    // the entire ordered selection, including its generated identities and step parameters.
+    let fingerprint = if grouped {
+        let mut bytes = b"BeamCraft/T03/ArraySelection/v1\0".to_vec();
+        bytes.extend_from_slice(&(commands.len() as u64).to_le_bytes());
+        for command in commands {
+            bytes.extend_from_slice(command.content_fingerprint()?.as_bytes());
+        }
+        digest_of(&bytes)?
+    } else {
+        first.content_fingerprint()?
+    };
     let control = control();
-    let (head, base) = load_base(store, &request.project, &request.workspace)?;
+    let op_host = host_uuid(&context.op_id.to_string())?;
+    let ids = || commands.iter().flat_map(|command| &command.new_ids);
+    let (head, base) = load_base(store, &context.project, &context.workspace)?;
     if !has_head(&head) {
         return Err(not_found());
+    }
+    // A group is one actual publication, or one command carried by an outer batch. Read
+    // the immutable accepted request and revision rather than guessing from part of the head.
+    if grouped
+        && let Some((accepted, revision)) = crate::command_evidence::accepted(store, &op_host)?
+    {
+        if accepted.fingerprint != fingerprint {
+            return Err(reuse());
+        }
+        let mut reader = Reader::default();
+        let opened = reader.open(open_base(&base_of(&revision)?)?, &control)?;
+        let decoded = decode(&reader, &opened, &control)?;
+        let (plates, members) = evaluate_decoded(&decoded)?;
+        let elements = ids()
+            .map(|&id| {
+                PartRecord::find(&plates, &members, id).ok_or_else(|| {
+                    integrity("replayed array copy is absent from the accepted revision")
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        return Ok(Arrayed {
+            replayed: true,
+            elements,
+            revision: summarize(revision.info()),
+            footprint: None,
+            changed_layers: Vec::new(),
+        });
     }
     let before: std::collections::BTreeMap<String, _> = base
         .assets
@@ -109,18 +233,20 @@ pub fn array_elements(
         let opened = reader.open(base_request.clone(), &control)?;
         let decoded = decode(&reader, &opened, &control)?;
         let (plates, members) = evaluate_decoded(&decoded)?;
-        if decoded
-            .plates
-            .iter()
-            .any(|(p, _)| p.id == command.source_id)
-            && !plates.iter().any(|p| p.authored.id == command.source_id)
-        {
-            return Err(CommandError::new(
-                ErrorCode::DependencyUnavailable,
-                "source_id",
-                "arraying an unsupported plate is not implemented",
-            )
-            .into());
+        for command in commands {
+            if decoded
+                .plates
+                .iter()
+                .any(|(p, _)| p.id == command.source_id)
+                && !plates.iter().any(|p| p.authored.id == command.source_id)
+            {
+                return Err(CommandError::new(
+                    ErrorCode::DependencyUnavailable,
+                    "source_id",
+                    "arraying an unsupported plate is not implemented",
+                )
+                .into());
+            }
         }
         (
             plates,
@@ -131,42 +257,41 @@ pub fn array_elements(
         )
     };
     let materials = material_lookup(&definitions);
-    let canonical = match instances.definition(command.source_id) {
-        Ok(id) => id,
-        Err(e) if e.code == ErrorCode::NotFound => command.source_id,
-        Err(e) => return Err(e.into()),
-    };
-    // The engine builds every authored copy; the element-local bodies and quantities are the
-    // source's, byte for byte, exactly as for one copy.
-    let copies: Vec<PartRecord> =
-        if let Some(source) = PartRecord::find(&plates, &members, command.source_id) {
-            source.arrayed(command, &materials)?
-        } else if crate::weld::is_weld(&base_request, &command.source_id, &control)? {
-            return Err(CommandError::new(
-                ErrorCode::DependencyConflict,
-                "source_id",
-                "a weld has element links that an array does not carry over",
-            )
-            .with_rule("DV-REL-011")
-            .into());
-        } else if crate::bolt::is_bolt(&base_request, &command.source_id, &control)? {
-            return Err(CommandError::new(
-                ErrorCode::DependencyConflict,
-                "source_id",
-                "a bolt group has element links that an array does not carry over",
-            )
-            .with_rule("DV-REL-011")
-            .into());
-        } else if crate::level::is_level(&base_request, &command.source_id, &control)? {
-            return Err(CommandError::new(
-                ErrorCode::UnsupportedProperty,
-                "source_id",
-                "a level is not arrayed",
-            )
-            .into());
-        } else {
-            return Err(not_found());
-        };
+    // Resolve every source on the same verified base and build all independent copies
+    // before authoring any layer; no source is changed by a preceding source in the group.
+    let mut copies = Vec::new();
+    for command in commands {
+        let source_copies =
+            if let Some(source) = PartRecord::find(&plates, &members, command.source_id) {
+                source.arrayed(command, &materials)?
+            } else if crate::weld::is_weld(&base_request, &command.source_id, &control)? {
+                return Err(CommandError::new(
+                    ErrorCode::DependencyConflict,
+                    "source_id",
+                    "a weld has element links that an array does not carry over",
+                )
+                .with_rule("DV-REL-011")
+                .into());
+            } else if crate::bolt::is_bolt(&base_request, &command.source_id, &control)? {
+                return Err(CommandError::new(
+                    ErrorCode::DependencyConflict,
+                    "source_id",
+                    "a bolt group has element links that an array does not carry over",
+                )
+                .with_rule("DV-REL-011")
+                .into());
+            } else if crate::level::is_level(&base_request, &command.source_id, &control)? {
+                return Err(CommandError::new(
+                    ErrorCode::UnsupportedProperty,
+                    "source_id",
+                    "a level is not arrayed",
+                )
+                .into());
+            } else {
+                return Err(not_found());
+            };
+        copies.extend(source_copies);
+    }
     for copy in &copies {
         if let Some(digest) = copy.material() {
             materials(&digest)?;
@@ -174,53 +299,54 @@ pub fn array_elements(
     }
     // The array is a replay when the head holds every copy of the source's current state and
     // none of them is itself an instance.
-    let held: Vec<Option<PartRecord>> = command
-        .new_ids
-        .iter()
+    let held: Vec<Option<PartRecord>> = ids()
         .map(|id| PartRecord::find(&plates, &members, *id))
         .collect();
-    let complete = held.iter().zip(&copies).all(|(head_copy, copy)| {
-        head_copy
-            .as_ref()
-            .is_some_and(|h| h.same_state(copy) && !instances.is_instance(h.id()))
-    });
     let any_held = held.iter().any(Option::is_some);
-
-    let op_host = host_uuid(&request.op_id.to_string())?;
-    let fingerprint = command.content_fingerprint()?;
-    let (prior, recorded) = prior_op_with(store, &op_host, || {
-        if complete {
-            Ok(fingerprint)
-        } else {
-            digest_of(b"no accepted request matches the head state")
+    // Preserve the single-source legacy replay behavior. If a durable fingerprint exists,
+    // also check it: the caller may not replay a subset of a group under the same op_id.
+    if !grouped {
+        let complete = held.iter().zip(&copies).all(|(head_copy, copy)| {
+            head_copy
+                .as_ref()
+                .is_some_and(|h| h.same_state(copy) && !instances.is_instance(h.id()))
+        });
+        let (prior, recorded) = prior_op_with(store, &op_host, || {
+            if complete {
+                Ok(fingerprint)
+            } else {
+                digest_of(b"no accepted request matches the head state")
+            }
+        })?;
+        match prior {
+            PriorOp::Accepted { fingerprint: seen } if seen == fingerprint => {
+                match crate::command_evidence::accepted(store, &op_host) {
+                    Ok(Some((accepted, _))) if accepted.fingerprint != fingerprint => {
+                        return Err(reuse());
+                    }
+                    // Legacy standalone arrays can have no request evidence; their original
+                    // head-state check above remains the fallback in that case.
+                    Err(e) if e.code != ErrorCode::DependencyUnavailable => return Err(e),
+                    _ => {}
+                }
+                let elements = held
+                    .iter()
+                    .map(|h| {
+                        h.clone()
+                            .ok_or_else(|| integrity("replayed element is absent from the head"))
+                    })
+                    .collect::<Result<Vec<_>, Refusal>>()?;
+                return Ok(Arrayed {
+                    replayed: true,
+                    elements,
+                    revision: replay_summary(&head, recorded)?,
+                    footprint: None,
+                    changed_layers: Vec::new(),
+                });
+            }
+            PriorOp::Accepted { .. } => return Err(reuse()),
+            PriorOp::Unseen => {}
         }
-    })?;
-    match prior {
-        PriorOp::Accepted { fingerprint: seen } if seen == fingerprint => {
-            let elements = held
-                .iter()
-                .map(|h| {
-                    h.clone()
-                        .ok_or_else(|| integrity("replayed element is absent from the head"))
-                })
-                .collect::<Result<Vec<_>, Refusal>>()?;
-            return Ok(Arrayed {
-                replayed: true,
-                elements,
-                revision: replay_summary(&head, recorded)?,
-                footprint: None,
-                changed_layers: Vec::new(),
-            });
-        }
-        PriorOp::Accepted { .. } => {
-            return Err(CommandError::new(
-                ErrorCode::OpIdReuse,
-                "op_id",
-                "operation id was accepted with different content",
-            )
-            .into());
-        }
-        PriorOp::Unseen => {}
     }
     if any_held {
         return Err(CommandError::new(
@@ -231,21 +357,29 @@ pub fn array_elements(
         .into());
     }
 
-    // The copies stay on the source's level (D2), as a single copy does.
-    let level = levels.level_of(&command.source_id);
+    // The copies stay on each source's level (D2), as a single copy does. Union the
+    // actual per-copy footprints through the same bounded footprint implementation.
+    let pairs = || {
+        commands.iter().flat_map(|command| {
+            command
+                .new_ids
+                .iter()
+                .map(move |id| (command.source_id, *id))
+        })
+    };
     let mut footprint: Option<Footprint> = None;
-    for (id, copy) in command.new_ids.iter().zip(&copies) {
-        let mut one = Footprint::for_copy(command.source_id, *id, copy.profile(), copy.material())?;
-        if canonical != command.source_id {
-            one = one.union(Footprint::for_copy(
-                canonical,
-                *id,
-                copy.profile(),
-                copy.material(),
-            )?)?;
+    for ((source_id, id), copy) in pairs().zip(&copies) {
+        let canonical = match instances.definition(source_id) {
+            Ok(id) => id,
+            Err(e) if e.code == ErrorCode::NotFound => source_id,
+            Err(e) => return Err(e.into()),
+        };
+        let mut one = Footprint::for_copy(source_id, id, copy.profile(), copy.material())?;
+        if canonical != source_id {
+            one = one.union(Footprint::for_copy(canonical, id, copy.profile(), copy.material())?)?;
         }
-        if let Some(level) = level {
-            one = one.union(Footprint::for_level(*id, Some(level))?)?;
+        if let Some(level) = levels.level_of(&source_id) {
+            one = one.union(Footprint::for_level(id, Some(level))?)?;
         }
         footprint = Some(match footprint {
             Some(all) => all.union(one)?,
@@ -263,9 +397,9 @@ pub fn array_elements(
     let is_level_link = |l: &beamcraft_layer_engine::index::PlannedLink| {
         l.name == "bim:level" && matches!(l.target, LinkTarget::Element(_))
     };
-    for id in &command.new_ids {
+    for (source_id, id) in pairs() {
         let plan = index.copy_plan(
-            &LayerElementId::parse(&command.source_id.to_string())?,
+            &LayerElementId::parse(&source_id.to_string())?,
             &LayerElementId::parse(&id.to_string())?,
         )?;
         if plan
@@ -286,8 +420,8 @@ pub fn array_elements(
     for copy in &copies {
         changes.extend(creation_changes(copy)?);
     }
-    if let Some(level) = level {
-        for id in &command.new_ids {
+    for (source_id, id) in pairs() {
+        if let Some(level) = levels.level_of(&source_id) {
             changes.push(Change::Level {
                 id: id.to_string(),
                 level: Some(level.to_string()),
@@ -307,10 +441,10 @@ pub fn array_elements(
             fingerprint,
             project: &project,
             workspace: &workspace,
-            revision_id: &request.revision_id,
+            revision_id: &context.revision_id,
             op: op_host,
-            op_id: request.op_id.to_string(),
-            actor: request.actor.to_string(),
+            op_id: context.op_id.to_string(),
+            actor: context.actor.to_string(),
             base_generation,
             expected: &expected,
         },

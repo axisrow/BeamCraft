@@ -6,7 +6,7 @@
 //! commands; exit 0 success, 2 rejection, 3 backend unavailable, 4 outcome unknown).
 
 use crate::report::report_with;
-use beamcraft_commands::array::{ArrayRequest, array_elements, array_ids};
+use beamcraft_commands::array::{ArrayRequest, array_elements, array_ids, array_selection};
 use beamcraft_commands::bend::{
     BendRequest, CutByPassRequest, bend_plate_record, cut_by_pass_record,
 };
@@ -497,6 +497,7 @@ const COPY_OPTIONS: &[&str] = &[
 const ARRAY_OPTIONS: &[&str] = &[
     "--store",
     "--id",
+    "--ids",
     "--name",
     "--count",
     "--direction",
@@ -3158,8 +3159,15 @@ fn array_command(store: &RevisionStore, options: &BTreeMap<&str, &str>, polar: b
         })
     };
     let given = |key: &str| options.get(key).copied();
-    let source_id = ElementId::parse(given("--id").ok_or_else(|| invalid("--id is required"))?)
-        .map_err(id_error)?;
+    let source_ids = match (given("--id"), given("--ids")) {
+        (Some(id), None) => vec![ElementId::parse(id).map_err(id_error)?],
+        (None, Some(ids)) if !polar => ids
+            .split(',')
+            .map(|id| ElementId::parse(id.trim()).map_err(id_error))
+            .collect::<Run<Vec<_>>>()?,
+        (None, Some(_)) => return Err(invalid("--ids is only supported by array-linear")),
+        _ => return Err(invalid("give exactly one of --id or --ids")),
+    };
     let count: usize = given("--count")
         .ok_or_else(|| invalid("--count is required"))?
         .parse()
@@ -3167,13 +3175,17 @@ fn array_command(store: &RevisionStore, options: &BTreeMap<&str, &str>, polar: b
     if count == 0 {
         return Err(invalid("count must be at least one"));
     }
-    let new_ids = array_ids(count, |index| {
-        crate::command_context::default_id(
-            options.get("--op-id").copied(),
-            &format!("new_id/{index}"),
-            &mut fresh,
-        )
-        .map(ElementId::from_uuid)
+    let grouped = source_ids.len() > 1;
+    let total = source_ids.len().checked_mul(count).unwrap_or(usize::MAX);
+    let new_ids = array_ids(total, |index| {
+        // A one-element --ids is an alias of --id; keep its established identities.
+        let slot = if grouped {
+            format!("group_array/new_id/{index}")
+        } else {
+            format!("new_id/{index}")
+        };
+        crate::command_context::default_id(options.get("--op-id").copied(), &slot, &mut fresh)
+            .map(ElementId::from_uuid)
     })?;
     let context = crate::command_context::parse(options, &mut fresh)?;
     let step = if polar {
@@ -3190,23 +3202,58 @@ fn array_command(store: &RevisionStore, options: &BTreeMap<&str, &str>, polar: b
             spacing_mm: float(options, "--spacing")?,
         }
     };
-    let arrayed = array_elements(
-        store,
-        &ArrayRequest {
-            op_id: context.op_id,
-            revision_id: context.revision_id,
-            actor: context.actor,
-            project: context.project,
-            workspace: context.workspace,
-            command: ArrayElements {
+    let arrayed = if grouped {
+        let commands = source_ids
+            .iter()
+            .copied()
+            .zip(new_ids.chunks(count))
+            .map(|(source_id, ids)| ArrayElements {
                 source_id,
                 name: given("--name").map(str::to_owned),
-                new_ids,
+                new_ids: ids.to_vec(),
                 step,
+            })
+            .collect::<Vec<_>>();
+        array_selection(store, &context, &commands, &mut NoFault)?
+    } else {
+        array_elements(
+            store,
+            &ArrayRequest {
+                op_id: context.op_id,
+                revision_id: context.revision_id,
+                actor: context.actor,
+                project: context.project,
+                workspace: context.workspace,
+                command: ArrayElements {
+                    source_id: *source_ids
+                        .first()
+                        .ok_or_else(|| invalid("an array needs a source"))?,
+                    name: given("--name").map(str::to_owned),
+                    new_ids,
+                    step,
+                },
             },
-        },
-        &mut NoFault,
-    )?;
+            &mut NoFault,
+        )?
+    };
+    let sources = if grouped {
+        (
+            "source_ids",
+            Json::Array(
+                source_ids.iter().map(|id| Json::text(id.to_string())).collect(),
+            ),
+        )
+    } else {
+        (
+            "source_id",
+            Json::text(
+                source_ids
+                    .first()
+                    .ok_or_else(|| invalid("an array needs a source"))?
+                    .to_string(),
+            ),
+        )
+    };
     let elements = arrayed
         .elements
         .iter()
@@ -3225,7 +3272,7 @@ fn array_command(store: &RevisionStore, options: &BTreeMap<&str, &str>, polar: b
             }),
         ),
         ("op_id", Json::text(context.op_id.to_string())),
-        ("source_id", Json::text(source_id.to_string())),
+        sources,
         (
             "changed_layers",
             Json::Array(arrayed.changed_layers.iter().map(Json::text).collect()),

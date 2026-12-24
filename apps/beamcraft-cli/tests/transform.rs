@@ -694,6 +694,165 @@ fn a_linear_array_is_one_revision_and_one_undo_step() {
 }
 
 #[test]
+fn a_linear_selection_is_one_revision_with_an_exact_replay_key() {
+    let f = Fixture::new();
+    let (_published, dir, first) = f.forked("group-array");
+    let second = f.edit(
+        &dir,
+        &[
+            "create-plate",
+            "--width",
+            "1000",
+            "--length",
+            "500",
+            "--thickness",
+            "10",
+            "--translation",
+            "1500,0,0",
+        ],
+    );
+    let second = text(at(&second, &["plate"]), "element_id");
+    let before = text(&f.edit(&dir, &["open-revision"]), "sequence")
+        .parse::<u64>()
+        .unwrap();
+    let ids = format!("{first},{second}");
+    let op = "019a7bf0-0000-7000-8000-000000000ec0";
+    let group = [
+        "array-linear",
+        "--store",
+        &dir,
+        "--ids",
+        &ids,
+        "--count",
+        "1",
+        "--direction",
+        "1,0,0",
+        "--spacing",
+        "600",
+        "--op-id",
+        op,
+    ];
+    let arrayed = f.ok(&group);
+    assert_eq!(text(&arrayed, "outcome"), "element_arrayed");
+    assert_eq!(text(&arrayed, "op_id"), op);
+    assert_eq!(
+        at(&arrayed, &["source_ids"]).array().unwrap(),
+        &[Json::text(&first), Json::text(&second)]
+    );
+    let elements = at(&arrayed, &["elements"]).array().unwrap();
+    assert_eq!(elements.len(), 2);
+    assert_eq!(translation(&elements[0]), vec![1600.0, 0.0, 0.0]);
+    assert_eq!(translation(&elements[1]), vec![2100.0, 0.0, 0.0]);
+    let revision = at(&arrayed, &["revision"]);
+    assert_eq!(text(revision, "sequence"), (before + 1).to_string());
+    let outcome = f.edit(&dir, &["inspect-revision-outcome", "--op-id", op]);
+    assert_eq!(text(&outcome, "outcome"), "outcome_committed");
+    assert_eq!(text(&outcome, "revision_id"), text(revision, "revision_id"));
+    assert_eq!(text(&outcome, "sequence"), (before + 1).to_string());
+
+    let replay = f.ok(&group);
+    assert_eq!(text(&replay, "outcome"), "element_array_replayed");
+    assert_eq!(at(&replay, &["elements"]), at(&arrayed, &["elements"]));
+    assert_eq!(text(at(&replay, &["revision"]), "sequence"), (before + 1).to_string());
+    let single = [
+        "array-linear",
+        "--store",
+        &dir,
+        "--ids",
+        &first,
+        "--count",
+        "1",
+        "--direction",
+        "1,0,0",
+        "--spacing",
+        "600",
+        "--op-id",
+        op,
+    ];
+    assert_eq!(f.code(&single), "OP_ID_REUSE", "a subset is not a group replay");
+    let reversed = format!("{second},{first}");
+    let mut reordered = group;
+    reordered[4] = &reversed;
+    assert_eq!(f.code(&reordered), "OP_ID_REUSE");
+    let mut changed = group;
+    changed[10] = "601";
+    assert_eq!(f.code(&changed), "OP_ID_REUSE");
+    let duplicate = format!("{first},{first}");
+    let mut refused = group;
+    refused[4] = &duplicate;
+    refused[12] = "019a7bf0-0000-7000-8000-000000000ec1";
+    assert_eq!(f.code(&refused), "DUPLICATE_ID");
+    let missing = format!("{first},019a7bf0-0000-7000-8000-000000000ec2");
+    refused[4] = &missing;
+    assert_eq!(f.code(&refused), "NOT_FOUND");
+    refused[4] = &ids;
+    refused[6] = "51";
+    assert_eq!(f.code(&refused), "LIMIT_EXCEEDED");
+    assert_eq!(
+        f.code(&[
+            "array-linear",
+            "--store",
+            &dir,
+            "--ids",
+            &ids,
+            "--id",
+            &first,
+            "--count",
+            "1",
+            "--direction",
+            "1,0,0",
+            "--spacing",
+            "600",
+        ]),
+        "INVALID_ARGUMENT"
+    );
+    let plates = f.plates(&dir);
+    let distinct = plates
+        .iter()
+        .map(|p| text(p, "element_id"))
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(plates.len(), 4);
+    assert_eq!(distinct.len(), 4);
+    assert_eq!(text(&f.edit(&dir, &["open-revision"]), "sequence"), (before + 1).to_string());
+    f.undo(&dir);
+    assert_eq!(f.plates(&dir).len(), 2, "one undo removes the whole group");
+    // One-element --ids is an exact alias of the original --id path, including the
+    // operation's deterministic copy identity and replay result.
+    let mut alias = single;
+    alias[12] = "019a7bf0-0000-7000-8000-000000000ec3";
+    let alias_result = f.ok(&alias);
+    assert_eq!(text(&alias_result, "source_id"), first);
+    alias[3] = "--id";
+    let alias_retry = f.ok(&alias);
+    assert_eq!(text(&alias_retry, "outcome"), "element_array_replayed");
+    assert_eq!(at(&alias_result, &["elements"]), at(&alias_retry, &["elements"]));
+    f.undo(&dir);
+    // Two copies per each of the two sources, in source-major order.
+    let mut twice = group;
+    twice[6] = "2";
+    twice[12] = "019a7bf0-0000-7000-8000-000000000ec4";
+    let copies = f.ok(&twice);
+    let placements = at(&copies, &["elements"])
+        .array()
+        .unwrap()
+        .iter()
+        .map(translation)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        placements,
+        vec![
+            vec![1600.0, 0.0, 0.0],
+            vec![2200.0, 0.0, 0.0],
+            vec![2100.0, 0.0, 0.0],
+            vec![2700.0, 0.0, 0.0],
+        ]
+    );
+    assert_eq!(f.plates(&dir).len(), 6);
+    f.undo(&dir);
+    assert_eq!(f.plates(&dir).len(), 2);
+}
+
+#[test]
 fn a_polar_array_rotates_each_copy_about_the_axis() {
     let f = Fixture::new();
     let (_published, dir, id) = f.forked("polar");

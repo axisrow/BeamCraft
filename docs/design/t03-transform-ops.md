@@ -15,7 +15,7 @@ beamcraft update-element --store ROOT --id UUID --move-from P --move-to P
 beamcraft update-element --store ROOT --id UUID --rotate-about P --rotate-axis V --rotate-angle RAD
 beamcraft update-element --store ROOT --id UUID --mirror-point P --mirror-normal V
 beamcraft copy-element   --store ROOT --id UUID --copy-from P --copy-to P
-beamcraft array-linear   --store ROOT --id UUID --count N --direction V --spacing MM
+beamcraft array-linear   --store ROOT (--id UUID | --ids UUID[,UUID...]) --count N --direction V --spacing MM
 beamcraft array-polar    --store ROOT --id UUID --count N --point P --axis V --angle RAD
 ```
 
@@ -72,6 +72,13 @@ beamcraft array-polar    --store ROOT --id UUID --count N --point P --axis V --a
   (its element links do not carry over, DV-REL-011), as for a copy.
 - An array is one revision: the batch authors every copy at once and the strict verifier
   checks the whole write set, so one undo step takes every copy back (tested).
+- A linear selection (`--ids`) arrays each source at the same step, in source order then step
+  order; count is per source and total copies are capped at 100. Duplicate sources, unsupported
+  parts and any over-limit footprint refuse the entire selection. The command adapter evaluates
+  every source on the same base and calls its existing publication funnel once; it is one logical
+  operation and one draft admission (including inside an outer batch). The exact group replay is
+  bound to the ordered request and the recorded revision, rather than a subset of its copies.
+  `array-polar` keeps its single-source grammar; links and honesty limits are unchanged.
 - The quantity records of a copy are the source's body remapped to the copy's identity; the
   level link follows every copy (tested end to end through the `levels` listing).
 

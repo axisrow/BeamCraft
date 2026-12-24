@@ -310,6 +310,55 @@ fn a_session_runs_commands_batches_and_refusals_like_the_design_says() {
 }
 
 #[test]
+fn a_linear_selection_is_one_carried_command_with_its_own_replay_binding() {
+    let (_root, store) = fresh();
+    let root = store.arg();
+    let a = "019a7bf0-0000-7000-8000-000000000ed0";
+    let b = "019a7bf0-0000-7000-8000-000000000ed1";
+    let first = create_plate(&root, a, "019a7bf0-0000-7000-8000-000000000ed2", "8");
+    assert_eq!(
+        Session::outcome(&store.run(&first.split_whitespace().collect::<Vec<_>>())),
+        "plate_created"
+    );
+    let mut session = Session::start(&store);
+    assert_eq!(Session::outcome(&session.ask("batch-open")), "batch_opened");
+    // The second source exists only in the open draft, not in the committed store.
+    let second = format!(
+        "{} --translation 500,0,0",
+        create_plate(&root, b, "019a7bf0-0000-7000-8000-000000000ed3", "8")
+    );
+    assert_eq!(Session::outcome(&session.ask(&second)), "plate_created");
+    let op = "019a7bf0-0000-7000-8000-000000000ed4";
+    let group = format!(
+        "array-linear --store {root} --ids {a},{b} --count 1 --direction 1,0,0 --spacing 600 --op-id {op}"
+    );
+    let arrayed = session.ask(&group);
+    assert_eq!(Session::outcome(&arrayed), "element_arrayed");
+    assert_eq!(list(&arrayed, "elements").len(), 2);
+    assert_eq!(
+        store.sequence(),
+        1,
+        "the group must not escape the user's batch"
+    );
+    let commit = session.ask("batch-commit --op-id 019a7bf0-0000-7000-8000-000000000ed5");
+    assert_eq!(Session::outcome(&commit), "batch_committed");
+    assert_eq!(
+        Session::scalar(&commit, "commands"),
+        "2",
+        "create plus one logical group"
+    );
+    assert_eq!(store.sequence(), 2);
+    let replay = store.run(&group.split_whitespace().collect::<Vec<_>>());
+    assert_eq!(Session::outcome(&replay), "element_array_replayed");
+    assert_eq!(list(&replay, "elements"), list(&arrayed, "elements"));
+    assert_eq!(text(at(&replay, &["revision"]), "sequence"), "2");
+    let changed = group.replace("--spacing 600", "--spacing 601");
+    let refused = store.run(&changed.split_whitespace().collect::<Vec<_>>());
+    assert_eq!(text(&refused, "code"), "OP_ID_REUSE");
+    assert_eq!(store.sequence(), 2);
+}
+
+#[test]
 fn an_interactive_batch_resolves_a_part_created_in_the_same_session() {
     // #767's parity case: the identical sequence run interactively — one process carrying
     // the same lines, the plate and its attachment riding one batch — succeeds, and the
