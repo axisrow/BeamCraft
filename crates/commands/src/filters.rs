@@ -3,7 +3,7 @@
 
 //! V14 adapter: strict rule JSON and the admitted query dataset of the verified head.
 //!
-//! One pinned read turns the head into engine [`Record`](beamcraft_engine::filter::Record)s:
+//! One pinned read turns the head into engine [records](beamcraft_engine::filter::Record):
 //! every active element with its kind, name, part class and typed user-attribute values.
 //! Registry definitions are not objects; inactive targets and values that do not admit under
 //! their definitions acquire no defaults, so a rule can only ever match what the model actually
