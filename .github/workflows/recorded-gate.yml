@@ -3,6 +3,8 @@ name: Recorded gate
 # Fork-only. The recorded gate of tools/test-gate, run on a GitHub-hosted Linux runner for a
 # branch whose owner cannot run it on the Mac. Nothing in the gate changes: the same command,
 # the same budgets, and a receipt bound to the exact head, base and tree it checked out.
+# The guide is tools/test-gate/README.md, "Hosted Linux run for axisrow/BeamCraft": how to
+# dispatch it, what the gated head must contain, and how the receipt travels. In short:
 #
 # - Dispatch it with the number of an open PR: that PR's head is gated and, only after the gate
 #   passes, the receipt is published into the PR description. CI then needs one dispatch of
@@ -53,10 +55,15 @@ jobs:
           EVENT_NUMBER: ${{ github.event.pull_request.number }}
           INPUT_NUMBER: ${{ inputs.pr_number }}
         run: echo "number=${EVENT_NUMBER:-$INPUT_NUMBER}" >> "$GITHUB_OUTPUT"
+      # The job builds and runs the pull request's own code under a token that can write PR
+      # descriptions, where receipts live, so the checkout leaves no git credentials behind.
+      # Nothing after it needs any: the base fetch and the gate are anonymous on a public
+      # repository, and publish authenticates through GH_TOKEN.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: refs/pull/${{ steps.pr.outputs.number }}/head
           fetch-depth: 0
+          persist-credentials: false
       - name: Fetch the base
         run: git fetch --no-tags origin +refs/heads/master:refs/remotes/origin/master
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249
