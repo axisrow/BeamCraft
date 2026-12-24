@@ -16,7 +16,7 @@ new complete snapshot; recovery is idempotent.
 
 | Piece | Behaviour |
 |---|---|
-| Ledger file | `ledger/outcomes.log`, append-only. One closed canonical text line per record, ending in a SHA-256 of the line's other bytes. Records: `genesis` (head sequence that existed before the ledger), `intent` (op, project, revision, sequence, base, content fingerprint, creation second, a per-attempt identity, layer blob digests), `committed` (op, revision, sequence, manifest digest), `aborted` (op, identity of the intent it closes, reason `cancelled` / `rejected` / `lost-race` / `recovered`). A parsed record is re-encoded and must equal the input. |
+| Ledger file | `ledger/outcomes.log`, append-only. One closed canonical text line per record, ending in a SHA-256 of the line's other bytes. Records: `genesis` (head sequence that existed before the ledger), `intent` (op, project, revision, sequence, base, content fingerprint, creation second, a per-attempt identity, additional blob-protection digests), `committed` (op, revision, sequence, manifest digest), `aborted` (op, identity of the intent it closes, reason `cancelled` / `rejected` / `lost-race` / `recovered`). A parsed record is re-encoded and must equal the input. |
 | Strict reading | The whole file is read under a cap (a new attempt is admitted below 16 MiB, 131,072 lines and 4,096 open intents, reserving room to close every open one; the reader accepts 1 MiB, 8,192 lines and 1,024 intents more for racing appenders and closing records; lines under 8 KiB). An unterminated final fragment is a torn append and is ignored. A complete line that is not a valid record is counted and ignored. Two different accepted records for one op are `Inconsistent`. Nothing ignored is ever acted on. |
 | Commit order | validate, replay, base -> **intent appended and synced** -> blobs verified, manifest blob stored, record staged -> **root switch** (the U06 non-replacing link) -> **committed appended and synced**. A failure before the switch closes the attempt as `aborted`. If the intent cannot be written the commit fails with the root untouched. If the committed record cannot be written after the switch the result is `OUTCOME_UNKNOWN`, never success and never rollback. |
 | `CommitHook` | Two points were added: `IntentRecorded` (after the intent) and `Recorded` (after the committed record, observational). A hook that unwinds simulates a crash: no error handling of the commit runs afterwards. |
@@ -40,6 +40,11 @@ table. Every `commit-revision` goes through the ledger.
    sequence 1, no base, no index), the revision id and the sequence. Recovery identifies "the
    root points at this intent" by reading the head-log record at the intent's sequence and
    comparing revision id, op id and fingerprint; the manifest digest is in the `committed` record.
+   The L1 protection list only needs distinct candidate layer/evidence digests absent from the
+   accepted base: recovery includes every retained manifest's references, and U14 excludes
+   compaction during a commit and while any intent is open. If all digests are reused, one
+   candidate digest is kept to preserve L1's nonempty-list encoding. Historical full lists
+   remain valid. This leaves the byte/line/open-intent limits and commit order unchanged.
 3. **No lock file.** A crash cannot leave anything that blocks later writers. Concurrency rests on
    the U06 link (the CAS) and on idempotent appends. Two concurrent recoveries may both append the
    same closing record; the reader treats a repeated identical record as one, and `committed`

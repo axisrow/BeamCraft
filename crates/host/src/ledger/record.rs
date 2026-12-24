@@ -56,8 +56,10 @@ pub struct Intent {
     /// two identical commits started in the same second still have different intents and one
     /// attempt's closing record can never close another's.
     pub attempt: ContentDigest,
-    /// Digests of the layer blobs in manifest order, followed by the optional operation-evidence
-    /// digest. Both are protected while this intent is unresolved.
+    /// Digests protected in addition to those already referenced by retained revisions. New
+    /// writers list distinct layer/evidence digests absent from the accepted base, in manifest
+    /// order, or one reused digest when none are new (L1 requires a nonempty list). Historical
+    /// full lists are still valid. Compaction is refused while an intent is unresolved.
     pub blobs: Vec<ContentDigest>,
 }
 

@@ -4,6 +4,24 @@ Decisions that shape the plan, newest first. Each names its date and, where one 
 document that records it in detail. A later decision overrides an earlier one where they differ.
 Open questions are at the end.
 
+## 2026-12-24
+
+- **A journal intent lists only the blobs its accepted base does not already protect.** Owner
+  decision on the journal-cap wall of
+  [#865](https://github.com/axisrow/BeamCraft/issues/865), drafted by the owner in
+  [#892](https://github.com/axisrow/BeamCraft/pull/892): since U15 a revision names one
+  derived layer per element, so the intent of every commit listed the digest of every layer
+  of the new revision and the 16 MiB ledger grew with the store (about 75 one-element writes
+  at 3,400 elements, against the "about 20,000 commits" of the U07 note). The `L1 intent`
+  record keeps its form and lists the distinct candidate layer and evidence digests that are
+  absent from the accepted base, or one candidate digest when everything is reused, because
+  the record needs a nonempty list. A blob the base references is protected without being
+  listed: recovery counts the references of every retained manifest, and U14 refuses a
+  compaction while a commit runs or an intent is open. Ledgers written before the decision
+  stay valid. The byte, line and open-intent caps, the commit order and the outcome semantics
+  are unchanged, so the cap counts commits again instead of elements; the `definitions`
+  `used_by` list and the 4,096-entry footprint cap stay open.
+
 ## 2026-12-23
 
 - **Write replies carry `layer_count`, not the layer list; the list is the `open-revision`

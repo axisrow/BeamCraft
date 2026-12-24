@@ -6,7 +6,7 @@
 //! commands; exit 0 success, 2 rejection, 3 backend unavailable, 4 outcome unknown).
 
 use crate::report::report_with;
-use beamcraft_commands::array::{ArrayRequest, array_elements, array_ids};
+use beamcraft_commands::array::{ArraySelectionRequest, array_ids, array_selection};
 use beamcraft_commands::bend::{
     BendRequest, CutByPassRequest, bend_plate_record, cut_by_pass_record,
 };
@@ -73,8 +73,8 @@ use steel::model::command::{
     SectionDepthPosition, SectionPlacement, SectionPlanePosition, SplitPart,
 };
 use steel::model::command::{
-    ArrayElements, ArrayStep, CopyElement, ElementMirror, ElementPatch, ElementRotate, MemberPatch,
-    PlatePatch, UpdateElement,
+    ArrayStep, CopyElement, ElementMirror, ElementPatch, ElementRotate, MemberPatch, PlatePatch,
+    UpdateElement,
 };
 use steel::model::definition::SectionProperties;
 use steel::model::section::{SectionFamily, SectionShape};
@@ -3169,6 +3169,8 @@ fn lofted_inspect(store: &RevisionStore) -> Run<Json> {
 
 /// The engine's `ArrayElements` (T03) through the real adapter: `--count` independent copies at
 /// the stepped placements, all authored in one revision so one undo step takes them back.
+/// `array-linear` takes several sources (`--id UUID,UUID`, #854): every source is arrayed by the
+/// same step and the whole group is one revision; `array-polar` keeps one source.
 fn array_command(store: &RevisionStore, options: &BTreeMap<&str, &str>, polar: bool) -> Run<Json> {
     let mut source = IdSource::system();
     let mut fresh = || {
@@ -3179,8 +3181,18 @@ fn array_command(store: &RevisionStore, options: &BTreeMap<&str, &str>, polar: b
         })
     };
     let given = |key: &str| options.get(key).copied();
-    let source_id = ElementId::parse(given("--id").ok_or_else(|| invalid("--id is required"))?)
-        .map_err(id_error)?;
+    let raw_id = given("--id").ok_or_else(|| invalid("--id is required"))?;
+    let mut source_ids: Vec<ElementId> = if !polar && raw_id.contains(',') {
+        raw_id
+            .split(',')
+            .map(|item| ElementId::parse(item.trim()).map_err(id_error))
+            .collect::<Run<Vec<_>>>()?
+    } else {
+        vec![ElementId::parse(raw_id).map_err(id_error)?]
+    };
+    // A source named twice is arrayed once, as a selection copy copies it once.
+    let mut named = BTreeSet::new();
+    source_ids.retain(|id| named.insert(*id));
     let count: usize = given("--count")
         .ok_or_else(|| invalid("--count is required"))?
         .parse()
@@ -3188,14 +3200,22 @@ fn array_command(store: &RevisionStore, options: &BTreeMap<&str, &str>, polar: b
     if count == 0 {
         return Err(invalid("count must be at least one"));
     }
-    let new_ids = array_ids(count, |index| {
-        crate::command_context::default_id(
-            options.get("--op-id").copied(),
-            &format!("new_id/{index}"),
-            &mut fresh,
-        )
-        .map(ElementId::from_uuid)
-    })?;
+    // One array per source. A single source keeps its identity slots, so a retry of an array
+    // committed before a group could be named rebuilds the same copies; a group numbers its
+    // copies by source and index.
+    let new_ids = (0..source_ids.len())
+        .map(|source_index| {
+            array_ids(count, |index| {
+                let slot = if source_ids.len() == 1 {
+                    format!("new_id/{index}")
+                } else {
+                    format!("new_id/{source_index}/{index}")
+                };
+                crate::command_context::default_id(given("--op-id"), &slot, &mut fresh)
+                    .map(ElementId::from_uuid)
+            })
+        })
+        .collect::<Run<Vec<_>>>()?;
     let context = crate::command_context::parse(options, &mut fresh)?;
     let step = if polar {
         ArrayStep::Polar {
@@ -3211,20 +3231,18 @@ fn array_command(store: &RevisionStore, options: &BTreeMap<&str, &str>, polar: b
             spacing_mm: float(options, "--spacing")?,
         }
     };
-    let arrayed = array_elements(
+    let arrayed = array_selection(
         store,
-        &ArrayRequest {
+        &ArraySelectionRequest {
             op_id: context.op_id,
             revision_id: context.revision_id,
             actor: context.actor,
             project: context.project,
             workspace: context.workspace,
-            command: ArrayElements {
-                source_id,
-                name: given("--name").map(str::to_owned),
-                new_ids,
-                step,
-            },
+            source_ids: source_ids.clone(),
+            new_ids,
+            name: given("--name").map(str::to_owned),
+            step,
         },
         &mut NoFault,
     )?;
@@ -3236,7 +3254,7 @@ fn array_command(store: &RevisionStore, options: &BTreeMap<&str, &str>, polar: b
             PartRecord::Member(record) => member_json(record),
         })
         .collect::<Run<Vec<_>>>()?;
-    Ok(Json::object([
+    let mut fields = vec![
         (
             "outcome",
             Json::text(if arrayed.replayed {
@@ -3246,7 +3264,21 @@ fn array_command(store: &RevisionStore, options: &BTreeMap<&str, &str>, polar: b
             }),
         ),
         ("op_id", Json::text(context.op_id.to_string())),
-        ("source_id", Json::text(source_id.to_string())),
+    ];
+    if let [source_id] = source_ids.as_slice() {
+        fields.push(("source_id", Json::text(source_id.to_string())));
+    } else {
+        fields.push((
+            "source_ids",
+            Json::Array(
+                source_ids
+                    .iter()
+                    .map(|id| Json::text(id.to_string()))
+                    .collect(),
+            ),
+        ));
+    }
+    fields.extend([
         (
             "changed_layers",
             Json::Array(arrayed.changed_layers.iter().map(Json::text).collect()),
@@ -3254,7 +3286,10 @@ fn array_command(store: &RevisionStore, options: &BTreeMap<&str, &str>, polar: b
         ("elements", Json::Array(elements)),
         ("revision", revision_json(&arrayed.revision)),
         ("footprint", footprint_json(arrayed.footprint.as_ref())),
-    ]))
+    ]);
+    Ok(Json::Object(
+        fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
+    ))
 }
 
 fn workspace_json(status: &WorkspaceStatus) -> Json {

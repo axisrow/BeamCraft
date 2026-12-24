@@ -3,6 +3,7 @@
 
 //! The commit procedure: verify everything, then switch the root in one filesystem step.
 
+use std::collections::BTreeSet;
 use std::io;
 use std::path::Path;
 
@@ -23,6 +24,33 @@ use super::{MAX_CONTENT_VERIFY_BYTES, MAX_REVISIONS, REPLAY_LOOKBACK, RevisionEr
 enum Switched {
     Created(RevisionInfo),
     Replayed(RevisionInfo),
+}
+
+/// Layers and optional operation evidence are protected by the same digest set.
+fn content_blob_digests(content: &Content) -> impl Iterator<Item = ContentDigest> + '_ {
+    content
+        .entries()
+        .iter()
+        .map(|entry| entry.digest())
+        .chain(content.operation_evidence().map(|pin| pin.digest()))
+}
+
+/// The unresolved intent needs to protect only blobs not already referenced by
+/// its accepted base. Recovery walks every retained revision, and compaction
+/// cannot remove that base while a commit or an open intent exists. Keep one
+/// candidate digest when everything was reused: L1 requires a nonempty list.
+fn intent_blobs(content: &Content, head: Option<&RevisionInfo>) -> Vec<ContentDigest> {
+    let mut protected: BTreeSet<_> = head
+        .into_iter()
+        .flat_map(|info| content_blob_digests(info.manifest().content()))
+        .collect();
+    let mut blobs: Vec<_> = content_blob_digests(content)
+        .filter(|digest| protected.insert(*digest))
+        .collect();
+    if blobs.is_empty() {
+        blobs.extend(content_blob_digests(content).take(1));
+    }
+    blobs
 }
 
 /// What one commit attempt carries from the recorded intent to the root switch.
@@ -369,12 +397,7 @@ impl RevisionStore {
             fingerprint,
             created: now_secs(),
             attempt: new_attempt(content.op()),
-            blobs: content
-                .entries()
-                .iter()
-                .map(|e| e.digest())
-                .chain(content.operation_evidence().map(|pin| pin.digest()))
-                .collect(),
+            blobs: intent_blobs(&content, head.as_ref()),
         };
         let record = Record::Intent(intent);
         let intent_id = record.encode().1;

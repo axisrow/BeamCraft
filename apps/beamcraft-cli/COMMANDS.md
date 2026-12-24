@@ -540,8 +540,8 @@ copy-instance --store ROOT --id UUID [--name TEXT] [--offset X,Y,Z] [--new-id UU
 write.
 
 ```text
-array-linear --store ROOT --id UUID --count N --direction X,Y,Z --spacing MM [--name TEXT]
-    [--op-id UUID] [--revision-id UUID] [--actor-id UUID] [--project-id UUID]
+array-linear --store ROOT --id UUID[,UUID...] --count N --direction X,Y,Z --spacing MM
+    [--name TEXT] [--op-id UUID] [--revision-id UUID] [--actor-id UUID] [--project-id UUID]
     [--workspace-id UUID] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
