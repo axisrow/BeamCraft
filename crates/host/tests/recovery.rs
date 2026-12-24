@@ -19,8 +19,9 @@ use beamcraft_host::ledger::{
     RecoveryPolicy, RecoveryReport, Scan,
 };
 use beamcraft_host::revision::{
-    BaseRef, CommitOutcome, CommitPoint, Content, ExpectedBase, Injected, LayerEntry, LayerRole,
-    Manifest, REPLAY_LOOKBACK, RevisionDraft, RevisionError, RevisionInfo, RevisionStore, Uuid7,
+    BaseRef, CommitOutcome, CommitPoint, Content, EvidencePin, ExpectedBase, Injected, LayerEntry,
+    LayerRole, Manifest, REPLAY_LOOKBACK, RevisionDraft, RevisionError, RevisionInfo,
+    RevisionStore, Uuid7,
 };
 use beamcraft_host::storage::{BlobStore, StorageError};
 use beamcraft_model::{
@@ -1004,7 +1005,135 @@ fn recovery_removes_only_abandoned_temporaries_and_reports_unreferenced_blobs_wi
     assert!(!unreferenced.digests.contains(&one.manifest_digest()));
 }
 
+#[test]
+fn a_small_delta_protects_new_layer_and_evidence_without_relisting_the_base() {
+    let fx = Fixture::new();
+    let store = fx.store();
+    let one = draft(&store, 1);
+    store.commit(&one, &expect(0)).unwrap();
+    let mut two = one.clone();
+    two.revision = id(102);
+    two.op = id(202);
+    two.workspace_generation += 1;
+    let layer_bytes = b"#usda 1.0\n# new derived layer\n";
+    store.blobs().publish(layer_bytes).unwrap();
+    let new_layer = LayerEntry::from_bytes("new.usda", LayerRole::Derived, layer_bytes).unwrap();
+    let new_digest = new_layer.digest();
+    two.entries.push(new_layer);
+    // Two entries can reference the same blob; its protection need only be listed once.
+    two.entries
+        .push(LayerEntry::from_bytes("new-copy.usda", LayerRole::Derived, layer_bytes).unwrap());
+    let evidence_bytes = b"operation evidence";
+    store.blobs().publish(evidence_bytes).unwrap();
+    let evidence = EvidencePin::new(
+        Sha256::digest(evidence_bytes).unwrap(),
+        evidence_bytes.len() as u64,
+    )
+    .unwrap();
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        store.commit_with_evidence(
+            &two,
+            &expect(1),
+            Some(evidence),
+            None,
+            &mut |point: CommitPoint| {
+                if point == CommitPoint::IntentRecorded {
+                    resume_unwind(Box::new(Crash));
+                }
+                Ok(())
+            },
+        )
+    }));
+    assert!(result.is_err());
+    let scan = fx.scan();
+    let (_, intent) = scan.open_intents().next().unwrap();
+    assert_eq!(intent.blobs, vec![new_digest, evidence.digest()]);
+    assert_eq!(store.query_outcome(&id(202)).unwrap(), Outcome::Unknown);
+    let live = store.recover(RecoveryPolicy::live(3600)).unwrap();
+    assert_eq!(live.in_flight, vec![id(202)]);
+    assert_eq!(live.unreferenced.unwrap().total, 0);
+    let recovered = quiescent(&store);
+    assert_eq!(recovered.aborted, vec![id(202)]);
+    let orphaned = recovered.unreferenced.unwrap();
+    assert_eq!(orphaned.total, 2);
+    assert!(orphaned.digests.contains(&new_digest));
+    assert!(orphaned.digests.contains(&evidence.digest()));
+    assert_complete_root(&store, 1);
+}
+
+#[test]
+fn a_reused_only_revision_still_records_a_nonempty_l1_intent() {
+    let fx = Fixture::new();
+    let store = fx.store();
+    let one = draft(&store, 1);
+    store.commit(&one, &expect(0)).unwrap();
+    let mut two = one.clone();
+    two.revision = id(102);
+    two.op = id(202);
+    two.workspace_generation += 1;
+    crash_at(&store, &two, &expect(1), CommitPoint::IntentRecorded);
+    let scan = fx.scan();
+    let (_, intent) = scan.open_intents().next().unwrap();
+    assert_eq!(intent.blobs.len(), 1);
+    assert!(
+        one.entries
+            .iter()
+            .any(|entry| entry.digest() == intent.blobs[0])
+    );
+    let live = store.recover(RecoveryPolicy::live(3600)).unwrap();
+    assert_eq!(live.in_flight, vec![id(202)]);
+    assert_eq!(live.unreferenced.unwrap().total, 0);
+    assert_complete_root(&store, 1);
+}
+
 // ---- boundaries, caps, hostile namespace -----------------------------------------------------
+
+#[test]
+fn a_small_delta_fits_the_ledger_when_a_full_layer_list_would_not() {
+    let fx = Fixture::new();
+    let store = fx.store();
+    let mut one = draft(&store, 1);
+    for n in 0..32 {
+        let bytes = format!("#usda 1.0\n# retained member {n}\n");
+        store.blobs().publish(bytes.as_bytes()).unwrap();
+        one.entries.push(
+            LayerEntry::from_bytes(
+                &format!("member-{n}.usda"),
+                LayerRole::Derived,
+                bytes.as_bytes(),
+            )
+            .unwrap(),
+        );
+    }
+    store.commit(&one, &expect(0)).unwrap();
+    let mut bytes = fx.ledger_bytes();
+    let cap = usize::try_from(MAX_LEDGER_BYTES).unwrap();
+    let line = vec![b'x'; MAX_RECORD_BYTES - 2];
+    // The full old intent has 37 digests; 1,024 bytes fits the one-digest delta plus close.
+    let limit = cap - 1_024;
+    while bytes.len() + line.len() + 1 < limit {
+        bytes.extend(&line);
+        bytes.push(b'\n');
+    }
+    let rest = limit - bytes.len();
+    bytes.extend(vec![b'x'; rest - 1]);
+    bytes.push(b'\n');
+    fx.set_ledger(&bytes);
+    let mut two = one.clone();
+    two.revision = id(102);
+    two.op = id(202);
+    two.workspace_generation += 1;
+    let new = b"#usda 1.0\n# new member\n";
+    store.blobs().publish(new).unwrap();
+    two.entries
+        .push(LayerEntry::from_bytes("new-member.usda", LayerRole::Derived, new).unwrap());
+    let committed = store.commit(&two, &expect(1)).unwrap();
+    assert_eq!(committed.outcome, CommitOutcome::Created);
+    assert!(fx.ledger_bytes().len() <= cap);
+    assert_eq!(fx.scan().open_intents().count(), 0);
+    assert_complete_root(&store, 2);
+    assert_ledger_agrees_with_root(&store, 2);
+}
 
 #[test]
 fn a_full_ledger_refuses_the_commit_before_anything_is_written() {

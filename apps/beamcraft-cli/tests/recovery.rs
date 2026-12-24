@@ -21,7 +21,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use beamcraft_host::{
-    ledger::{CommittedRecord, Record},
+    ledger::{CommittedRecord, MAX_LEDGER_BYTES, Record},
     revision::{
         CommitPoint, ExpectedBase, Injected, LayerEntry, LayerRole, RevisionDraft, RevisionStore,
         Uuid7,
@@ -38,6 +38,9 @@ const REV2: &str = "0199e7a0-0000-7000-8000-0000000000a2";
 const OP1: &str = "0199e7a0-0000-7000-8000-0000000000b1";
 const OP2: &str = "0199e7a0-0000-7000-8000-0000000000b2";
 const OTHER: &str = "0199e7a0-0000-7000-8000-0000000000b9";
+/// Layers of the wide revision: the most the raw commit door admits, so that an intent that
+/// lists all of them is still too large for the margin the test leaves under the ledger cap.
+const WIDE_LAYERS: u32 = 16;
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -301,6 +304,127 @@ fn a_cli_commit_writes_the_ledger_and_revision_outcome_answers_from_it() {
         assert_eq!(exit, 2, "{args:?}");
         assert_eq!(text(&body, "outcome"), "rejected", "{args:?}");
     }
+}
+
+/// Layer `index` of the wide revision at generation `n`. Layer 0 is the authored root; the
+/// others are derived layers, as a U15 revision carries one per element. Generation 2 changes
+/// the last layer only, as one new element changes one derived layer.
+fn wide_layer(index: u32, n: u32) -> Vec<u8> {
+    let generation = if index == WIDE_LAYERS - 1 { n } else { 1 };
+    format!("#usda 1.0\n# synthetic layer {index} generation {generation}\n").into_bytes()
+}
+
+/// `commit-revision` of the wide revision at generation `n`, through the real binary.
+fn commit_wide(fx: &Fixture, n: u32, revision: &str, op: &str, base: &str) -> (i32, Json) {
+    let layers = (0..WIDE_LAYERS)
+        .map(|index| {
+            let role = if index == 0 { "authored" } else { "derived" };
+            format!(
+                "{role}:layer-{index}.usda:{}",
+                Sha256::digest(&wide_layer(index, n)).unwrap()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    fx.run(&[
+        "commit-revision",
+        "--store",
+        &fx.store_arg(),
+        "--project-id",
+        PROJECT,
+        "--workspace-id",
+        WORKSPACE,
+        "--revision-id",
+        revision,
+        "--op-id",
+        op,
+        "--generation",
+        &(40 + n).to_string(),
+        "--base",
+        base,
+        "--schema",
+        &schema().to_string(),
+        "--root-layer",
+        "layer-0.usda",
+        "--layers",
+        &layers,
+    ])
+}
+
+#[test]
+fn a_commit_that_changes_one_layer_lands_while_the_ledger_is_near_its_cap() {
+    // Issue 865: the intent listed every layer digest of the candidate, so a revision with
+    // one layer per element grew the journal with the store until the cap refused the write.
+    // The accepted base already protects what it references; the intent names only the rest.
+    let fx = Fixture::new();
+    let store = fx.store_arg();
+    let put = |index: u32, n: u32| {
+        let file = fx.0.join("files").join(format!("layer-{index}.{n}"));
+        fs::write(&file, wide_layer(index, n)).unwrap();
+        let (exit, _) = fx.run(&[
+            "put-blob",
+            "--store",
+            &store,
+            "--file",
+            file.to_str().unwrap(),
+        ]);
+        assert_eq!(exit, 0);
+    };
+    for index in 0..WIDE_LAYERS {
+        put(index, 1);
+    }
+    put(WIDE_LAYERS - 1, 2);
+    let (exit, first) = commit_wide(&fx, 1, REV1, OP1, "none");
+    assert_eq!(exit, 0, "{first:?}");
+
+    // Lines that are no record are ignored but count towards the cap. The ledger ends 1,000
+    // bytes under it: room for an intent of one digest and its closing record (689 bytes),
+    // none for an intent of all sixteen, whose digests alone are 1,040 bytes.
+    let cap = usize::try_from(MAX_LEDGER_BYTES).unwrap();
+    let target = cap - 1_000;
+    let mut bytes = fs::read(fx.ledger()).unwrap();
+    while bytes.len() + 4_096 <= target {
+        bytes.extend([b'x'; 4_095]);
+        bytes.push(b'\n');
+    }
+    let rest = target - bytes.len();
+    if rest > 0 {
+        bytes.extend(vec![b'x'; rest - 1]);
+        bytes.push(b'\n');
+    }
+    fs::write(fx.ledger(), &bytes).unwrap();
+    assert_eq!(
+        usize::try_from(fs::metadata(fx.ledger()).unwrap().len()).unwrap(),
+        target
+    );
+
+    let (exit, second) = commit_wide(&fx, 2, REV2, OP2, REV1);
+    assert_eq!(exit, 0, "{second:?}");
+    assert_eq!(text(&second, "outcome"), "revision_committed");
+    let (exit, body) = fx.outcome(OP2);
+    assert_eq!(exit, 0, "{body:?}");
+    assert_eq!(text(&body, "outcome"), "outcome_committed");
+    assert_eq!(text(&body, "revision_id"), REV2);
+    let (exit, opened) = fx.run(&["open-revision", "--store", &store]);
+    assert_eq!((exit, text(&opened, "sequence").as_str()), (0, "2"));
+
+    // The intent names the one digest the base does not hold, and the commit stayed under
+    // the cap it was admitted below.
+    let ledger = String::from_utf8(fs::read(fx.ledger()).unwrap()).unwrap();
+    let intent = ledger
+        .lines()
+        .find(|line| line.starts_with("L1 intent ") && line.contains(OP2))
+        .unwrap();
+    assert_eq!(intent.split(' ').count(), 13, "{intent}");
+    assert!(
+        intent.contains(
+            &Sha256::digest(&wide_layer(WIDE_LAYERS - 1, 2))
+                .unwrap()
+                .to_string()
+        ),
+        "{intent}"
+    );
+    assert!(fs::metadata(fx.ledger()).unwrap().len() < cap as u64);
 }
 
 #[test]
