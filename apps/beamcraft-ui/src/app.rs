@@ -208,7 +208,7 @@ pub struct App {
     /// Which of the snap candidates under the cursor applies: Tab steps to the next one, a
     /// pointer move returns to the first (the strongest).
     pub(crate) snap_cycle: usize,
-    /// Tab over a resting pointer on the Select bench: what a click takes (#851).
+    /// Tab over a resting pointer on the Select bench: what a click takes (Apibim-com/BeamCraft#851).
     pick_cycle: Option<pick_cycle::PickCycle>,
     /// A part id the next selection reads instead of picking (from the Tab cycle or a mark).
     forced_pick: Option<String>,
