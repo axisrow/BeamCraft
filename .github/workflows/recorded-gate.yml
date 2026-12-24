@@ -47,10 +47,6 @@ jobs:
           df -h /
           nproc
           free -g
-      - name: Free the disk the gate does not use
-        run: |
-          sudo rm -rf /usr/local/lib/android /opt/ghc /opt/az
-          df -h /
       - name: Resolve the gated pull request
         id: pr
         env:
