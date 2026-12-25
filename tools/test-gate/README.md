@@ -63,6 +63,11 @@ the doctest step passes vacuously and cargo's refusal stays in the stage's stder
 still run after ordinary test failures when preparation succeeded. Earlier
 failures are retained even when a later command passes. Final runs never use the `fast` profile.
 
+On a Mac with several users or agents, follow the [cloud and Mac rollout](mac/README.md).
+The optional system dispatcher puts builds, full gates and diagnostics across all registered
+accounts and worktrees in one queue. The terminal hook also routes ordinary project Cargo
+commands. The separate per-user queue described below remains available on other machines.
+
 One crash-safe OS file lock is shared by worktrees through the user's cache directory (XDG
 cache, LocalAppData, or home). Waiting does not consume test execution time. Use this runner
 instead of concurrent manual heavy Cargo builds. Ctrl-C terminates supervised descendants and
@@ -73,7 +78,9 @@ has a new directory with stdout/stderr logs and fresh JUnit evidence. `--report 
 a new output directory. Reports include the exact commit/tree/base, native OS/architecture,
 scope, tool versions, executed/expected test counts, individual stage statuses/times and, when
 one was set, the job ceiling (see "Load on a shared machine").
-Explicitly ignored tests are listed as coverage limits, not represented as executed passes.
+The runner matches each binary and test name to its JUnit outcome and rejects missing,
+duplicate, skipped, retried and unexpected cases. A full run checks the exact ignored set
+against `.config/ci-ignored.txt`. Every gate supplies private settings to tests and doctests.
 Test builds omit debug symbols and incremental state, matching CI; debug assertions and
 overflow checks remain enabled.
 Child Cargo artifacts use `test-gate/target` below the selected Cargo target directory.
@@ -81,7 +88,39 @@ This keeps workspace builds from replacing the running `cargo run` wrapper or lo
 executable on Windows. CI extracts archives into the same directory layout.
 Existing feature deferrals such as #763 are not silently re-enabled by this maintenance change.
 
+## Comparing full runs
+
+Build the candidate runner once and invoke its absolute path on *both* clean revisions.
+Use the same machine, toolchain, dependencies, job limit, power mode and foreground workload.
+Pick new output directories outside both checkouts. The candidate must understand the profiles
+and allowlist in the older checkout.
+
+```sh
+cargo build --locked -p beamcraft-test-gate
+gate="$PWD/target/debug/beamcraft-test-gate"
+runs=$(mktemp -d)
+export BEAMCRAFT_GATE_MAX_JOBS=2
+(cd "$BASELINE_WORKTREE" && "$gate" measure --output "$runs/before")
+"$gate" measure --output "$runs/after"
+"$gate" compare --before "$runs/before" --after "$runs/after"
+```
+
+Each series takes one warm-up and five fresh full measurements, each at its own fixed SHA.
+A trial records active milliseconds from admission through report generation.
+`resources.json` records peak system load, swap and compressor use. A sensor that
+never returned a reading is marked `null`. The console separates startup and waiting
+time from active time. Explicit
+report paths force execution even with managed reuse enabled. Queue time is excluded.
+`compare` verifies the reports, inventories, ignored set and twelve distinct nextest run IDs.
+It permits added gate tests and requires every original product case. A failed trial stops the
+series with its logs intact. A median over 300 seconds is reported as a missed performance
+target. The correctness verdict and all execution budgets remain independent of that target.
+
 ## Publication and CI
+
+With the hosted pilot enabled, opening or updating a PR starts its full gate in CI.
+See [Hosted Linux gate](#hosted-linux-gate). The following publication command is for
+the existing local receipt flow.
 
 Publish only after the exact committed snapshot passes:
 
@@ -92,7 +131,7 @@ cargo run --locked -p beamcraft-test-gate -- publish --report target/test-gate/R
 `--repo owner/name` overrides the GitHub origin selection. Publication patches only the
 delimited machine block in the description; it preserves human text and rechecks the current
 PR head/base and local clean snapshot. No publication happens during `check`. A new commit or
-base requires another local gate and publication. A PR edit no longer retriggers CI selection:
+base requires fresh evidence. A PR edit no longer retriggers CI selection:
 `ci.yml` does not trigger on the `edited` event. Both publication and CI repeat the scope
 check; `scope_reason`, `cli_tested` and `ui_tested` distinguish testing a suite from merely
 building a binary. The verdict also checks that the live PR still selects the same scope.
@@ -116,8 +155,7 @@ native OS; the report and CI plan say so explicitly. Missing/stale/incomplete re
 the plan and the aggregate `CI verdict`, instead of silently choosing a default matrix.
 Manual CI can name a source PR with the `pr_number` workflow input.
 
-A `pull_request` run starts before its receipt exists, because publication follows the push that
-triggered the run. `ci-plan` keeps the event snapshot as the fast path and, when it holds no
+In local receipt mode a `pull_request` run can start before publication. `ci-plan` keeps the event snapshot as the fast path and, when it holds no
 receipt current for the run's head and base, polls the live description for at most two minutes
 before failing; every attempt keeps the head/base/tree binding, and a window without a receipt is
 a failure. A rerun (`run_attempt > 1`) replays the payload stored at the original trigger, so it
@@ -159,7 +197,12 @@ matching native gate executable beside the archive. `ci-test --archive PATH --pa
 --output DIR` validates the partition inventory and fresh JUnit evidence. `ci-plan` and
 `ci-verdict` consume the GitHub event/needs context and fail closed.
 
-## Optional MacBook fallback for axisrow/BeamCraft
+## Legacy nightly Mac recheck for axisrow/BeamCraft
+
+This independent diagnostic concerns integrated master. Use the
+[isolated idle fallback](mac/README.md#idle-fallback) for a queued PR. During migration
+uninstall copies predating the system dispatcher before enabling it. An updated recheck
+joins the same idle slot for manual and scheduled runs on a managed Mac.
 
 Run these commands from a trusted checkout. Installation is per user and opt-in.
 It installs a copy of the gate and a LaunchAgent. It does not register a GitHub runner.
@@ -183,7 +226,7 @@ While logged in, the agent checks every 15 minutes from 01:00 through 05:45 loca
 It requires AC power and 15 minutes without input. It never schedules a wake-up.
 A late wake outside the window skips the job. Activity, loss of power or reaching 06:00
 stops an active run. At most one automatic test attempt starts per local night, including
-an interrupted attempt. Manual runs bypass these scheduling limits.
+an interrupted attempt. Manual runs bypass the nightly window. System admission still applies.
 
 Only the current fork master is eligible. A successful Mac job with all six reports
 needs no work, including when another OS failed. A pending workflow gets until the last
@@ -199,43 +242,45 @@ the selection, source run, test evidence and result under
 No status, issue, email, PR comment or receipt is published. A local pass leaves the
 original GitHub failure intact. GitHub may still send its own workflow notifications.
 
-## Hosted Linux run for axisrow/BeamCraft
+## Hosted Linux gate
 
-`.github/workflows/recorded-gate.yml` runs the same recorded gate on a GitHub-hosted
-`ubuntu-latest` runner, for a branch whose owner cannot run it on the Mac. Nothing in the gate
-changes: `check --scope full` with its fixed budgets, then `publish`, and only after the gate
-passes. A pull request that changes the workflow gates its own head the same way; no other
-pull request runs it.
+Enable the repository variable `BEAMCRAFT_CLOUD_GATE=true` only after measuring the
+candidate and staging the migration. Leave it unset to keep the current local receipt
+flow. The pilot runs `check --scope full` on the exact PR head using Ubuntu, Rust 1.99.1,
+cargo-nextest 0.9.149 and Mesa. The head must include the current base. Both planning
+and the final CI verdict use the same verified data and recheck live refs. No manual
+second workflow dispatch is needed in this mode. Platform and quality checks stay in place.
+
+Only compiled dependencies are shared under a key covering the compiler, target, manifests,
+lockfile, configuration, selected features and flags. Reuse of a *result* requires the
+latest matching CI attempt to have succeeded for the same PR, head, tree, base, runner
+image, Mesa and build configuration. The runner verifies the original full report, JUnit
+and inventory again. A missing, stale or invalid artifact results in fresh work. A requested
+full rerun bypasses reuse. The job summary names the prior run on a hit.
+
+Jobs executing PR code have read permissions. After CI succeeds, `publish-gate.yml` builds
+the publisher from the default branch without PR caches and reads the artifact as data.
+It checks the source workflow, PR association, head, tree, base, ancestry and test evidence
+before replacing the delimited block in the open PR description. Publication errors stay
+visible in the separate workflow. Check the stored receipt with `verify-pr` before merging.
+The writer never checks out a PR or runs its binaries. Review CI and test changes carefully,
+since a PR author can change the code that produces its evidence.
+
+For an explicit fresh run or to recover a missing publication, dispatch from trusted master.
 
 ```sh
 gh workflow run recorded-gate.yml --ref master -f pr_number=NUMBER
-gh workflow run ci.yml --ref BRANCH -f pr_number=NUMBER
 ```
 
-`BRANCH` is the gated pull request's own branch: the `ci.yml` run checks out the head of the ref
-it is dispatched on. The gated head must already contain the tip of `master`, because the gate
-refuses a head that does not include its base; merge `master` first. The second command is
-needed because the CI run triggered by the push stops after its two-minute wait for a receipt,
-and a cold gate takes longer; the dispatch reads the published receipt. The receipt lands in the
-PR description as the `beamcraft-test-gate:v1` block. Publication edits that description, so a
-later edit of the description removes the receipt unless the block is carried over verbatim.
-
-Measured cold, without a cache, on 2026-12-24: the whole gate took 13 and a half minutes, and
-its tests stage 410 of the 600-second budget.
-
-The workflow grants its job `contents: read` and `pull-requests: write`. Only the publication
-step needs the write scope; it uses the default `GITHUB_TOKEN` through `GH_TOKEN`. The checkout
-keeps no git credentials, because the job runs the pull request's own code: the base fetch and
-the gate are anonymous on a public repository.
+With the pilot **off**, a self-test runs on changes to the hosted producer. After a successful
+manual publication, rerun a CI check that already exhausted its receipt window. Cloud review,
+activation checks, the Mac fallback and rollback are described in the [rollout](mac/README.md).
 
 ## Fixed execution budgets
 
 Nextest profiles enforce 120 seconds per test, 180 seconds per CI partition, 300 seconds per
-local CLI run and 600 seconds per local workspace run. The one exception is versioned in the
-profiles themselves: `.config/nextest.toml` gives the load-sensitive R01 bounding test
-(`reference::a_reply_lists_a_bounded_number_of_foreign_prims_however_many_the_source_has`)
-a 240-second budget, because it deliberately attaches a 9,500-prim source; every other test
-keeps 120 seconds. The doctest command has a 120-second
+local CLI run and 600 seconds per local workspace run. The existing exact-name exceptions in
+`.config/nextest.toml` retain their 240-second budget. The doctest command has a 120-second
 watchdog, including compilation of examples after dependencies are prepared. Compilation,
 downloads and archive extraction are outside nextest's runner-only JUnit time/global timeout;
 build commands have a separate 45-minute watchdog. No automatic retries or timeout-as-pass.
