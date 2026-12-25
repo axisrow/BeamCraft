@@ -30,10 +30,9 @@ pub(crate) fn lock_file(path: &Path) -> Result<File> {
         .open(path)?)
 }
 
-pub(crate) fn heavy_file() -> Result<File> {
-    let path = home()?;
-    std::fs::create_dir_all(&path)?;
-    lock_file(&path.join("heavy.lock"))
+/// The path of the cross-worktree lock inside the per-user gate directory.
+pub(crate) fn heavy_path() -> Result<PathBuf> {
+    Ok(home()?.join("heavy.lock"))
 }
 
 pub(crate) fn try_take(file: &File) -> Result<bool> {
@@ -44,15 +43,48 @@ pub(crate) fn try_take(file: &File) -> Result<bool> {
     }
 }
 
+/// One non-blocking acquisition attempt of the heavy lock; the returned file holds it.
+///
+/// On Unix the exclusion is a flock on the file description, which every stage descendant
+/// shares through the inherited stdin descriptor. Windows range locks are released when the
+/// process that took them dies (issue #899) — the stage's duplicate stdin handle keeps the
+/// file open, but not the lock — so there the exclusion is the open itself: the lock file is
+/// opened with no sharing, and the stage's inherited duplicate handle keeps that open, and
+/// with it the exclusion, alive exactly as long as the stage runs.
+pub(crate) fn try_take_heavy(path: &Path) -> Result<Option<File>> {
+    std::fs::create_dir_all(path.parent().ok_or("heavy lock without a directory")?)?;
+    #[cfg(unix)]
+    {
+        let file = lock_file(path)?;
+        Ok(if try_take(&file)? { Some(file) } else { None })
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        match OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .share_mode(0) // ERROR_SHARING_VIOLATION (32) is the busy answer below.
+            .open(path)
+        {
+            Ok(file) => Ok(Some(file)),
+            Err(error) if error.raw_os_error() == Some(32) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+}
+
 /// Acquires the cross-worktree lock; exit releases it.
 pub fn lock() -> Result<File> {
-    let file = heavy_file()?;
+    let path = heavy_path()?;
     let mut announced = false;
     loop {
         if CANCELLED.load(Ordering::Relaxed) {
             return fail("cancelled while waiting for the gate lock");
         }
-        if try_take(&file)? {
+        if let Some(file) = try_take_heavy(&path)? {
             if CANCELLED.load(Ordering::Relaxed) {
                 return fail("cancelled while waiting for the gate lock");
             }
@@ -246,14 +278,17 @@ fn live_stage_keeps_lock_after_runner_death() -> Result<()> {
     }
     let _ = runner.kill(); // leave the separate stage group alive
     runner.wait()?;
-    let contender = lock_file(&dir.join(".beamcraft-test-gate/heavy.lock"))?;
-    let blocked = !try_take(&contender)?;
+    let heavy = dir.join(".beamcraft-test-gate/heavy.lock");
+    let blocked = try_take_heavy(&heavy)?.is_none();
     std::fs::remove_file(marker)?;
     assert!(blocked, "next gate overlapped the live stage");
-    while !try_take(&contender)? {
+    let contender = loop {
+        if let Some(file) = try_take_heavy(&heavy)? {
+            break file;
+        }
         assert!(start.elapsed() < timeout, "stage did not release its lock");
         std::thread::sleep(Duration::from_millis(20));
-    }
+    };
     drop(contender);
     Ok(std::fs::remove_dir_all(dir)?)
 }
