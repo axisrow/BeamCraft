@@ -2032,7 +2032,7 @@ fn in_refused_session(seed: &Seed, index: usize, recipe: &Recipe) -> Result<(), 
     let task = Some((seed.spec.as_path(), seed.digest.as_str()));
     let mut lines = vec![probe(&held)];
     lines.extend(input);
-    let own = lines.len();
+    let own = lines.len() - 1;
     lines.push(probe(&held));
     let replies = session(&held, &lines, task);
     let typed = replies
@@ -2182,19 +2182,19 @@ fn in_refused_batch(seed: &Seed, index: usize, recipe: &Recipe) -> Result<(), St
 
 /// The seed of every test of this file. Nextest gives each test its own process, so the
 /// first test to arrive builds the seed where the others find it, under a directory named
-/// after the test binary; they copy it and go on. The operating system holds the build
-/// with the process that took it: a builder that is killed or panics hands the build to the
-/// next test, and nothing is left behind. The seed lives in the fixture's directory, which
-/// the fixture removes when it is dropped: a caller keeps the fixture as long as it uses
-/// the seed.
+/// after the test binary; every test, the builder included, copies it from there. The
+/// operating system holds the build with the process that took it: a builder that is killed
+/// or panics hands the build to the next test, and nothing is left behind. The copy lives in
+/// the fixture's directory, which the fixture removes when it is dropped: a caller keeps the
+/// fixture as long as it uses the seed.
 fn shared_seed() -> (StoreFixture, Seed) {
-    let built = std::fs::metadata(env!("CARGO_BIN_EXE_beamcraft"))
+    let stamp = std::fs::metadata(env!("CARGO_BIN_EXE_beamcraft"))
         .and_then(|meta| meta.modified())
         .map_or(0, |time| {
             time.duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |since| since.as_nanos())
         });
-    let home = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("seed-{built}"));
+    let home = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("seed-{stamp}"));
     fs::create_dir_all(&home).unwrap();
     let ready = home.join("ready");
     let fixture = StoreFixture::new("writer-acceptance-shared");
@@ -2207,21 +2207,21 @@ fn shared_seed() -> (StoreFixture, Seed) {
     let deadline = Instant::now() + Duration::from_secs(90);
     while !ready.exists() {
         if lock.try_lock().is_ok() {
-            let seed = seed(&fixture);
-            copy_tree(&seed.dir, &home.join("seed"));
-            let mut saved: BTreeMap<String, Json> = seed
+            let built = seed(&fixture);
+            copy_tree(&built.dir, &home.join("seed"));
+            let mut saved: BTreeMap<String, Json> = built
                 .values
                 .iter()
                 .map(|(name, value)| ((*name).to_owned(), Json::text(value)))
                 .collect();
-            saved.insert("digest".to_owned(), Json::text(&seed.digest));
+            saved.insert("digest".to_owned(), Json::text(&built.digest));
             fs::write(
                 home.join("values.json"),
                 Json::Object(saved).encode(&Limits::DEFAULT).unwrap(),
             )
             .unwrap();
             fs::write(&ready, b"").unwrap();
-            return (fixture, seed);
+            break;
         }
         assert!(
             Instant::now() < deadline,
