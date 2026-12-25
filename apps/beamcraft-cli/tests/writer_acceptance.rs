@@ -584,12 +584,17 @@ fn seed(shared: &StoreFixture) -> Seed {
             ("value", value),
         ])
     };
-    let template: Vec<(&str, Json)> = [
+    let mut template: BTreeMap<String, Json> = BTreeMap::new();
+    for name in [
         "footing", "pedestal", "base", "column", "rib_a", "rib_b", "assembly",
-    ]
-    .iter()
-    .map(|name| (*name, Json::text(&values[*name])))
-    .collect();
+    ] {
+        template.insert(name.to_owned(), Json::text(&values[name]));
+    }
+    template.extend([
+        ("type".to_owned(), Json::text("column_base_v1")),
+        ("required_mm".to_owned(), Json::uint(10)),
+        ("tolerance_mm".to_owned(), Json::uint(1)),
+    ]);
     let specification = Json::object([
         ("version", Json::uint(1)),
         ("project_id", Json::text(&values["project"])),
@@ -604,20 +609,7 @@ fn seed(shared: &StoreFixture) -> Seed {
                 ),
             ]),
         ),
-        (
-            "template",
-            Json::Object(
-                template
-                    .into_iter()
-                    .map(|(name, value)| (name.to_owned(), value))
-                    .chain([
-                        ("type".to_owned(), Json::text("column_base_v1")),
-                        ("required_mm".to_owned(), Json::uint(10)),
-                        ("tolerance_mm".to_owned(), Json::uint(1)),
-                    ])
-                    .collect(),
-            ),
-        ),
+        ("template", Json::Object(template)),
     ]);
     let bytes = specification.encode(&Limits::DEFAULT).unwrap();
     let spec = dir.join("approved-task.json");
@@ -772,32 +764,16 @@ fn copy_tree(from: &Path, to: &Path) {
     }
 }
 
-/// A workspace opened on the seeded store, and one drafted edit in it.
+/// A workspace opened on the seeded store.
 const FORK: &str = "create-workspace --store {store} --workspace-dir {tmp}/w";
-const DRAFT: &str = "update-element --store {tmp}/w --id {base} --name Renamed";
-/// The same fork, claimed by the actor a changeset is applied for.
-const CLAIMED: &str = "create-workspace --store {store} --workspace-dir {tmp}/w --user-id 019a7bf0-0000-7000-8000-0000000009a1";
-const PACKAGE: &str = "create-changeset --store {store} --workspace-dir {tmp}/w";
 /// A connection to the seeded second project.
 const LINK: &str = "connect-project --store {store} --source-store {source} --source-project {source_project} --source-revision {source_revision} --label Link --project-id {project} --workspace-id {workspace} --connection-id 019a7bf0-0000-7000-8000-00000000050c";
 /// A named view, a filter and a preset, each in its own file.
 const VIEW: &str = "save-view --file {tmp}/views.json --name Front --parallel xy";
 const FILTER: &str = "save-view-filter --file {tmp}/views.json --name F1";
 const PRESET: &str = "define-preset --file {tmp}/presets.json --name P1";
-/// A web plate away from the joint, for the fits, and the tool that overlaps its end.
-const WEB: &str = "create-plate --new-id 019a7bf0-0000-7000-8000-00000000080a --name Web --width 1000 --length 500 --thickness 10 --translation 0,30000,0 --material-digest {steel}";
-const TOOL: &str = "create-plate --new-id 019a7bf0-0000-7000-8000-00000000080b --name Tool --width 200 --length 200 --thickness 20 --translation 100,30100,5 --material-digest {steel}";
-/// A thin blank to fold away from the joint; the bend line is in the plate's own coordinates.
-const BLANK: &str = "create-plate --new-id 019a7bf0-0000-7000-8000-00000000080d --name Folded --width 1000 --length 2000 --thickness 2 --translation 0,30000,0 --material-digest {steel}";
-const BEND: &str = "bend-plate --id 019a7bf0-0000-7000-8000-00000000080d --operation-id 019a7bf0-0000-7000-8000-000000000714 --kind fold --point-a 0,1000,0 --point-b 1000,1000,0 --radius 8 --angle-rad 1.5707963267948966";
 /// The second line of the drawn grid.
 const CROSSED: &str = "draw-grid-line --id {drawn} --family v --label B --from 0,0 --to 9000,0 --new-axis-id 019a7bf0-0000-7000-8000-000000000210";
-/// The dimension every drawing row anchors: the section of the first bar.
-const DIMENSION: &str = "--drawing-id 019a7bf0-0000-7000-8000-000000000a04 --view-id 019a7bf0-0000-7000-8000-000000000a05 --dimension-id 019a7bf0-0000-7000-8000-000000000a06 --id {bar_a} --anchor-a fid1:{bar_a}:member:v.x0.y0.z0 --anchor-b fid1:{bar_a}:member:v.x0.y0.z1";
-const CREATE_DRAWING: &str = concat!(
-    "create-drawing --document-dir {tmp}/doc --op-id 019a7bf0-0000-7000-8000-000000000a01 --revision-id 019a7bf0-0000-7000-8000-000000000a02 --actor-id 019a7bf0-0000-7000-8000-000000000a03 ",
-    DIMENSION
-);
 
 /// Where the revision of a row lands when not in the seeded store.
 const WORKSPACE: &str = "{tmp}/w";
@@ -851,46 +827,58 @@ const RECIPES: &[Recipe] = &[
     r("cut-by-part", "create-plate --new-id 019a7bf0-0000-7000-8000-00000000080b --width 200 --length 200 --thickness 40 --translation 400,100,9995 --material-digest {steel} ;; \
                       cut-by-part --id {spare2} --operation-id 019a7bf0-0000-7000-8000-00000000070e --tool 019a7bf0-0000-7000-8000-00000000080b", Bound),
     // A fit trims flush with the tool face nearest the target's midpoint; a fit to a line
-    // keeps that side, so the line misses the midpoint.
-    r("fit-end-to-part", concat!(WEB, " ;; ", TOOL, " ;; \
-         fit-end-to-part --id 019a7bf0-0000-7000-8000-00000000080a --operation-id 019a7bf0-0000-7000-8000-00000000080c --tool 019a7bf0-0000-7000-8000-00000000080b"), Bound),
-    r("fit-end-to-line", concat!(WEB, " ;; \
-         fit-end-to-line --id 019a7bf0-0000-7000-8000-00000000080a --operation-id 019a7bf0-0000-7000-8000-00000000080d --point-a 700,29900,0 --point-b 700,30600,0 --axis 0,0,1"), Bound),
+    // keeps that side, so the line misses the midpoint. The web has its corner at the
+    // translation.
+    r("fit-end-to-part", "create-plate --new-id 019a7bf0-0000-7000-8000-00000000080a --name Web --width 1000 --length 500 --thickness 10 --translation 0,30000,0 --material-digest {steel} ;; \
+         create-plate --new-id 019a7bf0-0000-7000-8000-00000000080b --name Tool --width 200 --length 200 --thickness 20 --translation 100,30100,5 --material-digest {steel} ;; \
+         fit-end-to-part --id 019a7bf0-0000-7000-8000-00000000080a --operation-id 019a7bf0-0000-7000-8000-00000000080c --tool 019a7bf0-0000-7000-8000-00000000080b", Bound),
+    r("fit-end-to-line", "create-plate --new-id 019a7bf0-0000-7000-8000-00000000080a --name Web --width 1000 --length 500 --thickness 10 --translation 0,30000,0 --material-digest {steel} ;; \
+         fit-end-to-line --id 019a7bf0-0000-7000-8000-00000000080a --operation-id 019a7bf0-0000-7000-8000-00000000080d --point-a 700,29900,0 --point-b 700,30600,0 --axis 0,0,1", Bound),
     r("chamfer-part", "chamfer-part --id {spare} --operation-id 019a7bf0-0000-7000-8000-000000000710 --vertex-index 0 --first-distance 20 --second-distance 20", Bound),
     r("split-part", "split-part --id {spare2} --new-id 019a7bf0-0000-7000-8000-000000000711 --new-name Half --operation-id 019a7bf0-0000-7000-8000-000000000712 --point 500,250,10010 --normal 1,0,0 --keep positive", Bound),
     r("combine-parts", "combine-parts --survivor {bar_a} --consumed {bar_b} --operation-id 019a7bf0-0000-7000-8000-000000000713", Bound),
     // A bolt group pins its plates against folding, so the fold gets a blank of its own,
-    // and a directional pass cuts the folded plate.
-    r("bend-plate", concat!(BLANK, " ;; ", BEND), Bound),
-    r("cut-by-pass", concat!(BLANK, " ;; ", BEND, " ;; \
-         cut-by-pass --id 019a7bf0-0000-7000-8000-00000000080d --operation-id 019a7bf0-0000-7000-8000-000000000715 --point 500,500,1 --direction 0,0,-1 --depth 4 --diameter 22"), Bound),
+    // and a directional pass cuts the folded plate. The bend line is in the plate's own
+    // coordinates.
+    r("bend-plate", "create-plate --new-id 019a7bf0-0000-7000-8000-00000000080d --name Folded --width 1000 --length 2000 --thickness 2 --translation 0,30000,0 --material-digest {steel} ;; \
+         bend-plate --id 019a7bf0-0000-7000-8000-00000000080d --operation-id 019a7bf0-0000-7000-8000-000000000714 --kind fold --point-a 0,1000,0 --point-b 1000,1000,0 --radius 8 --angle-rad 1.5707963267948966", Bound),
+    r("cut-by-pass", "create-plate --new-id 019a7bf0-0000-7000-8000-00000000080d --name Folded --width 1000 --length 2000 --thickness 2 --translation 0,30000,0 --material-digest {steel} ;; \
+         bend-plate --id 019a7bf0-0000-7000-8000-00000000080d --operation-id 019a7bf0-0000-7000-8000-000000000714 --kind fold --point-a 0,1000,0 --point-b 1000,1000,0 --radius 8 --angle-rad 1.5707963267948966 ;; \
+         cut-by-pass --id 019a7bf0-0000-7000-8000-00000000080d --operation-id 019a7bf0-0000-7000-8000-000000000715 --point 500,500,1 --direction 0,0,-1 --depth 4 --diameter 22", Bound),
     // Delete, copies and arrays.
     r("delete-element", "delete-element --id {rib_b}", Bound),
     r("copy-element", "copy-element --id {spare} --offset 2000,0,0", Bound),
     r("copy-instance", "copy-instance --id {spare} --offset 2000,0,0", Bound),
     r("array-linear", "array-linear --id {spare} --count 3 --direction 0,1,0 --spacing 1000", Bound),
     r("array-polar", "array-polar --id {spare} --count 3 --point 0,0,10000 --axis 0,0,1 --angle 1.5707963267948966", Bound),
-    // Workspaces: a workspace is a store of its own, bound to the published one.
+    // Workspaces: a workspace is a store of its own, bound to the published one. A fork
+    // with one drafted edit is the state the workspace commands need.
     in_("create-workspace", WORKSPACE, FORK, Bound),
-    r("publish-workspace", concat!(FORK, " ;; ", DRAFT, " ;; publish-workspace --store {store} --workspace-dir {tmp}/w"), Bound),
-    in_("resolve-workspace", WORKSPACE, concat!(FORK, " ;; ", DRAFT, " ;; \
+    r("publish-workspace", "create-workspace --store {store} --workspace-dir {tmp}/w ;; \
+         update-element --store {tmp}/w --id {base} --name Renamed ;; \
+         publish-workspace --store {store} --workspace-dir {tmp}/w", Bound),
+    in_("resolve-workspace", WORKSPACE, "create-workspace --store {store} --workspace-dir {tmp}/w ;; \
+         update-element --store {tmp}/w --id {base} --name Renamed ;; \
          resolve-workspace --workspace-dir {tmp}/w --op-id 019a7bf0-0000-7000-8000-000000000902 --discard {2:revision.manifest.op_id} \
-         --expected-draft {2:revision.revision_id}"), Bound),
+         --expected-draft {2:revision.revision_id}", Bound),
     r("undo-revision", "undo-revision", Bound),
     r("redo-revision", "undo-revision ;; redo-revision", Bound),
-    in_("undo-workspace", WORKSPACE, concat!(FORK, " ;; ", DRAFT, " ;; undo-workspace --workspace-dir {tmp}/w"), Bound),
-    in_("redo-workspace", WORKSPACE, concat!(FORK, " ;; ", DRAFT, " ;; undo-workspace --workspace-dir {tmp}/w ;; \
-         redo-workspace --workspace-dir {tmp}/w"), Bound),
-    in_("rebase-workspace", WORKSPACE, concat!(FORK, " ;; \
+    in_("undo-workspace", WORKSPACE, "create-workspace --store {store} --workspace-dir {tmp}/w ;; \
+         update-element --store {tmp}/w --id {base} --name Renamed ;; \
+         undo-workspace --workspace-dir {tmp}/w", Bound),
+    in_("redo-workspace", WORKSPACE, "create-workspace --store {store} --workspace-dir {tmp}/w ;; \
+         update-element --store {tmp}/w --id {base} --name Renamed ;; \
+         undo-workspace --workspace-dir {tmp}/w ;; redo-workspace --workspace-dir {tmp}/w", Bound),
+    in_("rebase-workspace", WORKSPACE, "create-workspace --store {store} --workspace-dir {tmp}/w ;; \
          update-element --store {tmp}/w --id {base} --name Local ;; \
          update-element --id {rib_a} --name Remote ;; \
          rebase-workspace --store {store} --workspace-dir {tmp}/w --op-id 019a7bf0-0000-7000-8000-000000000901 --expected-head {3:revision.revision_id} \
-         --expected-draft {2:revision.revision_id}"), Bound),
-    in_("compensate-workspace", WORKSPACE, concat!(FORK, " ;; \
+         --expected-draft {2:revision.revision_id}", Bound),
+    in_("compensate-workspace", WORKSPACE, "create-workspace --store {store} --workspace-dir {tmp}/w ;; \
          update-element --store {tmp}/w --id {base} --thickness 12 ;; \
          publish-workspace --store {store} --workspace-dir {tmp}/w ;; \
          compensate-workspace --store {store} --workspace-dir {tmp}/w --target-revision {3:revision.revision_id} \
-         --op-id 019a7bf0-0000-7000-8000-000000000903 --expected-head {3:revision.revision_id}"), Bound),
+         --op-id 019a7bf0-0000-7000-8000-000000000903 --expected-head {3:revision.revision_id}", Bound),
     // References, assemblies, welds and bolts.
     r("attach-reference", "attach-reference --source {seed}/reference.usda --new-id 019a7bf0-0000-7000-8000-000000000a01", Bound),
     r("move-reference", "move-reference --id {reference} --translation 100,0,0", Bound),
@@ -916,10 +904,15 @@ const RECIPES: &[Recipe] = &[
     r("define-section", "define-section --code S2 --module steel --section-id 019a7bf0-0000-7000-8000-00000000050d --label S2", Bound),
     r("define-zone", "define-zone --code Z2 --zone-id 019a7bf0-0000-7000-8000-00000000050e --label Z2", Bound),
     r("connect-project", LINK, Bound),
-    r("update-connection", concat!(LINK, " ;; \
+    r("update-connection", "connect-project --store {store} --source-store {source} --source-project {source_project} \
+         --source-revision {source_revision} --label Link --project-id {project} --workspace-id {workspace} \
+         --connection-id 019a7bf0-0000-7000-8000-00000000050c ;; \
          update-connection --store {store} --connection 019a7bf0-0000-7000-8000-00000000050c --expected-revision {source_revision} \
-         --source-store {source} --source-project {source_project} --source-revision {source_revision}"), Bound),
-    r("remove-connection", concat!(LINK, " ;; remove-connection --connection 019a7bf0-0000-7000-8000-00000000050c"), Bound),
+         --source-store {source} --source-project {source_project} --source-revision {source_revision}", Bound),
+    r("remove-connection", "connect-project --store {store} --source-store {source} --source-project {source_project} \
+         --source-revision {source_revision} --label Link --project-id {project} --workspace-id {workspace} \
+         --connection-id 019a7bf0-0000-7000-8000-00000000050c ;; \
+         remove-connection --connection 019a7bf0-0000-7000-8000-00000000050c", Bound),
     // User attributes.
     r("attribute-define", "attribute-define --name colour --type choice --options red,green", Bound),
     r("attribute-undefine", "attribute-undefine --name note", Bound),
@@ -932,7 +925,8 @@ const RECIPES: &[Recipe] = &[
     r("update-grid", "update-grid --id {grid} --name G1a", Bound),
     r("draw-grid-line", CROSSED, Bound),
     r("reshape-grid-line", "reshape-grid-line --id {drawn} --axis-id {axis} --from 1000,2000 --to 1000,12000", Bound),
-    r("remove-grid-line", concat!(CROSSED, " ;; remove-grid-line --id {drawn} --axis-id 019a7bf0-0000-7000-8000-000000000210"), Bound),
+    r("remove-grid-line", "draw-grid-line --id {drawn} --family v --label B --from 0,0 --to 9000,0 --new-axis-id 019a7bf0-0000-7000-8000-000000000210 ;; \
+         remove-grid-line --id {drawn} --axis-id 019a7bf0-0000-7000-8000-000000000210", Bound),
     r("relabel-grid-line", "relabel-grid-line --id {drawn} --axis-id {axis} --label X", Bound),
     r("bind-grid", "bind-grid --id {bar_a} --grid {grid}", Bound),
     r("unbind-grid", "bind-grid --id {bar_a} --grid {grid} ;; unbind-grid --id {bar_a}", Bound),
@@ -941,46 +935,70 @@ const RECIPES: &[Recipe] = &[
     r("export-ifc", "export-ifc --out {tmp}/out.ifc", Bound),
     in_("import-ifc", NEW_PROJECT, "import-ifc --source {seed}/steel.ifc --parent {tmp} --name steel", Bound),
     r("approve-numbering", "preview-numbering ;; approve-numbering --preview-token {1:preview_token}", Bound),
-    // Changesets: a package's revision exists only once it is applied.
-    in_("create-changeset", WORKSPACE, concat!(CLAIMED, " ;; ", DRAFT, " ;; ", PACKAGE), Unknown("unavailable in this store")),
-    r("apply-changeset", concat!(CLAIMED, " ;; ", DRAFT, " ;; ", PACKAGE, " ;; \
+    // Changesets: a package's revision exists only once it is applied, and it is applied
+    // for the actor who claimed the workspace.
+    in_("create-changeset", WORKSPACE, "create-workspace --store {store} --workspace-dir {tmp}/w --user-id 019a7bf0-0000-7000-8000-0000000009a1 ;; \
+         update-element --store {tmp}/w --id {base} --name Renamed ;; \
+         create-changeset --store {store} --workspace-dir {tmp}/w", Unknown("unavailable in this store")),
+    r("apply-changeset", "create-workspace --store {store} --workspace-dir {tmp}/w --user-id 019a7bf0-0000-7000-8000-0000000009a1 ;; \
+         update-element --store {tmp}/w --id {base} --name Renamed ;; \
+         create-changeset --store {store} --workspace-dir {tmp}/w ;; \
          apply-changeset --store {store} --workspace-dir {tmp}/w --changeset {3:changeset.digest} \
-         --actor-id 019a7bf0-0000-7000-8000-0000000009a1"), Bound),
+         --actor-id 019a7bf0-0000-7000-8000-0000000009a1", Bound),
     // The coordinator answers its clients, not this process, so only its refusal runs.
     r("serve-coordinator", "serve-coordinator --store {store} --workspaces-root {tmp}/ws --client 019a7bf0-0000-7000-8000-00000000c001:{tmp}/token --max-requests 1",
         Exempt("a serving mode: it listens, answers each client request and exits after --max-requests, so it has no one-shot reply. tests/coordinator.rs and tests/coordinator_rebase.rs drive it")),
     // Named views, filters, folders and presets write files, not revisions.
     r("save-view", VIEW, NO_REVISION),
-    r("update-view", concat!(VIEW, " ;; update-view --file {tmp}/views.json --view Front --name Back"), NO_REVISION),
-    r("remove-view", concat!(VIEW, " ;; remove-view --file {tmp}/views.json --view Front"), NO_REVISION),
+    r("update-view", "save-view --file {tmp}/views.json --name Front --parallel xy ;; \
+         update-view --file {tmp}/views.json --view Front --name Back", NO_REVISION),
+    r("remove-view", "save-view --file {tmp}/views.json --name Front --parallel xy ;; \
+         remove-view --file {tmp}/views.json --view Front", NO_REVISION),
     r("save-view-filter", FILTER, NO_REVISION),
-    r("remove-view-filter", concat!(FILTER, " ;; remove-view-filter --file {tmp}/views.json --name F1"), NO_REVISION),
+    r("remove-view-filter", "save-view-filter --file {tmp}/views.json --name F1 ;; \
+         remove-view-filter --file {tmp}/views.json --name F1", NO_REVISION),
     r("rename-view-folder", "save-view --file {tmp}/views.json --name Front --folder A --parallel xy ;; \
          rename-view-folder --file {tmp}/views.json --from A --to B", NO_REVISION),
     r("remove-view-folder", "save-view --file {tmp}/views.json --name Front --folder A --parallel xy ;; \
          remove-view-folder --file {tmp}/views.json --name A", NO_REVISION),
     r("define-preset", PRESET, NO_REVISION),
-    r("remove-preset", concat!(PRESET, " ;; remove-preset --file {tmp}/presets.json --name P1"), NO_REVISION),
-    r("apply-preset", concat!(VIEW, " ;; ", PRESET, " ;; \
-         apply-preset --file {tmp}/presets.json --views-file {tmp}/views.json --preset P1 --view Front"), NO_REVISION),
+    r("remove-preset", "define-preset --file {tmp}/presets.json --name P1 ;; \
+         remove-preset --file {tmp}/presets.json --name P1", NO_REVISION),
+    r("apply-preset", "save-view --file {tmp}/views.json --name Front --parallel xy ;; \
+         define-preset --file {tmp}/presets.json --name P1 ;; \
+         apply-preset --file {tmp}/presets.json --views-file {tmp}/views.json --preset P1 --view Front", NO_REVISION),
     // Annotation, record and history. An anchor is a feature id; a compaction is confirmed
     // by a second call that follows a dry run.
     r("annotation-create", "annotation-create --name M1 --kind leader --new-id 019a7bf0-0000-7000-8000-00000000060a --anchor fid1:{base}:plate:v.x1.y1.z1 --text Note --end 100,100,100", Bound),
     r("record-create", "record-create --new-id 019a7bf0-0000-7000-8000-00000000060c --kind joint_intent --name Intent --scope {base},{column}", Bound),
     r("compact-history", "compact-history --keep-head --dry-run ;; compact-history --keep-head --yes --no-backup --no-workspaces", NO_REVISION),
     // View exports, BOM, schedules and drawings. The window program renders the PNG, and
-    // a drawing's revision belongs to its document.
+    // a drawing's revision belongs to its document. Every drawing anchors the section of
+    // the first bar.
     r("export-view", "export-view --out {tmp}/view.bin", Bound),
     r("screenshot-view", "screenshot-view --out {tmp}/view.png", NO_REVISION),
     r("export-bom", "export-bom --out {tmp}/bom.csv", Bound),
     r("schedule-export", "schedule-define --name S1 --template {seed}/schedule.json ;; schedule-export --out {tmp}/schedule.csv --schedule S1", Bound),
     r("schedule-define", "schedule-define --name S1 --template {seed}/schedule.json", Bound),
     r("schedule-undefine", "schedule-define --name S1 --template {seed}/schedule.json ;; schedule-undefine --name S1", Bound),
-    r("preview-drawing", concat!("preview-drawing ", DIMENSION), NO_REVISION),
-    r("create-drawing", CREATE_DRAWING, OTHER_STORE),
-    r("refresh-drawing", concat!(CREATE_DRAWING, " ;; \
+    r("preview-drawing", "preview-drawing --drawing-id 019a7bf0-0000-7000-8000-000000000a04 --view-id 019a7bf0-0000-7000-8000-000000000a05 \
+         --dimension-id 019a7bf0-0000-7000-8000-000000000a06 --id {bar_a} --anchor-a fid1:{bar_a}:member:v.x0.y0.z0 \
+         --anchor-b fid1:{bar_a}:member:v.x0.y0.z1", NO_REVISION),
+    r("create-drawing", "create-drawing --document-dir {tmp}/doc --op-id 019a7bf0-0000-7000-8000-000000000a01 \
+         --revision-id 019a7bf0-0000-7000-8000-000000000a02 --actor-id 019a7bf0-0000-7000-8000-000000000a03 \
+         --drawing-id 019a7bf0-0000-7000-8000-000000000a04 --view-id 019a7bf0-0000-7000-8000-000000000a05 \
+         --dimension-id 019a7bf0-0000-7000-8000-000000000a06 --id {bar_a} --anchor-a fid1:{bar_a}:member:v.x0.y0.z0 \
+         --anchor-b fid1:{bar_a}:member:v.x0.y0.z1", OTHER_STORE),
+    r("refresh-drawing", "create-drawing --document-dir {tmp}/doc --op-id 019a7bf0-0000-7000-8000-000000000a01 \
+         --revision-id 019a7bf0-0000-7000-8000-000000000a02 --actor-id 019a7bf0-0000-7000-8000-000000000a03 \
+         --drawing-id 019a7bf0-0000-7000-8000-000000000a04 --view-id 019a7bf0-0000-7000-8000-000000000a05 \
+         --dimension-id 019a7bf0-0000-7000-8000-000000000a06 --id {bar_a} --anchor-a fid1:{bar_a}:member:v.x0.y0.z0 \
+         --anchor-b fid1:{bar_a}:member:v.x0.y0.z1 ;; \
          refresh-drawing --document-dir {tmp}/doc --expected-head {1:revision_id} --op-id 019a7bf0-0000-7000-8000-000000000a07 \
-         --revision-id 019a7bf0-0000-7000-8000-000000000a08 --actor-id 019a7bf0-0000-7000-8000-000000000a03 ", DIMENSION), OTHER_STORE),
+         --revision-id 019a7bf0-0000-7000-8000-000000000a08 --actor-id 019a7bf0-0000-7000-8000-000000000a03 \
+         --drawing-id 019a7bf0-0000-7000-8000-000000000a04 --view-id 019a7bf0-0000-7000-8000-000000000a05 \
+         --dimension-id 019a7bf0-0000-7000-8000-000000000a06 --id {bar_a} --anchor-a fid1:{bar_a}:member:v.x0.y0.z0 \
+         --anchor-b fid1:{bar_a}:member:v.x0.y0.z1", OTHER_STORE),
     // The script mode: each line's reply carries its own checks.
     r("run-script", "run-script --store {store} --file {seed}/script.json", Bound),
 ];
