@@ -12,6 +12,8 @@ beamcraft-test-gate queue [--wait|--list|--release]\n\
 beamcraft-test-gate publish --report PATH --pr NUMBER [--repo OWNER/NAME]\n\
 beamcraft-test-gate verify-pr --pr NUMBER [--repo OWNER/NAME]\n\
 beamcraft-test-gate mac-recheck [--dry-run|install|status|uninstall]\n\
+beamcraft-test-gate measure --output NEW_DIRECTORY\n\
+beamcraft-test-gate compare --before DIRECTORY --after DIRECTORY\n\
 beamcraft-test-gate ci-plan\n\
 beamcraft-test-gate ci-archive --output DIR [--scope full|cli|ui]\n\
 beamcraft-test-gate ci-test --archive PATH --partition I/N --output DIR\n\
@@ -51,6 +53,8 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     let mut pr = None;
     let mut repo = None;
     let mut output = None;
+    let mut before = None;
+    let mut after = None;
     let mut archive = None;
     let mut partition = None;
     let mut staged_merge = false;
@@ -108,7 +112,11 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             }
             ("publish" | "verify-pr", "--pr") => pr = Some(value.parse::<u64>()?),
             ("publish" | "verify-pr", "--repo") => repo = Some(value),
-            ("ci-archive" | "ci-test", "--output") => output = Some(absolute(&root, &value)),
+            ("ci-archive" | "ci-test" | "measure", "--output") => {
+                output = Some(absolute(&root, &value))
+            }
+            ("compare", "--before") => before = Some(absolute(&root, &value)),
+            ("compare", "--after") => after = Some(absolute(&root, &value)),
             ("ci-test", "--archive") => archive = Some(absolute(&root, &value)),
             ("ci-test", "--partition") => partition = Some(value),
             _ => {
@@ -119,6 +127,14 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         }
     }
     match action.as_str() {
+        "measure" => {
+            beamcraft_test_gate::benchmark::measure(&root, &output.ok_or("--output is required")?)?
+        }
+        "compare" => beamcraft_test_gate::benchmark::compare(
+            &root,
+            &before.ok_or("--before is required")?,
+            &after.ok_or("--after is required")?,
+        )?,
         "check" => {
             if staged_merge && (wait || ticket_path.is_some()) {
                 return fail("the staged merge gate does not use the queue");

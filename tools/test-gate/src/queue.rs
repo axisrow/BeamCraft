@@ -108,7 +108,7 @@ impl Admission {
     };
 
     /// What holds a gate out on one reading. Memory is named first: it is what kills a run.
-    fn held_by(self, sample: Sample) -> Option<Held> {
+    pub(crate) fn held_by(self, sample: Sample) -> Option<Held> {
         let hot = sample.swap.is_some_and(|(used, _)| used >= self.swap)
             || sample
                 .compressor
@@ -352,7 +352,7 @@ fn compressed(reading: Option<u64>) -> Option<u64> {
 
 /// The machine as it is now, on Linux: `/proc/loadavg` and `/proc/meminfo`; it has no compressor.
 #[cfg(target_os = "linux")]
-fn pressure() -> Sample {
+pub(crate) fn pressure() -> Sample {
     #[cfg(test)]
     if let Some(sample) = tests::sample() {
         return sample;
@@ -368,7 +368,7 @@ fn pressure() -> Sample {
 /// The machine as it is now, on macOS: `sysctl` answers the load averages and the swap, and
 /// `vm_stat` the compressor.
 #[cfg(target_os = "macos")]
-fn pressure() -> Sample {
+pub(crate) fn pressure() -> Sample {
     #[cfg(test)]
     if let Some(sample) = tests::sample() {
         return sample;
@@ -391,7 +391,7 @@ fn pressure() -> Sample {
 /// The machine as it is now, where nothing can be read: no reading holds a gate, and only the
 /// fixture hooks can.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn pressure() -> Sample {
+pub(crate) fn pressure() -> Sample {
     Sample {
         load: None,
         compressor: compressed(None),
@@ -416,8 +416,9 @@ pub fn refuse_loaded(admission: Admission) -> Result<()> {
 /// judged on these peaks, not on a reading taken after its kills freed the memory.
 #[derive(Default)]
 pub struct Peak {
-    compressor: Cell<u64>,
-    swap: Cell<u64>,
+    compressor: Cell<Option<u64>>,
+    swap: Cell<Option<u64>>,
+    load: Cell<Option<(f64, f64)>>,
     last: Cell<Option<Instant>>,
 }
 
@@ -431,23 +432,40 @@ impl Peak {
         {
             self.last.set(Some(Instant::now()));
             let sample = pressure();
-            if let Some(used) = sample.compressor {
-                self.compressor.set(self.compressor.get().max(used));
-            }
-            if let Some((used, _)) = sample.swap {
-                self.swap.set(self.swap.get().max(used));
+            self.compressor
+                .set(self.compressor.get().max(sample.compressor));
+            self.swap
+                .set(self.swap.get().max(sample.swap.map(|(used, _)| used)));
+            if let Some((one, five)) = sample.load {
+                let (a, b) = self.load.get().unwrap_or_default();
+                self.load.set(Some((one.max(a), five.max(b))));
             }
         }
     }
 
     /// Whether the compressor or the swap peaked over its ceiling while the stages ran.
     pub fn over(&self, admission: Admission) -> bool {
-        self.compressor.get() >= admission.compressor || self.swap.get() >= admission.swap
+        let (compressor, swap) = self.peaks();
+        compressor >= admission.compressor || swap >= admission.swap
     }
 
     /// The peaks of the compressor and of the swap, in bytes.
     pub fn peaks(&self) -> (u64, u64) {
-        (self.compressor.get(), self.swap.get())
+        (
+            self.compressor.get().unwrap_or_default(),
+            self.swap.get().unwrap_or_default(),
+        )
+    }
+
+    // Unavailable sensors (for example the macOS compressor on Linux) stay
+    // null in the measurement, distinct from an observed zero.
+    pub(crate) fn measurements(&self) -> serde_json::Value {
+        serde_json::json!({
+            "peak_compressor_bytes": self.compressor.get(),
+            "peak_swap_bytes": self.swap.get(),
+            "peak_load_1m": self.load.get().map(|(one, _)| one),
+            "peak_load_5m": self.load.get().map(|(_, five)| five)
+        })
     }
 }
 

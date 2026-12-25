@@ -406,3 +406,163 @@ fn a_replay_finds_a_receipt_published_after_the_original_trigger() {
         .expect("a replay reads the published live receipt");
     assert_eq!(selected.oses, vec!["macos-15", "windows-latest"]);
 }
+
+fn hosted_fixture(r: &Repo) -> Report {
+    let base = r.git(&["rev-parse", "HEAD"]);
+    std::fs::create_dir(r.root.join(".config")).unwrap();
+    std::fs::write(r.root.join(".config/ci-ignored.txt"), "helper fixture\n").unwrap();
+    r.commit("explicit ignore list");
+    let mut report = r.report(&base);
+    report.cargo.push_str(" (test)");
+    report.rustc.push_str(" (test)");
+    report.ignored_tests = vec!["helper::fixture".into()];
+    std::fs::write(
+        r.temp.join("report.json"),
+        serde_json::to_vec(&report).unwrap(),
+    )
+    .unwrap();
+    let list = serde_json::json!({"rust-suites":{
+        "one":{"testcases":{"test":{"ignored":false,"filter-match":{"status":"matches"}}}},
+        "two":{"testcases":{"test":{"ignored":false,"filter-match":{"status":"matches"}}}},
+        "helper":{"testcases":{"fixture":{"ignored":true,"filter-match":{"status":"mismatch"}}}}
+    }});
+    std::fs::write(r.temp.join("prepare.stdout.log"), list.to_string()).unwrap();
+    std::fs::write(r.temp.join("junit.xml"), r#"<testsuites tests="2" errors="0" failures="0" skipped="0" time="0.010"><testsuite><testcase classname="one" name="test"/><testcase classname="two" name="test"/></testsuite></testsuites>"#).unwrap();
+    report
+}
+
+#[cfg(unix)]
+#[test]
+fn managed_checks_reuse_one_complete_report_across_worktrees_and_never_look_behind_a_failure() {
+    use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+    let repo = Repo::new();
+    let _ = hosted_fixture(&repo);
+    fs::write(
+        repo.root.join(".config/nextest.toml"),
+        "path = \"junit.xml\"\n",
+    )
+    .unwrap();
+    fs::write(repo.root.join(".gitignore"), "/target\n").unwrap();
+    repo.commit("gate configuration");
+    let other = repo.temp.join("second worktree");
+    repo.git(&[
+        "worktree",
+        "add",
+        "--detach",
+        other.to_str().unwrap(),
+        "HEAD",
+    ]);
+    let mut paths = vec![repo.temp.clone()];
+    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    let search = std::env::join_paths(paths).unwrap();
+    let cargo = repo.temp.join("cargo");
+    fs::write(
+        &cargo,
+        r#"#!/bin/sh
+set -eu
+case "$*" in
+    --version) echo "cargo 1.99.1 (test)" ;;
+    "nextest --version") echo "cargo-nextest 0.9.149" ;;
+    "nextest list "*) cat "$FIXTURE/prepare.stdout.log" ;;
+    "nextest run "*)
+        echo attempt >> "$FIXTURE/attempts"
+        while test "$1" != --config-file; do shift; done
+        test "$BEAMCRAFT_CONFIG_DIR" = "$(dirname "$2")/test-config"
+        test "$BEAMCRAFT_GATE_REQUIRE_GPU" = 1
+        cp "$FIXTURE/junit.xml" "$(dirname "$2")/junit.xml"
+        test ! -f "$FIXTURE/fail" ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o700)).unwrap();
+    let run = |dir: &Path, flags: &str, extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_beamcraft-test-gate"))
+            .current_dir(dir)
+            .args(["check", "--scope", "full", "--base", "HEAD"])
+            .args(extra)
+            .env("BEAMCRAFT_DISPATCH_ACTIVE", "1")
+            .env("BEAMCRAFT_CONFIG_DIR", repo.temp.join("private"))
+            .env("CARGO_HOME", repo.temp.join("cargo-home"))
+            .env("XDG_CACHE_HOME", repo.temp.join("cache"))
+            .env("CARGO_MANIFEST_DIR", dir)
+            .env("RUSTFLAGS", flags)
+            .env("PATH", &search)
+            .env("FIXTURE", &repo.temp)
+            .env_remove("AO_SESSION_ID")
+            .env_remove("BEAMCRAFT_THEME")
+            .output()
+            .unwrap()
+    };
+    let first = run(&repo.root, "", &[]);
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let reused = run(&other, "", &[]);
+    assert!(
+        reused.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reused.stderr)
+    );
+    assert_eq!(first.stdout, reused.stdout);
+    assert!(String::from_utf8_lossy(&reused.stderr).contains("REUSED"));
+    // Interleaving another agent's unrelated revision keeps our valid run.
+    fs::write(repo.root.join("unrelated"), "next revision").unwrap();
+    repo.commit("another revision");
+    let another = run(&repo.root, "", &[]);
+    assert!(another.status.success());
+    assert_ne!(another.stdout, reused.stdout);
+    assert_eq!(run(&other, "", &[]).stdout, reused.stdout);
+    let fresh = run(&other, "", &["--report", "target/fresh/report.json"]);
+    assert!(fresh.status.success());
+    assert_ne!(fresh.stdout, reused.stdout);
+    fs::write(repo.temp.join("fail"), "").unwrap();
+    assert!(!run(&other, "-C opt-level=1", &[]).status.success());
+    assert!(!run(&other, "", &[]).status.success());
+    assert_eq!(
+        fs::read_to_string(repo.temp.join("attempts"))
+            .unwrap()
+            .lines()
+            .count(),
+        5
+    );
+}
+
+#[test]
+fn comparing_warm_series_requires_six_distinct_runs_and_the_same_product_cases() {
+    let r = Repo::new();
+    let _ = hosted_fixture(&r);
+    let series = |label: &str, second: &str| {
+        let dest = r.temp.join(label);
+        for (index, trial) in ["warmup", "1", "2", "3", "4", "5"].iter().enumerate() {
+            let item = dest.join(trial);
+            std::fs::create_dir_all(&item).unwrap();
+            std::fs::copy(r.temp.join("report.json"), item.join("report.json")).unwrap();
+            for name in ["junit.xml", "prepare.stdout.log"] {
+                let text = std::fs::read_to_string(r.temp.join(name))
+                    .unwrap()
+                    .replace(
+                        "<testsuites ",
+                        &format!("<testsuites uuid=\"{label}-{index}\" "),
+                    )
+                    .replace("two", second);
+                std::fs::write(item.join(name), text).unwrap();
+            }
+            std::fs::write(item.join("active-ms"), (100 + index).to_string()).unwrap();
+        }
+        dest
+    };
+    let before = series("before", "two");
+    let after = series("after", "two");
+    let compare = || beamcraft_test_gate::benchmark::compare(&r.root, &before, &after);
+    compare().unwrap();
+    std::fs::copy(after.join("1/junit.xml"), after.join("4/junit.xml")).unwrap();
+    assert!(compare().is_err());
+    series("after", "different");
+    assert!(compare().is_err());
+    series("after", "two");
+    std::fs::write(after.join("1/active-ms"), "1").unwrap();
+    assert!(compare().is_err());
+}

@@ -2,18 +2,16 @@
 //! Consult only the fork's latest platform run at the current master SHA.
 //! Download test data only. Never run a binary or script from an artifact.
 
+use crate::evidence::{Cases, inventory, junit_cases};
 use crate::{
     Result, capture, fail,
     github::{FORK, api},
     local, read,
     report::Stage,
 };
-use quick_xml::{Reader, events::Event};
 use serde::Deserialize;
 use serde_json::Value;
 use std::{collections::BTreeSet, path::Path, process::Command};
-
-pub(super) type Cases = BTreeSet<(String, String)>;
 
 #[derive(Debug, PartialEq)]
 pub(super) enum Selection {
@@ -218,64 +216,6 @@ fn lookup(sha: &str, output: &Path, source: &mut String) -> Result<Selection> {
             .arg(output),
     )?;
     run.reports(output, &failed)
-}
-
-pub(super) fn inventory(text: &str) -> Result<Cases> {
-    let data: Value = serde_json::from_str(text)?;
-    let mut cases = Cases::new();
-    for (binary, suite) in data
-        .get("rust-suites")
-        .and_then(Value::as_object)
-        .ok_or("missing suites")?
-    {
-        for (name, case) in suite["testcases"].as_object().ok_or("missing cases")? {
-            if case["ignored"] == false
-                && case.pointer("/filter-match/status").and_then(Value::as_str) == Some("matches")
-            {
-                cases.insert((binary.clone(), name.clone()));
-            }
-        }
-    }
-    Ok(cases)
-}
-
-fn junit_cases(xml: &str) -> Result<(Cases, Cases)> {
-    let mut reader = Reader::from_str(xml);
-    let mut cases = Cases::new();
-    let mut failed = Cases::new();
-    let mut current = None;
-    loop {
-        let event = reader.read_event()?;
-        match &event {
-            Event::Start(e) | Event::Empty(e) if e.name().as_ref() == b"testcase" => {
-                let attribute = |key| -> Result<String> {
-                    Ok(e.try_get_attribute(key)?
-                        .ok_or("missing JUnit identity")?
-                        .decoded_and_normalized_value(
-                            quick_xml::XmlVersion::Implicit1_0,
-                            reader.decoder(),
-                        )?
-                        .into_owned())
-                };
-                let pair = (attribute("classname")?, attribute("name")?);
-                if current.is_some() || !cases.insert(pair.clone()) {
-                    return fail("duplicate or nested JUnit case");
-                }
-                if matches!(event, Event::Start(_)) {
-                    current = Some(pair);
-                }
-            }
-            Event::Start(e) | Event::Empty(e)
-                if matches!(e.name().as_ref(), b"failure" | b"error") =>
-            {
-                failed.insert(current.clone().ok_or("failure without testcase")?);
-            }
-            Event::End(e) if e.name().as_ref() == b"testcase" => current = None,
-            Event::Eof => break,
-            _ => {}
-        }
-    }
-    Ok((cases, failed))
 }
 
 // Only pass exact, literal names as one argv element. Anything outside the

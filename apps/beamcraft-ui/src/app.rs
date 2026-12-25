@@ -5147,19 +5147,26 @@ pub(crate) mod tests {
             .join(cli)
     }
 
+    // A recorded run must exercise each window test, even when only this
+    // partition runs on the machine. Keep the optional local helper for
+    // developers iterating on individual tests without an adapter.
+    fn headless_gpu() -> Option<Gpu> {
+        match pollster::block_on(Gpu::headless()) {
+            Ok(gpu) => Some(gpu),
+            Err(Error::NoAdapter) if std::env::var_os("BEAMCRAFT_GATE_REQUIRE_GPU").is_none() => {
+                eprintln!("SKIP window test: no native wgpu adapter");
+                None
+            }
+            Err(e) => panic!("adapter or device failed: {e}"),
+        }
+    }
+
     /// The window state on the headless adapter, with no window and no CLI behind it: the
     /// refresh it starts fails and is never read, and a test hands it results itself. `None`,
     /// saying so, without a native adapter. The counters are this test's own, so parallel tests
     /// never count into each other (issue 167).
     pub(crate) fn headless() -> Option<App> {
-        let gpu = match pollster::block_on(Gpu::headless()) {
-            Ok(gpu) => gpu,
-            Err(Error::NoAdapter) => {
-                eprintln!("SKIP window test: no native wgpu adapter");
-                return None;
-            }
-            Err(e) => panic!("adapter or device failed: {e}"),
-        };
+        let gpu = headless_gpu()?;
         let format = wgpu::TextureFormat::Rgba8Unorm;
         let renderer =
             egui_wgpu::Renderer::new(&gpu.device, format, egui_wgpu::RendererOptions::default());
@@ -5204,14 +5211,7 @@ pub(crate) mod tests {
     /// file: the read-only mode the window of a source runs in (issue 614). `None` on a
     /// machine without a usable GPU adapter, like [`headless`].
     fn headless_source() -> Option<App> {
-        let gpu = match pollster::block_on(Gpu::headless()) {
-            Ok(gpu) => gpu,
-            Err(Error::NoAdapter) => {
-                eprintln!("SKIP window test: no native wgpu adapter");
-                return None;
-            }
-            Err(e) => panic!("adapter or device failed: {e}"),
-        };
+        let gpu = headless_gpu()?;
         let format = wgpu::TextureFormat::Rgba8Unorm;
         let renderer =
             egui_wgpu::Renderer::new(&gpu.device, format, egui_wgpu::RendererOptions::default());
@@ -11541,14 +11541,7 @@ pub(crate) mod tests {
     /// scratch configuration. `None` on a machine without a usable GPU adapter, like
     /// [`headless`].
     fn headless_source_at(file: &Path) -> Option<App> {
-        let gpu = match pollster::block_on(Gpu::headless()) {
-            Ok(gpu) => gpu,
-            Err(Error::NoAdapter) => {
-                eprintln!("SKIP window test: no native wgpu adapter");
-                return None;
-            }
-            Err(e) => panic!("adapter or device failed: {e}"),
-        };
+        let gpu = headless_gpu()?;
         let format = wgpu::TextureFormat::Rgba8Unorm;
         let renderer =
             egui_wgpu::Renderer::new(&gpu.device, format, egui_wgpu::RendererOptions::default());

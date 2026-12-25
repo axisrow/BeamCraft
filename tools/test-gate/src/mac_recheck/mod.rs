@@ -5,13 +5,14 @@
 mod agent;
 mod evidence;
 
+use crate::evidence::Cases;
 use crate::{
     Result, capture, fail,
     github::FORK,
     local, process, read,
     report::{NEXTEST_VERSION, Scope, oid},
 };
-use evidence::{Cases, Selection};
+use evidence::Selection;
 use std::{
     env, fs,
     path::{Path, PathBuf},
@@ -87,7 +88,7 @@ fn targeted(root: &Path, output: &Path, target: &Path, cases: &Cases) -> Result<
     if prepare.exit_code != 0 {
         return fail("could not list the local tests");
     }
-    let inventory = evidence::inventory(&read(&output.join("prepare.stdout.log"))?)?;
+    let inventory = crate::evidence::inventory(&read(&output.join("prepare.stdout.log"))?)?;
     if &inventory != cases {
         return Ok(false);
     }

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Recorded test-gate policy, bounded reports and subprocess supervision.
 
+pub mod benchmark;
+mod evidence;
 pub mod github;
 pub mod local;
 pub mod mac_recheck;

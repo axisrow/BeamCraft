@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Real Cargo/nextest stages, fresh inventories and exact-source verification.
 
+mod reuse;
+
 use crate::{
     Result, capture, fail, git, process, queue, read,
     report::{self, NEXTEST_VERSION, Os, Report, Scope, Stage, oid},
@@ -8,8 +10,8 @@ use crate::{
 // Only the macOS probe answers quietly; elsewhere the import would sit unused.
 #[cfg(target_os = "macos")]
 use crate::capture_quiet;
+use crate::evidence;
 use quick_xml::{Reader, events::Event};
-use serde_json::Value;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -303,6 +305,14 @@ fn supervised(
     limit: Duration,
     guard: Option<&process::Gate<'_>>,
 ) -> Stage {
+    // Every run owns a new report directory. A test inheriting the caller's
+    // directory could read real user settings or another worktree's fixtures.
+    if matches!(name, "tests" | "doctests") {
+        command
+            .env("BEAMCRAFT_CONFIG_DIR", output.join("test-config"))
+            .env("BEAMCRAFT_GATE_REQUIRE_GPU", "1")
+            .env_remove("BEAMCRAFT_THEME");
+    }
     match process::run_with(name, command, output, limit, guard) {
         Ok(result) => result,
         Err(error) => {
@@ -382,56 +392,11 @@ fn doctests(
 
 /// Counts the exact runnable tests selected by the nextest list JSON, not a log-line heuristic.
 pub fn inventory(text: &str) -> Result<u64> {
-    let value: Value = serde_json::from_str(text)?;
-    let suites = value
-        .get("rust-suites")
-        .and_then(Value::as_object)
-        .ok_or("missing nextest suite inventory")?;
-    let mut count = 0_u64;
-    for suite in suites.values() {
-        let cases = suite
-            .get("testcases")
-            .and_then(Value::as_object)
-            .ok_or("unlisted test suite")?;
-        for case in cases.values() {
-            let ignored = case
-                .get("ignored")
-                .and_then(Value::as_bool)
-                .ok_or("missing ignored flag")?;
-            let matched = case
-                .pointer("/filter-match/status")
-                .and_then(Value::as_str)
-                .ok_or("missing filter result")?;
-            if !ignored && matched == "matches" {
-                count = count.checked_add(1).ok_or("too many tests")?;
-            }
-        }
-    }
-    if count == 0 {
+    let cases = evidence::inventory(text)?;
+    if cases.is_empty() {
         return fail("the gate selected zero runnable tests");
     }
-    Ok(count)
-}
-
-fn ignored_inventory(text: &str) -> Result<Vec<String>> {
-    let value: Value = serde_json::from_str(text)?;
-    let suites = value
-        .get("rust-suites")
-        .and_then(Value::as_object)
-        .ok_or("missing nextest suite inventory")?;
-    let mut ignored = Vec::new();
-    for (id, suite) in suites {
-        let cases = suite
-            .get("testcases")
-            .and_then(Value::as_object)
-            .ok_or("unlisted test suite")?;
-        for (name, case) in cases {
-            if case.get("ignored").and_then(Value::as_bool) == Some(true) {
-                ignored.push(format!("{id}::{name}"));
-            }
-        }
-    }
-    Ok(ignored)
+    Ok(cases.len() as u64)
 }
 
 /// Validated execution counts and runner-only time from a complete JUnit report.
@@ -590,7 +555,7 @@ pub fn budget_kills(text: &str) -> Result<(u64, u64)> {
 }
 
 pub(crate) fn finish_tests(step: &mut Stage, output: &Path, expected: u64, budget_ms: u64) -> u64 {
-    match read(&output.join("junit.xml")).and_then(|text| junit(&text)) {
+    match evidence::verify(output) {
         Ok(result) => {
             step.elapsed_ms = result.elapsed_ms;
             if (!result.passed
@@ -664,6 +629,18 @@ pub fn check(
             }
         }
     };
+    // Re-check after admission, while holding the same lock as the producer.
+    let cache = reuse::Cache::managed(root, &options)?;
+    if let Some(cache) = &cache {
+        if let Ok(path) = cache.previous(root, &options, jobs) {
+            eprintln!(
+                "gate: REUSED verified managed full report {}",
+                path.display()
+            );
+            return Ok(Some(path));
+        }
+        cache.invalidate()?;
+    }
     let (path, report) = stages(root, options, jobs, &guard)?;
     let verdict = report.validate();
     let (killed, failed) = path
@@ -711,6 +688,11 @@ pub fn check(
         ));
     }
     verdict?;
+    if report.scope == Scope::Full
+        && let Some(cache) = cache
+    {
+        cache.record(path.clone())?;
+    }
     Ok(Some(path))
 }
 
@@ -845,6 +827,7 @@ fn stages(
     jobs: Option<u32>,
     guard: &process::Gate<'_>,
 ) -> Result<(PathBuf, Report)> {
+    let active = std::time::Instant::now();
     let (before, base, scope, why) = source(root, &options)?;
     eprintln!("gate: scope {}: {why}", scope.name());
     refuse_real_config()?;
@@ -898,7 +881,18 @@ fn stages(
     stages.push(prepare);
     let expected = if prepared {
         read(&output.join("prepare.stdout.log"))
-            .and_then(|text| inventory(&text))
+            .and_then(|text| {
+                if scope != Scope::Full {
+                    return inventory(&text);
+                }
+                let path = root.join(".config/ci-ignored.txt");
+                let allowed = if path.try_exists()? {
+                    read(&path)?
+                } else {
+                    String::new()
+                };
+                evidence::full_inventory(&text, &allowed)
+            })
             .unwrap_or_else(|error| {
                 eprintln!("gate: {error}");
                 0
@@ -941,7 +935,7 @@ fn stages(
         BUILD_LIMIT,
     ));
     let ignored_tests = if prepared {
-        ignored_inventory(&read(&output.join("prepare.stdout.log"))?)?
+        evidence::ignored(&read(&output.join("prepare.stdout.log"))?)?
     } else {
         Vec::new()
     };
@@ -973,6 +967,14 @@ fn stages(
         stages,
     };
     std::fs::write(&report_path, serde_json::to_vec_pretty(&report)?)?;
+    std::fs::write(
+        output.join("resources.json"),
+        guard.peak.measurements().to_string(),
+    )?;
+    std::fs::write(
+        output.join("active-ms"),
+        active.elapsed().as_millis().to_string(),
+    )?;
     eprintln!("gate: report {}", report_path.display());
     Ok((report_path, report))
 }
