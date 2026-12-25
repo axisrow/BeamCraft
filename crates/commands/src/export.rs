@@ -11,14 +11,21 @@
 //!
 //! The report lists every element with its GlobalId, representation, quantity freshness and
 //! omissions, plus the findings of the contract in its deterministic order.
+//!
+//! A straight member whose profile resolves carries a section solid beside its tessellation
+//! (E01 section 6.5, issue #857): the profile definition, swept over the axis length from the
+//! engine's own member frame. It is the section before every cut, hole and chamfer, which the
+//! tessellation alone carries, and a member whose section placement or end offsets move its
+//! section gets none and is listed.
 
+use crate::definition::{DefinitionRecord, profile_lookup};
 use crate::plate::{ElementMeta, Inspection, PlacementRead, inspect_revision, kernel_mesh};
 use beamcraft_host::output::{Installed, OutputError, Staged, resolve_destination, stage_file};
 use beamcraft_host::revision::{Revision, RevisionError, RevisionStore};
 use beamcraft_ifc::{
     Declared, ElementData, Entity, ExportModel, LevelData, Limits, MaterialData, Mesh, Pose,
-    QuantityData, Subject, WriteError, global_id, guid, step::SinkError, storey_global_id,
-    write_ifc,
+    ProfileData, ProfileShape, QuantityData, SectionSolid, Subject, WriteError, global_id, guid,
+    step::SinkError, storey_global_id, write_ifc,
 };
 use beamcraft_model::digest::ContentDigest;
 use beamcraft_model::error::ErrorCode;
@@ -26,9 +33,11 @@ use beamcraft_model::id::{ElementId, Uuid7};
 use session::Refusal;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use steel::engine::member::{AuthoredMember, straight_chord};
 use steel::engine::quantity::Freshness;
-
-use crate::definition::DefinitionRecord;
+use steel::kernel::section::{self, Representation};
+use steel::model::command::SectionPlacement;
+use steel::model::section::{SectionFamily, SectionShape};
 
 /// The only contract version.
 pub const CONTRACT_VERSION: &str = "0.1.0";
@@ -130,13 +139,16 @@ pub struct ElementReport {
     pub exported: bool,
     /// `IfcBeam`, `IfcColumn`, `IfcPlate` or `IfcBuildingElementProxy`.
     pub entity: Option<&'static str>,
-    /// `Tessellation` or `None` (no representation).
+    /// `Tessellation+SweptSolid` (a member with its section solid), `Tessellation` or `None`
+    /// (no representation).
     pub representation: Option<&'static str>,
     /// Volume freshness token (plate, beam, column).
     pub volume: Option<&'static str>,
     /// Mass freshness token (plate, beam, column).
     pub mass: Option<&'static str>,
-    /// The quantities left out of the file.
+    /// What the file leaves out for this element: a quantity (`volume`, `mass`) that is not
+    /// current, or `fabrication`: the cuts, holes and chamfers of a member, which its section
+    /// solid does not carry and its tessellation does.
     pub omissions: Vec<&'static str>,
 }
 
@@ -324,6 +336,187 @@ struct Body<'a> {
     /// only to an element without operations, so a cut or holed element publishes net only.
     operations: bool,
     quantities: &'a steel::engine::command::Quantities,
+    /// The section solid of a member (E01 section 6.5), or why none is written.
+    section: Section,
+}
+
+/// The section solid of an element (E01 section 6.5).
+#[derive(Debug, Clone, PartialEq)]
+enum Section {
+    /// Not a member: nothing to write and nothing to list.
+    None,
+    /// The profile definition's shape and the solid in element coordinates.
+    Written(ProfileShape, SectionSolid),
+    /// Not written, and listed as a warning.
+    Omitted(SectionOmitted),
+}
+
+/// Why a member gets no section solid. Each cause is a recorded limit of the contract (E01
+/// section 12, L-04), never a refusal of the export.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SectionOmitted {
+    /// The member has a section placement or end offsets, which a swept solid does not carry.
+    Placed,
+    /// No straight chord, a frame the kernel refuses, or a profile without an IFC definition.
+    Unsupported,
+}
+
+/// The section solid of one member (E01 section 6.5): the shape of its profile definition,
+/// and the position of the certified chord frame in element coordinates with the axis length
+/// as its depth. The solid is the section over the whole axis, so a member whose section
+/// placement or end offsets move its section has none.
+fn swept_section(
+    authored: &AuthoredMember,
+    definitions: &BTreeMap<ContentDigest, DefinitionRecord>,
+) -> Section {
+    if !authored
+        .section_placement
+        .as_ref()
+        .is_none_or(SectionPlacement::is_default)
+    {
+        return Section::Omitted(SectionOmitted::Placed);
+    }
+    let unsupported = Section::Omitted(SectionOmitted::Unsupported);
+    let Some(record) = definitions.get(&authored.profile) else {
+        return unsupported;
+    };
+    let Some(shape) = profile_shape(record) else {
+        return unsupported;
+    };
+    let Ok(profile) = profile_lookup(definitions)(&authored.profile) else {
+        return unsupported;
+    };
+    let Ok(Some(chord)) = straight_chord(authored, &profile) else {
+        return unsupported;
+    };
+    let [x, _, z] = chord.axes;
+    Section::Written(
+        shape,
+        SectionSolid {
+            position: Pose {
+                translation_mm: chord.start_mm,
+                axis: z,
+                ref_direction: x,
+            },
+            depth_mm: chord.axis_length_mm,
+        },
+    )
+}
+
+/// The profile definition the file carries for a section (E01 section 6.5): the parametric
+/// I-shape, rectangle and circular hollow as the schema defines them; every other family and
+/// a custom outline as the kernel's detailed outline, the polygon the mesh is built from.
+/// `None` for a record that is no profile.
+pub(crate) fn profile_shape(record: &DefinitionRecord) -> Option<ProfileShape> {
+    let outline = |shape: &SectionShape| {
+        let outline = section::outline(shape, Representation::Detailed).ok()?;
+        Some(ProfileShape::Outline {
+            outer_mm: outline.outer.iter().map(|p| [p.x, p.y]).collect(),
+            cavities_mm: outline
+                .cavities
+                .iter()
+                .map(|cavity| cavity.points().iter().map(|p| [p.x, p.y]).collect())
+                .collect(),
+        })
+    };
+    Some(match record {
+        DefinitionRecord::RectangleProfile {
+            width_mm,
+            height_mm,
+            ..
+        } => ProfileShape::Rectangle {
+            width_mm: *width_mm,
+            height_mm: *height_mm,
+        },
+        DefinitionRecord::SectionProfile { shape, .. } => match shape {
+            SectionShape::Parametric(section) => match (section.family(), section.values()) {
+                (SectionFamily::IShape, [h, b, tw, tf, r]) => ProfileShape::IShape {
+                    b_mm: *b,
+                    h_mm: *h,
+                    tw_mm: *tw,
+                    tf_mm: *tf,
+                    r_mm: *r,
+                },
+                (SectionFamily::Chs, [diameter, wall]) => ProfileShape::CircleHollow {
+                    radius_mm: diameter / 2.0,
+                    wall_mm: *wall,
+                },
+                _ => return outline(shape),
+            },
+            SectionShape::Custom(_) => return outline(shape),
+        },
+        DefinitionRecord::Material { .. } | DefinitionRecord::Fastener { .. } => return None,
+    })
+}
+
+/// The declared designation of a profile definition, the `ProfileName` of its IFC definition.
+fn designation_of(record: &DefinitionRecord) -> Option<String> {
+    match record {
+        DefinitionRecord::RectangleProfile { section, .. }
+        | DefinitionRecord::SectionProfile { section, .. } => section.designation.clone(),
+        DefinitionRecord::Material { .. } | DefinitionRecord::Fastener { .. } => None,
+    }
+}
+
+/// The profile definitions the section solids of this export sweep, by ascending digest: one
+/// definition per distinct digest, however many members pin it.
+fn section_profiles(
+    bodies: &BTreeMap<ElementId, Body<'_>>,
+    inspection: &Inspection,
+) -> Vec<ProfileData> {
+    let mut out: BTreeMap<ContentDigest, ProfileData> = BTreeMap::new();
+    for body in bodies.values() {
+        if let (Some(digest), Section::Written(shape, _)) = (body.profile, &body.section) {
+            let designation = inspection.definitions.get(&digest).and_then(designation_of);
+            out.entry(digest).or_insert_with(|| ProfileData {
+                digest,
+                designation,
+                shape: shape.clone(),
+            });
+        }
+    }
+    out.into_values().collect()
+}
+
+/// Gives a member its section solid (E01 section 6.5) and lists a member that gets none. A
+/// member without its mesh keeps its one finding, `IFC_GEOMETRY_ABSENT`: no section is written
+/// beside a missing body.
+fn carry_section(
+    body: &Body<'_>,
+    data: &mut ElementData,
+    row: &mut ElementReport,
+    findings: &mut Vec<Finding>,
+) {
+    if data.mesh.is_none() {
+        return;
+    }
+    match &body.section {
+        Section::Written(_, solid) => {
+            data.section = Some(*solid);
+            // The solid is the section over the whole axis: the cuts, holes and chamfers are
+            // in the tessellation alone, as the gross quantities of the same element.
+            if body.operations {
+                row.omissions.push("fabrication");
+            }
+        }
+        Section::Omitted(why) => findings.push(Finding {
+            code: "IFC_SECTION_OMITTED",
+            f04_code: None,
+            severity: Severity::Warning,
+            element_id: Some(row.element_id),
+            field: "section",
+            message: match why {
+                SectionOmitted::Placed => {
+                    "the member has a section placement or end offsets; no swept solid is written"
+                }
+                SectionOmitted::Unsupported => {
+                    "the member's section has no IFC profile definition on a straight frame; \
+                     no swept solid is written"
+                }
+            },
+        }),
+        Section::None => {}
+    }
 }
 
 fn bodies(inspection: &Inspection) -> BTreeMap<ElementId, Body<'_>> {
@@ -347,6 +540,7 @@ fn bodies(inspection: &Inspection) -> BTreeMap<ElementId, Body<'_>> {
                     || !r.authored.cuts.is_empty()
                     || !r.authored.bends.is_empty(),
                 quantities: &r.quantities,
+                section: Section::None,
             },
         );
     }
@@ -368,6 +562,7 @@ fn bodies(inspection: &Inspection) -> BTreeMap<ElementId, Body<'_>> {
                 // `holes` stays None because the HoleCount property is a plate's alone.
                 operations: !r.authored.cuts.is_empty() || !r.authored.hole_records.is_empty(),
                 quantities: &r.quantities,
+                section: swept_section(&r.authored, &inspection.definitions),
             },
         );
     }
@@ -414,6 +609,7 @@ fn build(
         .collect();
     let level_ids: BTreeSet<Uuid7> = levels.iter().map(|l| l.id).collect();
     let bodies = bodies(inspection);
+    let profiles = section_profiles(&bodies, inspection);
     let mut elements = Vec::new();
     let mut report_elements = Vec::new();
     let mut findings = Vec::new();
@@ -464,7 +660,10 @@ fn build(
         }
         let data = match bodies.get(id) {
             Some(body) => {
-                body_element(inspection, *id, meta, body, level, &mut row, &mut findings)?
+                let mut data =
+                    body_element(inspection, *id, meta, body, level, &mut row, &mut findings)?;
+                carry_section(body, &mut data, &mut row, &mut findings);
+                data
             }
             None => proxy_element(*id, meta, level, &mut row, &mut findings),
         };
@@ -474,7 +673,11 @@ fn build(
         row.exported = true;
         row.ifc_global_id = Some(global_id(&data.id).as_str().to_owned());
         row.entity = Some(data.entity.ifc_name());
-        row.representation = data.mesh.as_ref().map(|_| "Tessellation");
+        row.representation = match (&data.mesh, &data.section) {
+            (Some(_), Some(_)) => Some("Tessellation+SweptSolid"),
+            (Some(_), None) => Some("Tessellation"),
+            (None, _) => None,
+        };
         elements.push(data);
         report_elements.push(row);
     }
@@ -515,6 +718,7 @@ fn build(
             revision_unix_ms: revision_id(revision)?.unix_ms(),
             levels,
             materials,
+            profiles,
             elements,
         },
         report_elements,
@@ -652,6 +856,7 @@ fn body_element(
         geometry_mode,
         pose: Some(pose),
         mesh,
+        section: None,
         level: level.map(|l| l.uuid()),
         material: body.material,
         profile: body.profile,
@@ -730,6 +935,7 @@ fn proxy_element(
         geometry_mode,
         pose,
         mesh,
+        section: None,
         level: level.map(|l| l.uuid()),
         material: None,
         profile: None,
@@ -1182,5 +1388,97 @@ mod tests {
         assert_eq!(freshness(true, Freshness::Stale, "current"), "stale");
         assert_eq!(freshness(true, Freshness::Current, "current"), "current");
         assert_eq!(freshness(true, Freshness::Current, "unknown"), "unknown");
+    }
+
+    fn section(family: SectionFamily, values: Vec<f64>) -> DefinitionRecord {
+        DefinitionRecord::SectionProfile {
+            shape: steel::model::section::SectionShape::Parametric(
+                steel::model::section::ParametricSection::new(family, values).unwrap(),
+            ),
+            section: steel::model::definition::SectionProperties::default(),
+        }
+    }
+
+    #[test]
+    fn the_profile_definition_follows_the_section() {
+        // The schema's parametric definitions carry the family dimensions as it names them:
+        // the width of an I-shape, the radius of a circular hollow.
+        assert_eq!(
+            profile_shape(&section(
+                SectionFamily::IShape,
+                vec![200.0, 100.0, 5.6, 8.5, 12.0]
+            )),
+            Some(ProfileShape::IShape {
+                b_mm: 100.0,
+                h_mm: 200.0,
+                tw_mm: 5.6,
+                tf_mm: 8.5,
+                r_mm: 12.0
+            })
+        );
+        assert_eq!(
+            profile_shape(&section(SectionFamily::Chs, vec![168.0, 5.0])),
+            Some(ProfileShape::CircleHollow {
+                radius_mm: 84.0,
+                wall_mm: 5.0
+            })
+        );
+        let rectangle = DefinitionRecord::RectangleProfile {
+            width_mm: 100.0,
+            height_mm: 50.0,
+            section: Default::default(),
+        };
+        assert_eq!(
+            profile_shape(&rectangle),
+            Some(ProfileShape::Rectangle {
+                width_mm: 100.0,
+                height_mm: 50.0
+            })
+        );
+        // Every other family is the kernel's detailed outline, the polygon the mesh is built
+        // from: a channel is one closed contour, a hollow section a contour with its cavity.
+        let channel = profile_shape(&section(
+            SectionFamily::Channel,
+            vec![200.0, 80.0, 6.0, 10.0, 10.0],
+        ))
+        .unwrap();
+        assert!(matches!(
+            channel,
+            ProfileShape::Outline {
+                outer_mm,
+                cavities_mm
+            } if outer_mm.len() >= 8 && cavities_mm.is_empty()
+        ));
+        assert!(matches!(
+            profile_shape(&section(SectionFamily::Rhs, vec![100.0, 60.0, 4.0, 8.0])),
+            Some(ProfileShape::Outline { outer_mm, cavities_mm })
+                if outer_mm.len() >= 8 && cavities_mm.len() == 1
+        ));
+        // A custom outline keeps its points, moved to the centre of its bounding box.
+        let outer = vec![[50.0, 0.0], [0.0, 50.0], [-50.0, 0.0], [0.0, -50.0]];
+        let cavity = vec![[30.0, 0.0], [0.0, -30.0], [-30.0, 0.0], [0.0, 30.0]];
+        let custom = DefinitionRecord::SectionProfile {
+            shape: SectionShape::Custom(steel::model::section::CustomSection {
+                outer: outer.clone(),
+                cavities: vec![cavity.clone()],
+            }),
+            section: Default::default(),
+        };
+        assert_eq!(
+            profile_shape(&custom),
+            Some(ProfileShape::Outline {
+                outer_mm: outer,
+                cavities_mm: vec![cavity]
+            })
+        );
+        assert!(
+            profile_shape(&DefinitionRecord::Material {
+                density_kg_m3: None,
+                grade: None,
+                standard: None,
+                display_name: None
+            })
+            .is_none()
+        );
     }
 }

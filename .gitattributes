@@ -7,3 +7,6 @@
 *.ttf binary
 *.otf binary
 *.woff2 binary
+
+# Many pull requests append a row at one place: a merge keeps both sides' rows.
+ATTRIBUTION.md merge=union
