@@ -30,6 +30,7 @@ mod grid;
 mod history;
 mod ids;
 mod ifc;
+mod import;
 mod level;
 mod library;
 mod member;
@@ -86,6 +87,7 @@ const SECTIONS: &[&str] = &[
     grid::MAGNETIC,
     export::HELP,
     ifc::HELP,
+    import::HELP,
     numbering::PREVIEW,
     numbering::APPROVAL,
     workspace::HELP,
@@ -142,6 +144,7 @@ pub(crate) fn for_family(family: &str) -> String {
         "history" => &[history::HELP],
         "ifc" => &[ifc::HELP],
         "ids" => &[ids::HELP],
+        "import" => &[import::HELP],
         "level" => &[level::HELP],
         "library" => &[library::HELP],
         "member" => &[member::HELP],

@@ -202,6 +202,73 @@ them). Every part moves by the same step, so the group keeps its shape. The repl
 `id-new` so a retry replays. The copies are independent duplicates: they join no assembly, and a
 bolt group or a weld among the ids refuses the whole command. `array-polar` takes one `--id`.
 
+## 8. Author many elements from one document
+
+One `import-elements` lands a JSON document of plates, holes, bolt groups and welds as one
+revision, whatever the number of entries, and says what became of each:
+
+```sh
+beamcraft import-elements --store STORE --file elements.json --op-id OP_ID
+```
+
+The document is `{"elements": [...]}`; every entry carries its `kind`:
+
+```json
+{"elements": [
+  {"kind": "plate", "id": "019a7bf0-0000-7000-8000-0000007100b1", "name": "Cleat",
+   "contour_mm": [[0,0,0],[200,0,0],[200,300,0],[0,300,0]], "thickness_mm": 10,
+   "translation_mm": [300,100,20]},
+  {"kind": "hole", "element": "019a7bf0-0000-7000-8000-0000007100b1",
+   "hole": {"round": {"centre_mm": [100,200], "diameter_mm": 22}}},
+  {"kind": "bolt_group", "id": "019a7bf0-0000-7000-8000-000000710001", "name": "B1",
+   "parts": ["019a7bf0-0000-7000-8000-0000007100f1", "019a7bf0-0000-7000-8000-0000007100f2",
+             "019a7bf0-0000-7000-8000-0000007100b1"],
+   "fastener": "83ffbfaa44f083505e6e102b7002e56927c260af47e15e51ed2dfa1d22f5e553",
+   "point1_mm": [350,250,0], "point2_mm": [450,250,0], "plane_normal_mm": [0,0,1],
+   "spacing": {"pitch": {"count": 2, "pitch_mm": 100}}},
+  {"kind": "weld", "id": "019a7bf0-0000-7000-8000-000000710004", "name": "W1",
+   "main": "019a7bf0-0000-7000-8000-0000007100f2",
+   "secondary": "019a7bf0-0000-7000-8000-0000007100b1",
+   "size_mm": 6, "location": "site", "side": "both"}
+]}
+```
+
+Entries are decided in document order against the store plus the entries before them, so the
+group and the weld name the cleat of the same document. Every id is one `id-new` minted. The
+fastener is the `digest` of a definition the store holds (`define-fastener` answers it).
+
+Captured `import-elements` output (trimmed, and set over several lines), over a store of two
+stacked plates; the document also held a first entry, a plate of thickness 0, to show a refused
+one:
+
+```json
+{"counts":{"authored":4,"bolt_groups":1,"entries":5,"holes":1,"plates":1,"skipped":1,"welds":1},
+ "entries":[
+  {"authored":false,"code":"INVALID_ARGUMENT","id":"019a7bf0-0000-7000-8000-0000007100b2",
+   "index":0,"kind":"plate","message":"contour dimension or coordinate is invalid"},
+  {"authored":true,"id":"019a7bf0-0000-7000-8000-0000007100b1","index":1,"kind":"plate"},
+  {"authored":true,"id":"019a7bf0-0000-7000-8000-0000007100b1","index":2,"kind":"hole"},
+  {"authored":true,"id":"019a7bf0-0000-7000-8000-000000710001","index":3,"kind":"bolt_group"},
+  {"authored":true,"id":"019a7bf0-0000-7000-8000-000000710004","index":4,"kind":"weld"}],
+ "entries_truncated":false,"outcome":"elements_imported",
+ "revision":{"manifest":{"layer_count":"7","op_id":"019a7bf0-0000-7000-8000-00000000c901",
+                         "workspace_generation":"4"},
+             "revision_id":"01a2abae-bce2-73ec-84dd-e57f53fdc3b4","sequence":"4"}}
+```
+
+A refused entry is skipped and named first; the rest land in the one revision (`inspect-elements`
+then lists the cleat with 3 hole records and each plate of the store with the 2 the group
+generated). A document whose every entry is refused writes nothing and answers exit 2 with the
+report under `diagnostics`. The same `--op-id` with the same file replays
+(`elements_import_replayed`); the same `--op-id` with another file is `OP_ID_REUSE`.
+
+What one document may hold: at most 512 created elements (plates, bolt groups, welds), the
+footprint of one revision; a larger document is refused whole with the bound named, so split it.
+Members are not an entry (`import-ifc` is their road). A plate takes either `contour_mm` or
+`width_mm` with `length_mm`; the other fields of each kind are those of `create-plate`,
+`add-hole`, `create-bolt-group` and `create-weld` (`beamcraft import-elements --help` lists them).
+Inside a session batch the command is refused.
+
 ## Apply it to the request
 
 Model BeamCraft elements exactly as described in the request.
