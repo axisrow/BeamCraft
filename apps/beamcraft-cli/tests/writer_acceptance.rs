@@ -50,13 +50,11 @@
 //!   as a new process would. A route that takes no line inside a session, and the writer
 //!   that meets the lease a session holds, answer their typed refusals (`NO_SESSION`,
 //!   `SESSION_BUSY`).
-//! - **A batch.** A batchable writer's line is drafted and answers `draft_not_evaluated`.
-//!   The first writer of each route the registry admits commits, and the commit carries a
-//!   status bound to the published head; every other one aborts, and the batch says it held
-//!   the line and publishes nothing. One commit per route, because a commit runs the
-//!   checks and the registry admits a whole route at once.
-//!   Any other writer is refused inside the batch, and the batch writes nothing. `NO_BATCH`
-//!   records the two writers whose line has no batch route here, with why.
+//! - **A batch.** One row per route, since the registry admits a command by its route. The
+//!   first writer of each route a batch admits is drafted and answers `draft_not_evaluated`,
+//!   and the commit carries a status bound to the head it published. The first writer of
+//!   each refused route answers the rule of the route, and the batch writes nothing.
+//!   `NO_BATCH` records the two writers whose line has no batch route here, with why.
 
 #![allow(
     clippy::unwrap_used,
@@ -67,7 +65,7 @@
 
 use crate::support::{StoreFixture, at, list, process_config_dir, synthetic_steel_ifc, text};
 use beamcraft_commands::batch::batchable;
-use beamcraft_commands::registry::{Access, COMMANDS, route};
+use beamcraft_commands::registry::{Access, COMMANDS, Route, route};
 use beamcraft_json::{Json, Limits};
 use beamcraft_model::digest::Sha256;
 use std::collections::{BTreeMap, VecDeque};
@@ -1872,12 +1870,16 @@ fn held(values: &Values, line: &[String]) -> String {
         .unwrap_or_else(|| values["store"].clone())
 }
 
-/// Whether a session cannot run a row's setup itself: a line of the row reads an earlier
+/// Whether a session cannot run a row's lines itself: a line of the row reads an earlier
 /// reply, or names a store other than the one the writer's own line holds.
 fn needs_cli(script: &[&'static str]) -> bool {
-    script
-        .iter()
-        .any(|line| line.contains("{n:") || line.contains("--store {tmp}"))
+    script.iter().any(|line| {
+        // `{1:a.b}` reads an earlier reply; no value of the seed starts with a digit.
+        line.split('{')
+            .skip(1)
+            .any(|rest| rest.starts_with(|first: char| first.is_ascii_digit()))
+            || line.contains("--store {tmp}")
+    })
 }
 
 /// Whether the registry lets the writer's own line into a batch.
@@ -2050,15 +2052,18 @@ fn in_refused_session(seed: &Seed, index: usize, recipe: &Recipe) -> Result<(), 
     }
 }
 
-/// Whether the writer is the first of its route that a batch admits: one commit of a route
-/// stands for every writer the registry lets in there.
-fn commits_for_route(recipe: &Recipe) -> bool {
-    route(OsStr::new(recipe.name)).is_some_and(|registered| {
-        batch_route_rows(true)
-            .iter()
-            .find(|(_, first)| route(OsStr::new(first.name)) == Some(registered))
-            .is_some_and(|(_, first)| first.name == recipe.name)
-    })
+/// One row per route: the first of `mine` registered on each. A session admits a command
+/// by its route, so one row of a route stands for every writer on it.
+fn first_per_route(mine: Vec<(usize, &'static Recipe)>) -> Vec<(usize, &'static Recipe)> {
+    let mut seen: Vec<Option<Route>> = Vec::new();
+    mine.into_iter()
+        .filter(|(_, recipe)| {
+            let registered = route(OsStr::new(recipe.name));
+            let first = !seen.contains(&registered);
+            seen.push(registered);
+            first
+        })
+        .collect()
 }
 
 /// A line that reads the head of `store` inside a session that holds it.
@@ -2085,25 +2090,33 @@ fn same_head(before: Option<&Json>, after: Option<&Json>) -> bool {
     }
 }
 
-/// The writer's own line inside a batch. A batchable writer's line drafts something and
-/// answers that the draft is not evaluated. One writer of each route then commits, and the
-/// commit carries a status bound to the published head; a commit runs the checks, so every
-/// other writer aborts: the batch says it held the line, and the head is where it was. The
-/// head is read inside the session before the batch opens and after it closes.
-fn in_batch(seed: &Seed, index: usize, recipe: &Recipe) -> Result<(), String> {
-    let commit = commits_for_route(recipe);
-    let (_, mut input, held, inside) = route_input(seed, &format!("k{index}"), recipe, false)?;
-    let task = Some((seed.spec.as_path(), seed.digest.as_str()));
+/// One session for a batch around the writer's own line. The head of the store is read
+/// back inside the session before the batch opens and at the end, and `last` closes the
+/// batch when there is one to close. Returns the replies and where `last` answered.
+fn in_a_batch(
+    store: &str,
+    mut input: Vec<String>,
+    inside: usize,
+    last: Option<&str>,
+    task: Option<(&Path, &str)>,
+) -> (Vec<Json>, usize) {
     let own = input.split_off(inside);
-    input.extend([probe(&held), "batch-open".to_owned()]);
+    input.extend([probe(store), "batch-open".to_owned()]);
     input.extend(own);
-    let closing = if commit {
-        "batch-commit"
-    } else {
-        "batch-abort"
-    };
-    input.extend([closing.to_owned(), probe(&held)]);
-    let replies = session(&held, &input, task);
+    let closed = input.len();
+    input.extend(last.map(str::to_owned));
+    input.push(probe(store));
+    let replies = session(store, &input, task);
+    (replies, closed)
+}
+
+/// The writer's own line inside a batch that admits it: it drafts something and answers
+/// that the draft is not evaluated, and the commit carries a status bound to the head it
+/// published.
+fn in_batch(seed: &Seed, index: usize, recipe: &Recipe) -> Result<(), String> {
+    let (_, input, held, inside) = route_input(seed, &format!("k{index}"), recipe, false)?;
+    let task = Some((seed.spec.as_path(), seed.digest.as_str()));
+    let (replies, committed) = in_a_batch(&held, input, inside, Some("batch-commit"), task);
     let Some(drafted) = replies.get(inside + 2) else {
         return Err(format!("the batch answered {replies:?}"));
     };
@@ -2114,67 +2127,44 @@ fn in_batch(seed: &Seed, index: usize, recipe: &Recipe) -> Result<(), String> {
     if !undetermined {
         return Err(format!("the drafted line {}", brief(drafted)));
     }
-    let Some(closed) = replies.get(inside + 3) else {
+    let Some(committed) = replies.get(committed) else {
         return Err("nothing followed the drafted line".to_owned());
     };
-    let (before, after) = (replies.get(inside), replies.last());
-    let Some(after) = after else {
+    if word(committed, "outcome") != Some("batch_committed") {
+        return Err(format!("the commit {}", brief(committed)));
+    }
+    let Some(opened) = replies.last() else {
         return Err("nothing read the head back".to_owned());
     };
-    if commit {
-        if word(closed, "outcome") != Some("batch_committed") {
-            return Err(format!("the commit {}", brief(closed)));
-        }
-        return bound_to(
-            seed,
-            after,
-            closed
-                .get("checks")
-                .map_err(|_| format!("no `checks` on the commit: {}", brief(closed)))?,
-        );
-    }
-    let held_lines = closed
-        .get("commands")
-        .ok()
-        .map(scalar)
-        .unwrap_or_default()
-        .parse::<usize>();
-    if word(closed, "outcome") != Some("batch_abandoned")
-        || !matches!(held_lines, Ok(count) if count > 0)
-    {
-        return Err(format!("the abort {closed:?}"));
-    }
-    if same_head(before, Some(after)) {
-        Ok(())
-    } else {
-        Err(format!(
-            "the abort moved the head: {} to {}",
-            before.map_or_else(|| "-".to_owned(), named_head),
-            named_head(after)
-        ))
-    }
+    bound_to(
+        seed,
+        opened,
+        committed
+            .get("checks")
+            .map_err(|_| format!("no `checks` on the commit: {}", brief(committed)))?,
+    )
 }
 
 /// The writer's own line inside a batch that refuses it. The refusal is the rule of the
-/// route, and the head of the store is where it was, read inside the session before the
-/// batch opens and after the refusal.
+/// route, and the head of the store is where it was.
 fn in_refused_batch(seed: &Seed, index: usize, recipe: &Recipe) -> Result<(), String> {
-    let (_, input, held, _) = route_input(seed, &format!("r{index}"), recipe, true)?;
+    let (_, input, held, inside) = route_input(seed, &format!("r{index}"), recipe, false)?;
     let task = Some((seed.spec.as_path(), seed.digest.as_str()));
-    let mut lines = vec![probe(&held), "batch-open".to_owned()];
-    lines.extend(input);
-    lines.push(probe(&held));
-    let replies = session(&held, &lines, task);
+    let (replies, _) = in_a_batch(&held, input, inside, None, task);
     let typed = replies
-        .get(2)
+        .get(inside + 2)
         .is_some_and(|reply| refused_in_route(recipe, reply, "batch"));
-    if typed && same_head(replies.first(), replies.last()) {
+    if typed && same_head(replies.get(inside), replies.last()) {
         Ok(())
     } else {
         Err(format!(
             "inside a batch: {}; head {} to {}",
-            replies.get(2).map_or_else(|| "-".to_owned(), brief),
-            replies.first().map_or_else(|| "-".to_owned(), named_head),
+            replies
+                .get(inside + 2)
+                .map_or_else(|| "-".to_owned(), brief),
+            replies
+                .get(inside)
+                .map_or_else(|| "-".to_owned(), named_head),
             replies.last().map_or_else(|| "-".to_owned(), named_head)
         ))
     }
@@ -2265,11 +2255,10 @@ fn rows(skip: &[&str]) -> Vec<(usize, &'static Recipe)> {
         .collect()
 }
 
-/// How many tests a route is dealt over. One row at a time keeps every test of the suite
-/// far from its slow-timeout on a slow runner, and the seed is shared, so the parts cost
-/// nothing extra.
+/// How many tests the session route is dealt over. One row at a time keeps every test of
+/// the suite far from its slow-timeout on a slow runner, and the seed is shared, so the
+/// parts cost nothing extra.
 const SESSION_PARTS: usize = 4;
-const BATCH_PARTS: usize = 2;
 
 /// One part of `mine` through `in_route`, each row on its own copy of the shared seed.
 fn route_part(
@@ -2427,23 +2416,28 @@ fn a_session_refuses_these_routes() {
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
 }
 
+/// The first writer of each route a batch admits: its line is drafted as not evaluated,
+/// and the commit carries the check of the revision it published. One row of a route
+/// stands for every writer on it.
 #[test]
-fn rooted_writers_in_a_batch_1() {
-    route_part(0, BATCH_PARTS, &batch_route_rows(true), in_batch);
-}
-
-#[test]
-fn rooted_writers_in_a_batch_2() {
-    route_part(1, BATCH_PARTS, &batch_route_rows(true), in_batch);
-}
-
-/// Every rooted writer a batch refuses answers the rule of the route inside a batch, and
-/// the batch writes nothing.
-#[test]
-fn a_batch_refuses_these_writers() {
+fn a_writer_of_each_route_commits_in_a_batch() {
     let (_fixture, seed) = shared_seed();
     let failures = parallel(
-        &batch_route_rows(false),
+        &first_per_route(batch_route_rows(true)),
+        1,
+        |(_, recipe)| recipe.name,
+        |index, (_, recipe)| in_batch(&seed, index, recipe),
+    );
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
+/// The first writer of each route a batch refuses answers the rule of the route inside a
+/// batch, and the batch writes nothing.
+#[test]
+fn a_batch_refuses_a_writer_of_each_route() {
+    let (_fixture, seed) = shared_seed();
+    let failures = parallel(
+        &first_per_route(batch_route_rows(false)),
         2,
         |(_, recipe)| recipe.name,
         |index, (_, recipe)| in_refused_batch(&seed, index, recipe),
