@@ -431,6 +431,206 @@ fn hosted_fixture(r: &Repo) -> Report {
     report
 }
 
+#[test]
+fn hosted_reuse_requires_exact_names_outcomes_toolchain_and_source() {
+    let repo = Repo::new();
+    let report = hosted_fixture(&repo);
+    let verify = || github::hosted::verify_checkout(&repo.root, &repo.temp);
+    // Exercise the binary so each invocation gets an isolated base environment.
+    let check = |base: &str| {
+        Command::new(env!("CARGO_BIN_EXE_beamcraft-test-gate"))
+            .current_dir(&repo.root)
+            .args(["verify-hosted", "--report"])
+            .arg(repo.temp.join("report.json"))
+            .env("BEAMCRAFT_HOSTED_BASE", base)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    assert!(check(&report.base));
+    assert!(!check(&report.commit));
+    let path = repo.temp.join("junit.xml");
+    let xml = std::fs::read_to_string(&path).unwrap();
+    for invalid in [
+        xml.replace("two", "one"),
+        xml.replace("two", "other"),
+        xml.replace("0.010", "0.011"),
+        xml.replace(
+            r#"classname="one" name="test"/>"#,
+            r#"classname="one" name="test"><skipped/></testcase>"#,
+        ),
+        xml.replace(
+            r#"classname="one" name="test"/>"#,
+            r#"classname="one" name="test"><rerunFailure/></testcase>"#,
+        ),
+        xml.replace(
+            r#"classname="one" name="test"/>"#,
+            r#"classname="one" name="test"><failure/></testcase>"#,
+        ),
+    ] {
+        std::fs::write(&path, invalid).unwrap();
+        assert!(!check(&report.base));
+    }
+    std::fs::write(&path, xml).unwrap();
+    let inventory = repo.temp.join("prepare.stdout.log");
+    let list = std::fs::read_to_string(&inventory).unwrap();
+    std::fs::write(&inventory, list.replace("fixture", "unapproved")).unwrap();
+    assert!(!check(&report.base));
+    std::fs::write(&inventory, list).unwrap();
+    let mut wrong = report.clone();
+    wrong.rustc = "rustc 1.99.2".into();
+    std::fs::write(
+        repo.temp.join("report.json"),
+        serde_json::to_vec(&wrong).unwrap(),
+    )
+    .unwrap();
+    assert!(verify().is_err());
+    std::fs::write(
+        repo.temp.join("report.json"),
+        serde_json::to_vec(&report).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(repo.root.join("untracked.rs"), "").unwrap();
+    assert!(!check(&report.base));
+}
+
+#[test]
+fn hosted_plan_needs_no_description_and_never_uses_one_to_mask_a_bad_artifact() {
+    let r = Repo::new();
+    let report = hosted_fixture(&r);
+    let event = r.temp.join("payload");
+    let run = |body: &str, head: &str| {
+        let payload = opened_payload(body, head, &report.base);
+        std::fs::write(&event, payload.to_string()).unwrap();
+        Command::new(env!("CARGO_BIN_EXE_beamcraft-test-gate"))
+            .current_dir(&r.root)
+            .arg("ci-plan")
+            .env("BEAMCRAFT_HOSTED_EVIDENCE", &r.temp)
+            .env("GITHUB_EVENT_NAME", "pull_request")
+            .env("GITHUB_EVENT_PATH", &event)
+            .env("GITHUB_REPOSITORY", github::FORK)
+            .env("GITHUB_SHA", &report.commit)
+            .env("GITHUB_OUTPUT", r.temp.join("outputs"))
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    assert!(run("not published yet", &report.commit));
+    assert!(!run("", &report.base));
+    std::fs::remove_file(r.temp.join("junit.xml")).unwrap();
+    assert!(!run(
+        &report::with_report("", &report).unwrap(),
+        &report.commit
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn the_default_branch_publisher_accepts_only_the_associated_pr_and_never_checks_it_out() {
+    use serde_json::json;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let r = Repo::new();
+    let mut report = hosted_fixture(&r);
+    // The trusted checkout has its own allowlist and no files added in the PR.
+    let trusted = report.commit.clone();
+    fs::write(r.root.join("untrusted"), "PR content").unwrap();
+    r.commit("PR head");
+    report.commit = r.git(&["rev-parse", "HEAD"]);
+    report.tree = r.git(&["rev-parse", "HEAD^{tree}"]);
+    let path = r.temp.join("report.json");
+    fs::write(&path, serde_json::to_vec(&report).unwrap()).unwrap();
+    r.git(&["switch", "--detach", &trusted]);
+    let head = &report.commit;
+    let base = &report.base;
+    let pr = json!({"number":42,"state":"open","body":"Human description","head":{"sha":head},"base":{"sha":base,"ref":"master"}});
+    fs::write(r.temp.join("live"), pr.to_string()).unwrap();
+    let target = json!({"ref":"refs/heads/master","object":{"sha":base}});
+    fs::write(r.temp.join("tip"), target.to_string()).unwrap();
+    let fake = r.temp.join("gh");
+    fs::write(
+        &fake,
+        r#"#!/bin/sh
+set -eu
+test ! -e untrusted
+case "$*" in
+    "api repos/test/repo/pulls/42")
+        if test -f "$FAKE/patched"; then cat "$FAKE/patched"; else cat "$FAKE/live"; fi ;;
+    "api repos/test/repo/git/ref/heads/master") cat "$FAKE/tip" ;;
+    "api --method PATCH repos/test/repo/pulls/42 --input -") cat > "$FAKE/patched" ;;
+    *) exit 99 ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut paths = vec![r.temp.clone()];
+    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    let search = std::env::join_paths(paths).unwrap();
+    let event = r.temp.join("publish-event");
+    let send = |name: &str, payload: serde_json::Value| {
+        fs::write(&event, payload.to_string()).unwrap();
+        Command::new(env!("CARGO_BIN_EXE_beamcraft-test-gate"))
+            .current_dir(&r.root)
+            .args(["publish-hosted", "--report"])
+            .arg(&path)
+            .env("GITHUB_EVENT_NAME", name)
+            .env("GITHUB_EVENT_PATH", &event)
+            .env("GITHUB_REPOSITORY", "test/repo")
+            .env("PATH", &search)
+            .env("FAKE", &r.temp)
+            .env_remove("GH_TOKEN")
+            .env_remove("GITHUB_TOKEN")
+            .output()
+            .unwrap()
+    };
+    let run = |conclusion: &str, prs: Vec<serde_json::Value>| {
+        json!({"repository":{"full_name":"test/repo"},
+        "workflow_run":{"event":"pull_request","path":".github/workflows/ci.yml",
+            "conclusion":conclusion,"head_sha":head,"pull_requests":prs}})
+    };
+    for payload in [
+        run("failure", vec![pr.clone()]),
+        run("success", vec![]),
+        run("success", vec![pr.clone(), pr.clone()]),
+        run(
+            "success",
+            vec![json!({"number":42,"head":{"sha":base},"base":{"sha":base}})],
+        ),
+    ] {
+        assert!(!send("workflow_run", payload).status.success());
+    }
+    let dispatch = |branch: &str| json!({"repository":{"full_name":"test/repo"},"ref":branch,"inputs":{"pr_number":"42"}});
+    assert!(
+        !send("workflow_dispatch", dispatch("refs/heads/pr"))
+            .status
+            .success()
+    );
+    assert!(!r.temp.join("patched").exists());
+    let sent = send("workflow_run", run("success", vec![pr]));
+    assert!(
+        sent.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sent.stderr)
+    );
+    let patched: serde_json::Value =
+        serde_json::from_slice(&fs::read(r.temp.join("patched")).unwrap()).unwrap();
+    let body = patched.get("body").unwrap().as_str().unwrap();
+    assert!(body.starts_with("Human description"));
+    assert_eq!(report::from_body(body).unwrap(), report);
+    fs::remove_file(r.temp.join("patched")).unwrap();
+    assert!(
+        send("workflow_dispatch", dispatch("refs/heads/master"))
+            .status
+            .success()
+    );
+    assert_eq!(r.git(&["rev-parse", "HEAD"]), trusted);
+    assert!(!r.root.join("untrusted").exists());
+}
+
 #[cfg(unix)]
 #[test]
 fn managed_checks_reuse_one_complete_report_across_worktrees_and_never_look_behind_a_failure() {

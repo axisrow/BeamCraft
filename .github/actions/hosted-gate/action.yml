@@ -1,0 +1,62 @@
+name: Hosted full gate
+description: Run the unfiltered gate, or verify identical evidence from a successful PR run
+inputs:
+  base:
+    description: Exact target commit
+    required: true
+  pr:
+    description: Pull request number
+    required: true
+outputs:
+  artifact:
+    description: Evidence from this attempt
+    value: ${{ steps.identity.outputs.artifact }}
+runs:
+  using: composite
+  steps:
+    - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249
+      with:
+        toolchain: 1.99.1
+        components: clippy, rustfmt
+    - uses: taiki-e/install-action@a4d3f3f761dcd95cce1b72cb61cb6d1963438177
+      with:
+        tool: cargo-nextest@0.9.149
+    - name: Install software Vulkan for native UI tests
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install --yes --no-install-recommends mesa-vulkan-drivers
+    - id: identity
+      shell: bash
+      env:
+        BASE: ${{ inputs.base }}
+        PR: ${{ inputs.pr }}
+      run: bash tools/test-gate/hosted.sh identity
+    - name: Reuse compiled dependencies for this exact configuration
+      uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+      with:
+        shared-key: gate-${{ steps.identity.outputs.key }}
+        workspaces: . -> target/test-gate/target
+        cache-workspace-crates: 'false'
+        cache-on-failure: 'false'
+        cache-bin: 'false'
+        save-if: ${{ github.event_name == 'pull_request' }}
+    - id: prior
+      name: Check the latest completed run for an identical full PASS
+      if: github.event_name == 'pull_request' && github.run_attempt == '1'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PR: ${{ inputs.pr }}
+      run: bash tools/test-gate/hosted.sh reuse
+    - name: Run the complete gate
+      shell: bash
+      if: steps.prior.outputs.reused != 'true'
+      run: bash tools/test-gate/hosted.sh run
+    - name: Retain evidence including incomplete and failed logs
+      if: always() && steps.identity.outcome == 'success'
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: ${{ steps.identity.outputs.artifact }}
+        path: ${{ runner.temp }}/beamcraft-evidence/
+        if-no-files-found: error

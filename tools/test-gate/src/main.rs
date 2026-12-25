@@ -10,6 +10,7 @@ fn usage() {
         "beamcraft-test-gate check [--scope auto|full|cli|ui] [--base REF] [--ui-independent-reason TEXT] [--report PATH] [--wait] [--no-quiet-window] [--guard]\n\
 beamcraft-test-gate queue [--wait|--list|--release]\n\
 beamcraft-test-gate publish --report PATH --pr NUMBER [--repo OWNER/NAME]\n\
+beamcraft-test-gate verify-hosted|publish-hosted --report PATH\n\
 beamcraft-test-gate verify-pr --pr NUMBER [--repo OWNER/NAME]\n\
 beamcraft-test-gate mac-recheck [--dry-run|install|status|uninstall]\n\
 beamcraft-test-gate measure --output NEW_DIRECTORY\n\
@@ -107,9 +108,11 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             ("check" | "queue", "--queue-ticket") => ticket_path = Some(PathBuf::from(value)),
             ("check", "--base") => base = value,
             ("check", "--ui-independent-reason") => reason = Some(value),
-            ("check" | "publish" | "sync-trailer" | "verify-sync", "--report") => {
-                report = Some(absolute(&root, &value))
-            }
+            (
+                "check" | "publish" | "verify-hosted" | "publish-hosted" | "sync-trailer"
+                | "verify-sync",
+                "--report",
+            ) => report = Some(absolute(&root, &value)),
             ("publish" | "verify-pr", "--pr") => pr = Some(value.parse::<u64>()?),
             ("publish" | "verify-pr", "--repo") => repo = Some(value),
             ("ci-archive" | "ci-test" | "measure", "--output") => {
@@ -180,6 +183,18 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
                     }
                 }
                 println!("{}", queue::listing(&dir, Some(&name), stale)?);
+            }
+        }
+        "verify-hosted" | "publish-hosted" => {
+            let path = report.ok_or("--report is required")?;
+            if path.file_name().and_then(|f| f.to_str()) != Some("report.json") {
+                return fail("hosted evidence needs report.json");
+            }
+            let dir = path.parent().ok_or("missing evidence directory")?;
+            if action == "verify-hosted" {
+                github::hosted::verify_checkout(&root, dir)?;
+            } else {
+                github::hosted::publish(&root, dir)?;
             }
         }
         "publish" | "verify-pr" => {

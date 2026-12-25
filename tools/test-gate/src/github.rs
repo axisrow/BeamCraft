@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Explicit report publication and fail-closed GitHub event planning.
 
+pub mod hosted;
+
 use crate::{
     Result, capture, fail, git,
     local::{scope_for, snapshot},
@@ -147,9 +149,13 @@ pub fn publish(root: &Path, repo: &str, number: u64, report_path: &Path) -> Resu
         return fail("local checkout no longer matches the PR head");
     }
     scope(root, &report)?;
-    check_live_base(repo, &pr)?;
+    store_report(repo, number, &pr, &report)
+}
+
+fn store_report(repo: &str, number: u64, pr: &Value, report: &Report) -> Result<()> {
+    check_live_base(repo, pr)?;
     let body = pr.get("body").and_then(Value::as_str).unwrap_or("");
-    let patched = with_report(body, &report)?;
+    let patched = with_report(body, report)?;
     let payload = serde_json::to_vec(&serde_json::json!({"body":patched}))?;
     let mut child = Command::new("gh")
         .args([
@@ -181,7 +187,7 @@ pub fn publish(root: &Path, repo: &str, number: u64, report_path: &Path) -> Resu
     let stored = api(repo, &format!("pulls/{number}"))?;
     confirm_stored(
         stored.get("body").and_then(Value::as_str).unwrap_or(""),
-        &report,
+        report,
     )
 }
 
@@ -420,6 +426,11 @@ fn live_pr(repo: &str, number: u64) -> Result<Value> {
 /// The run attempt comes from `GITHUB_RUN_ATTEMPT`; an attempt above 1 is a replay that
 /// plans from the live description only (see [`plan_with`]).
 pub fn plan(root: &Path, event: &str, payload: &Value, sha: &str, repo: &str) -> Result<Plan> {
+    if event == "pull_request"
+        && let Some(dir) = std::env::var_os("BEAMCRAFT_HOSTED_EVIDENCE").filter(|p| !p.is_empty())
+    {
+        return hosted::plan(root, payload, repo, Path::new(&dir));
+    }
     let attempt = std::env::var("GITHUB_RUN_ATTEMPT")
         .ok()
         .and_then(|value| value.parse().ok())
