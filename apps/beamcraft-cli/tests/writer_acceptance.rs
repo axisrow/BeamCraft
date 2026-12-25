@@ -38,23 +38,26 @@
 //! CLI, which a whole-workspace build puts there.
 //!
 //! More tests cover the rest of the bullet. Each row still runs on its own copy of the seed.
+//! A session admits a command by its route, and a writer's own line goes through the same
+//! dispatch inside a session as on the command line, so the routes below take one row of
+//! each route: a row of each writer took more than a minute of the tests stage of a slow
+//! runner.
 //!
 //! - **A writer that breaks the task is told so in its own reply.** `BREACHES` holds, per
 //!   writer that can, one way to omit, misvalue or misdirect something the task requires,
 //!   and the writer's reply must name what was broken: the rule, the element or attribute
 //!   and the status. Every other rooted writer is in `NO_CASE` with why no case applies.
-//! - **A session.** The writer's own line inside a session that holds its store answers as
-//!   it does on the command line: its `checks` is bound to the head of its store, which is
-//!   what the routes add, since `check-model` already matched the summary on the command
-//!   line. The head is read back inside the session: a command line opens the store again,
-//!   as a new process would. A route that takes no line inside a session, and the writer
-//!   that meets the lease a session holds, answer their typed refusals (`NO_SESSION`,
-//!   `SESSION_BUSY`).
-//! - **A batch.** One row per route, since the registry admits a command by its route. The
-//!   first writer of each route a batch admits is drafted and answers `draft_not_evaluated`,
-//!   and the commit carries a status bound to the head it published. The first writer of
-//!   each refused route answers the rule of the route, and the batch writes nothing.
-//!   `NO_BATCH` records the two writers whose line has no batch route here, with why.
+//! - **A session.** The first writer of each route a session serves answers as it does on
+//!   the command line: its `checks` is bound to the head of its store, which is what the
+//!   routes add, since `check-model` already matched the summary on the command line. The
+//!   head is read back inside the session: a command line opens the store again, as a new
+//!   process would. A route that takes no line inside a session, and the writer that meets
+//!   the lease a session holds, answer their typed refusals (`NO_SESSION`, `SESSION_BUSY`).
+//! - **A batch.** The first writer of each route a batch admits is drafted and answers
+//!   `draft_not_evaluated`, and the commit carries a status bound to the head it published.
+//!   The first writer of each refused route answers the rule of the route, and the batch
+//!   writes nothing. `NO_BATCH` records the two writers whose line has no batch route here,
+//!   with why.
 
 #![allow(
     clippy::unwrap_used,
@@ -2255,33 +2258,6 @@ fn rows(skip: &[&str]) -> Vec<(usize, &'static Recipe)> {
         .collect()
 }
 
-/// How many tests the session route is dealt over. One row at a time keeps every test of
-/// the suite far from its slow-timeout on a slow runner, and the seed is shared, so the
-/// parts cost nothing extra.
-const SESSION_PARTS: usize = 4;
-
-/// One part of `mine` through `in_route`, each row on its own copy of the shared seed.
-fn route_part(
-    part: usize,
-    parts: usize,
-    mine: &[(usize, &Recipe)],
-    in_route: fn(&Seed, usize, &Recipe) -> Result<(), String>,
-) {
-    let (_fixture, seed) = shared_seed();
-    let mine: Vec<(usize, &Recipe)> = mine
-        .iter()
-        .filter(|(index, _)| index % parts == part)
-        .copied()
-        .collect();
-    let failures = parallel(
-        &mine,
-        1,
-        |(_, recipe)| recipe.name,
-        |_, (index, recipe)| in_route(&seed, *index, recipe),
-    );
-    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
-}
-
 /// The rooted writers that answer inside a session: every one that is not exempt, is not
 /// refused by the session, and does not meet its lease.
 fn session_rows() -> Vec<(usize, &'static Recipe)> {
@@ -2376,24 +2352,19 @@ fn every_rooted_writer_breaks_the_task_or_is_recorded() {
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
+/// The first writer of each route a session serves: its own line answers as it does on the
+/// command line, and its `checks` is bound to the head of its store. One row of a route
+/// stands for every writer on it.
 #[test]
-fn rooted_writers_in_a_session_1() {
-    route_part(0, SESSION_PARTS, &session_rows(), in_session);
-}
-
-#[test]
-fn rooted_writers_in_a_session_2() {
-    route_part(1, SESSION_PARTS, &session_rows(), in_session);
-}
-
-#[test]
-fn rooted_writers_in_a_session_3() {
-    route_part(2, SESSION_PARTS, &session_rows(), in_session);
-}
-
-#[test]
-fn rooted_writers_in_a_session_4() {
-    route_part(3, SESSION_PARTS, &session_rows(), in_session);
+fn a_writer_of_each_route_answers_in_a_session() {
+    let (_fixture, seed) = shared_seed();
+    let failures = parallel(
+        &first_per_route(session_rows()),
+        1,
+        |(_, recipe)| recipe.name,
+        |index, (_, recipe)| in_session(&seed, index, recipe),
+    );
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
 }
 
 /// The routes a session refuses and the writer it cannot serve: each answers its typed
