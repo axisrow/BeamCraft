@@ -351,6 +351,7 @@ metadata.
 | `StoreMeshAsset`: mesh (canonical bytes, [I01 item contract](i01-item-contract-v0.1.md)) | Admit a triangle mesh within the caps, store the immutable asset by SHA-256, return the digest; an existing digest is a no-op; writes no element |
 | `CreateItem`: new_id, name, mesh_digest, placement | Validate an unused ID, a stored asset and a rigid placement; author one item |
 | `DeleteElement`: target_id | Refused while incoming dependencies remain; no implicit cascade, no foreign-source mutation |
+| `UpdateWeld`: target_id, changes | Typed patch of name, type, size_mm, width_mm, location, side, all_around, contour and the line (`contact`, points or none). The two parts do not change. The line and the solid are derived again in the same transaction; a `contact` line on parts that do not meet, or that give no usable edge for the weld type, refuses the command. Changing the location never changes an assembly |
 | `AddHole`: target_id, operation_id, hole (`polygon_points_mm`, or a `round` or `rectangle` generator) | On a valid plate: validate a clockwise simple polygon and an unused operation_id, assign the next ordinal, check capacity, replay the base shape and all records; on success append the record and update derived data in one transaction |
 | `UpdateHole`: target_id, operation_id, changes | Replace the parameters of one hole record, keeping its ordinal and operation_id; the whole replay succeeds or nothing changes |
 | `RemoveHole`: target_id, operation_id | Remove one hole record; its ordinal is retired and its FeatureIds become dangling; the rest is replayed |
@@ -410,6 +411,8 @@ label, shape_inputs, placement, material_ref, relationship, lifecycle or derived
 | Update contour, thickness, axis, roll or profile | Read the complete shape-input group and definitions; write that group and invalidate dependent results |
 | Update material | Read the geometry-result signature and the new definition; write material_ref and invalidate mass and appearance |
 | Update placement | Read local shape and placement; write placement and invalidate world measurements |
+| Update placement or shape of a welded part | Also derive the welds over the part again and write them in the same transaction. A `contact` line follows the new contact; when the parts no longer meet, the weld keeps its link and loses its line and solid, and the edit is not refused. A `manual` line travels rigidly with the main part; mirroring that part is `DEPENDENCY_CONFLICT` |
+| Create or update a weld with a line | Read the shape and placement of both parts, so a concurrent move of either conflicts |
 | Copy | Read source lifecycle, full authored state, copy-set relationships and definitions; write the new lifecycle and remapped state |
 | Delete | Read lifecycle and the complete incoming-relationship index at the expected generation; write lifecycle only if every dependency permits deletion |
 | Add, update or remove hole; cut by plane | Read target lifecycle and validity, the shape-input group, all operation records and definitions; write the records and the shape-input group, invalidate shape, quantities, features and mass, re-evaluate derived data. A capacity refusal writes nothing |
