@@ -21,9 +21,9 @@
 //! row's valid line succeeds on a copy of that same state, so the unlisted option is the
 //! only thing that can refuse it, and the seed's head at the end speaks for all of them at
 //! once. A row of several lines is refused on its own copy, after its valid lines, with
-//! the head of the store it addresses probed before and after. Nextest gives a test one
-//! process, so one seed serves every row, and the rows run in parallel threads to keep the
-//! suite cheap for the gate.
+//! the head of the store it addresses probed before and after. The rows are dealt over four
+//! tests, each with one seed and two rows at a time: one test for all of them ran close to
+//! its slow-timeout on a slow runner, and twelve seeds cost the gate a minute.
 //!
 //! The seed is the base joint of issue 559 as `task_checks.rs` builds it, with far parts for
 //! the writers that need one. Two corners are not cut and both records are missing, so a
@@ -1298,16 +1298,18 @@ fn every_registered_writer_has_a_row_or_a_reason() {
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
-/// How many rows run at once. The rows are independent processes; eight keep the four
-/// cores of the stand busy without starving the other tests.
-const WORKERS: usize = 8;
+/// How many tests the rows are dealt over, and how many rows run at once in each. Nextest
+/// gives a test one process, so every part seeds its own store. Four parts of two rows at
+/// a time are the eight threads of one test in all, and each part stays well inside the
+/// slow-timeout of a test on a runner slower than the stand's.
+const PARTS: usize = 4;
+const WORKERS: usize = 2;
 
-/// Every row, through the real binary. Nextest gives a test one process, so one seed
-/// serves them all, and each row runs on its own copy, so one verdict never depends on
-/// another.
-#[test]
-fn every_rooted_writer_answers_on_the_cli_route() {
-    let shared = StoreFixture::new("writer-acceptance");
+/// One part of the rows, through the real binary. The rows are dealt round-robin, so each
+/// part gets its share of the slow ones, and each row runs on its own copy of the part's
+/// seed, so one verdict never depends on another.
+fn part(part: usize) {
+    let shared = StoreFixture::new(&format!("writer-acceptance-{part}"));
     let seed = seed(&shared);
     let task = Some((seed.spec.as_path(), seed.digest.as_str()));
     let store = seed.dir.join("store");
@@ -1326,24 +1328,27 @@ fn every_rooted_writer_answers_on_the_cli_route() {
     ] {
         on_seed.insert(name, value);
     }
+    let rows: Vec<usize> = (0..RECIPES.len())
+        .filter(|index| index % PARTS == part)
+        .collect();
     let mut failures = Vec::new();
-    for recipe in RECIPES {
-        let lines = lines(recipe);
+    for index in &rows {
+        let lines = lines(&RECIPES[*index]);
         if lines.len() == 1 {
             let refused = tokens(lines[0], &on_seed, &[]).and_then(|args| refusal(&args, task));
             if let Err(failure) = refused {
-                failures.push(format!("{}: {failure}", recipe.name));
+                failures.push(format!("{}: {failure}", RECIPES[*index].name));
             }
         }
     }
-    let pending = Mutex::new((0..RECIPES.len()).collect::<VecDeque<_>>());
+    let pending = Mutex::new(rows.into_iter().collect::<VecDeque<_>>());
     let found = Mutex::new(Vec::new());
     std::thread::scope(|scope| {
         for _ in 0..WORKERS {
             scope.spawn(|| {
                 loop {
-                    let index = pending.lock().unwrap().pop_front();
-                    let Some(index) = index else { break };
+                    let next = pending.lock().unwrap().pop_front();
+                    let Some(index) = next else { break };
                     if let Err(failure) = exercise(&seed, index, &RECIPES[index]) {
                         found
                             .lock()
@@ -1360,4 +1365,24 @@ fn every_rooted_writer_answers_on_the_cli_route() {
     }
     failures.sort();
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
+#[test]
+fn rooted_writers_1() {
+    part(0);
+}
+
+#[test]
+fn rooted_writers_2() {
+    part(1);
+}
+
+#[test]
+fn rooted_writers_3() {
+    part(2);
+}
+
+#[test]
+fn rooted_writers_4() {
+    part(3);
 }
