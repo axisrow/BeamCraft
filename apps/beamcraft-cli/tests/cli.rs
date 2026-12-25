@@ -162,6 +162,7 @@ mod welds;
 mod work_planes;
 mod workspace;
 mod workspace_state;
+mod writer_acceptance;
 
 /// With `autotests = false` a suite file missing from the list above would never build or run,
 /// so every `tests/*.rs` file must be one of its modules (or the separate `macos_icon` target).

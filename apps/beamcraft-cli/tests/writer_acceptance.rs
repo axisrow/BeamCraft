@@ -1,0 +1,1241 @@
+// SPDX-License-Identifier: MPL-2.0
+// SPDX-FileCopyrightText: 2026 Apibim
+
+//! Per-writer acceptance of the checks summary (issue 634, acceptance bullet 2).
+//!
+//! Every registered `write` command that names a model store root runs once, for real,
+//! against a seeded store whose approved task is not met, and the reply the LLM reads must
+//! carry the check of the revision that command produced, or `unknown` with the reason the
+//! result could not be verified. A guard fails when such a command has no row, so a new
+//! writer cannot appear without evidence.
+//!
+//! Each row runs on its own copy of the seed, so one verdict never depends on another:
+//!
+//! - the valid result: every line of the row exits 0, and the writer's own reply (the last
+//!   line's) carries `checks` that is either a checked status bound to the head its store
+//!   then has and equal to `check-model` on that revision, or `unknown` with the pinned
+//!   reason;
+//! - the refusal: the writer's line with an unlisted option answers a typed refusal, exit 2,
+//!   no `checks`, and leaves the head of the store it addresses where it was.
+//!
+//! The seed is the base joint of issue 559 as `task_checks.rs` builds it, with far parts for
+//! the writers that need one. Two corners are not cut and both records are missing, so a
+//! checked reply carries those findings unless the writer itself changed them.
+//!
+//! The last line of a row is the writer's own. A line that names no destination of its own
+//! gets `{store}`. `{store}`, `{tmp}`, `{seed}` and `{source}` are paths of the copy, the
+//! other names are the seed's identities and definitions, and `{n:a.b}` is the value at
+//! `a.b` of the nth earlier reply. `screenshot-view` needs the window program beside the
+//! CLI, which a whole-workspace build puts there.
+
+use crate::support::{StoreFixture, at, list, process_config_dir, synthetic_steel_ifc, text};
+use beamcraft_commands::registry::{Access, COMMANDS};
+use beamcraft_json::{Json, Limits};
+use beamcraft_model::digest::Sha256;
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use Expect::{Bound, Exempt, Unknown};
+
+/// The values a line's placeholders name.
+type Values = BTreeMap<&'static str, String>;
+
+/// What the writer's own reply must carry.
+#[derive(Clone, Copy)]
+enum Expect {
+    /// A checked status, bound to the revision the command produced.
+    Bound,
+    /// `unknown`, with the reason the result could not be verified.
+    Unknown(&'static str),
+    /// No one-shot reply exists; the reason says where the evidence is. The refusal still runs.
+    Exempt(&'static str),
+}
+
+/// One rooted writer: its lines, the last its own, and the store that holds the revision it
+/// produces.
+struct Recipe {
+    name: &'static str,
+    /// The lines of the row, separated by ` ;; `.
+    script: &'static str,
+    expect: Expect,
+    root: &'static str,
+}
+
+/// A writer whose revision lands in the seeded store.
+const fn r(name: &'static str, script: &'static str, expect: Expect) -> Recipe {
+    Recipe {
+        name,
+        script,
+        expect,
+        root: "{store}",
+    }
+}
+
+/// A writer whose revision lands elsewhere: a workspace, a new project, a raw store.
+const fn in_(
+    name: &'static str,
+    root: &'static str,
+    script: &'static str,
+    expect: Expect,
+) -> Recipe {
+    Recipe {
+        name,
+        script,
+        expect,
+        root,
+    }
+}
+
+/// The lines of a row, the writer's own last.
+fn lines(recipe: &Recipe) -> Vec<&'static str> {
+    recipe.script.split(" ;; ").collect()
+}
+
+/// The options by which a registered command names a model store root.
+const ROOT_OPTIONS: &[&str] = &["--store", "--workspace-dir", "--model-store"];
+
+/// The options by which a line of a row names its own destination; any other line gets
+/// `{store}`.
+const OWN_DESTINATION: &[&str] = &["--store", "--workspace-dir", "--parent"];
+
+/// The identities of the seed, by the last three characters of their UUIDs.
+const IDENTITIES: &[(&str, &str)] = &[
+    ("footing", "101"),
+    ("pedestal", "102"),
+    ("base", "103"),
+    ("column", "104"),
+    ("rib_a", "105"),
+    ("rib_b", "106"),
+    ("assembly", "107"),
+    ("column_trim", "108"),
+    ("spare", "109"),
+    ("hole", "10a"),
+    ("cut", "10b"),
+    ("spare2", "10c"),
+    ("bar_a", "10e"),
+    ("bar_b", "10f"),
+    ("level", "20a"),
+    ("grid", "20b"),
+    ("axis", "20e"),
+    ("drawn", "20f"),
+    ("bolts", "30b"),
+    ("reference", "40a"),
+    ("section", "50a"),
+    ("zone", "50b"),
+];
+
+const SYNTHETIC_FASTENERS: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../assets/libraries/synthetic-fasteners.usda"
+);
+
+fn id(tail: &str) -> String {
+    format!("019a7bf0-0000-7000-8000-000000000{tail}")
+}
+
+/// One real invocation of the binary; `task` binds the approved specification.
+fn cli<S: AsRef<OsStr>>(args: &[S], task: Option<(&Path, &str)>) -> (i32, Json) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_beamcraft"));
+    command.args(args);
+    command.env("BEAMCRAFT_CONFIG_DIR", process_config_dir());
+    if let Some((path, digest)) = task {
+        command.env("BEAMCRAFT_TASK_SPEC", path);
+        command.env("BEAMCRAFT_TASK_SPEC_SHA256", digest);
+    } else {
+        command.env_remove("BEAMCRAFT_TASK_SPEC");
+        command.env_remove("BEAMCRAFT_TASK_SPEC_SHA256");
+    }
+    let output = command.output().unwrap();
+    (
+        output.status.code().unwrap_or(3),
+        beamcraft_json::decode(&output.stdout, &Limits::DEFAULT).unwrap_or(Json::Null),
+    )
+}
+
+/// The seeded directory, its identities and the approved task.
+struct Seed {
+    dir: PathBuf,
+    values: Values,
+    spec: PathBuf,
+    digest: String,
+}
+
+/// The base joint of the #559 sample, far parts and a second project, with the approved
+/// task bound to it. The red is the sample's: two ribs without their corner cut and
+/// without the records of the requirement.
+fn seed(shared: &StoreFixture) -> Seed {
+    let dir = shared.root.join("seed");
+    fs::create_dir_all(dir.join("store")).unwrap();
+    fs::create_dir_all(dir.join("source")).unwrap();
+    let store = dir.join("store");
+    let store = store.to_str().unwrap();
+    // No task is bound while the seed is written, so its own writes run no check.
+    let ok = |args: &[&str]| -> Json {
+        let mut line = vec![args[0], "--store", store];
+        line.extend_from_slice(&args[1..]);
+        let (code, reply) = cli(&line, None);
+        assert_eq!(code, 0, "{line:?}: {reply:?}");
+        reply
+    };
+    let definition = |args: &[&str]| text(at(&ok(args), &["definition"]), "digest");
+    let mut values = Values::new();
+    values.insert(
+        "steel",
+        definition(&["define-material", "--density", "7850"]),
+    );
+    let opened = ok(&["open-revision"]);
+    values.insert("project", text(&opened, "project_id"));
+    values.insert("workspace", text(&opened, "workspace_id"));
+    values.insert(
+        "concrete",
+        definition(&["define-material", "--density", "2400"]),
+    );
+    values.insert(
+        "profile",
+        definition(&[
+            "define-profile",
+            "--family",
+            "i_shape",
+            "--h",
+            "420",
+            "--b",
+            "200",
+            "--tw",
+            "10",
+            "--tf",
+            "16",
+            "--r",
+            "0",
+        ]),
+    );
+    values.insert(
+        "rect",
+        definition(&["define-profile", "--width", "100", "--height", "100"]),
+    );
+    for (name, tail) in IDENTITIES {
+        values.insert(name, id(tail));
+    }
+    values.insert("lib", SYNTHETIC_FASTENERS.to_owned());
+    for (name, width, start, end) in [
+        ("footing", "1200", "0,0,0", "0,0,400"),
+        ("pedestal", "700", "0,0,400", "0,0,600"),
+    ] {
+        let section = definition(&["define-profile", "--width", width, "--height", width]);
+        ok(&[
+            "create-member",
+            "--new-id",
+            &values[name],
+            "--name",
+            name,
+            "--kind",
+            "column",
+            "--start",
+            start,
+            "--end",
+            end,
+            "--profile-digest",
+            &section,
+            "--material-digest",
+            &values["concrete"],
+        ]);
+    }
+    ok(&[
+        "create-plate",
+        "--new-id",
+        &values["base"],
+        "--name",
+        "Base",
+        "--width",
+        "460",
+        "--length",
+        "460",
+        "--thickness",
+        "20",
+        "--translation",
+        "-230,-230,600",
+        "--material-digest",
+        &values["steel"],
+    ]);
+    ok(&[
+        "create-member",
+        "--new-id",
+        &values["column"],
+        "--kind",
+        "column",
+        "--start",
+        "0,0,600",
+        "--end",
+        "0,0,2400",
+        "--roll",
+        "1.5707963267948966",
+        "--profile-digest",
+        &values["profile"],
+        "--material-digest",
+        &values["steel"],
+    ]);
+    ok(&[
+        "cut-by-plane",
+        "--id",
+        &values["column"],
+        "--operation-id",
+        &values["column_trim"],
+        "--point",
+        "0,0,620",
+        "--normal",
+        "0,0,1",
+        "--keep",
+        "positive",
+    ]);
+    for (name, origin, orientation) in [
+        (
+            "rib_a",
+            "0,-6,620",
+            "0.7071067811865476,0,0,0.7071067811865476",
+        ),
+        (
+            "rib_b",
+            "0,6,620",
+            "0,0.7071067811865476,0.7071067811865476,0",
+        ),
+    ] {
+        ok(&[
+            "create-plate",
+            "--new-id",
+            &values[name],
+            "--contour",
+            "0,0;194,0;194,194",
+            "--thickness",
+            "10",
+            "--translation",
+            origin,
+            "--orientation-xyzw",
+            orientation,
+            "--material-digest",
+            &values["steel"],
+        ]);
+    }
+    ok(&[
+        "create-assembly",
+        "--new-id",
+        &values["assembly"],
+        "--name",
+        "ColumnBase",
+    ]);
+    for name in ["footing", "pedestal", "base", "column", "rib_a", "rib_b"] {
+        ok(&[
+            "attach-to-assembly",
+            "--id",
+            &values[name],
+            "--assembly-id",
+            &values["assembly"],
+        ]);
+    }
+
+    // The far parts: two bolted plates, two abutting bars, a level and two grids.
+    for (name, z) in [("spare", "10000"), ("spare2", "10010")] {
+        ok(&[
+            "create-plate",
+            "--new-id",
+            &values[name],
+            "--name",
+            "Spare",
+            "--width",
+            "1000",
+            "--length",
+            "500",
+            "--thickness",
+            "10",
+            "--translation",
+            &format!("0,0,{z}"),
+            "--material-digest",
+            &values["steel"],
+        ]);
+    }
+    for (name, start, end) in [
+        ("bar_a", "20000,0,30000", "20400,0,30000"),
+        ("bar_b", "20400,0,30000", "20800,0,30000"),
+    ] {
+        ok(&[
+            "create-member",
+            "--new-id",
+            &values[name],
+            "--name",
+            "Bar",
+            "--start",
+            start,
+            "--end",
+            end,
+            "--profile-digest",
+            &values["rect"],
+            "--material-digest",
+            &values["steel"],
+        ]);
+    }
+    ok(&[
+        "add-hole",
+        "--id",
+        &values["spare"],
+        "--hole-rect",
+        "100,100,80,80",
+        "--operation-id",
+        &values["hole"],
+    ]);
+    ok(&[
+        "cut-by-plane",
+        "--id",
+        &values["spare"],
+        "--operation-id",
+        &values["cut"],
+        "--point",
+        "400,0,10000",
+        "--normal",
+        "1,0,0",
+        "--keep",
+        "negative",
+    ]);
+    ok(&[
+        "create-level",
+        "--name",
+        "L1",
+        "--elevation",
+        "3000",
+        "--new-id",
+        &values["level"],
+    ]);
+    ok(&[
+        "create-grid",
+        "--name",
+        "G1",
+        "--new-id",
+        &values["grid"],
+        "--u-expression",
+        "0 3*6000",
+        "--v-expression",
+        "0 7500 4500",
+    ]);
+    ok(&[
+        "create-grid",
+        "--name",
+        "Drawn",
+        "--new-id",
+        &values["drawn"],
+        "--u-from",
+        "1000,2000",
+        "--u-to",
+        "1000,10000",
+        "--u-label",
+        "A",
+        "--u-axis-id",
+        &values["axis"],
+    ]);
+    ok(&[
+        "define-fastener",
+        "--fastener-library",
+        SYNTHETIC_FASTENERS,
+        "--designation",
+        "SYN-BOLT-12x50",
+    ]);
+    ok(&[
+        "create-bolt-group",
+        "--name",
+        "G1",
+        "--new-id",
+        &values["bolts"],
+        "--parts",
+        &format!("{},{}", values["spare"], values["spare2"]),
+        "--fastener-library",
+        SYNTHETIC_FASTENERS,
+        "--designation",
+        "SYN-BOLT-12x50",
+        "--point1",
+        "0,250,10000",
+        "--point2",
+        "600,250,10000",
+        "--plane-normal",
+        "0,0,1",
+        "--offset-start",
+        "100",
+        "--spacings",
+        "150",
+    ]);
+    for name in ["paint", "note"] {
+        ok(&["attribute-define", "--name", name, "--type", "text"]);
+    }
+    let survey = |height: &str| {
+        format!(
+            "#usda 1.0\n(defaultPrim=\"Survey\"\nmetersPerUnit=0.001\nupAxis=\"Z\")\n\
+             def Xform \"Survey\" {{ custom double original:height={height} }}\n"
+        )
+    };
+    fs::write(dir.join("reference.usda"), survey("125")).unwrap();
+    fs::write(dir.join("reference2.usda"), survey("200")).unwrap();
+    ok(&[
+        "attach-reference",
+        "--source",
+        dir.join("reference.usda").to_str().unwrap(),
+        "--new-id",
+        &values["reference"],
+    ]);
+    ok(&[
+        "define-section",
+        "--code",
+        "S1",
+        "--module",
+        "steel",
+        "--section-id",
+        &values["section"],
+        "--label",
+        "S1",
+    ]);
+    ok(&[
+        "define-zone",
+        "--code",
+        "Z1",
+        "--zone-id",
+        &values["zone"],
+        "--label",
+        "Z1",
+    ]);
+
+    // A second project to connect to.
+    let source = dir.join("source");
+    let source = source.to_str().unwrap();
+    let there = |args: &[&str]| -> Json {
+        let mut line = vec![args[0], "--store", source];
+        line.extend_from_slice(&args[1..]);
+        let (code, reply) = cli(&line, None);
+        assert_eq!(code, 0, "{line:?}: {reply:?}");
+        reply
+    };
+    there(&["define-material", "--density", "7850"]);
+    let opened = there(&["open-revision"]);
+    values.insert("source_project", text(&opened, "project_id"));
+    values.insert("source_workspace", text(&opened, "workspace_id"));
+    there(&[
+        "define-section",
+        "--code",
+        "S1",
+        "--module",
+        "steel",
+        "--label",
+        "S1",
+        "--project-id",
+        &values["source_project"],
+        "--workspace-id",
+        &values["source_workspace"],
+    ]);
+    there(&[
+        "create-plate",
+        "--width",
+        "1000",
+        "--length",
+        "500",
+        "--thickness",
+        "10",
+        "--project-id",
+        &values["source_project"],
+        "--workspace-id",
+        &values["source_workspace"],
+    ]);
+    values.insert(
+        "source_revision",
+        text(&there(&["open-revision"]), "revision_id"),
+    );
+
+    // The files the rows read: a schedule template, a script, a steel delivery and two
+    // blobs for the raw door.
+    let file = |name: &str, body: &[u8]| fs::write(dir.join(name), body).unwrap();
+    file(
+        "schedule.json",
+        br#"{"version":1,"columns":[{"column":"mark"}]}"#,
+    );
+    let script = Json::Array(vec![Json::Array(
+        [
+            "update-element",
+            "--id",
+            values["rib_a"].as_str(),
+            "--name",
+            "Scripted",
+        ]
+        .iter()
+        .map(|token| Json::text(*token))
+        .collect(),
+    )]);
+    file("script.json", &script.encode(&Limits::DEFAULT).unwrap());
+    file("steel.ifc", synthetic_steel_ifc().as_bytes());
+    file("root.txt", b"#usda 1.0\n# root\n");
+    file("derived.txt", b"#usda 1.0\n# derived\n");
+
+    // The approved task: the sample's own requirements and the column-base template.
+    let part = |name: &str| {
+        Json::text(format!(
+            "/World/Steel/Parts/PRT_{}",
+            values[name].replace('-', "")
+        ))
+    };
+    let requirement = |name: &str, attribute: &str, value: Json| {
+        Json::object([
+            ("type", Json::text("attribute")),
+            ("path", part(name)),
+            ("name", Json::text(attribute)),
+            ("value", value),
+        ])
+    };
+    let template: Vec<(&str, Json)> = [
+        "footing", "pedestal", "base", "column", "rib_a", "rib_b", "assembly",
+    ]
+    .iter()
+    .map(|name| (*name, Json::text(&values[*name])))
+    .collect();
+    let specification = Json::object([
+        ("version", Json::uint(1)),
+        ("project_id", Json::text(&values["project"])),
+        (
+            "requirements",
+            Json::Array(vec![
+                requirement("base", "steel:plate:thicknessMm", Json::uint(20)),
+                requirement(
+                    "column",
+                    "steel:cut:operationId",
+                    Json::Array(vec![Json::text(&values["column_trim"])]),
+                ),
+            ]),
+        ),
+        (
+            "template",
+            Json::Object(
+                template
+                    .into_iter()
+                    .map(|(name, value)| (name.to_owned(), value))
+                    .chain([
+                        ("type".to_owned(), Json::text("column_base_v1")),
+                        ("required_mm".to_owned(), Json::uint(10)),
+                        ("tolerance_mm".to_owned(), Json::uint(1)),
+                    ])
+                    .collect(),
+            ),
+        ),
+    ]);
+    let bytes = specification.encode(&Limits::DEFAULT).unwrap();
+    let spec = dir.join("approved-task.json");
+    fs::write(&spec, &bytes).unwrap();
+    let digest = Sha256::digest(&bytes).unwrap().to_string();
+
+    // The seed is red for the sample's reasons and no other.
+    let (code, report) = cli(
+        &["check-model", "--store", store],
+        Some((spec.as_path(), &digest)),
+    );
+    assert_eq!(code, 2, "{}", brief(&report));
+    assert_eq!(
+        at(&report, &["counts", "CORNER_NOT_CUT", "fail"])
+            .unsigned()
+            .unwrap(),
+        2
+    );
+    let codes = |reply: &Json| sorted_codes(at(reply, &["task"]));
+    assert_eq!(codes(&report), ["TASK_CORNER_RECORD_MISSING"; 2]);
+
+    Seed {
+        dir,
+        values,
+        spec,
+        digest,
+    }
+}
+
+/// The code of every task finding of a report, sorted, so two reports compare whatever
+/// their order.
+fn sorted_codes(task: &Json) -> Vec<String> {
+    let mut codes: Vec<String> = list(task, "findings")
+        .iter()
+        .map(|finding| text(finding, "code"))
+        .collect();
+    codes.sort();
+    codes
+}
+
+/// The value at a dotted path of a reply; a numeric step indexes an array.
+fn at_path<'a>(json: &'a Json, path: &str) -> &'a Json {
+    path.split('.')
+        .filter(|step| !step.is_empty())
+        .fold(json, |json, step| {
+            if let Ok(index) = step.parse::<usize>() {
+                &json.array().unwrap()[index]
+            } else {
+                json.get(step).unwrap()
+            }
+        })
+}
+
+fn scalar(json: &Json) -> String {
+    match json {
+        Json::String(text) => text.clone(),
+        Json::Number(spelling) => spelling.clone(),
+        Json::Bool(value) => value.to_string(),
+        other => String::from_utf8_lossy(&other.encode(&Limits::DEFAULT).unwrap_or_default())
+            .into_owned(),
+    }
+}
+
+/// The string at a key, when the reply carries one.
+fn word<'a>(json: &'a Json, key: &str) -> Option<&'a str> {
+    json.get(key).ok().and_then(|value| value.string().ok())
+}
+
+fn brief(reply: &Json) -> String {
+    let show = |key: &str| word(reply, key).unwrap_or("-").to_owned();
+    format!(
+        "{} {} {}",
+        show("outcome"),
+        show("code"),
+        show("message").chars().take(160).collect::<String>()
+    )
+}
+
+/// One token with every `{...}` resolved: `{n:a.b}` reads the nth earlier reply, any other
+/// name the seed's values.
+fn render(token: &str, values: &Values, replies: &[Json]) -> Result<String, String> {
+    let mut out = String::new();
+    let mut parts = token.split('{');
+    out.push_str(parts.next().unwrap_or_default());
+    for part in parts {
+        let (name, tail) = part
+            .split_once('}')
+            .ok_or_else(|| format!("unclosed placeholder in `{token}`"))?;
+        let earlier = name
+            .split_once(':')
+            .and_then(|(index, path)| index.parse::<usize>().ok().map(|index| (index, path)));
+        let value = match earlier {
+            Some((index, path)) => {
+                match index.checked_sub(1).and_then(|index| replies.get(index)) {
+                    Some(reply) => scalar(at_path(reply, path)),
+                    None => {
+                        return Err(format!("`{{{name}}}` names a reply the row has not made"));
+                    }
+                }
+            }
+            None => values
+                .get(name)
+                .cloned()
+                .ok_or_else(|| format!("nothing is bound to `{{{name}}}`"))?,
+        };
+        out.push_str(&value);
+        out.push_str(tail);
+    }
+    Ok(out)
+}
+
+/// The arguments of one line of a row: the command word first, `{store}` added when the
+/// line names no destination of its own.
+fn tokens(line: &str, values: &Values, replies: &[Json]) -> Result<Vec<String>, String> {
+    let mut words = Vec::new();
+    for token in line.split_whitespace() {
+        words.push(render(token, values, replies)?);
+    }
+    let rooted = words[1..]
+        .iter()
+        .any(|candidate| OWN_DESTINATION.contains(&candidate.as_str()));
+    if !rooted {
+        words.extend(["--store".to_owned(), values["store"].clone()]);
+    }
+    Ok(words)
+}
+
+/// The head of one store as `open-revision` names it, or why it cannot be opened.
+fn head(root: &str) -> String {
+    let (code, opened) = cli(&["open-revision", "--store", root], None);
+    if code == 0 {
+        format!(
+            "{} {}",
+            text(&opened, "revision_id"),
+            text(&opened, "manifest_digest")
+        )
+    } else {
+        format!("unopened ({code})")
+    }
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// A workspace opened on the seeded store, and one drafted edit in it.
+const FORK: &str = "create-workspace --store {store} --workspace-dir {tmp}/w";
+const DRAFT: &str = "update-element --store {tmp}/w --id {base} --name Renamed";
+/// The same fork, claimed by the actor a changeset is applied for.
+const CLAIMED: &str = "create-workspace --store {store} --workspace-dir {tmp}/w --user-id 019a7bf0-0000-7000-8000-0000000009a1";
+const PACKAGE: &str = "create-changeset --store {store} --workspace-dir {tmp}/w";
+/// A connection to the seeded second project.
+const LINK: &str = "connect-project --store {store} --source-store {source} --source-project {source_project} --source-revision {source_revision} --label Link --project-id {project} --workspace-id {workspace} --connection-id 019a7bf0-0000-7000-8000-00000000050c";
+/// A named view, a filter and a preset, each in its own file.
+const VIEW: &str = "save-view --file {tmp}/views.json --name Front --parallel xy";
+const FILTER: &str = "save-view-filter --file {tmp}/views.json --name F1";
+const PRESET: &str = "define-preset --file {tmp}/presets.json --name P1";
+/// A web plate away from the joint, for the fits, and the tool that overlaps its end.
+const WEB: &str = "create-plate --new-id 019a7bf0-0000-7000-8000-00000000080a --name Web --width 1000 --length 500 --thickness 10 --translation 0,30000,0 --material-digest {steel}";
+const TOOL: &str = "create-plate --new-id 019a7bf0-0000-7000-8000-00000000080b --name Tool --width 200 --length 200 --thickness 20 --translation 100,30100,5 --material-digest {steel}";
+/// A thin blank to fold away from the joint; the bend line is in the plate's own coordinates.
+const BLANK: &str = "create-plate --new-id 019a7bf0-0000-7000-8000-00000000080d --name Folded --width 1000 --length 2000 --thickness 2 --translation 0,30000,0 --material-digest {steel}";
+const BEND: &str = "bend-plate --id 019a7bf0-0000-7000-8000-00000000080d --operation-id 019a7bf0-0000-7000-8000-000000000714 --kind fold --point-a 0,1000,0 --point-b 1000,1000,0 --radius 8 --angle-rad 1.5707963267948966";
+/// The second line of the drawn grid.
+const CROSSED: &str = "draw-grid-line --id {drawn} --family v --label B --from 0,0 --to 9000,0 --new-axis-id 019a7bf0-0000-7000-8000-000000000210";
+/// The dimension every drawing row anchors: the section of the first bar.
+const DIMENSION: &str = "--drawing-id 019a7bf0-0000-7000-8000-000000000a04 --view-id 019a7bf0-0000-7000-8000-000000000a05 --dimension-id 019a7bf0-0000-7000-8000-000000000a06 --id {bar_a} --anchor-a fid1:{bar_a}:member:v.x0.y0.z0 --anchor-b fid1:{bar_a}:member:v.x0.y0.z1";
+const CREATE_DRAWING: &str = concat!(
+    "create-drawing --document-dir {tmp}/doc --op-id 019a7bf0-0000-7000-8000-000000000a01 --revision-id 019a7bf0-0000-7000-8000-000000000a02 --actor-id 019a7bf0-0000-7000-8000-000000000a03 ",
+    DIMENSION
+);
+
+/// Where the revision of a row lands when not in the seeded store.
+const WORKSPACE: &str = "{tmp}/w";
+const RAW_STORE: &str = "{tmp}/raw";
+const NEW_PROJECT: &str = "{tmp}/steel";
+
+/// A reply that names no revision.
+const NO_REVISION: Expect = Unknown("does not identify its revision");
+/// A drawing document's revision, which the model store does not hold.
+const OTHER_STORE: Expect = Unknown("does not match the opened snapshot");
+
+/// One row per rooted writer, in the order the registry lists them. A row's lines are
+/// separated by ` ;; ` and the last is the writer's own.
+#[rustfmt::skip]
+const RECIPES: &[Recipe] = &[
+    // Blobs and raw revisions: the raw door commits two blobs as a new store's first revision.
+    r("put-blob", "put-blob --file {seed}/root.txt", NO_REVISION),
+    in_("commit-revision", RAW_STORE,
+        "put-blob --store {tmp}/raw --file {seed}/root.txt ;; \
+         put-blob --store {tmp}/raw --file {seed}/derived.txt ;; \
+         commit-revision --store {tmp}/raw --project-id 019a7bf0-0000-7000-8000-000000000b01 --workspace-id 019a7bf0-0000-7000-8000-000000000b02 \
+         --revision-id 019a7bf0-0000-7000-8000-000000000b03 --op-id 019a7bf0-0000-7000-8000-000000000b04 --generation 7 --base none \
+         --schema {1:digest} --root-layer root.usda --layers authored:root.usda:{1:digest},derived:derived.usda:{2:digest}",
+        Unknown("invalid layer bytes or manifest")),
+    r("recover-revision", "recover-revision --min-age-secs 0", Bound),
+    // Plates, holes, definitions and members.
+    r("create-plate", "create-plate --thickness 10 --width 100 --length 100 --name Small --translation 5000,5000,0 --material-digest {steel}", Bound),
+    r("create-lofted-plate", "create-lofted-plate --start 0,0,20000;500,0,20000;500,300,20000 --end 0,0,20010;500,0,20010;500,300,20010 --name Loft --material-digest {steel}", Bound),
+    r("add-hole", "add-hole --id {spare} --hole-round 300,250,30 --operation-id 019a7bf0-0000-7000-8000-00000000070a", Bound),
+    r("update-hole", "update-hole --id {spare} --operation-id {hole} --hole-rect 120,120,60,60", Bound),
+    r("remove-hole", "remove-hole --id {spare} --operation-id {hole}", Bound),
+    r("define-material", "define-material --density 7850 --grade S355 --name S355", Bound),
+    r("define-profile", "define-profile --width 300 --height 300", Bound),
+    r("define-fastener", "define-fastener --fastener-library {lib} --designation SYN-BOLT-12x50", Bound),
+    r("create-member", "create-member --new-id 019a7bf0-0000-7000-8000-000000000811 --name Beam --kind beam --start 20000,5000,0 --end 24000,5000,0 --profile-digest {rect} --material-digest {steel}", Bound),
+    r("create-polybeam", "create-polybeam --points 20000,6000,0;21000,6000,0;21000,7000,0 --profile-digest {rect} --material-digest {steel} --name Poly", Bound),
+    r("create-curved-beam", "create-curved-beam --start 20000,8000,0 --end 24000,8000,0 --radius 6000 --normal 0,0,1 --profile-digest {rect} --material-digest {steel} --name Arc", Bound),
+    // Edits and cuts on the spare plates, which have their corner at the translation.
+    r("update-element", "update-element --id {spare} --name Renamed", Bound),
+    r("move-plate-vertex", "move-plate-vertex --id {spare} --vertex 0 --to -480,-230", Bound),
+    r("move-plate-edge", "move-plate-edge --id {spare} --edge 0 --delta 5,0", Bound),
+    r("insert-plate-vertex", "insert-plate-vertex --id {spare} --edge 0 --point 0,-250", Bound),
+    r("delete-plate-vertex", "delete-plate-vertex --id {spare} --vertex 1", Bound),
+    r("set-plate-corner", "set-plate-corner --id {spare} --vertex 0 --corner chamfer:10", Bound),
+    r("cut-by-plane", "cut-by-plane --id {spare2} --operation-id 019a7bf0-0000-7000-8000-00000000070b --point 400,0,10010 --normal 1,0,0 --keep negative", Bound),
+    r("update-cut", "update-cut --id {spare} --operation-id {cut} --point 300,0,10000 --normal 1,0,0 --keep negative", Bound),
+    r("remove-cut", "remove-cut --id {spare} --operation-id {cut}", Bound),
+    r("cut-by-line", "cut-by-line --id {spare2} --operation-id 019a7bf0-0000-7000-8000-00000000070c --point-a 500,-100,10010 --point-b 500,600,10010 --axis 0,0,1 --keep positive", Bound),
+    r("cut-by-polygon", "cut-by-polygon --id {spare2} --operation-id 019a7bf0-0000-7000-8000-00000000070d --polygon 100,100;100,200;200,200;200,100", Bound),
+    // A part cut needs a tool whose band reaches past both faces of the target.
+    r("cut-by-part", "create-plate --new-id 019a7bf0-0000-7000-8000-00000000080b --width 200 --length 200 --thickness 40 --translation 400,100,9995 --material-digest {steel} ;; \
+                      cut-by-part --id {spare2} --operation-id 019a7bf0-0000-7000-8000-00000000070e --tool 019a7bf0-0000-7000-8000-00000000080b", Bound),
+    // A fit trims flush with the tool face nearest the target's midpoint; a fit to a line
+    // keeps that side, so the line misses the midpoint.
+    r("fit-end-to-part", concat!(WEB, " ;; ", TOOL, " ;; \
+         fit-end-to-part --id 019a7bf0-0000-7000-8000-00000000080a --operation-id 019a7bf0-0000-7000-8000-00000000080c --tool 019a7bf0-0000-7000-8000-00000000080b"), Bound),
+    r("fit-end-to-line", concat!(WEB, " ;; \
+         fit-end-to-line --id 019a7bf0-0000-7000-8000-00000000080a --operation-id 019a7bf0-0000-7000-8000-00000000080d --point-a 700,29900,0 --point-b 700,30600,0 --axis 0,0,1"), Bound),
+    r("chamfer-part", "chamfer-part --id {spare} --operation-id 019a7bf0-0000-7000-8000-000000000710 --vertex-index 0 --first-distance 20 --second-distance 20", Bound),
+    r("split-part", "split-part --id {spare2} --new-id 019a7bf0-0000-7000-8000-000000000711 --new-name Half --operation-id 019a7bf0-0000-7000-8000-000000000712 --point 500,250,10010 --normal 1,0,0 --keep positive", Bound),
+    r("combine-parts", "combine-parts --survivor {bar_a} --consumed {bar_b} --operation-id 019a7bf0-0000-7000-8000-000000000713", Bound),
+    // A bolt group pins its plates against folding, so the fold gets a blank of its own,
+    // and a directional pass cuts the folded plate.
+    r("bend-plate", concat!(BLANK, " ;; ", BEND), Bound),
+    r("cut-by-pass", concat!(BLANK, " ;; ", BEND, " ;; \
+         cut-by-pass --id 019a7bf0-0000-7000-8000-00000000080d --operation-id 019a7bf0-0000-7000-8000-000000000715 --point 500,500,1 --direction 0,0,-1 --depth 4 --diameter 22"), Bound),
+    // Delete, copies and arrays.
+    r("delete-element", "delete-element --id {rib_b}", Bound),
+    r("copy-element", "copy-element --id {spare} --offset 2000,0,0", Bound),
+    r("copy-instance", "copy-instance --id {spare} --offset 2000,0,0", Bound),
+    r("array-linear", "array-linear --id {spare} --count 3 --direction 0,1,0 --spacing 1000", Bound),
+    r("array-polar", "array-polar --id {spare} --count 3 --point 0,0,10000 --axis 0,0,1 --angle 1.5707963267948966", Bound),
+    // Workspaces: a workspace is a store of its own, bound to the published one.
+    in_("create-workspace", WORKSPACE, FORK, Bound),
+    r("publish-workspace", concat!(FORK, " ;; ", DRAFT, " ;; publish-workspace --store {store} --workspace-dir {tmp}/w"), Bound),
+    in_("resolve-workspace", WORKSPACE, concat!(FORK, " ;; ", DRAFT, " ;; \
+         resolve-workspace --workspace-dir {tmp}/w --op-id 019a7bf0-0000-7000-8000-000000000902 --discard {2:revision.manifest.op_id} \
+         --expected-draft {2:revision.revision_id}"), Bound),
+    r("undo-revision", "undo-revision", Bound),
+    r("redo-revision", "undo-revision ;; redo-revision", Bound),
+    in_("undo-workspace", WORKSPACE, concat!(FORK, " ;; ", DRAFT, " ;; undo-workspace --workspace-dir {tmp}/w"), Bound),
+    in_("redo-workspace", WORKSPACE, concat!(FORK, " ;; ", DRAFT, " ;; undo-workspace --workspace-dir {tmp}/w ;; \
+         redo-workspace --workspace-dir {tmp}/w"), Bound),
+    in_("rebase-workspace", WORKSPACE, concat!(FORK, " ;; \
+         update-element --store {tmp}/w --id {base} --name Local ;; \
+         update-element --id {rib_a} --name Remote ;; \
+         rebase-workspace --store {store} --workspace-dir {tmp}/w --op-id 019a7bf0-0000-7000-8000-000000000901 --expected-head {3:revision.revision_id} \
+         --expected-draft {2:revision.revision_id}"), Bound),
+    in_("compensate-workspace", WORKSPACE, concat!(FORK, " ;; \
+         update-element --store {tmp}/w --id {base} --thickness 12 ;; \
+         publish-workspace --store {store} --workspace-dir {tmp}/w ;; \
+         compensate-workspace --store {store} --workspace-dir {tmp}/w --target-revision {3:revision.revision_id} \
+         --op-id 019a7bf0-0000-7000-8000-000000000903 --expected-head {3:revision.revision_id}"), Bound),
+    // References, assemblies, welds and bolts.
+    r("attach-reference", "attach-reference --source {seed}/reference.usda --new-id 019a7bf0-0000-7000-8000-000000000a01", Bound),
+    r("move-reference", "move-reference --id {reference} --translation 100,0,0", Bound),
+    // The pinned bytes are refused, so the update takes the other reference file.
+    r("update-reference", "update-reference --id {reference} --source {seed}/reference2.usda", Bound),
+    r("correct-reference-units", "correct-reference-units --id {reference} --meters-per-unit 0.001 --up-axis Z", Bound),
+    r("create-assembly", "create-assembly --name Bracing", Bound),
+    r("attach-to-assembly", "attach-to-assembly --id {spare} --assembly-id {assembly}", Bound),
+    r("detach-from-assembly", "detach-from-assembly --id {pedestal}", Bound),
+    r("set-main-part", "set-main-part --id {base} --assembly-id {assembly}", Bound),
+    r("explode-assembly", "explode-assembly --id {assembly}", Bound),
+    r("create-weld", "create-weld --name W1 --main {base} --secondary {column} --size 6 --location workshop --side both --new-id 019a7bf0-0000-7000-8000-00000000030a", Bound),
+    // A second row of bolts, clear of the seeded one.
+    r("create-bolt-group", "create-bolt-group --name G2 --new-id 019a7bf0-0000-7000-8000-00000000030c --parts {spare},{spare2} \
+         --fastener-library {lib} --designation SYN-BOLT-12x50 --point1 0,50,10000 --point2 600,50,10000 \
+         --plane-normal 0,0,1 --offset-start 100 --spacings 150", Bound),
+    r("update-bolt-group", "update-bolt-group --target {bolts} --name G1b", Bound),
+    // Levels, project descriptor, registries and connections.
+    r("create-level", "create-level --name L2 --elevation 6000 --new-id 019a7bf0-0000-7000-8000-00000000020c", Bound),
+    r("create-levels", "create-levels --elevations 9000,12000", Bound),
+    r("update-level", "update-level --id {level} --name L1a", Bound),
+    r("set-project-metadata", "set-project-metadata --code 2401-DEMO --name Demo", Bound),
+    r("define-section", "define-section --code S2 --module steel --section-id 019a7bf0-0000-7000-8000-00000000050d --label S2", Bound),
+    r("define-zone", "define-zone --code Z2 --zone-id 019a7bf0-0000-7000-8000-00000000050e --label Z2", Bound),
+    r("connect-project", LINK, Bound),
+    r("update-connection", concat!(LINK, " ;; \
+         update-connection --store {store} --connection 019a7bf0-0000-7000-8000-00000000050c --expected-revision {source_revision} \
+         --source-store {source} --source-project {source_project} --source-revision {source_revision}"), Bound),
+    r("remove-connection", concat!(LINK, " ;; remove-connection --connection 019a7bf0-0000-7000-8000-00000000050c"), Bound),
+    // User attributes.
+    r("attribute-define", "attribute-define --name colour --type choice --options red,green", Bound),
+    r("attribute-undefine", "attribute-undefine --name note", Bound),
+    r("attribute-set", "attribute-set --element {base} --name paint --value Grey", Bound),
+    r("attribute-clear", "attribute-set --element {base} --name paint --value Grey ;; attribute-clear --element {base} --name paint", Bound),
+    // Grids and construction: a regular grid's lines come from its expression, so the
+    // edits address the drawn one; a grid keeps at least one line, and only a member
+    // binds to a grid.
+    r("create-grid", "create-grid --name Drawn2 --new-id 019a7bf0-0000-7000-8000-00000000020d --u-from 2000,2000 --u-to 2000,10000 --u-label B --u-axis-id 019a7bf0-0000-7000-8000-000000000211", Bound),
+    r("update-grid", "update-grid --id {grid} --name G1a", Bound),
+    r("draw-grid-line", CROSSED, Bound),
+    r("reshape-grid-line", "reshape-grid-line --id {drawn} --axis-id {axis} --from 1000,2000 --to 1000,12000", Bound),
+    r("remove-grid-line", concat!(CROSSED, " ;; remove-grid-line --id {drawn} --axis-id 019a7bf0-0000-7000-8000-000000000210"), Bound),
+    r("relabel-grid-line", "relabel-grid-line --id {drawn} --axis-id {axis} --label X", Bound),
+    r("bind-grid", "bind-grid --id {bar_a} --grid {grid}", Bound),
+    r("unbind-grid", "bind-grid --id {bar_a} --grid {grid} ;; unbind-grid --id {bar_a}", Bound),
+    r("create-construction", "create-construction --name P1 --kind point --a 0,0,0 --new-id 019a7bf0-0000-7000-8000-00000000060b", Bound),
+    // Export, import and numbering.
+    r("export-ifc", "export-ifc --out {tmp}/out.ifc", Bound),
+    in_("import-ifc", NEW_PROJECT, "import-ifc --source {seed}/steel.ifc --parent {tmp} --name steel", Bound),
+    r("approve-numbering", "preview-numbering ;; approve-numbering --preview-token {1:preview_token}", Bound),
+    // Changesets: a package's revision exists only once it is applied.
+    in_("create-changeset", WORKSPACE, concat!(CLAIMED, " ;; ", DRAFT, " ;; ", PACKAGE), Unknown("unavailable in this store")),
+    r("apply-changeset", concat!(CLAIMED, " ;; ", DRAFT, " ;; ", PACKAGE, " ;; \
+         apply-changeset --store {store} --workspace-dir {tmp}/w --changeset {3:changeset.digest} \
+         --actor-id 019a7bf0-0000-7000-8000-0000000009a1"), Bound),
+    // The coordinator answers its clients, not this process, so only its refusal runs.
+    r("serve-coordinator", "serve-coordinator --store {store} --workspaces-root {tmp}/ws --client 019a7bf0-0000-7000-8000-00000000c001:{tmp}/token --max-requests 1",
+        Exempt("a serving mode: it listens, answers each client request and exits after --max-requests, so it has no one-shot reply. tests/coordinator.rs and tests/coordinator_rebase.rs drive it")),
+    // Named views, filters, folders and presets write files, not revisions.
+    r("save-view", VIEW, NO_REVISION),
+    r("update-view", concat!(VIEW, " ;; update-view --file {tmp}/views.json --view Front --name Back"), NO_REVISION),
+    r("remove-view", concat!(VIEW, " ;; remove-view --file {tmp}/views.json --view Front"), NO_REVISION),
+    r("save-view-filter", FILTER, NO_REVISION),
+    r("remove-view-filter", concat!(FILTER, " ;; remove-view-filter --file {tmp}/views.json --name F1"), NO_REVISION),
+    r("rename-view-folder", "save-view --file {tmp}/views.json --name Front --folder A --parallel xy ;; \
+         rename-view-folder --file {tmp}/views.json --from A --to B", NO_REVISION),
+    r("remove-view-folder", "save-view --file {tmp}/views.json --name Front --folder A --parallel xy ;; \
+         remove-view-folder --file {tmp}/views.json --name A", NO_REVISION),
+    r("define-preset", PRESET, NO_REVISION),
+    r("remove-preset", concat!(PRESET, " ;; remove-preset --file {tmp}/presets.json --name P1"), NO_REVISION),
+    r("apply-preset", concat!(VIEW, " ;; ", PRESET, " ;; \
+         apply-preset --file {tmp}/presets.json --views-file {tmp}/views.json --preset P1 --view Front"), NO_REVISION),
+    // Annotation, record and history. An anchor is a feature id; a compaction is confirmed
+    // by a second call that follows a dry run.
+    r("annotation-create", "annotation-create --name M1 --kind leader --new-id 019a7bf0-0000-7000-8000-00000000060a --anchor fid1:{base}:plate:v.x1.y1.z1 --text Note --end 100,100,100", Bound),
+    r("record-create", "record-create --new-id 019a7bf0-0000-7000-8000-00000000060c --kind joint_intent --name Intent --scope {base},{column}", Bound),
+    r("compact-history", "compact-history --keep-head --dry-run ;; compact-history --keep-head --yes --no-backup --no-workspaces", NO_REVISION),
+    // View exports, BOM, schedules and drawings. The window program renders the PNG, and
+    // a drawing's revision belongs to its document.
+    r("export-view", "export-view --out {tmp}/view.bin", Bound),
+    r("screenshot-view", "screenshot-view --out {tmp}/view.png", NO_REVISION),
+    r("export-bom", "export-bom --out {tmp}/bom.csv", Bound),
+    r("schedule-export", "schedule-define --name S1 --template {seed}/schedule.json ;; schedule-export --out {tmp}/schedule.csv --schedule S1", Bound),
+    r("schedule-define", "schedule-define --name S1 --template {seed}/schedule.json", Bound),
+    r("schedule-undefine", "schedule-define --name S1 --template {seed}/schedule.json ;; schedule-undefine --name S1", Bound),
+    r("preview-drawing", concat!("preview-drawing ", DIMENSION), NO_REVISION),
+    r("create-drawing", CREATE_DRAWING, OTHER_STORE),
+    r("refresh-drawing", concat!(CREATE_DRAWING, " ;; \
+         refresh-drawing --document-dir {tmp}/doc --expected-head {1:revision_id} --op-id 019a7bf0-0000-7000-8000-000000000a07 \
+         --revision-id 019a7bf0-0000-7000-8000-000000000a08 --actor-id 019a7bf0-0000-7000-8000-000000000a03 ", DIMENSION), OTHER_STORE),
+    // The script mode: each line's reply carries its own checks.
+    r("run-script", "run-script --store {store} --file {seed}/script.json", Bound),
+];
+
+/// One row on its own copy of the seed: the valid result, then the refusal.
+fn exercise(seed: &Seed, index: usize, recipe: &Recipe) -> Result<(), String> {
+    let scratch = seed.dir.parent().unwrap().join(format!("r{index}"));
+    copy_tree(&seed.dir, &scratch);
+    fs::create_dir_all(scratch.join("raw")).unwrap();
+    let tmp = scratch.to_str().unwrap().to_owned();
+    let mut values = seed.values.clone();
+    for (name, value) in [
+        ("store", format!("{tmp}/store")),
+        ("tmp", tmp.clone()),
+        ("seed", tmp.clone()),
+        ("source", format!("{tmp}/source")),
+    ] {
+        values.insert(name, value);
+    }
+    let task = Some((seed.spec.as_path(), seed.digest.as_str()));
+    let mut replies = Vec::new();
+    let mut failures = Vec::new();
+    let lines = lines(recipe);
+    if !matches!(recipe.expect, Exempt(_)) {
+        for line in &lines {
+            let (code, reply) = cli(&tokens(line, &values, &replies)?, task);
+            if code != 0 {
+                return Err(format!("`{line}` exited {code}: {}", brief(&reply)));
+            }
+            replies.push(reply);
+        }
+        failures.extend(verdict(seed, recipe, &values, &replies).err());
+    }
+    // The refusal.
+    let root = render(recipe.root, &values, &replies)?;
+    let before = head(&root);
+    let mut refused = tokens(lines[lines.len() - 1], &values, &replies)?;
+    refused.extend(["--no-such-option".to_owned(), "x".to_owned()]);
+    let (code, reply) = cli(&refused, task);
+    if code != 2 || reply.get("checks").is_ok() || word(&reply, "outcome") != Some("rejected") {
+        let exemption = match recipe.expect {
+            Exempt(reason) => format!(" The row is exempt: {reason}"),
+            _ => String::new(),
+        };
+        failures.push(format!(
+            "the refusal exited {code}: {}{exemption}",
+            brief(&reply)
+        ));
+    }
+    if head(&root) != before {
+        failures.push("the refusal moved the head".to_owned());
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("; "))
+    }
+}
+
+/// Whether the writer's own reply carries what its row expects.
+fn verdict(seed: &Seed, recipe: &Recipe, values: &Values, replies: &[Json]) -> Result<(), String> {
+    let own = &replies[replies.len() - 1];
+    let holder = if recipe.name == "run-script" {
+        at_path(own, "replies.0.reply")
+    } else {
+        own
+    };
+    let Ok(checks) = holder.get("checks") else {
+        return Err(format!("no `checks` in the reply: {}", brief(holder)));
+    };
+    let observed = format!(
+        "status {}, reason {}",
+        word(checks, "status").unwrap_or("-"),
+        word(checks, "reason").unwrap_or("-")
+    );
+    match recipe.expect {
+        Unknown(pin) => {
+            let unknown = word(checks, "status") == Some("unknown")
+                && word(checks, "reason").is_some_and(|reason| reason.contains(pin));
+            if unknown {
+                Ok(())
+            } else {
+                Err(format!("expected `unknown` saying `{pin}`, got {observed}"))
+            }
+        }
+        Bound => {
+            let (Some(revision), Some(manifest)) =
+                (word(checks, "revision_id"), word(checks, "manifest_digest"))
+            else {
+                return Err(format!("expected a checked revision, got {observed}"));
+            };
+            let approved = checks
+                .get("task")
+                .ok()
+                .and_then(|task| task.get("sha256").ok())
+                .and_then(|sha| sha.string().ok());
+            if approved != Some(seed.digest.as_str()) {
+                return Err("the summary does not name the approved task".to_owned());
+            }
+            let root = render(recipe.root, values, replies)?;
+            let head = head(&root);
+            if head != format!("{revision} {manifest}") {
+                return Err(format!(
+                    "`checks` names {revision} but its store's head is {head}"
+                ));
+            }
+            let (_, report) = cli(
+                &[
+                    "check-model",
+                    "--store",
+                    root.as_str(),
+                    "--revision",
+                    revision,
+                ],
+                Some((seed.spec.as_path(), &seed.digest)),
+            );
+            if report.get("task").is_err() {
+                return Err(format!(
+                    "check-model refused {revision}: {}",
+                    brief(&report)
+                ));
+            }
+            let same = word(&report, "status") == word(checks, "status")
+                && report.get("counts") == checks.get("counts")
+                && sorted_codes(at(&report, &["task"])) == sorted_codes(at(checks, &["task"]))
+                && report.get("findings_total") == checks.get("findings_total");
+            if same {
+                Ok(())
+            } else {
+                Err(format!(
+                    "differs from check-model on {revision}: {}",
+                    brief(&report)
+                ))
+            }
+        }
+        Exempt(_) => Ok(()),
+    }
+}
+
+/// Every rooted writer has exactly one row, every row is a rooted writer, and a row ends
+/// with the writer's own line.
+#[test]
+fn every_rooted_writer_has_exactly_one_row() {
+    let rooted: Vec<&str> = COMMANDS
+        .iter()
+        .filter(|command| {
+            command.access == Access::Write
+                && command
+                    .params
+                    .iter()
+                    .any(|param| ROOT_OPTIONS.contains(&param.name))
+        })
+        .map(|command| command.name)
+        .collect();
+    let mut problems = Vec::new();
+    for name in &rooted {
+        let rows = RECIPES.iter().filter(|recipe| recipe.name == *name).count();
+        if rows != 1 {
+            problems.push(format!(
+                "{name} has {rows} rows: add one to RECIPES, or say why it has none"
+            ));
+        }
+    }
+    for recipe in RECIPES {
+        if !rooted.contains(&recipe.name) {
+            problems.push(format!(
+                "{} is not a registered writer with a root",
+                recipe.name
+            ));
+        }
+        let lines = lines(recipe);
+        let own = lines[lines.len() - 1].split_whitespace().next();
+        if own != Some(recipe.name) {
+            problems.push(format!("{} does not end with its own line", recipe.name));
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+/// The rows are dealt round-robin over the parts, so each part gets its share of the slow
+/// ones and stays well inside the default budget.
+const GROUPS: usize = 12;
+
+fn part(group: usize) {
+    let shared = StoreFixture::new(&format!("writer-acceptance-{group}"));
+    let seed = seed(&shared);
+    let mut failures = Vec::new();
+    for (index, recipe) in RECIPES
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| index % GROUPS == group)
+    {
+        if let Err(failure) = exercise(&seed, index, recipe) {
+            failures.push(format!("{}: {failure}", recipe.name));
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
+#[test]
+fn rooted_writers_01() {
+    part(0);
+}
+
+#[test]
+fn rooted_writers_02() {
+    part(1);
+}
+
+#[test]
+fn rooted_writers_03() {
+    part(2);
+}
+
+#[test]
+fn rooted_writers_04() {
+    part(3);
+}
+
+#[test]
+fn rooted_writers_05() {
+    part(4);
+}
+
+#[test]
+fn rooted_writers_06() {
+    part(5);
+}
+
+#[test]
+fn rooted_writers_07() {
+    part(6);
+}
+
+#[test]
+fn rooted_writers_08() {
+    part(7);
+}
+
+#[test]
+fn rooted_writers_09() {
+    part(8);
+}
+
+#[test]
+fn rooted_writers_10() {
+    part(9);
+}
+
+#[test]
+fn rooted_writers_11() {
+    part(10);
+}
+
+#[test]
+fn rooted_writers_12() {
+    part(11);
+}
