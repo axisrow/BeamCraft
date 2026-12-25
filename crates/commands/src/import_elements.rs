@@ -30,7 +30,7 @@ use crate::bolt::{self, GroupInput, PinnedFastener};
 use crate::copy::creation_changes;
 use crate::definition::{material_lookup, profile_lookup};
 use crate::plate::{
-    Decoded, check_footprint, decode, evaluate_decoded, inspect_revision, kernel_mesh,
+    Decoded, Inspection, check_footprint, decode, evaluate_decoded, inspect_revision, kernel_mesh,
     part_mesh_change, prior_op_with,
 };
 use crate::publication::{PublishRequest, publish_revision};
@@ -46,7 +46,7 @@ use beamcraft_model::command::Placement;
 use beamcraft_model::digest::ContentDigest;
 use beamcraft_model::error::ErrorCode;
 use beamcraft_model::id::{ElementId, OpId, ProjectId, RevisionId, WorkspaceId};
-use beamcraft_model::limits::MAX_FOOTPRINT_ENTRIES;
+use beamcraft_model::limits::{CONTOUR_POINT_CAP, MAX_FOOTPRINT_ENTRIES, MIN_CONTOUR_POINTS};
 use serde::Deserialize;
 use session::Refusal;
 use session::pipeline::{
@@ -75,6 +75,11 @@ pub const MAX_ENTRIES_LISTED: usize = 256;
 
 /// The largest document the import reads.
 pub const MAX_DOCUMENT_BYTES: usize = 8 * 1024 * 1024;
+
+/// Entries one document holds at most, the engine's own element budget. Every entry is kept
+/// while the document is decided, so their number is bounded as well as their bytes: past this
+/// a document is refused before anything is built for an entry.
+pub const MAX_ENTRIES_PER_DOCUMENT: usize = 65_536;
 
 /// Entries of the footprint one created element costs: its lifecycle read and the 7 groups
 /// `Footprint::for_create` writes.
@@ -188,11 +193,30 @@ struct Read {
 /// The hole records and the cut records of one family, by element.
 type Histories = BTreeMap<ElementId, CutHistory>;
 
+/// The record identities a family of records retired.
+fn retired(history: &Histories) -> impl Iterator<Item = OpId> + '_ {
+    history
+        .values()
+        .flat_map(|entry| entry.retired.iter().copied())
+}
+
 /// The current record of a part the import has touched: a plate or a member.
 #[derive(Clone)]
 enum Part {
     Plate(Box<PlateRecord>),
     Member(Box<MemberRecord>),
+}
+
+impl Part {
+    /// Whether the part's new body stores as a mesh. Checked where a record is produced, so a
+    /// body that does not store refuses its entry alone and `finish` fails for no record.
+    fn stores(&self) -> Result<(), Refusal> {
+        let solid = match self {
+            Self::Plate(record) => &record.body.solid,
+            Self::Member(record) => &record.body.solid,
+        };
+        kernel_mesh(solid).map(|_| ())
+    }
 }
 
 #[derive(Default)]
@@ -325,7 +349,7 @@ pub fn import_elements(
                 "the accepted import revision does not match the ledger record",
             ));
         }
-        return replayed(&revision, &entries, request.op_id, digest, size);
+        return replayed(store, &revision, &entries, request.op_id, digest, size);
     }
     let control = control();
     let (_, base) = load_base(store, &request.project, &request.workspace)?;
@@ -429,31 +453,56 @@ pub fn import_elements(
     Ok(outcome)
 }
 
-/// The report of a retry: each entry is in the accepted revision or is not. A replay does not
-/// decide the entries again, so a skipped entry carries no reason.
+/// The elements and the plate hole records one revision holds, by identity.
+#[derive(Default)]
+struct Held {
+    elements: BTreeSet<ElementId>,
+    records: BTreeSet<OpId>,
+}
+
+fn held_by(inspection: &Inspection) -> Held {
+    Held {
+        elements: inspection.elements.keys().copied().collect(),
+        records: inspection
+            .plates
+            .iter()
+            .flat_map(|plate| plate.authored.hole_records.iter())
+            .map(|record| record.operation_id)
+            .collect(),
+    }
+}
+
+/// The report of a retry: an entry is authored exactly when the accepted revision holds what it
+/// creates and the revision before it did not, as `created_by` in the bolt and weld adapters
+/// decides. An element the head already held under the entry's id was refused and stays
+/// refused. A replay does not decide the entries again, so a skipped entry carries no reason.
 fn replayed(
+    store: &RevisionStore,
     revision: &beamcraft_host::revision::Revision,
     entries: &[Read],
     op_id: OpId,
     digest: ContentDigest,
     bytes: u64,
 ) -> Result<ImportOutcome, Refusal> {
-    let inspection = inspect_revision(revision)?;
-    // A hole entry is in the accepted revision when the plate holds the record it derived.
-    let records: BTreeSet<OpId> = inspection
-        .plates
-        .iter()
-        .flat_map(|plate| plate.authored.hole_records.iter())
-        .map(|record| record.operation_id)
-        .collect();
+    let held = held_by(&inspect_revision(revision)?);
+    let before = match revision.info().sequence().checked_sub(1).filter(|s| *s > 0) {
+        Some(sequence) => held_by(&inspect_revision(&store.open_at(sequence)?)?),
+        None => Held::default(),
+    };
     let mut report = Vec::with_capacity(entries.len());
     let mut counts = Counts::default();
     for (index, read) in entries.iter().enumerate() {
         let (kind, id) = facts(read);
         let authored = match &read.entry {
             None => false,
-            Some(Entry::Hole(_)) => records.contains(&entry_op(op_id, index)?),
-            Some(typed) => inspection.elements.contains_key(&typed.id()),
+            Some(Entry::Hole(_)) => {
+                let record = entry_op(op_id, index)?;
+                held.records.contains(&record) && !before.records.contains(&record)
+            }
+            Some(typed) => {
+                let id = typed.id();
+                held.elements.contains(&id) && !before.elements.contains(&id)
+            }
         };
         if let Some(typed) = read.entry.as_ref().filter(|_| authored) {
             counts.record(typed.kind());
@@ -708,9 +757,25 @@ struct WeldEntry {
     contour: Option<String>,
 }
 
+/// The document with every entry skipped where it stands: its shape and the number of its
+/// entries, and nothing built for an entry.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EntryCount {
+    elements: Vec<serde::de::IgnoredAny>,
+}
+
 /// Reads the document: every entry on its own, so one entry that is not readable is reported
-/// and the others are still decided.
+/// and the others are still decided. The entries are counted first; a document past
+/// [`MAX_ENTRIES_PER_DOCUMENT`] is refused before anything is kept for an entry.
 fn read(bytes: &[u8]) -> Result<Vec<Read>, Refusal> {
+    let count: EntryCount = serde_json::from_slice(bytes).map_err(|_| unreadable())?;
+    if count.elements.len() > MAX_ENTRIES_PER_DOCUMENT {
+        return Err(limited(
+            "the document holds more entries than one import reads (65536); split it and \
+             import it in parts",
+        ));
+    }
     let document: Document = serde_json::from_slice(bytes).map_err(|_| unreadable())?;
     Ok(document
         .elements
@@ -773,43 +838,27 @@ impl<'a> Staged<'a> {
         head_plates: &'a [PlateRecord],
         head_members: &'a [MemberRecord],
     ) -> Self {
-        let mut record_ids = BTreeSet::new();
-        for history in [&decoded.hole_history, &decoded.member_hole_history] {
-            for entry in history.values() {
-                record_ids.extend(entry.retired.iter().copied());
-            }
-        }
-        for entry in decoded.cut_history.values() {
-            record_ids.extend(entry.retired.iter().copied());
-        }
-        for id in head_plates
-            .iter()
-            .flat_map(|plate| {
-                plate
-                    .authored
-                    .hole_records
-                    .iter()
-                    .map(|hole| hole.operation_id)
-            })
-            .chain(head_members.iter().flat_map(|member| {
-                member
-                    .authored
-                    .hole_records
-                    .iter()
-                    .map(|hole| hole.operation_id)
-            }))
-        {
-            record_ids.insert(id);
-        }
-        for record in head_plates
-            .iter()
-            .map(|plate| &plate.authored.cuts)
-            .chain(head_members.iter().map(|member| &member.authored.cuts))
-        {
-            for cut in record {
-                record_ids.insert(cut.operation_id);
-            }
-        }
+        // Every record identity of the head, used or retired, so a derived one never collides.
+        let mut record_ids: BTreeSet<OpId> = retired(&decoded.hole_history)
+            .chain(retired(&decoded.member_hole_history))
+            .chain(retired(&decoded.cut_history))
+            .collect();
+        record_ids.extend(head_plates.iter().flat_map(|plate| {
+            let authored = &plate.authored;
+            authored
+                .hole_records
+                .iter()
+                .map(|hole| hole.operation_id)
+                .chain(authored.cuts.iter().map(|cut| cut.operation_id))
+        }));
+        record_ids.extend(head_members.iter().flat_map(|member| {
+            let authored = &member.authored;
+            authored
+                .hole_records
+                .iter()
+                .map(|hole| hole.operation_id)
+                .chain(authored.cuts.iter().map(|cut| cut.operation_id))
+        }));
         Self {
             parts,
             decoded,
@@ -838,7 +887,21 @@ impl<'a> Staged<'a> {
 
     fn stage_plate(&mut self, entry: &PlateEntry, op: OpId) -> Result<Footprint, Refusal> {
         let contour = match (&entry.contour_mm, (entry.width_mm, entry.length_mm)) {
-            (points, (None, None)) => normalize_contour_winding(points)?,
+            (points, (None, None)) => {
+                if points.iter().any(|point| point[2] != 0.0) {
+                    return Err(invalid(
+                        "a plate entry's contour_mm lies in the plate's own plane, z = 0; turn \
+                         the plate with orientation_xyzw instead",
+                    ));
+                }
+                // A contour of the wrong size reaches the engine, which names the count; a
+                // well-sized one is normalized here.
+                if (MIN_CONTOUR_POINTS..=CONTOUR_POINT_CAP).contains(&points.len()) {
+                    normalize_contour_winding(points)?
+                } else {
+                    points.clone()
+                }
+            }
             (points, (Some(width), Some(length))) if points.is_empty() => {
                 origin_rectangle_contour(width, length)?
             }
@@ -888,14 +951,14 @@ impl<'a> Staged<'a> {
             body: outcome.body,
             quantities: outcome.quantities,
         };
+        // Decided before anything is staged, so a plate whose body does not store as a mesh is
+        // refused here, alone, and stages nothing. The same mesh serves a group placed after it.
+        let mesh = kernel_mesh(&record.body.solid)?;
         self.parts.insert(entry.id, PartKind::Part);
         self.parts.insert_member(entry.id, MemberKind::Plate);
         self.parts.set_name(entry.id, record.authored.name.clone());
         if let Some(geometry) = &mut self.geometry {
-            geometry.extend(&[(
-                record.authored.clone(),
-                Some(kernel_mesh(&record.body.solid)?),
-            )])?;
+            geometry.extend(&[(record.authored.clone(), Some(mesh))])?;
         }
         self.new_plates.push(entry.id);
         self.touched.insert(entry.id, Part::Plate(Box::new(record)));
@@ -931,14 +994,13 @@ impl<'a> Staged<'a> {
         let materials = material_lookup(&self.decoded.definitions);
         let quantities =
             body.quantities_for(authored.material.as_ref().map(&materials).transpose()?)?;
-        self.touched.insert(
-            entry.element,
-            Part::Plate(Box::new(PlateRecord {
-                authored,
-                body,
-                quantities,
-            })),
-        );
+        let part = Part::Plate(Box::new(PlateRecord {
+            authored,
+            body,
+            quantities,
+        }));
+        part.stores()?;
+        self.touched.insert(entry.element, part);
         *self.added.entry(entry.element).or_default() += 1;
         self.record_ids.insert(op);
         drilled(entry.element)
@@ -1257,11 +1319,13 @@ impl<'a> Staged<'a> {
         let materials = material_lookup(&self.decoded.definitions);
         let quantities =
             body.quantities_for(next.material.as_ref().map(&materials).transpose()?)?;
-        Ok(Part::Plate(Box::new(PlateRecord {
+        let part = Part::Plate(Box::new(PlateRecord {
             authored: next,
             body,
             quantities,
-        })))
+        }));
+        part.stores()?;
+        Ok(part)
     }
 
     /// The member `part` as it stands, with one more group-owned record.
@@ -1307,11 +1371,13 @@ impl<'a> Staged<'a> {
         let materials = material_lookup(&self.decoded.definitions);
         let quantities =
             member_quantities(&body, next.material.as_ref().map(&materials).transpose()?)?;
-        Ok(Part::Member(Box::new(MemberRecord {
+        let part = Part::Member(Box::new(MemberRecord {
             authored: next,
             body,
             quantities,
-        })))
+        }));
+        part.stores()?;
+        Ok(part)
     }
 
     /// The changes of everything staged, and the footprint they declared.
@@ -1385,12 +1451,13 @@ mod tests {
         ));
         let parent = root.join("projects");
         std::fs::create_dir_all(&parent).unwrap();
+        let (op_id, revision_id, actor, project, workspace) = five();
         let context = crate::project::ProjectContext {
-            op_id: OpId::parse(&fresh_id()).unwrap(),
-            revision_id: RevisionId::parse(&fresh_id()).unwrap(),
-            actor: ModelUuid7::parse(&fresh_id()).unwrap(),
-            project: ProjectId::parse(&fresh_id()).unwrap(),
-            workspace: WorkspaceId::parse(&fresh_id()).unwrap(),
+            op_id,
+            revision_id,
+            actor: ModelUuid7::parse(&actor.to_string()).unwrap(),
+            project,
+            workspace,
         };
         crate::project::create_project(&parent, "proj", None, &context, &mut NoFault).unwrap();
         let dir = parent.join("proj");
@@ -1398,18 +1465,22 @@ mod tests {
         (root, store)
     }
 
-    fn fresh_id() -> String {
-        IdSource::system().next_id().unwrap().to_string()
+    /// Five fresh identities, in the order every request takes them.
+    fn five() -> (OpId, RevisionId, HostUuid7, ProjectId, WorkspaceId) {
+        let mut source = IdSource::system();
+        let mut next = || source.next_id().unwrap().to_string();
+        (
+            OpId::parse(&next()).unwrap(),
+            RevisionId::parse(&next()).unwrap(),
+            HostUuid7::parse(&next()).unwrap(),
+            ProjectId::parse(&next()).unwrap(),
+            WorkspaceId::parse(&next()).unwrap(),
+        )
     }
 
     fn request() -> ImportRequest {
-        ImportRequest {
-            op_id: OpId::parse(&fresh_id()).unwrap(),
-            revision_id: RevisionId::parse(&fresh_id()).unwrap(),
-            actor: HostUuid7::parse(&fresh_id()).unwrap(),
-            project: ProjectId::parse(&fresh_id()).unwrap(),
-            workspace: WorkspaceId::parse(&fresh_id()).unwrap(),
-        }
+        let (op_id, revision_id, actor, project, workspace) = five();
+        ImportRequest { op_id, revision_id, actor, project, workspace }
     }
 
     /// A contributor-original bolt definition: it follows no national standard.
@@ -1445,20 +1516,10 @@ mod tests {
 
     /// Publishes the bolt definition and answers its digest.
     fn define_bolt(store: &RevisionStore) -> ContentDigest {
-        define(
-            store,
-            &DefineRequest {
-                revision_id: RevisionId::parse(&fresh_id()).unwrap(),
-                op_id: OpId::parse(&fresh_id()).unwrap(),
-                actor: HostUuid7::parse(&fresh_id()).unwrap(),
-                project: ProjectId::parse(&fresh_id()).unwrap(),
-                workspace: WorkspaceId::parse(&fresh_id()).unwrap(),
-                definition: bolt(),
-            },
-            &mut NoFault,
-        )
-        .unwrap()
-        .digest
+        let (op_id, revision_id, actor, project, workspace) = five();
+        define(store, &DefineRequest { op_id, revision_id, actor, project, workspace, definition: bolt() }, &mut NoFault)
+            .unwrap()
+            .digest
     }
 
     fn document(entries: &[&str]) -> String {
@@ -1596,19 +1657,113 @@ mod tests {
         let (_root, store) = fresh_project();
         import(&store, &document(&[LOW_SMALL]), &request());
         // The first entry names the plate the head holds; the second is new.
-        let outcome = import(&store, &document(&[LOW_SMALL, SMALL_PLATE]), &request());
+        let request = request();
+        let second = document(&[LOW_SMALL, SMALL_PLATE]);
+        let outcome = import(&store, &second, &request);
         assert_eq!(report(&outcome), [(0, "plate", Some(ErrorCode::DuplicateId), false), (1, "plate", None, true)]);
+        // A retry answers the same: the plate the head held is not the second import's work.
+        let again = import(&store, &second, &request);
+        assert!(again.replayed);
+        assert_eq!(report(&again), [(0, "plate", None, false), (1, "plate", None, true)]);
+        assert_eq!(again.authored, 1);
     }
 
     #[test]
-    fn a_document_whose_every_entry_is_refused_writes_nothing() {
+    fn a_plate_entry_names_what_is_wrong_with_its_contour() {
+        use ErrorCode::{InvalidArgument, LimitExceeded};
+        const ID: &str = r#"{"kind":"plate","id":"019a7bf0-0000-7000-8000-00000000a001","contour_mm":"#;
         let (_root, store) = fresh_project();
         let head = head_sequence(&store);
-        let outcome = import(&store, &document(&[BAD_PLATE, r#"{"kind":"plate","id":"019a7bf0-0000-7000-8000-00000000a001","width_mm":100,"length_mm":100}"#]), &request());
-        assert_eq!(outcome.authored, 0);
-        assert!(outcome.revision.is_none());
-        assert_eq!(report(&outcome), [(0, "plate", Some(ErrorCode::InvalidArgument), false), (1, "plate", Some(ErrorCode::InvalidArgument), false)]);
+        let long = format!(r#"{ID}[{}],"thickness_mm":10}}"#, vec!["[0,0,0]"; 1025].join(","));
+        // (the entry, the code, the words of the message). A document whose every entry is
+        // refused answers with the report and writes nothing.
+        for (text, code, words) in [
+            (format!(r#"{ID}[[0,0,0],[100,0,0]],"thickness_mm":10}}"#), InvalidArgument, "contour needs at least 3 points"),
+            (long, LimitExceeded, "contour has more than 1024 points"),
+            (format!(r#"{ID}[[0,0,0],[100,0,0],[100,0,100]],"thickness_mm":10}}"#), InvalidArgument, "lies in the plate's own plane"),
+        ] {
+            let outcome = import(&store, &document(&[&text]), &request());
+            assert_eq!(outcome.authored, 0, "{words}");
+            assert!(outcome.revision.is_none(), "{words}");
+            let why = outcome.report[0].refusal.expect("the entry is refused");
+            assert_eq!(why.code, code, "{words}: {}", why.message);
+            assert!(why.message.contains(words), "{}", why.message);
+        }
         assert_eq!(head_sequence(&store), head);
+    }
+
+    /// A straight bar of the head above the two plates: 100 by 20 along X at y = 250, its wall
+    /// from z = 35 to z = 55. Answers the bar's identity.
+    fn define_bar(store: &RevisionStore) -> String {
+        use steel::model::command::{CreateStraightMember, MemberKind};
+        let (op_id, revision_id, actor, project, workspace) = five();
+        let profile = define(store, &DefineRequest {
+            op_id, revision_id, actor, project, workspace,
+            definition: DefinitionRecord::RectangleProfile {
+                width_mm: 100.0,
+                height_mm: 20.0,
+                section: steel::model::definition::SectionProperties {
+                    designation: Some("BAR 100x20".to_owned()),
+                    standard: None,
+                    area_mm2: None,
+                    mass_per_meter_kg: None,
+                    surface_per_meter_m2: None,
+                    display_name: None,
+                    area_convention: Default::default(),
+                },
+            },
+        }, &mut NoFault).unwrap().digest;
+        let bar = "019a7bf0-0000-7000-8000-00000000a010";
+        let (op_id, revision_id, actor, project, workspace) = five();
+        crate::member::create_member(store, &crate::member::CreateMemberRequest {
+            op_id, revision_id, actor, project, workspace,
+            command: CreateStraightMember {
+                new_id: ElementId::parse(bar).unwrap(),
+                kind: MemberKind::Beam,
+                name: "Bar".to_owned(),
+                class: 0,
+                axis_points_mm: [[0.0, 250.0, 45.0], [3000.0, 250.0, 45.0]],
+                profile_digest: profile,
+                placement: Placement::IDENTITY,
+                roll_rad: None,
+                section_placement: None,
+                material_digest: None,
+            },
+        }, &mut NoFault).unwrap();
+        bar.to_owned()
+    }
+
+    const TOP_ENTRY: &str = r#"{"kind":"plate","id":"019a7bf0-0000-7000-8000-00000000a006","name":"Top","width_mm":1000,"length_mm":500,"thickness_mm":10,"translation_mm":[0,0,20]}"#;
+    const GROUP2_ENTRY: &str = r#"{"kind":"bolt_group","id":"019a7bf0-0000-7000-8000-00000000a007","name":"G2","parts":["019a7bf0-0000-7000-8000-00000000a001","019a7bf0-0000-7000-8000-00000000a002","019a7bf0-0000-7000-8000-00000000a006"],"fastener":"{FASTENER}","point1_mm":[0,100,0],"point2_mm":[600,100,0],"plane_normal_mm":[0,0,1],"offset_start_mm":100,"spacing":{"spacings":{"spacings_mm":[150]}}}"#;
+
+    /// The first group builds the staged geometry over the plates of the head; the top plate
+    /// comes after it, and the second group is placed through all three plates.
+    #[test]
+    fn a_group_sees_a_plate_staged_after_the_geometry_was_built() {
+        let (_root, store) = fresh_project();
+        let fastener = define_bolt(&store);
+        import(&store, &document_of(&[LOW_ENTRY, HIGH_ENTRY], &fastener), &request());
+        let outcome = import(&store, &document_of(&[GROUP_ENTRY, TOP_ENTRY, GROUP2_ENTRY], &fastener), &request());
+        assert_eq!(report(&outcome), [(0, "bolt_group", None, true), (1, "plate", None, true), (2, "bolt_group", None, true)]);
+        assert_eq!((hole_count(&store, LOW), hole_count(&store, HIGH), hole_count(&store, "019a7bf0-0000-7000-8000-00000000a006")), (4, 4, 2));
+    }
+
+    /// The shank crosses the two plates and then the bar's wall: the bar takes one record per
+    /// fastener, owned by the group, beside the records of the plates.
+    #[test]
+    fn a_group_drills_a_member_of_the_head_as_well_as_the_plates() {
+        let (_root, store) = fresh_project();
+        let fastener = define_bolt(&store);
+        import(&store, &document_of(&[LOW_ENTRY, HIGH_ENTRY], &fastener), &request());
+        let bar = define_bar(&store);
+        let group = GROUP_ENTRY.replace(r#"a002"],"fastener""#, &format!(r#"a002","{bar}"],"fastener""#));
+        let outcome = import(&store, &document_of(&[&group], &fastener), &request());
+        assert_eq!(report(&outcome), [(0, "bolt_group", None, true)]);
+        let members = inspect(&store).unwrap().members;
+        let records = &members[0].authored.hole_records;
+        assert_eq!(records.len(), 2);
+        assert!(records.iter().all(|record| record.owner.is_some()));
+        assert_eq!((hole_count(&store, LOW), hole_count(&store, HIGH)), (2, 2));
     }
 
     #[test]
@@ -1646,6 +1801,13 @@ mod tests {
         let error = import_elements(&store, oversized.as_bytes(), &request(), &mut NoFault).unwrap_err();
         assert_eq!(error.code, ErrorCode::LimitExceeded);
         assert!(error.message.contains("512"), "{}", error.message);
+        assert_eq!(head_sequence(&store), head + 1);
+        // More entries than one import reads, whatever they hold: refused before anything is
+        // kept for an entry.
+        let many = format!("{{\"elements\":[{}]}}", vec!["{}"; MAX_ENTRIES_PER_DOCUMENT + 1].join(","));
+        let error = import_elements(&store, many.as_bytes(), &request(), &mut NoFault).unwrap_err();
+        assert_eq!(error.code, ErrorCode::LimitExceeded);
+        assert!(error.message.contains("65536"), "{}", error.message);
         assert_eq!(head_sequence(&store), head + 1);
     }
 
