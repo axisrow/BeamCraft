@@ -1,0 +1,37 @@
+#!/bin/bash
+# SPDX-License-Identifier: MPL-2.0
+# A convenience for normal terminals, never a sandbox or the admission authority.
+set -eu
+shim="$HOME/.local/share/beamcraft-dispatch/bin"
+PATH=":$PATH:"
+while [[ $PATH == *":$shim:"* ]]; do PATH=${PATH/":$shim:"/:}; done
+PATH=${PATH#:}
+export PATH=${PATH%:}
+
+# A subcommand can select another checkout from any current working directory.
+directory=$PWD
+next=""
+command_name=""
+for arg in "$@"; do
+    case "$next" in
+        manifest) directory=$(dirname "$arg"); next=""; continue ;;
+        cwd) directory=$arg; next=""; continue ;;
+    esac
+    case "$arg" in
+        --) break ;;
+        --manifest-path) next=manifest ;;
+        --manifest-path=*) directory=$(dirname "${arg#*=}") ;;
+        -C) next=cwd ;;
+        -C*) directory=${arg#-C} ;;
+        -*|+*) ;;
+        *) if [[ -z $command_name ]]; then command_name=$arg; fi ;;
+    esac
+done
+case "$command_name" in
+    ""|help|version|fmt|tree|metadata|locate-project|explain|search|info) exec cargo "$@" ;;
+esac
+root=$(git -C "$directory" rev-parse --show-toplevel 2>/dev/null || :)
+if [[ -n $root && -f $root/tools/test-gate/Cargo.toml && -f $root/apps/beamcraft-cli/Cargo.toml ]]; then
+    exec "/Library/Application Support/BeamCraft/Dispatcher/beamcraft-test-gate" mac-dispatch cargo "$@"
+fi
+exec cargo "$@"

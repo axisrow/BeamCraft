@@ -14,6 +14,11 @@ on:
       - tools/test-attribution-merge.sh
       - tools/pr-overlap.sh
       - tools/test-pr-overlap.sh
+      - tools/test-gate/hosted.sh
+      - tools/test-gate/mac/**
+      - tools/test-gate/tests/*.sh
+      - .github/actions/hosted-gate/**
+      - .github/actions/publish-gate/**
   workflow_dispatch:
 
 permissions:
@@ -29,3 +34,25 @@ jobs:
         run: bash tools/test-attribution-merge.sh
       - name: Test the pull request overlap check
         run: bash tools/test-pr-overlap.sh
+      - name: Check full-gate reuse and managed terminal routing
+        run: |
+          bash tools/test-gate/tests/hosted.sh
+          bash tools/test-gate/tests/terminal.sh
+          bash tools/test-gate/tests/guest.sh
+
+  mac-client:
+    runs-on: macos-15
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Validate the Apple virtualization client without installing services
+        run: |
+          plutil -lint tools/test-gate/mac/*.plist tools/test-gate/mac/boot.entitlements
+          xcrun swiftc -swift-version 5 -parse-as-library -target arm64-apple-macos13.0 \
+            -framework Virtualization tools/test-gate/mac/boot.swift -o "$RUNNER_TEMP/boot-vm"
+          codesign --force --sign - --entitlements tools/test-gate/mac/boot.entitlements "$RUNNER_TEMP/boot-vm"
+          codesign --verify --strict "$RUNNER_TEMP/boot-vm"
+          bash tools/test-gate/tests/terminal.sh
+          bash tools/test-gate/tests/guest.sh

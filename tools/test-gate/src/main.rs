@@ -13,6 +13,7 @@ beamcraft-test-gate publish --report PATH --pr NUMBER [--repo OWNER/NAME]\n\
 beamcraft-test-gate verify-hosted|publish-hosted --report PATH\n\
 beamcraft-test-gate verify-pr --pr NUMBER [--repo OWNER/NAME]\n\
 beamcraft-test-gate mac-recheck [--dry-run|install|status|uninstall]\n\
+beamcraft-test-gate mac-dispatch serve|status|cargo ...|fallback\n\
 beamcraft-test-gate measure --output NEW_DIRECTORY\n\
 beamcraft-test-gate compare --before DIRECTORY --after DIRECTORY\n\
 beamcraft-test-gate ci-plan\n\
@@ -305,6 +306,16 @@ fn main() {
     if let Err(error) = ctrlc::set_handler(|| process::CANCELLED.store(true, Ordering::Relaxed)) {
         eprintln!("gate: cannot install cancellation handler: {error}");
         std::process::exit(1);
+    }
+    #[cfg(unix)]
+    if let Some(result) = beamcraft_test_gate::dispatcher::managed() {
+        match result {
+            Ok(code) => std::process::exit(code),
+            Err(error) => {
+                eprintln!("INCOMPLETE: {error}");
+                std::process::exit(75);
+            }
+        }
     }
     if let Err(error) = run(std::env::args().skip(1)) {
         eprintln!("gate: {error}");

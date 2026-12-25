@@ -189,6 +189,8 @@ pub(crate) fn run_with(
         Some(_) => return fail("expected an empty heavy.lock for the stage"),
         None => Stdio::null(),
     };
+    #[cfg(target_os = "macos")]
+    let input = crate::dispatcher::stage_slot()?.map_or(input, Stdio::from);
     command.stdin(input).stdout(stdout).stderr(stderr);
     #[cfg(unix)]
     {

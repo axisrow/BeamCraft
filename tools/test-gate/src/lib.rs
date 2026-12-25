@@ -2,6 +2,8 @@
 //! Recorded test-gate policy, bounded reports and subprocess supervision.
 
 pub mod benchmark;
+#[cfg(unix)]
+pub mod dispatcher;
 mod evidence;
 pub mod github;
 pub mod local;

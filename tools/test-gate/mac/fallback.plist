@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.github.axisrow.beamcraft.fallback</string>
+  <key>UserName</key><string>_beamcraftdispatch</string>
+  <key>WorkingDirectory</key><string>/Library/Application Support/BeamCraft/Dispatcher/fallback</string>
+  <key>ProgramArguments</key><array><string>/Library/Application Support/BeamCraft/Dispatcher/beamcraft-test-gate</string><string>mac-dispatch</string><string>fallback</string></array>
+  <key>EnvironmentVariables</key><dict>
+    <key>HOME</key><string>/Library/Application Support/BeamCraft/Dispatcher/fallback</string>
+    <key>PATH</key><string>/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>GIT_TERMINAL_PROMPT</key><string>0</string>
+    <key>GIT_CONFIG_NOSYSTEM</key><string>1</string>
+    <key>GIT_CONFIG_GLOBAL</key><string>/dev/null</string>
+  </dict>
+  <key>UMask</key><integer>7</integer>
+  <key>LowPriorityIO</key><true/>
+  <key>Nice</key><integer>15</integer>
+  <key>StartInterval</key><integer>60</integer><key>ProcessType</key><string>Background</string>
+</dict></plist>

@@ -1,0 +1,48 @@
+#!/bin/bash
+# SPDX-License-Identifier: MPL-2.0
+# Test installation and routing in a fake home. No launchctl or administrator.
+set -euo pipefail
+source_dir=$(cd "$(dirname "$0")/../mac" && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+cd "$tmp"
+export HOME="$tmp/home with spaces"
+unset ZDOTDIR
+mkdir -p "$HOME" "$tmp/system" "$tmp/bin" "$tmp/project/apps/beamcraft-cli" "$tmp/project/tools/test-gate"
+export PATH="$tmp/bin:$PATH"
+for name in cargo terminal.sh; do
+    sed "s|/Library/Application Support/BeamCraft/Dispatcher|$tmp/system|g" "$source_dir/$name" > "$name"
+done
+printf '%s\n' '#!/bin/bash' 'echo "native $*"' > bin/cargo
+printf '%s\n' '#!/bin/bash' 'echo "managed $*"' > system/beamcraft-test-gate
+chmod +x system/beamcraft-test-gate bin/cargo
+touch project/apps/beamcraft-cli/Cargo.toml project/tools/test-gate/Cargo.toml
+git -C project init -q
+git -C project add .
+git -C project -c user.email=test@example.invalid -c user.name=Gate -c commit.gpgsign=false commit -qm base
+git -C project worktree add -q --detach "$tmp/another worktree" HEAD
+echo '# Existing terminal settings' > "$HOME/.zshrc"
+bash terminal.sh install
+bash terminal.sh install
+[[ $(grep -c 'BeamCraft dispatcher' "$HOME/.zshrc") == 1 ]]
+# shellcheck source=/dev/null
+. "$HOME/.zshrc"
+[[ $(cargo test) == 'native test' ]]
+[[ $(cargo build --manifest-path project/Cargo.toml) == 'managed mac-dispatch cargo build --manifest-path project/Cargo.toml' ]]
+(
+    cd project/apps
+    [[ $(cargo +stable test --workspace) == 'managed mac-dispatch cargo +stable test --workspace' ]]
+    [[ $(cargo fmt --all) == 'native fmt --all' ]]
+    [[ $(cargo --version) == 'native --version' ]]
+)
+(
+    cd "another worktree"
+    [[ $(cargo nextest run) == 'managed mac-dispatch cargo nextest run' ]]
+    mv "$tmp/system/beamcraft-test-gate" "$tmp/system/stopped"
+    if cargo build 2>/dev/null; then echo "Missing dispatcher silently bypassed" >&2; exit 1; fi
+)
+bash terminal.sh uninstall
+bash terminal.sh uninstall
+[[ $(cat "$HOME/.zshrc") == '# Existing terminal settings' ]]
+[[ ! -e $HOME/.local/share/beamcraft-dispatch/bin/cargo ]]
+echo "Terminal routing and rollback checks passed"
