@@ -6917,7 +6917,7 @@ pub(crate) mod tests {
                 }
                 frame += 1;
             });
-            table.push(format!("{release}={}", outcome.unwrap_or("ok")));
+            table.push(format!("{release}={}", outcome.err().unwrap_or("ok")));
         }
         panic!("PROBE release frame -> outcome: {}", table.join(" | "));
     }
@@ -6930,26 +6930,31 @@ pub(crate) mod tests {
             let Some(mut app) = headless() else { return };
             let ctx = egui::Context::default();
             crate::theme::install(&ctx);
-            let mut frame = 0;
-            let mut landed: Option<(usize, u128)> = None;
-            let mut watch = |app: &mut App| {
-                if landed.is_none() && app.reload_job.is_none() {
-                    landed = Some((frame.saturating_sub(1), started.elapsed().as_millis()));
+            let frames = std::cell::Cell::new(0usize);
+            let landed = std::cell::Cell::new(None::<(usize, u128)>);
+            let watch = |app: &mut App| {
+                if landed.get().is_none() && app.reload_job.is_none() {
+                    landed.set(Some((
+                        frames.get().saturating_sub(1),
+                        started.elapsed().as_millis(),
+                    )));
                 }
-                frame += 1;
+                frames.set(frames.get() + 1);
             };
-            let outcome = levels_walk(&mut app, &ctx, &mut watch);
+            let outcome = levels_walk(&mut app, &ctx, &watch);
             // A walk the test itself survives may end before the refresh lands: keep drawing.
-            while landed.is_none() && frame < 400 {
+            while landed.get().is_none() && frames.get() < 400 {
                 app_frame(&mut app, &ctx, vec![]);
                 watch(&mut app);
             }
             rows.push(format!(
                 "{} {}",
-                outcome.unwrap_or("ok"),
-                landed.map_or("never landed".to_owned(), |(at, ms)| {
-                    format!("frame {at} at {ms} ms")
-                })
+                outcome.err().unwrap_or("ok"),
+                landed
+                    .into_inner()
+                    .map_or("never landed".to_owned(), |(at, ms)| {
+                        format!("frame {at} at {ms} ms")
+                    })
             ));
         }
         panic!("PROBE natural arrival: {}", rows.join(" | "));
