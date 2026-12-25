@@ -35,11 +35,7 @@ impl Fixture {
         self.shared.root.join(name).to_str().unwrap().to_owned()
     }
     fn raw(&self, args: &[&str]) -> (i32, Json) {
-        self.run(
-            Command::new(env!("CARGO_BIN_EXE_beamcraft"))
-                .args(args)
-                .env_remove("BEAMCRAFT_CONFIG_DIR"),
-        )
+        self.run(support::cli(&self.shared.root).args(args))
     }
     fn run(&self, command: &mut Command) -> (i32, Json) {
         let output = command.output().unwrap();
@@ -56,11 +52,7 @@ impl Fixture {
     }
     /// The raw standard output of a run, for replies that are not one JSON object.
     fn bytes(&self, args: &[&str]) -> Vec<u8> {
-        let output = Command::new(env!("CARGO_BIN_EXE_beamcraft"))
-            .args(args)
-            .env_remove("BEAMCRAFT_CONFIG_DIR")
-            .output()
-            .unwrap();
+        let output = support::cli(&self.shared.root).args(args).output().unwrap();
         assert!(output.status.success(), "{args:?}");
         output.stdout
     }

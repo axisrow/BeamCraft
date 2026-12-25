@@ -130,12 +130,11 @@ impl Fixture {
     fn project(&self) -> String {
         let name = format!("CalcModel{}", self.projects.replace(self.projects.get() + 1));
         let (parent, config) = (self.path("models"), self.path("config"));
-        let output = Command::new(env!("CARGO_BIN_EXE_beamcraft"))
+        let output = support::cli(&self.shared.root)
             .args(words(&format!(
                 "create-project --parent {parent} --name {name} --actor-id {ACTOR} \
                  --config-dir {config} --environment russia"
             )))
-            .env_remove("BEAMCRAFT_CONFIG_DIR")
             .output()
             .unwrap();
         let body = beamcraft_json::decode(&output.stdout, &Limits::DEFAULT).unwrap();

@@ -19,7 +19,6 @@ use support::{at, list, text};
 use beamcraft_json::{Json, Limits};
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 
 const ACTOR: &str = "0199e7a0-0000-7000-8000-0000000000d1";
 
@@ -42,11 +41,7 @@ impl Fixture {
         self.shared.root.join(name).to_str().unwrap().to_owned()
     }
     fn raw(&self, args: &[&str]) -> (i32, Json) {
-        let output = Command::new(env!("CARGO_BIN_EXE_beamcraft"))
-            .args(args)
-            .env_remove("BEAMCRAFT_CONFIG_DIR")
-            .output()
-            .unwrap();
+        let output = support::cli(&self.shared.root).args(args).output().unwrap();
         let body = beamcraft_json::decode(&output.stdout, &Limits::DEFAULT).unwrap();
         (output.status.code().unwrap(), body)
     }

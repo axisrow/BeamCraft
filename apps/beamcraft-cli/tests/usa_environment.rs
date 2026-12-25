@@ -22,7 +22,6 @@ use crate::support;
 use support::{Scripted, at, list, text};
 
 use beamcraft_json::{Json, Limits};
-use std::process::Command;
 
 const ENVIRONMENT: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -46,11 +45,7 @@ impl Fixture {
         self.shared.root.join(name).to_str().unwrap().to_owned()
     }
     fn raw(&self, args: &[&str]) -> (i32, Json) {
-        let output = Command::new(env!("CARGO_BIN_EXE_beamcraft"))
-            .args(args)
-            .env_remove("BEAMCRAFT_CONFIG_DIR")
-            .output()
-            .unwrap();
+        let output = support::cli(&self.shared.root).args(args).output().unwrap();
         let body = beamcraft_json::decode(&output.stdout, &Limits::DEFAULT).unwrap();
         (output.status.code().unwrap(), body)
     }
@@ -63,7 +58,7 @@ impl Fixture {
     /// the store commands amortize the environment copy's library parse into one process
     /// (#738 P7), the commands' own work unchanged.
     fn script(&self, store: &str, lines: &[Scripted]) -> Vec<Json> {
-        support::script_lines_without_config(&self.shared.root, store, lines)
+        support::script_lines(&self.shared.root, store, lines)
     }
 }
 
