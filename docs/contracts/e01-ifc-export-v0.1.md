@@ -7,6 +7,14 @@ Amendment of 2026-11-11 (fork issue 559): an element of kind `assembly` maps to 
 (`.RIGID_FRAME.`) and its parts aggregate under it with `IfcRelAggregates`, replacing the proxy
 mapping for that kind; the `AssemblyId` property stays (section 2.2, 5.1, 12).
 
+Amendment of 2026-12-25 (fork issue 857, slice 2; the draft is amended in place as Q03 gained its
+section 15): a straight member whose profile resolves carries a second representation, type
+`SweptSolid`, with one `IfcExtrudedAreaSolid` over a profile definition, beside its tessellation,
+so that the section of a member survives the file (new section 6.5; sections 2.2, 2.3, 6.1, 6.4,
+7, 11.2, 12, 13, 15.4, 16.1 and 17 change with it). The body of every element stays the
+tessellation: this reverses the exclusion of section 6.1 and adds to the subset, it removes
+nothing.
+
 This contract fixes **what BeamCraft writes to an IFC file, how an element becomes an IFC entity,
 how its 22-character GlobalId is derived, what is lost, and how the writer is built and driven.**
 The examples are acceptance descriptions, not APIs or saved files.
@@ -98,9 +106,12 @@ object model. The spec column cites section 18.
 | E-06a | `IfcElementAssembly` | One per element of kind `assembly`; its parts aggregate under it | S50 |
 | E-07 | `IfcBuildingElementProxy` | One per element of any other kind | S19 |
 | E-08 | `IfcLocalPlacement`, `IfcAxis2Placement3D`, `IfcCartesianPoint`, `IfcDirection` | Placement | S20 to S22, S23 |
-| E-09 | `IfcProductDefinitionShape`, `IfcShapeRepresentation` | The body representation | S24, S25 |
-| E-10 | `IfcGeometricRepresentationContext`, `IfcGeometricRepresentationSubContext` | One model context and one Body sub-context | S26, S27 |
-| E-11 | `IfcTriangulatedFaceSet`, `IfcCartesianPointList3D` | The only geometry item | S28, S29 |
+| E-09 | `IfcProductDefinitionShape`, `IfcShapeRepresentation` | The body representation, and before it the section representation of a member | S24, S25 |
+| E-10 | `IfcGeometricRepresentationContext`, `IfcGeometricRepresentationSubContext` | One model context and one Body sub-context; both representations of a member use the Body sub-context | S26, S27 |
+| E-11 | `IfcTriangulatedFaceSet`, `IfcCartesianPointList3D` | The only geometry item of the body | S28, S29 |
+| E-11a | `IfcExtrudedAreaSolid` | One per section solid of a member (section 6.5) | S52 |
+| E-11b | `IfcIShapeProfileDef`, `IfcRectangleProfileDef`, `IfcCircleHollowProfileDef` | The parametric profile definitions: an I-shape, the rectangle, a circular hollow | S53, S54, S55 |
+| E-11c | `IfcArbitraryClosedProfileDef`, `IfcArbitraryProfileDefWithVoids`, `IfcPolyline` | Every other section as its outline; the curves of that outline | S56, S57, S58 |
 | E-12 | `IfcMaterial`, `IfcRelAssociatesMaterial`, `IfcMaterialProperties` | Pinned material, its density, its digest | S30, S31, S32 |
 | E-13 | `IfcPropertySet`, `IfcPropertySingleValue`, `IfcRelDefinesByProperties` | `BeamCraft_Element`, `BeamCraft_Declared` | S33, S34, S35 |
 | E-14 | `IfcElementQuantity`, `IfcQuantityVolume`, `IfcQuantityWeight` | The base quantity sets | S36 to S38, S42 to S44 |
@@ -115,11 +126,13 @@ BeamCraft has no purpose attribute, so it claims none.) `IfcRoot.OwnerHistory` i
 
 ### 2.3 Not in the subset
 
-`IfcExtrudedAreaSolid`, profile definitions, boolean results, `IfcOpeningElement` and
-`IfcRelVoidsElement`, `IfcPolygonalFaceSet`, brep items, `IfcBeamType`, `IfcColumnType`,
-`IfcPlateType`, `IfcMaterialProfileSet` and usage entities, styles and colours, grids,
-classification references, `IfcOwnerHistory`, groups, connections, annotations and any analysis
-entity.
+Boolean results, `IfcOpeningElement` and `IfcRelVoidsElement`, `IfcPolygonalFaceSet`, brep items,
+revolved solids and surface models, every profile definition outside E-11b and E-11c (every
+parameterized family but the three named there, a profile-level `Position`), `IfcBeamType`,
+`IfcColumnType`, `IfcPlateType`, `IfcMaterialProfileSet` and usage entities, styles and colours,
+grids, classification references, `IfcOwnerHistory`, groups, connections, annotations and any
+analysis entity. (Before the amendment of 2026-12-25 `IfcExtrudedAreaSolid` and the profile
+definitions stood in this list.)
 
 ## 3. Identity and the GlobalId
 
@@ -366,23 +379,27 @@ not a rigid pose is exported without placement and representation (`IFCX-PLC-002
 into the geometry: the mesh is written in element-local coordinates and the placement moves it.
 
 Note: the engine refuses a placement rotation other than the identity today
-(`UNSUPPORTED_GEOMETRY`), so exported files have identity axes. The rule is specified now so that
-it does not change when rotation is supported.
+(`UNSUPPORTED_GEOMETRY`), so a store authored in BeamCraft exports with identity axes. Since the
+amendment of 2026-12-25 this is no longer every file: a store made by `import-ifc` holds members
+with a rotated placement (their roll), and they export by the rule above as specified.
 
 ## 6. Geometry: the published mesh
 
-### 6.1 Choice: the tessellated mesh only
+### 6.1 Choice: the tessellated mesh is the body
 
-The geometry is the tessellated mesh and nothing else; an extruded solid with a profile is not
-written.
+The geometry of the body is the tessellated mesh and nothing else. **Amended 2026-12-25 (fork
+issue 857, slice 2):** a straight member whose profile resolves also carries its section as an
+extruded solid, in a second representation beside the body (section 6.5). The choice of the mesh
+as the body stands; the solid never replaces it, carries no operation, and is written for no
+plate, proxy or curved member.
 
-| Criterion | Tessellated face set (chosen) | Extruded solid (not used) |
-|-----------|-------------------------------|----------------------------|
-| Source | The mesh BeamCraft already publishes and verifies in the derived layer; the file shows what a USD reader shows | A second description derived from authored parameters |
-| Holes and later operations | Part of the mesh with no extra entity | Profile voids now, booleans or openings later |
-| Kinds | Every element with a mesh, including a proxy | Only kinds whose parameters the exporter understands |
-| Parameters (width, height, thickness, axis, roll) | Lost (L-04) | Preserved |
-| Size | 8 vertices and 12 triangles at least | A few entities |
+| Criterion | Tessellated face set (the body) | Extruded solid (the section of a member, since 2026-12-25) |
+|-----------|-------------------------------|-------------------------------|
+| Source | The mesh BeamCraft already publishes and verifies in the derived layer; the file shows what a USD reader sees | The profile definition and the member frame the kernel evaluates that mesh from (section 6.5) |
+| Holes and later operations | Part of the mesh with no extra entity | Not carried: the solid is the section over the whole axis (section 6.5) |
+| Kinds | Every element with a mesh, including a proxy | A beam or column with a straight axis, a default section placement and a profile definition |
+| Parameters (width, height, thickness, axis, roll) | Lost (L-04) | Carried: the profile's dimensions, the axis and the roll in the section's frame |
+| Size | 8 vertices and 12 triangles at least | Six entities per member (one more, the extrusion direction, per file) and from one entity to a few hundred per distinct profile definition, by its family |
 
 The IFC4 form is `IfcTriangulatedFaceSet` (S28): a coordinate list (`IfcCartesianPointList3D`, S29)
 and a list of vertex-index triples, with an optional `Closed` flag. It is chosen over
@@ -391,10 +408,10 @@ and a list of vertex-index triples, with an optional `Closed` flag. It is chosen
 is not a boundary representation with topology. The shape representation has identifier `Body` and
 type `Tessellation` (S25, S24).
 
-**Losses stated (section 12):** the authored parameters of the shape (plate contour and thickness,
-member axis, profile, roll) and the extrusion intent are not in the geometry; a reader gets
-triangles. They survive only as the properties of section 9 (kind, hole count, profile digest and,
-for a member, the declared values).
+**Losses stated (section 12):** the authored parameters of a plate (contour and thickness) and
+the extrusion intent are not in the geometry: a reader gets triangles. For a plate they survive
+only as the properties of section 9 (kind, hole count and material digest). A member's axis,
+profile and roll are in its section solid since the amendment of 2026-12-25 (L-04).
 
 ### 6.2 Mapping (`IFCX-GEO-001`, `-002`, `-003`)
 
@@ -441,8 +458,64 @@ Counts are bounded by `IFCX-LIM-005`.
 published volume. The bound is the CR-TOL-001 quantity bound (relative 1e-6) when all coordinates
 are exactly representable in binary32, as in the examples of the case file. For a general mesh the
 bound is the one implied by half a binary32 unit per coordinate and is stated per case; it
-is not claimed to be 1e-6 in general (binary32 coordinates). `IFCX-GEO-007`: no profile, extrusion, boolean or
-opening entity exists in the file.
+is not claimed to be 1e-6 in general (binary32 coordinates). `IFCX-GEO-007`: holes are part of the
+mesh; no boolean, opening or void entity is written. Until the amendment of 2026-12-25 no profile
+or extrusion entity was written either; since it the only ones are the section solid of a member
+and its profile definition (section 6.5, `IFCX-SEC-001`).
+
+### 6.5 The section solid of a member
+
+Amendment of 2026-12-25 (fork issue 857, slice 2). A beam or column with two axis points, a default
+section placement and a profile definition of the table below carries a second representation:
+`IFCX-SEC-001`.
+
+| IFC attribute | Value |
+|---------------|-------|
+| `IfcShapeRepresentation` | `RepresentationIdentifier = 'Section'`, `RepresentationType = 'SweptSolid'`, `Items = (IfcExtrudedAreaSolid)`, context the Body sub-context. In `IfcProductDefinitionShape.Representations` it stands before the `Body` representation, so a reader that selects by type meets it first (`IFCX-SEC-002`) |
+| `IfcExtrudedAreaSolid.SweptArea` | The profile definition of this section |
+| `.Position` | An `IfcAxis2Placement3D` in element coordinates: `Location` the start of the member's axis, `Axis` the axis direction, `RefDirection` the rolled section's +X. It is the kernel's own member frame, the one its holes are placed by (`IFCX-SEC-003`) |
+| `.ExtrudedDirection` | `(0, 0, 1)`: one `IfcDirection` instance serves every solid of the file |
+| `.Depth` | The axis length in millimetres, before any end offset |
+
+The identifier is not `Body`: the body a consumer reads stays the tessellation, and two `Body`
+representations on one product would be ambiguous (`IFCX-SEC-002`).
+
+**Which members.** `IFCX-SEC-004`. The solid is the section over the whole axis, before every cut,
+hole and chamfer. A member with such operations keeps it, the operations are in the tessellation
+alone, and `fabrication` is among the element's omissions in the report, as the gross quantities
+of `IFCX-QTY-004` are left out for the same element. A member gets no section solid, and is listed
+with `IFC_SECTION_OMITTED`, when its section placement or end offsets are not the default, when it
+has no straight axis, or when its profile has no definition of this section. A member without its
+mesh gets none: it keeps its single finding `IFC_GEOMETRY_ABSENT`.
+
+**Profile definitions.** `IFCX-SEC-005`. One definition per distinct profile definition digest that
+at least one section solid sweeps, in ascending digest order; a definition no solid sweeps is not
+written (`IFCX-EMIT-001`). `ProfileType` is `.AREA.` and `ProfileName` the declared designation.
+
+| BeamCraft profile definition | IFC entity | Attributes, in millimetres |
+|------------------------------|------------|----------------------------|
+| The parametric `i_shape` family | `IfcIShapeProfileDef` | `Position` unset; `OverallWidth = b`, `OverallDepth = h`, `WebThickness = tw`, `FlangeThickness = tf`, `FilletRadius = r`; `FlangeEdgeRadius` and `FlangeSlope` unset |
+| The parametric `chs` family | `IfcCircleHollowProfileDef` | `Position` unset; `Radius = d / 2`, `WallThickness = t` |
+| The rectangle profile | `IfcRectangleProfileDef` | `Position` unset; `XDim`, `YDim` |
+| Every other parametric family, and a custom outline | `IfcArbitraryClosedProfileDef`, or `IfcArbitraryProfileDefWithVoids` when the outline has cavities | `OuterCurve`, `InnerCurves`: `IfcPolyline` curves through the points of the kernel's detailed outline, the polygon the mesh is extruded from, each with its first point repeated as its last |
+
+A parametric profile sits at the origin of its solid's position, where the kernel centres every
+section; a shifted section is the section placement the solid does not carry. The designation is an
+`IfcLabel`: over 255 characters it is cut and the truncation is listed (`IFCX-PSET-004`); the full
+text is the `DeclaredDesignation` property of every member over it.
+
+**Bounds.** `IFCX-SEC-006`, `IFCX-SEC-007`. The dimensions of a parametric profile are finite and
+positive and the fillet radius finite and non-negative; a contour holds at least three finite
+points; the depth is finite and positive; a section solid has its element's placement, mesh and
+profile definition in the file. Anything else is `INVALID_ARGUMENT` or `INTEGRITY_ERROR` before
+the first byte.
+
+**What the round trip proves.** `IFCX-SEC-008`. BeamCraft's own `import-ifc` reads the member back
+from the solid: the same profile by designation, the same axis, with the roll inside the member's
+placement. Where no catalogue row answers for the designation, the outline returns as a custom
+section of the same points; a closed curve's repeated last point is dropped on the way, since a
+section keeps it once. It proves BeamCraft against BeamCraft; no file with a section solid has been
+read by an independent program (section 19).
 
 ## 7. Material and profile
 
@@ -459,11 +532,14 @@ with the property `MassDensity` (`IfcMassDensityMeasure`, kg/m3, S32 and S49). A
 no property: it is never zero and never a catalogue value. A grade never selects a density.
 An element with no pinned material gets no association.
 
-**Profile.** No profile entity is written: the geometry is the mesh. A member's profile ContentDigest
-is the property `ProfileDigest` (section 9). The profile definition is nevertheless resolved
-(`IFCX-MAT-004`): an unresolvable digest refuses the export, because the declared values below read
-from it. Its **declared section values** (designation, standard, area, mass per metre,
-surface per metre) are exported in the separate set `BeamCraft_Declared` (section 9.2), never in a quantity set.
+**Profile.** The profile of a plate is not an entity: its geometry is the mesh. A member's
+profile definition is written once per distinct digest when a section solid sweeps it (section
+6.5, amendment of 2026-12-25), as the parametric definition or the outline of its section. A
+member's profile ContentDigest stays the property `ProfileDigest` (section 9). The profile
+definition is resolved in every case (`IFCX-MAT-004`): an unresolvable digest refuses the export,
+because the declared values below read from it. Its **declared section values** (designation,
+standard, area, mass per metre, surface per metre) are exported in the separate set
+`BeamCraft_Declared` (section 9.2), never in a quantity set.
 
 ## 8. Quantities
 
@@ -622,9 +698,17 @@ STEP instance names `#1`, `#2`, ... are assigned by one counter in this emission
 1. units, then the representation context and the Body sub-context;
 2. the project, the site, the building, then the storeys in LevelId order, with their placements,
    and the aggregation relationships;
-3. the materials in ascending digest order, each followed by its properties;
+3. the materials in ascending digest order, each followed by its properties; then, since the
+   amendment of 2026-12-25, the profile definitions in ascending digest order: a parametric one
+   is one entity; an outline writes each curve first (its points, then the curve), the outer
+   curve and then every cavity, and the definition last (section 6.5);
 4. for each element in ElementId order: placement entities (when the element has a placement),
-   point list, face set, shape representation and product definition shape (when it has a mesh), the
+   the extrusion direction (one instance per file, written before the position of the first
+   section solid), the section solid's position point, its two directions and its axis
+   placement, the solid and its `Section` representation (when the member has a section solid),
+   point list, face set and `Body` representation (when it has a mesh), the product definition
+   shape (when it has a mesh; a member with a section solid lists the section representation
+   before the body), the
    product, `BeamCraft_Element` with its `IfcRelDefinesByProperties`, `BeamCraft_Declared` with its
    relationship (only with a declared value), and the quantity set with its relationship (**only
    with at least one quantity to write**);
@@ -701,10 +785,10 @@ is listed in the report when it applies to an element and is stated here once.
 | L-01 | Deactivated elements are not exported (`IFCX-SCOPE-005`). Elements of kinds with no mapping, including reserved and `reference` kinds, are exported as proxies with name, placement, mesh and `BeamCraft_Element` only; their own attributes, namespaces and relationships stay in the store (`IFCX-SCOPE-001`). |
 | L-02 | Elements with no usable derived mesh (valid non-rectangular plates, members with another profile kind, meshes with non-triangle faces) are exported without a representation (`IFCX-GEO-004`). |
 | L-03 | A hole is part of the mesh. Its polygon, its intent (a round hole made by a generator is a polygon of N sides) and the hole count other than as `HoleCount` are not exported. |
-| L-04 | The authored shape parameters (plate contour and thickness, member axis, profile width and height, roll) and the extrusion intent are not exported; only the mesh is. FeatureIds (`fid1`), the face table, the mesh digest, the shape key and the dependency keys are not exported. No `IfcShapeAspect` is written. |
+| L-04 | The authored shape parameters of a plate (contour and thickness) and the extrusion intent are not exported: only the mesh is. A member's axis, profile and roll are in its section solid since the amendment of 2026-12-25 (section 6.5); what it still does not carry: the roll as an attribute of its own (it is inside the solid's frame), a section placement and end offsets (such a member has no solid and is listed), and its fabrication (the solid is the section before every cut, hole and chamfer). FeatureIds (`fid1`), the face table, the mesh digest, the shape key and the dependency keys are not exported. No `IfcShapeAspect` is written. |
 | L-05 | The stored face normals and the mesh extent are not exported. Mesh coordinates carry the binary32 precision of the derived layer. |
 | L-06 | Quantities that are not current are absent (stale, missing, unknown). Quantities that no record publishes are absent (section 8.2). Declared section values are exported as declared properties and are not quantities. |
-| L-07 | A profile is reduced to its digest and its declared values. There is no `IfcBeamType`, no material profile set, no catalogue reference. |
+| L-07 | A profile definition is reduced to its digest and its declared values and, since the amendment of 2026-12-25, to the IFC profile definition of a member's section solid (section 6.5): every parametric family but the I-shape and the circular hollow leaves as an outline, without its family parameters and with its arcs as the chords of the kernel's detailed outline. There is no `IfcBeamType`, no material profile set, no catalogue reference. |
 | L-08 | Authorship (`bim:createdBy`), per-element revision, workspace and draft state, the journal, undo and redo history and every time are not exported. |
 | L-09 | Relationships between elements (F10 section 5) are not exported except the assembly membership: an assembly is written as an `IfcElementAssembly` and its parts aggregate under it (section 5.1). Every other relationship — welds, connections, marks — stays in the store (`IFCX-SCOPE-001`). |
 | L-10 | Display appearance and colours are not exported. |
@@ -714,6 +798,7 @@ is listed in the report when it applies to an element and is stated here once.
 | L-14 | The escapes of 11.4 and the header form are taken from the public description of the STEP physical file and are not yet checked against an independent reader. |
 | L-15 | No model view definition is claimed (section 2.1); a consumer that requires one may reject the file. |
 | L-16 | The storey placement is the point `(0, 0, elevation)`; element placements are relative to the building, not to the storey, so a reader that expects element placement relative to its storey sees world-aligned values. |
+| L-17 | The section solid is written from the published attribute tables of its entities (S52 to S58) and read back by BeamCraft's own reader only: no independent program has read a file with one yet (section 19). |
 
 ## 13. Diagnostics and codes
 
@@ -746,6 +831,7 @@ fatal in strict mode (see below).
 | `IFC_GEOMETRY_ABSENT` | `UNSUPPORTED_GEOMETRY` (strict) | warning, element | No usable mesh; exported without representation | GEO-004 |
 | `IFC_PLACEMENT_ABSENT` | `UNSUPPORTED_GEOMETRY` (strict) | warning, element | Proxy placement is not a rigid pose | PLC-002 |
 | `IFC_QUANTITY_OMITTED` | none | warning, element | Quantity stale, missing, unknown or unsupported | QTY-002 |
+| `IFC_SECTION_OMITTED` | none | warning, element | A beam or column gets no section solid (section 6.5): its section placement or end offsets are not the default, it has no straight axis, or its profile definition is not one the contract writes | SEC-004 |
 | `IFC_NAME_TRUNCATED` | none | warning, element, level or project | Text longer than 255 characters written into an `IfcLabel` attribute | PSET-004 |
 | `IFC_ELEMENT_DEACTIVATED` | none | info, element | Deactivated element not exported | SCOPE-005 |
 
@@ -755,7 +841,7 @@ In strict mode **only an element-level finding that carries an F04 code is fatal
 and `IFC_PLACEMENT_ABSENT` (both `UNSUPPORTED_GEOMETRY`), so a caller can demand that every plate,
 beam and column leaves with its mesh. The export is refused with the code of the first such finding
 in finding order (F10 section 6.4). Findings without a code (`IFC_KIND_PROXY`, `IFC_QUANTITY_OMITTED`,
-`IFC_NAME_TRUNCATED`, `IFC_ELEMENT_DEACTIVATED`) are never fatal, strict or not.
+`IFC_NAME_TRUNCATED`, `IFC_SECTION_OMITTED`, `IFC_ELEMENT_DEACTIVATED`) are never fatal, strict or not.
 
 **Status.** `failed` or `incomplete` as above; otherwise `ok_with_losses` when any warning was raised
 **or any element was not exported** (a deactivated element, an info finding), and `ok` only when
@@ -849,7 +935,7 @@ nothing else (`IFCX-SURF-001`). The report contains:
 | `status`, `primary_code`, `incomplete`, `total_findings`, `truncated`, `findings` | F10 envelope, section 13 |
 | `counts` | `elements_total`, `exported`, `not_exported`, `proxies`, `without_representation` |
 | `levels` | `level_id`, `ifc_global_id` per level |
-| `elements` | one entry per element of the revision in ElementId order: `element_id`, `ifc_global_id` (null when none), `kind`, `exported`, `entity` (`IfcBeam`, ... or `IfcBuildingElementProxy`), `representation` (`Tessellation` or null), `volume`, `mass` (freshness tokens), `omissions` |
+| `elements` | one entry per element of the revision in ElementId order: `element_id`, `ifc_global_id` (null when none), `kind`, `exported`, `entity` (`IfcBeam`, ... or `IfcBuildingElementProxy`), `representation` (`Tessellation+SweptSolid` for a member with its section solid, else `Tessellation`, or null), `volume`, `mass` (freshness tokens), `omissions` (`volume`, `mass`, and `fabrication` for a member with operations) |
 | `output` | `bytes` and `sha256` of the file (null when no file) |
 
 It holds no path, no host name and no time (`IFCX-SURF-002`). The file and the report are the only
@@ -859,7 +945,9 @@ outputs; the exit code follows the existing CLI convention.
 
 [The case file](../../tests/fixtures/contracts/e01-ifc-export-cases-v0.1.json) holds 106 original logical acceptance
 descriptions: 52 positive and 54 negative, with stable IDs `E01-POS-nn` and `E01-NEG-nn`, and
-79 rules `IFCX-<FAMILY>-<NNN>` of which every one is exercised by at least one case. A
+79 rules `IFCX-<FAMILY>-<NNN>` of which every one is exercised by at least one case. The eight
+rules `IFCX-SEC-001` to `IFCX-SEC-008` of the amendment of 2026-12-25 have no case in the case file
+yet (section 16.1). A
 negative case is one where the rule fires: an element is exported with a listed loss, a warning is
 raised, or the request is refused with the stated F04 code. A case with a `needs` field depends on
 a limit that is not yet lifted or a harness hook. Acceptance runs them against the real exporter
@@ -879,8 +967,10 @@ and a real store, with an independent check of the written file.
 ### 16.1 Rule catalogue
 
 Severity `error` rules name the F04 code of the failing condition; `mapping` rules have no runtime
-diagnostic and are checked by the acceptance cases. Counts: 79 rules, 27 error, 5 warning, 3 info,
-44 mapping.
+diagnostic and are checked by the acceptance cases. Counts: 87 rules, 29 error, 6 warning, 3 info,
+49 mapping; the eight `IFCX-SEC` rules of the amendment of 2026-12-25 by the tests of the slice
+(`crates/ifc/tests/writer.rs`, `crates/commands` and `apps/beamcraft-cli/tests/ifc_round_trip.rs`),
+not yet by a case of the case file.
 
 | Rule | Severity | F04 code | Statement |
 |------|----------|----------|-----------|
@@ -915,14 +1005,22 @@ diagnostic and are checked by the acceptance cases. Counts: 79 rules, 27 error, 
 | IFCX-PLC-002 | warning | UNSUPPORTED_GEOMETRY | A placement of a proxy element that cannot be read as a rigid pose (scale, shear, reflection, matrix form) is not exported: the element has no ObjectPlacement and no representation, and is listed. |
 | IFCX-PLC-003 | error | INVALID_ARGUMENT | A stored quaternion of a plate, beam or column outside the F04 section 3 caps refuses the export: the revision violates F04. |
 | IFCX-PLC-004 | mapping | - | The quaternion is normalized before use; q and -q give identical output; negative zero is written as zero. |
-| IFCX-GEO-001 | mapping | - | Every element with usable geometry has exactly one shape representation, identifier Body, type Tessellation, with exactly one IfcTriangulatedFaceSet item and nothing else (owner decision Q-2). |
+| IFCX-GEO-001 | mapping | - | Every element with usable geometry has one shape representation of identifier Body, type Tessellation, with exactly one IfcTriangulatedFaceSet item and nothing else (owner decision Q-2). A member with a section solid has that one representation more, and only that (IFCX-SEC-001). |
 | IFCX-GEO-002 | mapping | - | The face set is the published derived mesh of the pinned revision in its stored vertex and triangle order, in element-local coordinates, with 1-based indices; Closed is true for plate, beam and column and unset for any other kind. Normals are not written. |
 | IFCX-GEO-003 | mapping | - | Mesh coordinates are the stored binary32 values written as the shortest decimal that parses back to the same binary32, unscaled millimetres (section 11.3). |
 | IFCX-GEO-004 | warning | UNSUPPORTED_GEOMETRY | An element that has no derived mesh (geometry status unsupported, for example a valid non-rectangular plate or a member with another profile kind), or whose mesh has a face that is not a triangle, is exported without a representation and listed. The code is the one strict mode refuses with. |
 | IFCX-GEO-005 | error | INTEGRITY_ERROR | For a plate, beam or column the stored derived mesh must equal the kernel's re-evaluation of the authored inputs (digest equality). A mismatch refuses the whole export. |
 | IFCX-GEO-006 | error | INTEGRITY_ERROR | A derived mesh that is structurally invalid (an index out of range, a non-finite coordinate, counts that disagree) refuses the export. |
-| IFCX-GEO-007 | mapping | - | Holes are part of the mesh. No profile, extrusion, boolean, opening or void entity is written, and no authored parameter other than those in BeamCraft_Element and BeamCraft_Declared (section 9). |
+| IFCX-GEO-007 | mapping | - | Holes are part of the mesh. No boolean, opening or void entity is written, and no authored parameter is written other than those in BeamCraft_Element and BeamCraft_Declared (section 9) and, since the amendment of 2026-12-25, the profile definition and extrusion of a member's section solid (IFCX-SEC-001). |
 | IFCX-GEO-008 | mapping | - | The volume of the exported face set, recomputed from the file by the divergence sum, equals the published volume within the bound of section 6.4. |
+| IFCX-SEC-001 | mapping | - | A beam or column with a straight axis, a default section placement and a profile definition carries a second shape representation, identifier Section, type SweptSolid, with one IfcExtrudedAreaSolid item: its section over the whole axis (section 6.5). |
+| IFCX-SEC-002 | mapping | - | The Section representation stands before the Body representation of the same product and never takes the identifier Body, so the body a consumer reads stays the tessellation of IFCX-GEO-001. |
+| IFCX-SEC-003 | mapping | - | The solid's Position is the kernel's member frame in element coordinates: Location the start of the axis, Axis the axis direction, RefDirection the rolled section's +X. ExtrudedDirection is (0, 0, 1), one instance per file; Depth is the axis length in millimetres before any end offset. |
+| IFCX-SEC-004 | warning | - | A member with a section placement or end offsets, without a straight axis, or whose profile definition has no IFC profile definition gets no section solid and is listed with IFC_SECTION_OMITTED, which is never fatal. A member with operations keeps the solid of its section before every operation and lists fabrication among its omissions. |
+| IFCX-SEC-005 | mapping | - | One profile definition per distinct digest that at least one section solid sweeps, in ascending digest order: the I-shape, the circular hollow and the rectangle as the parametric definitions of section 6.5 with Position unset; every other family and a custom outline as IfcPolyline curves through the points of the kernel's detailed outline, each closed by its first point repeated last. ProfileType is AREA; ProfileName is the designation, cut at 255 characters like every label. |
+| IFCX-SEC-006 | error | INVALID_ARGUMENT | A profile definition with a dimension that is not finite and positive, a negative fillet radius or a contour of fewer than three finite points, and a section depth that is not finite and positive, refuse the export before the first byte. |
+| IFCX-SEC-007 | error | INTEGRITY_ERROR | Profile definitions not in strictly ascending digest order, and a section solid whose element has no placement or no mesh or that names a profile definition the file does not carry, refuse the export before the first byte. |
+| IFCX-SEC-008 | mapping | - | import-ifc reads a written member back from its section solid with the same profile by designation, the same axis and its roll in the placement; where no catalogue row answers for the designation, the outline returns as a custom section of the same points. |
 | IFCX-MAT-001 | mapping | - | Each distinct pinned material digest used by an exported element becomes one IfcMaterial, associated with all its elements by one IfcRelAssociatesMaterial. An element without a material gets no association and no invented default. |
 | IFCX-MAT-002 | mapping | - | IfcMaterial.Name is the declared grade, otherwise the text Unspecified. Description is the declared standard when present. The full digest is always written as the property MaterialDigest of the property group BeamCraft_Material (owner decision Q-9). |
 | IFCX-MAT-003 | mapping | - | MassDensity is written only when the definition authors a density, as received. An unknown density is never written as zero or any default. |
@@ -970,7 +1068,7 @@ diagnostic and are checked by the acceptance cases. Counts: 79 rules, 27 error, 
 | Choice | Where |
 |--------|-------|
 | Target IFC4 (ADD2 TC1), not IFC 4.3; no model view is claimed | 2.1, 2.2, 8.2, 11.5, 18 |
-| Geometry is the tessellated mesh only, in binary32 coordinates | 2.1, 6 |
+| The body is the tessellated mesh in binary32 coordinates; a member's section is a swept solid beside it, never instead of it | 2.1, 6 |
 | The ProjectId is stored in the project, never an export argument | 3.5, 4.1 |
 | The header time stamp comes from the RevisionId | 11.5 |
 | Every element is exported; a kind without an IFC mapping becomes `IfcBuildingElementProxy`; only deactivated elements are left out | 4.2, 13 |
@@ -1055,6 +1153,13 @@ row whose description proves wrong is a defect of this document, not of the spec
 | S49 | Pset_MaterialCommon and IfcMassDensityMeasure | <https://standards.buildingsmart.org/IFC/RELEASE/IFC4/ADD2_TC1/HTML/schema/ifcmaterialresource/pset/pset_materialcommon.htm> | MassDensity property of a material | not seen |
 | S50 | IfcElementAssembly | <https://standards.buildingsmart.org/IFC/RELEASE/IFC4/ADD2_TC1/HTML/schema/ifcproductextension/lexical/ifcelementassembly.htm> | The assembly entity; its `PredefinedType` attribute and its aggregation of parts | not seen |
 | S51 | IfcElementAssemblyTypeEnum | <https://standards.buildingsmart.org/IFC/RELEASE/IFC4/ADD2_TC1/HTML/schema/ifcproductextension/lexical/ifcelementassemblytypeenum.htm> | Value RIGID_FRAME | not seen |
+| S52 | IfcExtrudedAreaSolid | <https://standards.buildingsmart.org/IFC/RELEASE/IFC4/ADD2_TC1/HTML/schema/ifcgeometricmodelresource/lexical/ifcextrudedareasolid.htm> | SweptArea, Position, ExtrudedDirection, Depth, in this order; the direction is given in the position's own frame; holes of the area sweep into holes of the solid | seen (2026-12-25) |
+| S53 | IfcIShapeProfileDef | <https://standards.buildingsmart.org/IFC/RELEASE/IFC4/ADD2_TC1/HTML/schema/ifcprofileresource/lexical/ifcishapeprofiledef.htm> | Position, OverallWidth, OverallDepth, WebThickness, FlangeThickness, FilletRadius, then the optional FlangeEdgeRadius and FlangeSlope | seen (2026-12-25) |
+| S54 | IfcRectangleProfileDef | <https://standards.buildingsmart.org/IFC/RELEASE/IFC4/ADD2_TC1/HTML/schema/ifcprofileresource/lexical/ifcrectangleprofiledef.htm> | Position, XDim, YDim; centric in its position | seen (2026-12-25) |
+| S55 | IfcCircleHollowProfileDef | <https://standards.buildingsmart.org/IFC/RELEASE/IFC4/ADD2_TC1/HTML/schema/ifcprofileresource/lexical/ifccirclehollowprofiledef.htm> | Position, Radius, WallThickness; the wall thinner than the radius | seen (2026-12-25) |
+| S56 | IfcArbitraryClosedProfileDef | <https://standards.buildingsmart.org/IFC/RELEASE/IFC4/ADD2_TC1/HTML/schema/ifcprofileresource/lexical/ifcarbitraryclosedprofiledef.htm> | ProfileType, ProfileName, OuterCurve; no Position attribute; the outer curve is a closed curve | seen (2026-12-25) |
+| S57 | IfcArbitraryProfileDefWithVoids | <https://standards.buildingsmart.org/IFC/RELEASE/IFC4/ADD2_TC1/HTML/schema/ifcprofileresource/lexical/ifcarbitraryprofiledefwithvoids.htm> | OuterCurve, InnerCurves; every curve closed and two-dimensional; ProfileType AREA | seen (2026-12-25) |
+| S58 | IfcPolyline | <https://standards.buildingsmart.org/IFC/RELEASE/IFC4/ADD2_TC1/HTML/schema/ifcgeometryresource/lexical/ifcpolyline.htm> | Points; closed exactly when the first and the last point are identical | seen (2026-12-25) |
 
 ## 19. Remaining acceptance checks
 
@@ -1065,4 +1170,6 @@ licence that allows that use, and validates against the IFC4 schema with the che
 synthetic vectors reproduced with the in-repo SHA-256, and the REAL and string vectors; (c) a check
 of the written file against the published IFC4 Reference View definition, after which a later version
 may name the view (section 2.1); (d) confirmation of the escapes of 11.4 against the independent
-reader; (e) every reachable case of the case file.
+reader; (e) every reachable case of the case file. A file with section solids, profile definitions
+and outline curves (section 6.5) has been read back by BeamCraft's own reader alone: (a) to (d)
+cover it too, and until then it proves no more than L-17 states.

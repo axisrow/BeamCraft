@@ -12,11 +12,13 @@
 )]
 
 use beamcraft_ifc::guid;
+use beamcraft_ifc::members::{self, MemberKind, MemberProfile};
 use beamcraft_ifc::read;
 use beamcraft_ifc::verify::{self, Value};
 use beamcraft_ifc::{
     Declared, ElementData, Entity, ExportModel, LevelData, Limits, MaterialData, Mesh, Pose,
-    QuantityData, Subject, WriteError, write_ifc,
+    ProfileData, ProfileShape, QuantityData, SectionSolid, Subject, Truncation, WriteError,
+    write_ifc,
 };
 use beamcraft_model::digest::{ContentDigest, Sha256};
 use beamcraft_model::id::Uuid7;
@@ -93,6 +95,7 @@ fn element(last: u16, entity: Entity, name: &str) -> ElementData {
         geometry_mode: "parametric".into(),
         pose: Pose::from_quaternion([10.0, 20.0, 30.0], [0.0, 0.0, 0.0, 1.0]),
         mesh: Some(cube(100.0, 200.0, 10.0)),
+        section: None,
         level: None,
         material: None,
         profile: None,
@@ -148,6 +151,7 @@ fn model() -> ExportModel {
             standard: Some("EN 10025-2".into()),
             density_kg_m3: Some(7850.0),
         }],
+        profiles: Vec::new(),
         elements: vec![plate, beam, assembly, part],
     }
 }
@@ -610,4 +614,222 @@ fn a_written_file_scans_without_losses() {
             origin: "project_units",
         })
     );
+}
+
+/// The model with a section solid on the beam over an I-shape and on the column over an
+/// outline with one cavity. A third profile is carried by no solid, so the file leaves it out.
+fn swept() -> ExportModel {
+    let mut m = model();
+    let tube = digest("tube");
+    m.elements[3].profile = Some(tube);
+    m.profiles = vec![
+        ProfileData {
+            digest: digest("profile"),
+            designation: Some("IPE 200".into()),
+            shape: ProfileShape::IShape {
+                b_mm: 200.0,
+                h_mm: 100.0,
+                tw_mm: 5.6,
+                tf_mm: 8.5,
+                r_mm: 0.0,
+            },
+        },
+        ProfileData {
+            digest: tube,
+            // An IfcLabel holds 255 characters; the 256th is cut and listed.
+            designation: Some("T".repeat(256)),
+            shape: ProfileShape::Outline {
+                outer_mm: vec![[60.0, 0.0], [0.0, 60.0], [-60.0, 0.0], [0.0, -60.0]],
+                cavities_mm: vec![vec![[40.0, 0.0], [0.0, 40.0], [-40.0, 0.0], [0.0, -40.0]]],
+            },
+        },
+        ProfileData {
+            digest: digest("unused"),
+            designation: None,
+            shape: ProfileShape::Rectangle {
+                width_mm: 12.0,
+                height_mm: 34.0,
+            },
+        },
+    ];
+    m.profiles.sort_by_key(|p| *p.digest.as_bytes());
+    m.elements[1].section = Some(SectionSolid {
+        // A sloped member: the axis raised from +Y towards +Z, the section's x along +X.
+        position: Pose {
+            translation_mm: [1000.0, 2000.0, 3000.0],
+            axis: [0.0, 0.6, 0.8],
+            ref_direction: [1.0, 0.0, 0.0],
+        },
+        depth_mm: 5000.0,
+    });
+    m.elements[3].section = Some(SectionSolid {
+        position: Pose {
+            translation_mm: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            ref_direction: [1.0, 0.0, 0.0],
+        },
+        depth_mm: 3000.0,
+    });
+    m
+}
+
+#[test]
+fn a_member_carries_its_section_solid_beside_its_body() {
+    let m = swept();
+    let (bytes, outcome) = write_ifc(&m, &Limits::DEFAULT, Vec::new()).unwrap();
+    assert_eq!(bytes, write(&m), "the same model gives the same bytes");
+    let file = verify::parse(&bytes).unwrap();
+    let counts = &file.check().unwrap().counts;
+    for (name, count) in [
+        ("IFCEXTRUDEDAREASOLID", 2),
+        ("IFCISHAPEPROFILEDEF", 1),
+        ("IFCARBITRARYPROFILEDEFWITHVOIDS", 1),
+        ("IFCPOLYLINE", 2),
+        ("IFCSHAPEREPRESENTATION", 5),
+        // Three element poses and two solid positions name two directions each; one extrusion
+        // direction serves every solid.
+        ("IFCDIRECTION", 11),
+    ] {
+        assert_eq!(counts.get(name).copied(), Some(count), "{name}");
+    }
+    // A profile no solid sweeps is not written.
+    assert!(!counts.contains_key("IFCRECTANGLEPROFILEDEF"));
+    // Each curve is closed the way `IfcPolyline` closes one: its first point again, last.
+    for polyline in file.all("IFCPOLYLINE") {
+        let Value::List(points) = &polyline.args[0] else {
+            panic!("a list of points")
+        };
+        assert!(points.len() > 3);
+        assert_eq!(points.first(), points.last());
+    }
+    // The section stands before the body in the beam's shape, so a reader that selects by
+    // type meets it first.
+    let beam = file.all("IFCBEAM")[0];
+    let shape = file.target(&beam.args[6]).unwrap();
+    let Value::List(representations) = &shape.args[2] else {
+        panic!("a list of representations")
+    };
+    let representation = |at: usize| file.target(&representations[at]).unwrap();
+    assert_eq!(representation(0).args[1], Value::Str("Section".into()));
+    assert_eq!(representation(0).args[2], Value::Str("SweptSolid".into()));
+    assert_eq!(representation(1).args[1], Value::Str("Body".into()));
+    assert_eq!(representation(1).args[2], Value::Str("Tessellation".into()));
+    // The solid extrudes the profile over the depth along the position's own +Z.
+    let Value::List(items) = &representation(0).args[3] else {
+        panic!("a list of items")
+    };
+    let solid = file.target(&items[0]).unwrap();
+    assert_eq!(solid.name, "IFCEXTRUDEDAREASOLID");
+    assert_eq!(solid.args[3], Value::Real(5000.0));
+    assert_eq!(
+        file.target(&solid.args[0]).unwrap().name,
+        "IFCISHAPEPROFILEDEF"
+    );
+    assert_eq!(
+        file.target(&solid.args[2]).unwrap().args[0],
+        Value::List(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(1.0)])
+    );
+    // A designation is an IfcLabel: cut at 255 characters and listed.
+    let tube = file.all("IFCARBITRARYPROFILEDEFWITHVOIDS")[0];
+    assert_eq!(file.text(Some(&tube.args[1])).unwrap().chars().count(), 255);
+    assert!(
+        matches!(
+            outcome.truncations.as_slice(),
+            [Truncation {
+                subject: Subject::Profile(_),
+                field: "profile.name"
+            }]
+        ),
+        "{:?}",
+        outcome.truncations
+    );
+    // The crate's own member reader reads the frame, the depth and the profile back: the
+    // sloped solid in the element's placement, to the last digit of the written text.
+    let out = members::read(&bytes).unwrap();
+    assert!(out.losses.is_empty(), "{:?}", out.losses);
+    assert_eq!(out.members.len(), 2);
+    let member = &out.members[0];
+    assert_eq!(member.kind, MemberKind::Beam);
+    assert_eq!(member.designation.as_deref(), Some("IPE 200"));
+    let close = |a: [f64; 3], b: [f64; 3]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-9);
+    assert!(close(member.placement.origin_mm, [1010.0, 2020.0, 3030.0]));
+    assert!(close(member.placement.x, [1.0, 0.0, 0.0]));
+    assert!(close(member.placement.y, [0.0, 0.8, -0.6]));
+    assert!(close(member.placement.z, [0.0, 0.6, 0.8]));
+    assert!((member.depth_mm - 5000.0).abs() < 1e-9);
+    assert_eq!(
+        member.profile,
+        MemberProfile::IShape {
+            h_mm: 100.0,
+            b_mm: 200.0,
+            tw_mm: 5.6,
+            tf_mm: 8.5,
+            r_mm: 0.0
+        }
+    );
+    // The outline comes back with its closing point and its cavity.
+    let member = &out.members[1];
+    assert_eq!(
+        member.designation.as_deref().map(|d| d.chars().count()),
+        Some(255)
+    );
+    assert!(matches!(
+        &member.profile,
+        MemberProfile::Custom { outer_mm, cavities_mm }
+            if outer_mm.len() == 5 && cavities_mm.len() == 1 && cavities_mm[0].len() == 5
+    ));
+}
+
+#[test]
+fn an_inconsistent_section_solid_is_refused_before_any_byte() {
+    let refused = |change: &dyn Fn(&mut ExportModel)| match write_ifc(
+        &swept_with(change),
+        &Limits::DEFAULT,
+        Vec::new(),
+    ) {
+        Err(WriteError::Integrity(_)) => "integrity",
+        Err(WriteError::Invalid(_)) => "invalid",
+        other => panic!("{other:?}"),
+    };
+    // A solid that names a profile the file does not carry, or that has no body beside it,
+    // and a profile list out of order contradict the model; a bad depth and a bad shape are
+    // values the writer cannot represent.
+    assert_eq!(
+        refused(&|m| m.elements[1].profile = Some(digest("elsewhere"))),
+        "integrity"
+    );
+    assert_eq!(refused(&|m| m.elements[1].mesh = None), "integrity");
+    assert_eq!(refused(&|m| m.profiles.swap(0, 1)), "integrity");
+    assert_eq!(
+        refused(&|m| m.elements[1].section.as_mut().unwrap().depth_mm = 0.0),
+        "invalid"
+    );
+    assert_eq!(
+        refused(&|m| {
+            m.profiles[0].shape = ProfileShape::IShape {
+                b_mm: 200.0,
+                h_mm: 100.0,
+                tw_mm: 0.0,
+                tf_mm: 8.5,
+                r_mm: 0.0,
+            }
+        }),
+        "invalid"
+    );
+    assert_eq!(
+        refused(&|m| {
+            m.profiles[0].shape = ProfileShape::Outline {
+                outer_mm: vec![[0.0, 0.0], [1.0, 0.0]],
+                cavities_mm: Vec::new(),
+            }
+        }),
+        "invalid"
+    );
+}
+
+/// `swept()` with `change` applied.
+fn swept_with(change: &dyn Fn(&mut ExportModel)) -> ExportModel {
+    let mut m = swept();
+    change(&mut m);
+    m
 }

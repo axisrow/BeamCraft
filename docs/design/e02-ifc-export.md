@@ -103,6 +103,26 @@ elements are not exported; every other kind is an `IfcBuildingElementProxy`.
     holds such an element yet (every owned kind with a body is a plate, beam or column), so this
     is covered by the unit tests of the mesh reader and the pose rules, not end to end.
 
+15. **A member's section is a swept solid beside its mesh (amendment of 2026-12-25, fork issue
+    857, slice 2).** Contract section 6.5 and the rules `IFCX-SEC-001` to `-008` describe the
+    file. `ExportModel` gains `profiles` (`ProfileData`: a digest, a designation and a
+    `ProfileShape`: the parametric I-shape, rectangle or circular hollow, or an outline of
+    contours) and `ElementData` gains `section` (`SectionSolid`: a pose in element coordinates
+    and a depth). The adapter takes the solid's frame from `steel::engine::member::straight_chord`,
+    the kernel's member frame that `member_hole_input` places holes by (now a function of its
+    own), and the profile definition from the pinned record: the three families the schema
+    defines the way BeamCraft does as their parametric entities, every other family and a custom
+    outline as the kernel's detailed outline over closed `IfcPolyline` curves. The decisions of
+    the published plan are taken as it recommended: the contract draft 0.1.0 is amended in
+    place; the second representation is `Section`, so a reader that selects a body by type
+    meets it first and `Body` stays the tessellation; the solid is the section over the whole
+    axis and a member with operations lists `fabrication`; a member with a section placement or
+    end offsets gets no solid and is listed (`IFC_SECTION_OMITTED`); materials stay with slice
+    3, so a re-imported store checks exactly like a source whose members have no material. The
+    import reader is unchanged. Its mapping drops the last point of a closed curve: the engine
+    refuses a custom section that repeats its first point, and before that the import of an
+    outline no catalogue row answered for died as a whole.
+
 ## Requirement coverage
 
 Covered by tests (writer tests in `crates/ifc`, end to end in `apps/beamcraft-cli/tests/export_ifc.rs`
@@ -120,6 +140,19 @@ existing output, links, missing directory, unknown or repeated option, empty pro
 mode not refusing proxies, omissions or truncated names; labels over 255 characters cut with the
 full text in `Label`; the report equals the `--report` file and is bounded by no control limit.
 
+The section solid (amendment of 2026-12-25): in `crates/ifc/tests/writer.rs` the entities and
+their order (the section representation before the body, one shared extrusion direction, closed
+outline curves, a definition no solid sweeps left out, a designation cut at 255 characters), the
+solid read back by the import reader, and a model that contradicts itself refused before the
+first byte; in `crates/commands` the profile definition that follows the section and the
+round trip at the engine level (250 members of ten catalogue rows in one import, a custom
+section and a family outline returning as the same points, a delivery beyond one revision
+refused whole); end to end in `apps/beamcraft-cli/tests/ifc_round_trip.rs` through the real
+binary: eight members of four `russia` families and a rectangle, a circular hollow and a channel
+of `europe`, horizontal, vertical, sloped and rolled, come back member for member on their axes;
+a cut member keeps the solid of its uncut section and lists `fabrication`; a member with a
+section placement and a curved beam get no solid and are listed losses on the import too.
+
 ## Not done
 
 * **Independent validation (E01 Q-8, `IFCX-VAL-001`).** Not run. Altiro Desktop is not admitted
@@ -128,12 +161,21 @@ full text in `Label`; the report equals the `--report` file and is bounded by no
   from the public schema as the contract describes it; the buildingSMART pages in section 18 were
   not opened by the contract's author or by this task, so a stricter consumer may still reject the
   file.** L-14 (escapes) and L-15 (no model view) remain open, and so does the Reference View check
-  of contract section 19.3 (c).
+  of contract section 19.3 (c). The section solids and profile definitions of the amendment of
+  2026-12-25 were written from the buildingSMART pages S52 to S58, which were opened for it;
+  they too were read back by this repository's own reader only (L-17).
 * Cross-platform byte identity was not run (Linux only). Members with a roll depend on `sin` and
-  `cos` (`IFCX-DET-007`); `export-ifc` has not been exercised with a nonzero roll.
+  `cos` (`IFCX-DET-007`); `export-ifc` writes them in the round trip tests, on one platform.
 * No `ifc_global_id` field in `inspect-elements`; no export by selection (contract 17.3); no
   `IfcElementAssembly`, weld, bolt or hole entities.
 * The cases of the contract's case file are not mapped one by one; the ones above are covered by
   the tests, and the rest (limits at their real sizes, a 300-proxy store, cancellation) are not.
-  The size bounds are tested with small limits.
+  The size bounds are tested with small limits. The eight `IFCX-SEC` rules have no case there.
+* The round trip stops at what one revision admits: 511 members by its footprint and about 297
+  by the 1 MiB of input one prepare takes (250 are proven), where the acceptance of issue 857
+  names 1,000 in one import. Importing one delivery as several revisions is not implemented.
+* End to end the round trip covers the I-shape, the tapered I, the tapered channel, the square
+  hollow, the circular hollow and the rectangle; the other families (the angle and the
+  cold-formed ones), a custom section and a member with holes are covered by the unit tests of
+  the writer and the adapter only.
 * `IFC_CANCELLED` and `IFCX-ERR-004` are not implemented: the command has no cancellation point.
