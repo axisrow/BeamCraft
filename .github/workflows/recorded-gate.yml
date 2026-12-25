@@ -1,0 +1,97 @@
+name: Recorded gate
+
+# Fork-only. The recorded gate of tools/test-gate, run on a GitHub-hosted Linux runner for a
+# branch whose owner cannot run it on the Mac. Nothing in the gate changes: the same command,
+# the same budgets, and a receipt bound to the exact head, base and tree it checked out.
+# The guide is tools/test-gate/README.md, "Hosted Linux run for axisrow/BeamCraft": how to
+# dispatch it, what the gated head must contain, and how the receipt travels. In short:
+#
+# - Dispatch it with the number of an open PR: that PR's head is gated and, only after the gate
+#   passes, the receipt is published into the PR description. CI then needs one dispatch of
+#   ci.yml with the same pr_number; a receipt published after the push is not found by a rerun.
+# - A pull request that changes this file gates its own head the same way, so the workflow
+#   proves itself before it lands and after any later edit. No other pull request runs it.
+# - A red run publishes nothing and keeps its logs and JUnit evidence as an artifact.
+# - Builds are cold: the runner caches nothing, so the stage times a report records are the
+#   hosted runner's own.
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: 'Open PR whose head is gated; its description receives the receipt'
+        type: string
+        required: true
+  pull_request:
+    paths:
+      - .github/workflows/recorded-gate.yml
+
+concurrency:
+  group: recorded-gate-${{ github.event.pull_request.number || inputs.pr_number }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  pull-requests: write
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  gate:
+    name: recorded gate (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Report the runner
+        run: |
+          df -h /
+          nproc
+          free -g
+      - name: Resolve the gated pull request
+        id: pr
+        env:
+          EVENT_NUMBER: ${{ github.event.pull_request.number }}
+          INPUT_NUMBER: ${{ inputs.pr_number }}
+        run: echo "number=${EVENT_NUMBER:-$INPUT_NUMBER}" >> "$GITHUB_OUTPUT"
+      # The job builds and runs the pull request's own code under a token that can write PR
+      # descriptions, where receipts live, so the checkout leaves no git credentials behind.
+      # Nothing after it needs any: the base fetch and the gate are anonymous on a public
+      # repository, and publish authenticates through GH_TOKEN.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: refs/pull/${{ steps.pr.outputs.number }}/head
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Fetch the base
+        run: git fetch --no-tags origin +refs/heads/master:refs/remotes/origin/master
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249
+        with:
+          toolchain: 1.99.1
+          components: clippy, rustfmt
+      - uses: taiki-e/install-action@a4d3f3f761dcd95cce1b72cb61cb6d1963438177
+        with:
+          tool: cargo-nextest@0.9.149
+      - name: Install software Vulkan for the native UI tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends mesa-vulkan-drivers
+      - name: Run the recorded gate
+        env:
+          REPORT: target/test-gate/hosted-${{ github.run_id }}-${{ github.run_attempt }}/report.json
+        run: cargo run --locked -p beamcraft-test-gate -- check --scope full --report "$REPORT"
+      - name: Publish the receipt
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          NUMBER: ${{ steps.pr.outputs.number }}
+          REPORT: target/test-gate/hosted-${{ github.run_id }}-${{ github.run_attempt }}/report.json
+        run: cargo run --locked -p beamcraft-test-gate -- publish --report "$REPORT" --pr "$NUMBER" --repo "$REPO"
+      - name: Keep the evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: recorded-gate-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/test-gate/hosted-${{ github.run_id }}-${{ github.run_attempt }}/
+          if-no-files-found: warn
