@@ -28,6 +28,13 @@
 //! `a.b` of the nth earlier reply. `screenshot-view` needs the window program beside the
 //! CLI, which a whole-workspace build puts there.
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
+
 use crate::support::{StoreFixture, at, list, process_config_dir, synthetic_steel_ifc, text};
 use beamcraft_commands::registry::{Access, COMMANDS};
 use beamcraft_json::{Json, Limits};
@@ -586,10 +593,12 @@ fn seed(shared: &StoreFixture) -> Seed {
     };
     let mut template: BTreeMap<String, Json> = BTreeMap::new();
     for name in [
-        "footing", "pedestal", "base", "column", "rib_a", "rib_b", "assembly",
+        "footing", "pedestal", "column", "rib_a", "rib_b", "assembly",
     ] {
         template.insert(name.to_owned(), Json::text(&values[name]));
     }
+    // The template names the base plate by its role.
+    template.insert("base_plate".to_owned(), Json::text(&values["base"]));
     template.extend([
         ("type".to_owned(), Json::text("column_base_v1")),
         ("required_mm".to_owned(), Json::uint(10)),
@@ -621,7 +630,16 @@ fn seed(shared: &StoreFixture) -> Seed {
         &["check-model", "--store", store],
         Some((spec.as_path(), &digest)),
     );
-    assert_eq!(code, 2, "{}", brief(&report));
+    let task = at(&report, &["task"]);
+    assert_eq!(
+        code,
+        2,
+        "{}; status {}; task {}, {}",
+        brief(&report),
+        word(&report, "status").unwrap_or("-"),
+        word(task, "status").unwrap_or("-"),
+        word(task, "reason").unwrap_or("-")
+    );
     assert_eq!(
         at(&report, &["counts", "CORNER_NOT_CUT", "fail"])
             .unsigned()
@@ -782,7 +800,8 @@ const NEW_PROJECT: &str = "{tmp}/steel";
 
 /// A reply that names no revision.
 const NO_REVISION: Expect = Unknown("does not identify its revision");
-/// A drawing document's revision, which the model store does not hold.
+/// A revision of a store other than the one the reply is read against first: a drawing
+/// document, or the draft head of a workspace that was just created.
 const OTHER_STORE: Expect = Unknown("does not match the opened snapshot");
 
 /// One row per rooted writer, in the order the registry lists them. A row's lines are
@@ -852,8 +871,9 @@ const RECIPES: &[Recipe] = &[
     r("array-linear", "array-linear --id {spare} --count 3 --direction 0,1,0 --spacing 1000", Bound),
     r("array-polar", "array-polar --id {spare} --count 3 --point 0,0,10000 --axis 0,0,1 --angle 1.5707963267948966", Bound),
     // Workspaces: a workspace is a store of its own, bound to the published one. A fork
-    // with one drafted edit is the state the workspace commands need.
-    in_("create-workspace", WORKSPACE, FORK, Bound),
+    // with one drafted edit is the state the workspace commands need. A new fork's reply
+    // names its draft head, which the published store does not hold.
+    in_("create-workspace", WORKSPACE, FORK, OTHER_STORE),
     r("publish-workspace", "create-workspace --store {store} --workspace-dir {tmp}/w ;; \
          update-element --store {tmp}/w --id {base} --name Renamed ;; \
          publish-workspace --store {store} --workspace-dir {tmp}/w", Bound),
