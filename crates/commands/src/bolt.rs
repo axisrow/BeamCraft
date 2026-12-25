@@ -470,15 +470,130 @@ pub(crate) fn bolt_group_of(
 /// decoded part, the world triangles of its stored scene mesh (the face-exact grip geometry,
 /// issue 519 defect B), its world placement, the member identities and every plate's local box,
 /// and the member-side facts the member hole decision reads.
-type Geometry = (
-    BTreeMap<ElementId, Bounds>,
-    BTreeMap<ElementId, Faces>,
-    BTreeMap<ElementId, Placement>,
-    std::collections::BTreeSet<ElementId>,
-    BTreeMap<ElementId, Bounds>,
-    std::collections::BTreeSet<ElementId>,
-    BTreeMap<ElementId, MemberHoleInput>,
-);
+#[derive(Default)]
+pub(crate) struct Geometry {
+    /// Conservative world bounds of every part.
+    pub(crate) bounds: BTreeMap<ElementId, Bounds>,
+    /// The world triangles of every part's stored scene mesh: a part without a usable mesh
+    /// has no entry and grips per its box.
+    pub(crate) faces: BTreeMap<ElementId, Faces>,
+    /// The world placement of every part.
+    pub(crate) placements: BTreeMap<ElementId, Placement>,
+    /// The decoded beams and columns.
+    pub(crate) members: std::collections::BTreeSet<ElementId>,
+    /// The element-local box of every plate.
+    pub(crate) slabs: BTreeMap<ElementId, Bounds>,
+    /// The plates that carry bend records (A10).
+    pub(crate) folded: std::collections::BTreeSet<ElementId>,
+    /// The member-side facts the generated member-hole decision reads.
+    pub(crate) member_inputs: BTreeMap<ElementId, MemberHoleInput>,
+}
+
+impl Geometry {
+    /// The same facts for plates an import stages in the same revision, in document order: what
+    /// a group placed after them reads. A staged plate keeps the mesh it was staged with, so a
+    /// later group measures it before the holes it gained, as it measures a member.
+    pub(crate) fn extend(
+        &mut self,
+        plates: &[(
+            steel::engine::command::AuthoredPlate,
+            Option<crate::plate::DerivedMesh>,
+        )],
+    ) -> Result<(), Refusal> {
+        for (authored, mesh) in plates {
+            stage_plate(self, authored, mesh, Framed::Refuse)?;
+        }
+        Ok(())
+    }
+}
+
+/// The world facts one plate offers the placement and hole decisions: its conservative world
+/// bounds, the world triangles of its stored scene mesh when it has a usable one, its
+/// placement and its element-local box. `None` for a framed (out-of-plane contour) plate under
+/// `Framed::Skip`; `Framed::Refuse` refuses it.
+struct PlateGeometry {
+    /// Conservative world bounds.
+    bounds: Bounds,
+    /// The world triangles of the stored scene mesh, when the plate has a usable one.
+    faces: Option<Faces>,
+    /// The placement.
+    placement: Placement,
+    /// The element-local box.
+    slab: Bounds,
+}
+
+fn plate_geometry(
+    authored: &steel::engine::command::AuthoredPlate,
+    mesh: &Option<crate::plate::DerivedMesh>,
+    framed: Framed,
+) -> Result<Option<PlateGeometry>, Refusal> {
+    // A framed (out-of-plane contour) plate carries its material along its contour frame, not
+    // the element-local Z this slab and the world bounds assume, so the bearing and
+    // generated-hole decisions would read the wrong slab and mis-decide (the review on the 1111
+    // batch). Refuse the group honestly; the frame-aware bolt slice is a documented follow-up.
+    if authored.contour_points_mm.iter().any(|p| p[2] != 0.0) {
+        if framed == Framed::Skip {
+            return Ok(None);
+        }
+        return Err(Refusal::new(
+            ErrorCode::UnsupportedGeometry,
+            "a framed (out-of-plane contour) plate in a bolt group has no slab this \
+             slice reads",
+        ));
+    }
+    let placement = authored.placement;
+    let translation = placement.translation_mm;
+    // The local box lays the thickness off by the authored side (issue 555 finding 3):
+    // one shared definition, never `+ thickness` upwards by assumption.
+    let Some([min, max]) = authored.local_box_mm() else {
+        return Err(integrity("a committed plate has no contour points"));
+    };
+    // The placement turns the local box: its world bounds contain every turned corner.
+    let mut world_min = [f64::INFINITY; 3];
+    let mut world_max = [f64::NEG_INFINITY; 3];
+    for corner_z in [min[2], max[2]] {
+        for corner_y in [min[1], max[1]] {
+            for corner_x in [min[0], max[0]] {
+                let turned =
+                    rotate_vector([corner_x, corner_y, corner_z], placement.orientation_xyzw);
+                world_min[0] = world_min[0].min(turned[0] + translation[0]);
+                world_min[1] = world_min[1].min(turned[1] + translation[1]);
+                world_min[2] = world_min[2].min(turned[2] + translation[2]);
+                world_max[0] = world_max[0].max(turned[0] + translation[0]);
+                world_max[1] = world_max[1].max(turned[1] + translation[1]);
+                world_max[2] = world_max[2].max(turned[2] + translation[2]);
+            }
+        }
+    }
+    Ok(Some(PlateGeometry {
+        bounds: [world_min, world_max],
+        faces: part_faces(mesh, &placement),
+        placement,
+        slab: [min, max],
+    }))
+}
+
+/// Adds the facts of one plate to the geometry.
+fn stage_plate(
+    geometry: &mut Geometry,
+    authored: &steel::engine::command::AuthoredPlate,
+    mesh: &Option<crate::plate::DerivedMesh>,
+    framed: Framed,
+) -> Result<(), Refusal> {
+    let Some(plate) = plate_geometry(authored, mesh, framed)? else {
+        return Ok(());
+    };
+    geometry.slabs.insert(authored.id, plate.slab);
+    if !authored.bends.is_empty() {
+        geometry.folded.insert(authored.id);
+    }
+    geometry.bounds.insert(authored.id, plate.bounds);
+    if let Some(faces) = plate.faces {
+        geometry.faces.insert(authored.id, faces);
+    }
+    geometry.placements.insert(authored.id, plate.placement);
+    Ok(())
+}
 
 /// The world-space triangles of a part's stored scene mesh, turned by its placement. A mesh
 /// that is not a usable triangle list is no faces at all: the part then grips per its
@@ -547,15 +662,15 @@ pub(crate) fn attach_bolt_scene(
         let mut placed = view.spec.placed()?;
         let far = geometry
             .as_ref()
-            .map(|(bounds, faces, _, _, _, _, members)| {
+            .map(|geometry| {
                 steel::engine::bolt::far_faces_with_members(
                     &mut placed,
                     &spec,
                     clearance,
                     &view.parts,
-                    bounds,
-                    faces,
-                    members,
+                    &geometry.bounds,
+                    &geometry.faces,
+                    &geometry.member_inputs,
                     view.spec.cut_depth_mm,
                 )
             })
@@ -584,7 +699,9 @@ enum Framed {
     Skip,
 }
 
-fn world_geometry(decoded: &crate::plate::Decoded) -> Result<Geometry, Refusal> {
+/// The world geometry of one head, for an import that then extends it with the plates it
+/// stages in the same revision ([`Geometry::extend`]).
+pub(crate) fn world_geometry(decoded: &crate::plate::Decoded) -> Result<Geometry, Refusal> {
     world_geometry_for(decoded, Framed::Refuse)
 }
 
@@ -592,65 +709,20 @@ fn world_geometry_for(
     decoded: &crate::plate::Decoded,
     framed: Framed,
 ) -> Result<Geometry, Refusal> {
-    let mut bounds = BTreeMap::new();
-    let mut faces = BTreeMap::new();
-    let mut placements = BTreeMap::new();
-    let mut members = std::collections::BTreeSet::new();
-    let mut slabs = BTreeMap::new();
-    let mut folded = std::collections::BTreeSet::new();
-    let mut member_inputs = BTreeMap::new();
+    let mut geometry = Geometry::default();
     let profiles = profile_lookup(&decoded.definitions);
     for (authored, mesh) in &decoded.plates {
-        // A framed (out-of-plane contour) plate carries its material along its contour
-        // frame, not the element-local Z this slab and the world bounds assume, so the
-        // bearing and generated-hole decisions would read the wrong slab and mis-decide
-        // (the review on the 1111 batch). Refuse the group honestly; the frame-aware bolt
-        // slice is a documented follow-up.
-        if authored.contour_points_mm.iter().any(|p| p[2] != 0.0) {
-            if framed == Framed::Skip {
-                continue;
-            }
-            return Err(Refusal::new(
-                ErrorCode::UnsupportedGeometry,
-                "a framed (out-of-plane contour) plate in a bolt group has no slab this \
-                 slice reads",
-            ));
-        }
-        let placement = authored.placement;
-        let translation = placement.translation_mm;
-        // The local box lays the thickness off by the authored side (issue 555 finding 3):
-        // one shared definition, never `+ thickness` upwards by assumption.
-        let Some([min, max]) = authored.local_box_mm() else {
-            return Err(integrity("a committed plate has no contour points"));
-        };
-        slabs.insert(authored.id, [min, max]);
-        if !authored.bends.is_empty() {
-            folded.insert(authored.id);
-        }
-        // The placement turns the local box: its world bounds contain every turned corner.
-        let mut world_min = [f64::INFINITY; 3];
-        let mut world_max = [f64::NEG_INFINITY; 3];
-        for corner_z in [min[2], max[2]] {
-            for corner_y in [min[1], max[1]] {
-                for corner_x in [min[0], max[0]] {
-                    let turned =
-                        rotate_vector([corner_x, corner_y, corner_z], placement.orientation_xyzw);
-                    world_min[0] = world_min[0].min(turned[0] + translation[0]);
-                    world_min[1] = world_min[1].min(turned[1] + translation[1]);
-                    world_min[2] = world_min[2].min(turned[2] + translation[2]);
-                    world_max[0] = world_max[0].max(turned[0] + translation[0]);
-                    world_max[1] = world_max[1].max(turned[1] + translation[1]);
-                    world_max[2] = world_max[2].max(turned[2] + translation[2]);
-                }
-            }
-        }
-        bounds.insert(authored.id, [world_min, world_max]);
-        if let Some(part_faces) = part_faces(mesh, &placement) {
-            faces.insert(authored.id, part_faces);
-        }
-        placements.insert(authored.id, placement);
+        stage_plate(&mut geometry, authored, mesh, framed)?;
     }
     for (authored, mesh) in &decoded.members {
+        let Geometry {
+            bounds,
+            faces,
+            placements,
+            members,
+            member_inputs,
+            ..
+        } = &mut geometry;
         let placement = authored.placement;
         let translation = placement.translation_mm;
         members.insert(authored.id);
@@ -716,26 +788,22 @@ fn world_geometry_for(
             )?,
         );
     }
-    Ok((
-        bounds,
-        faces,
-        placements,
-        members,
-        slabs,
-        folded,
-        member_inputs,
-    ))
+    Ok(geometry)
 }
 
 /// A group that generates holes does not drill a folded plate (A10): the generated-hole
 /// decision reads the developed outline's box in the flat, which is not where the folded
 /// material lies. The plate stays a part the group connects; its holes are authored on the
-/// developed blank, by `add-hole` or by the directional pass.
-fn admit_drilled(model: &Model, inputs: &BoltGroupInputs) -> Result<(), Refusal> {
+/// developed blank, by `add-hole` or by the directional pass. `folded` holds the bent plates of
+/// the model the group is decided against.
+pub(crate) fn admit_drilled(
+    folded: &std::collections::BTreeSet<ElementId>,
+    inputs: &BoltGroupInputs,
+) -> Result<(), Refusal> {
     if inputs.resolved_hole_mode() == steel::model::fastener::HoleMode::None {
         return Ok(());
     }
-    if inputs.parts.iter().any(|part| model.folded.contains(part)) {
+    if inputs.parts.iter().any(|part| folded.contains(part)) {
         return Err(CommandError::new(
             ErrorCode::UnsupportedGeometry,
             "hole_mode",
@@ -769,15 +837,14 @@ fn model_of(request: &OpenRequest, control: &Control) -> Result<Model, Refusal> 
         member_inputs: BTreeMap::new(),
     };
     let decoded = decode(&reader, &opened, control)?;
-    let (bounds, faces, placements, members, slabs, folded, member_inputs) =
-        world_geometry(&decoded)?;
-    model.bounds = bounds;
-    model.slabs = slabs;
-    model.folded = folded;
-    model.faces = faces;
-    model.placements = placements;
-    model.members = members;
-    model.member_inputs = member_inputs;
+    let geometry = world_geometry(&decoded)?;
+    model.bounds = geometry.bounds;
+    model.slabs = geometry.slabs;
+    model.folded = geometry.folded;
+    model.faces = geometry.faces;
+    model.placements = geometry.placements;
+    model.members = geometry.members;
+    model.member_inputs = geometry.member_inputs;
     model.definitions = decoded.definitions;
     Ok(model)
 }
@@ -1123,12 +1190,7 @@ fn regenerated_holes(
         }
         next.hole_records.sort_by_key(|r| r.ordinal);
         // The replay is the refusal gate: a hole that does not fit refuses the command.
-        let body = steel::engine::command::evaluate_plate(&next).map_err(|mut error| {
-            if error.code == ErrorCode::InvalidArgument && error.field == "holes_mm" {
-                error.message = "Bolt holes must fit inside the plate and stay clear of other holes. Check bolt spacing, offsets and clearance.";
-            }
-            error
-        })?;
+        let body = steel::engine::command::evaluate_plate(&next).map_err(generated_hole_refusal)?;
         let quantities =
             body.quantities_for(next.material.as_ref().map(&materials).transpose()?)?;
         let record = PlateRecord {
@@ -1318,6 +1380,34 @@ fn layer_group(
     }
 }
 
+/// The authored create of one bolt group: its stored record over the command's parts, at the
+/// identity pose. Shared by `create_bolt_group` and the elements import, which collects the
+/// creates of a document into one revision.
+pub(crate) fn created_group(
+    command: &CreateBoltGroup,
+    placed: &steel::engine::bolt::BoltGroupPlaced,
+) -> Change {
+    Change::Create(Element {
+        id: command.new_id.to_string(),
+        name: command.name.clone(),
+        shape: steel_layer::bolt_group(layer_group(&command.inputs, placed)),
+        placement: LayerPlacement {
+            translation_mm: [0.0; 3],
+            orientation_xyzw: [0.0, 0.0, 0.0, 1.0],
+        },
+        material: None,
+    })
+}
+
+/// The refusal of a plate a generated hole does not fit into: the plate was valid before the
+/// hole, so the message names the bolt holes and not the plate's own fields.
+pub(crate) fn generated_hole_refusal(mut error: CommandError) -> CommandError {
+    if error.code == ErrorCode::InvalidArgument && error.field == "holes_mm" {
+        error.message = "Bolt holes must fit inside the plate and stay clear of other holes. Check bolt spacing, offsets and clearance.";
+    }
+    error
+}
+
 /// Creates one A14.3 bolt group over 1 to 1024 existing parts and publishes the next revision,
 /// or replays the operation. The resolved fastener definition is pinned in the same
 /// transaction when the model does not hold it yet (bolt amendment section 6); with
@@ -1401,7 +1491,7 @@ pub fn create_bolt_group(
     // The hole decision shares the transaction: generate writes one record per crossing
     // fastener on every plate and on every member whose stack a fastener crosses, none
     // writes no part (A14.4, the F06 member-hole amendment).
-    admit_drilled(&model, &command.inputs)?;
+    admit_drilled(&model.folded, &command.inputs)?;
     let holes = steel::engine::bolt::generate_holes(
         &command.inputs,
         &placed.row(),
@@ -1438,16 +1528,7 @@ pub fn create_bolt_group(
     }
     let (mut author, opened) =
         crate::scope::open_author(store, base_request, false, schema, &control)?;
-    let mut changes = vec![Change::Create(Element {
-        id: command.new_id.to_string(),
-        name: command.name.clone(),
-        shape: steel_layer::bolt_group(layer_group(&command.inputs, &placed)),
-        placement: LayerPlacement {
-            translation_mm: [0.0; 3],
-            orientation_xyzw: [0.0, 0.0, 0.0, 1.0],
-        },
-        material: None,
-    })];
+    let mut changes = vec![created_group(command, &placed)];
     changes.extend(hole_writes);
     let prepared = author.prepare(
         Prepare {
@@ -1585,7 +1666,7 @@ pub fn update_bolt_group(
     // Editing regenerates the holes (bolt amendment section 6): the new decision replaces the
     // group's old records in the same transaction, and turning generate off removes them. A
     // group that never generated and stays quiet touches no part.
-    admit_drilled(&model, &command.inputs)?;
+    admit_drilled(&model.folded, &command.inputs)?;
     let holes = steel::engine::bolt::generate_holes(
         &command.inputs,
         &placed.row(),
@@ -1929,7 +2010,7 @@ pub(crate) fn follow_moved_part(
             &model.member_inputs,
         )?;
         footprint = footprint.union(group_footprint)?;
-        admit_drilled(&model, &command.inputs)?;
+        admit_drilled(&model.folded, &command.inputs)?;
         let holes = steel::engine::bolt::generate_holes(
             &command.inputs,
             &placed.row(),
