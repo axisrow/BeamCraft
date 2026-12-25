@@ -73,7 +73,7 @@ pub fn execute(args: &[OsString]) -> std::process::ExitCode {
         for (json, exit) in session.run_line(tokens) {
             if exit != 0 {
                 failed += 1;
-                refused |= json.get("outcome").and_then(Json::string) != Ok("model_checked");
+                refused |= !crate::check_cmd::completed_check(&json);
             }
             replies.push(Json::object([
                 ("exit", Json::uint(u64::from(exit))),

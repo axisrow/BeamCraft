@@ -195,7 +195,7 @@ impl<'a> Session<'a> {
             "batch-abort" => self.batch_abort(),
             _ => self.command(word, tokens),
         };
-        let checked = json.get("outcome").and_then(Json::string) == Ok("model_checked");
+        let checked = crate::check_cmd::completed_check(&json);
         let mut answers = vec![(json, exit)];
         if exit != 0
             && !checked

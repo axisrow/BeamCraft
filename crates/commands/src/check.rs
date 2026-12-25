@@ -22,6 +22,11 @@
 //! never silently green. A model with no recorded requirements still checks
 //! everything that does not need them; the coverage paragraph states the
 //! applicability of the rule groups that need recorded inputs.
+//!
+//! `check-calculations` is the audit of the recorded calculations (issue 858, contract section
+//! 15.6): the calculator computes every recorded derivation of the scope again, and the derived
+//! rule judges each recorded value on its target's final evaluated body, as it does under
+//! `check-model`. No other rule runs there.
 
 use crate::plate::Inspection;
 use beamcraft_model::error::ErrorCode;
@@ -48,6 +53,9 @@ pub const RULES: [&str; 10] = [
     "PART_DEGENERATE",
     "QUANTITY_STALE",
 ];
+
+/// The rule tokens of the audit of the recorded calculations, in report order.
+pub const CALCULATION_RULES: [&str; 2] = ["DERIVED_VALUE_STALE", "DERIVED_MISMATCH"];
 
 /// A supported repair named by a finding (contract section 9): the command, its
 /// arguments and the effect it states. A finding carries a fix only when the intended
@@ -164,6 +172,132 @@ pub struct CheckReport {
     pub findings: Vec<Finding>,
 }
 
+/// Where one recorded derivation landed in the audit of the recorded calculations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordBucket {
+    /// The stored value is the one its rule derives from the recorded inputs.
+    Recomputed,
+    /// Its rule derives another value: one `DERIVED_VALUE_STALE` finding.
+    Stale,
+    /// Its rule does not answer the record: one `unknown` finding, whose `missing_inputs`
+    /// token is carried here.
+    Unjudged(&'static str),
+}
+
+/// The coverage row of one recorded derivation: every record of the scope lands in exactly
+/// one bucket.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordCoverage {
+    /// The record.
+    pub id: ElementId,
+    /// The element whose dimension the record derives.
+    pub target: ElementId,
+    /// Where the record landed.
+    pub bucket: RecordBucket,
+}
+
+/// The audit report of one identified revision (`check-calculations`).
+#[derive(Debug, Clone)]
+pub struct CalculationReport {
+    /// The revision the audit identified (the committed head when it started).
+    pub revision_id: String,
+    /// The scope: the whole model, or one element's subtree.
+    pub scope_mode: &'static str,
+    /// The scope root when the scope is one element's subtree.
+    pub scope_element: Option<ElementId>,
+    /// The recorded derived requirements of the scope.
+    pub scope_records: usize,
+    /// `green`, `red`, or `unknown`: red when a stored value is stale or a body misses its
+    /// record, otherwise unknown when a record could not be judged, otherwise green.
+    pub status: &'static str,
+    /// The contact tolerance the comparisons used, reported with every result.
+    pub tolerance_mm: f64,
+    /// Per-rule counts over the whole scope.
+    pub counts: BTreeMap<&'static str, RuleCounts>,
+    /// The records whose stored value is the one their rule derives.
+    pub recomputed: usize,
+    /// The records whose rule derives another value.
+    pub stale: usize,
+    /// The records whose rule does not answer.
+    pub unjudged: usize,
+    /// Every record of the scope, in record order, in one bucket.
+    pub records: Vec<RecordCoverage>,
+    /// What the audit does not cover.
+    pub limitations: String,
+    /// The total number of findings, before pagination.
+    pub findings_total: usize,
+    /// One page of findings.
+    pub findings: Vec<Finding>,
+}
+
+/// The scope of a check: every element of the model, or the subtree of one element — the
+/// element itself, or its assembly, and that assembly's parts — in element-id order.
+fn scope_of(inspection: &Inspection, element: Option<ElementId>) -> Run<Vec<ElementId>> {
+    let meta = &inspection.elements;
+    Ok(match element {
+        None => meta.keys().copied().collect(),
+        Some(target) => {
+            if !meta.contains_key(&target) {
+                return Err(Refusal::new(
+                    ErrorCode::NotFound,
+                    "the checked revision has no such element",
+                ));
+            }
+            let root = meta.get(&target).and_then(|m| m.part_of).unwrap_or(target);
+            meta.iter()
+                .filter(|(id, m)| **id == root || m.part_of == Some(root))
+                .map(|(id, _)| *id)
+                .collect()
+        }
+    })
+}
+
+/// The world body of one part of the checked revision; a body the kernel cannot place is
+/// `None`.
+fn body_of(inspection: &Inspection, id: &ElementId, plate: bool) -> Option<ElementBody> {
+    if plate {
+        inspection
+            .plates
+            .iter()
+            .find(|r| r.authored.id == *id)
+            .and_then(|r| ElementBody::of_plate(r).ok())
+    } else {
+        inspection
+            .members
+            .iter()
+            .find(|r| r.authored.id == *id)
+            .and_then(|r| ElementBody::of_member(r).ok())
+    }
+}
+
+/// The per-rule counts of the findings, one entry for each supported rule.
+fn rule_counts(rules: &[&'static str], findings: &[Finding]) -> BTreeMap<&'static str, RuleCounts> {
+    let mut counts: BTreeMap<&'static str, RuleCounts> =
+        rules.iter().map(|r| (*r, RuleCounts::default())).collect();
+    for finding in findings {
+        if let Some(entry) = counts.get_mut(finding.rule) {
+            if finding.status == "fail" {
+                entry.fail += 1;
+            } else {
+                entry.unknown += 1;
+            }
+        }
+    }
+    counts
+}
+
+/// `red` when a finding fails, otherwise `unknown` when a finding or `unknown_elements` stays
+/// undecided, otherwise `green`.
+fn status_of(findings: &[Finding], unknown_elements: usize) -> &'static str {
+    if findings.iter().any(|f| f.status == "fail") {
+        "red"
+    } else if unknown_elements > 0 || findings.iter().any(|f| f.status == "unknown") {
+        "unknown"
+    } else {
+        "green"
+    }
+}
+
 /// The limitations paragraph of the supported set, stating what the run
 /// covered and the applicability of the connectivity rules: with no joint
 /// intent they are not applicable for any element — an established absence
@@ -240,24 +374,7 @@ pub fn check_model(
 ) -> Run<CheckReport> {
     let revision_id = inspection.revision.revision_id.clone();
     let meta = &inspection.elements;
-    // The scope: every element of the model, or the subtree of one element —
-    // the element itself, or its assembly, and that assembly's parts.
-    let scope: Vec<ElementId> = match element {
-        None => meta.keys().copied().collect(),
-        Some(target) => {
-            if !meta.contains_key(&target) {
-                return Err(Refusal::new(
-                    ErrorCode::NotFound,
-                    "the checked revision has no such element",
-                ));
-            }
-            let root = meta.get(&target).and_then(|m| m.part_of).unwrap_or(target);
-            meta.iter()
-                .filter(|(id, m)| **id == root || m.part_of == Some(root))
-                .map(|(id, _)| *id)
-                .collect()
-        }
-    };
+    let scope = scope_of(inspection, element)?;
     let in_scope = |id: &ElementId| scope.binary_search(id).is_ok();
     let scope_elements = scope.len();
 
@@ -305,18 +422,7 @@ pub fn check_model(
             continue;
         }
         // The world body; a body the kernel cannot place stays explicit.
-        let body = match *kind {
-            "plate" => inspection
-                .plates
-                .iter()
-                .find(|r| r.authored.id == *id)
-                .and_then(|r| ElementBody::of_plate(r).ok()),
-            _ => inspection
-                .members
-                .iter()
-                .find(|r| r.authored.id == *id)
-                .and_then(|r| ElementBody::of_member(r).ok()),
-        };
+        let body = body_of(inspection, id, *kind == "plate");
         let Some(body) = body else {
             covered.insert(*id);
             coverage.push(Coverage {
@@ -650,26 +756,8 @@ pub fn check_model(
     coverage.sort_by_key(|row| row.id);
 
     // The rule counts over the whole scope, and the overall status.
-    let mut counts: BTreeMap<&'static str, RuleCounts> =
-        RULES.iter().map(|r| (*r, RuleCounts::default())).collect();
-    for finding in &findings {
-        if let Some(entry) = counts.get_mut(finding.rule) {
-            if finding.status == "fail" {
-                entry.fail += 1;
-            } else {
-                entry.unknown += 1;
-            }
-        }
-    }
-    let any_fail = findings.iter().any(|f| f.status == "fail");
-    let any_unknown = findings.iter().any(|f| f.status == "unknown");
-    let status = if any_fail {
-        "red"
-    } else if any_unknown || unknown_elements > 0 {
-        "unknown"
-    } else {
-        "green"
-    };
+    let counts = rule_counts(&RULES, &findings);
+    let status = status_of(&findings, unknown_elements);
     let findings_total = findings.len();
     let page = findings
         .into_iter()
@@ -693,6 +781,162 @@ pub fn check_model(
         findings_total,
         findings: page,
     })
+}
+
+/// The limitations paragraph of the audit: what it ran, what it leaves to `check-model`, and
+/// what it cannot list.
+fn audit_limitations(scope_records: usize) -> String {
+    let records = if scope_records == 0 {
+        "no derived requirement is in the scope, so nothing was recomputed or judged"
+    } else {
+        "each of them was recomputed by its recorded rule over its recorded inputs and judged \
+         on its target's final evaluated body"
+    };
+    format!(
+        "the audit covers the recorded derived requirements of the scope; {records}; no clash, \
+         completeness, connectivity or corner-cut rule runs here, which check-model gives; a \
+         dimension with no record is not listed; a stale value is reported and never replaced; \
+         the audit detects, it does not block export or publication, and a green audit is not a \
+         structural design approval"
+    )
+}
+
+/// Audits the recorded calculations of one identified revision (`check-calculations`, issue 858,
+/// contract section 15.6). Every recorded derived requirement of the scope is computed again by
+/// its recorded rule over its recorded inputs, and its value is judged on the target's final
+/// evaluated body as [`check_model`] judges it. No other rule runs. `element`, `offset` and
+/// `limit` mean what they mean there.
+pub fn check_calculations(
+    inspection: &Inspection,
+    inputs: &check::RecordedInputs,
+    element: Option<ElementId>,
+    offset: usize,
+    limit: usize,
+) -> Run<CalculationReport> {
+    let revision_id = inspection.revision.revision_id.clone();
+    let scope = scope_of(inspection, element)?;
+    let model_elements: Vec<ElementId> = inspection.elements.keys().copied().collect();
+    let judged = |requirement: &check::DerivedRequirement| {
+        check::judged(&requirement.target, &scope, &model_elements)
+    };
+    // The world bodies of the audited records' targets, for the measures of the derived rule. A
+    // deactivated target has none, and its records stay unknown, as under `check_model`.
+    let targets: std::collections::BTreeSet<ElementId> = inputs
+        .derived
+        .iter()
+        .filter(|(_, requirement)| judged(requirement))
+        .map(|(_, requirement)| requirement.target)
+        .collect();
+    let deactivated = |id: &ElementId| {
+        inspection
+            .elements
+            .get(id)
+            .is_some_and(|meta| meta.deactivated)
+    };
+    let bodies: Vec<ElementBody> = targets
+        .iter()
+        .filter(|target| !deactivated(target))
+        .filter_map(|target| {
+            body_of(inspection, target, true).or_else(|| body_of(inspection, target, false))
+        })
+        .collect();
+    // What the rule derives now, then what the body measures against it. A finding about a
+    // stored value (`DERIVED_VALUE_STALE`) names the target and then its record, which places
+    // that record in one bucket below. A `DERIVED_MISMATCH` finding is the derived rule's own,
+    // as under `check_model`: the target alone, with the record in its basis.
+    let mut findings: Vec<Finding> = check::stored_value_findings(inputs, &scope, &model_elements)
+        .into_iter()
+        .map(|finding| audited_finding(finding, inspection))
+        .collect();
+    findings.extend(
+        check::derived_findings(
+            inputs,
+            &bodies,
+            &scope,
+            &model_elements,
+            CONTACT_TOLERANCE_MM,
+        )
+        .into_iter()
+        .map(|finding| recorded_finding(finding, inspection)),
+    );
+    let buckets: BTreeMap<ElementId, RecordBucket> = findings
+        .iter()
+        .filter(|finding| finding.rule == "DERIVED_VALUE_STALE")
+        .filter_map(|finding| {
+            let bucket = if finding.status == "fail" {
+                RecordBucket::Stale
+            } else {
+                RecordBucket::Unjudged(finding.missing_inputs.first().copied()?)
+            };
+            Some((finding.elements.last()?.0, bucket))
+        })
+        .collect();
+    let records: Vec<RecordCoverage> = inputs
+        .derived
+        .iter()
+        .filter(|(_, requirement)| judged(requirement))
+        .map(|(record, requirement)| RecordCoverage {
+            id: *record,
+            target: requirement.target,
+            bucket: buckets
+                .get(record)
+                .copied()
+                .unwrap_or(RecordBucket::Recomputed),
+        })
+        .collect();
+    let stale = records
+        .iter()
+        .filter(|row| row.bucket == RecordBucket::Stale)
+        .count();
+    let unjudged = records
+        .iter()
+        .filter(|row| matches!(row.bucket, RecordBucket::Unjudged(_)))
+        .count();
+    let scope_records = records.len();
+    let status = status_of(&findings, 0);
+    let counts = rule_counts(&CALCULATION_RULES, &findings);
+    let findings_total = findings.len();
+    let page = findings
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .collect::<Vec<_>>();
+    Ok(CalculationReport {
+        revision_id,
+        scope_mode: if element.is_some() {
+            "element_subtree"
+        } else {
+            "model"
+        },
+        scope_element: element,
+        scope_records,
+        status,
+        tolerance_mm: CONTACT_TOLERANCE_MM,
+        counts,
+        recomputed: scope_records - stale - unjudged,
+        stale,
+        unjudged,
+        records,
+        limitations: audit_limitations(scope_records),
+        findings_total,
+        findings: page,
+    })
+}
+
+/// A finding about a stored value as the report carries it: an element the checked revision
+/// names by a label keeps it, so the record shows its own beside its target.
+fn audited_finding(finding: check::ConnectivityFinding, inspection: &Inspection) -> Finding {
+    let mut finding = recorded_finding(finding, inspection);
+    for (id, name) in &mut finding.elements {
+        if let Some(label) = inspection
+            .elements
+            .get(id)
+            .and_then(|meta| meta.name.clone())
+        {
+            *name = label;
+        }
+    }
+    finding
 }
 
 /// The PART_CLASH finding of one decided pair: the serial walk pushed it right
@@ -972,5 +1216,25 @@ mod tests {
             one.contains("the derived rule ran over 1 recorded requirement"),
             "{one}"
         );
+    }
+
+    #[test]
+    fn the_audit_counts_two_rules_and_names_what_it_leaves_to_check_model() {
+        assert_eq!(
+            CALCULATION_RULES,
+            ["DERIVED_VALUE_STALE", "DERIVED_MISMATCH"]
+        );
+        let empty = audit_limitations(0);
+        assert!(
+            empty.contains("no derived requirement is in the scope"),
+            "{empty}"
+        );
+        let some = audit_limitations(4);
+        for part in [
+            "no clash, completeness, connectivity or corner-cut rule runs here",
+            "a dimension with no record is not listed",
+        ] {
+            assert!(some.contains(part), "{part} is missing from {some}");
+        }
     }
 }

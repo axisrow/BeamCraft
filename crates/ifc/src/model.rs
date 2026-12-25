@@ -4,9 +4,10 @@
 //! The plain input of the writer (E01 section 15.2, item `model`).
 //!
 //! The caller resolves everything: placement vectors, mesh points and triangles, quantities with
-//! their freshness, names, digests, declared values and levels. The writer derives no geometry,
-//! calls no kernel and reads no store. Lists must already be in the contract order: elements by
-//! ascending [`ElementId`](beamcraft_model::id::ElementId), levels by ascending id and materials
+//! their freshness, names, digests, declared values and levels, and the profile definition and
+//! position of a member's section solid. The writer derives no geometry, calls no kernel and
+//! reads no store. Lists must already be in the contract order: elements by ascending
+//! [`ElementId`](beamcraft_model::id::ElementId), levels by ascending id, materials and profiles
 //! by ascending digest; the writer checks this and refuses an input that is not.
 
 use beamcraft_model::digest::ContentDigest;
@@ -208,6 +209,74 @@ impl Declared {
     }
 }
 
+/// The geometry of a profile definition that a section solid sweeps (E01 section 6.5). An
+/// I-shape, a rectangle and a circular hollow are the parametric definitions of the schema;
+/// every other section is its outline in the profile plane, centred on its bounding box.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ProfileShape {
+    /// `IfcIShapeProfileDef`: `OverallWidth`, `OverallDepth`, `WebThickness`,
+    /// `FlangeThickness` and `FilletRadius`, in millimetres. The flange edge radius and the
+    /// flange slope are zero.
+    IShape {
+        /// Overall width, the X extent.
+        b_mm: f64,
+        /// Overall depth, the Y extent.
+        h_mm: f64,
+        /// Web thickness.
+        tw_mm: f64,
+        /// Flange thickness.
+        tf_mm: f64,
+        /// Root fillet radius; zero for sharp corners.
+        r_mm: f64,
+    },
+    /// `IfcRectangleProfileDef`: `XDim` and `YDim`, in millimetres.
+    Rectangle {
+        /// The X extent.
+        width_mm: f64,
+        /// The Y extent.
+        height_mm: f64,
+    },
+    /// `IfcCircleHollowProfileDef`: `Radius` and `WallThickness`, in millimetres.
+    CircleHollow {
+        /// Radius of the outer circle.
+        radius_mm: f64,
+        /// Wall thickness.
+        wall_mm: f64,
+    },
+    /// `IfcArbitraryClosedProfileDef`, or `IfcArbitraryProfileDefWithVoids` over its cavities:
+    /// closed contours in the profile plane, in millimetres.
+    Outline {
+        /// The outer contour.
+        outer_mm: Vec<[f64; 2]>,
+        /// The cavities.
+        cavities_mm: Vec<Vec<[f64; 2]>>,
+    },
+}
+
+/// A pinned profile definition that at least one section solid of the file sweeps (E01
+/// section 6.5). One definition is written per distinct digest.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProfileData {
+    /// Full content digest of the definition.
+    pub digest: ContentDigest,
+    /// `ProfileName`: the declared designation.
+    pub designation: Option<String>,
+    /// The geometry.
+    pub shape: ProfileShape,
+}
+
+/// The section solid of one member (E01 section 6.5): its profile swept along the local Z of
+/// the position. The solid is the section over the whole axis, before every cut, hole and
+/// chamfer; the tessellation carries those.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SectionSolid {
+    /// The `Position` of the `IfcExtrudedAreaSolid` in element coordinates: the origin is the
+    /// start of the axis, `axis` the member's own +Z and `ref_direction` its rolled +X.
+    pub position: Pose,
+    /// `Depth` in millimetres: the axis length.
+    pub depth_mm: f64,
+}
+
 /// One exported element, with every value resolved.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ElementData {
@@ -227,6 +296,9 @@ pub struct ElementData {
     pub pose: Option<Pose>,
     /// The mesh, when the element has a usable one. Requires `pose`.
     pub mesh: Option<Mesh>,
+    /// The section solid of a member whose straight frame and profile resolve (E01 section
+    /// 6.5). Requires `pose`, `mesh` and a `profile` the file carries.
+    pub section: Option<SectionSolid>,
     /// The level it belongs to.
     pub level: Option<Uuid7>,
     /// The pinned material definition.
@@ -280,6 +352,8 @@ pub struct ExportModel {
     pub levels: Vec<LevelData>,
     /// Materials by ascending digest.
     pub materials: Vec<MaterialData>,
+    /// Profile definitions swept by at least one element's section solid, by ascending digest.
+    pub profiles: Vec<ProfileData>,
     /// Elements by ascending ElementId.
     pub elements: Vec<ElementData>,
 }

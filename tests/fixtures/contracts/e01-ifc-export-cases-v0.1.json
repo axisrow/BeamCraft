@@ -1,7 +1,7 @@
 {
  "artifact_version": 1,
  "contract_version": "0.1.0",
- "status": "draft, not frozen; owner decisions Q-1 to Q-13 of 2026-10-17 applied",
+ "status": "draft, not frozen; owner decisions Q-1 to Q-13 of 2026-10-17 applied; amended 2026-12-25 for the section solid of a member (contract section 6.5)",
  "role": "original logical acceptance descriptions for the E01 IFC export contract; not an exporter, IFC file or USD fixture",
  "contract": "e01-ifc-export-v0.1.md",
  "f04_contract": "f04-model-and-commands-v0.1.md",
@@ -223,7 +223,7 @@
    "rule_id": "IFCX-GEO-001",
    "severity": "mapping",
    "f04_code": "-",
-   "text": "Every element with usable geometry has exactly one shape representation, identifier Body, type Tessellation, with exactly one IfcTriangulatedFaceSet item and nothing else (owner decision Q-2)."
+   "text": "Every element with usable geometry has one shape representation of identifier Body, type Tessellation, with exactly one IfcTriangulatedFaceSet item and nothing else (owner decision Q-2). A member with a section solid has that one representation more, and only that (IFCX-SEC-001)."
   },
   {
    "rule_id": "IFCX-GEO-002",
@@ -259,13 +259,61 @@
    "rule_id": "IFCX-GEO-007",
    "severity": "mapping",
    "f04_code": "-",
-   "text": "Holes are part of the mesh. No profile, extrusion, boolean, opening or void entity is written, and no authored parameter other than those in BeamCraft_Element and BeamCraft_Declared (section 9)."
+   "text": "Holes are part of the mesh. No boolean, opening or void entity is written, and no authored parameter is written other than those in BeamCraft_Element and BeamCraft_Declared (section 9) and, since the amendment of 2026-12-25, the profile definition and extrusion of a member's section solid (IFCX-SEC-001)."
   },
   {
    "rule_id": "IFCX-GEO-008",
    "severity": "mapping",
    "f04_code": "-",
    "text": "The volume of the exported face set, recomputed from the file by the divergence sum, equals the published volume within the bound of section 6.4."
+  },
+  {
+   "rule_id": "IFCX-SEC-001",
+   "severity": "mapping",
+   "f04_code": "-",
+   "text": "A beam or column with a straight axis, a default section placement and a profile definition carries a second shape representation, identifier Section, type SweptSolid, with one IfcExtrudedAreaSolid item: its section over the whole axis (section 6.5)."
+  },
+  {
+   "rule_id": "IFCX-SEC-002",
+   "severity": "mapping",
+   "f04_code": "-",
+   "text": "The Section representation stands before the Body representation of the same product and never takes the identifier Body, so the body a consumer reads stays the tessellation of IFCX-GEO-001."
+  },
+  {
+   "rule_id": "IFCX-SEC-003",
+   "severity": "mapping",
+   "f04_code": "-",
+   "text": "The solid's Position is the kernel's member frame in element coordinates: Location the start of the axis, Axis the axis direction, RefDirection the rolled section's +X. ExtrudedDirection is (0, 0, 1), one instance per file; Depth is the axis length in millimetres before any end offset."
+  },
+  {
+   "rule_id": "IFCX-SEC-004",
+   "severity": "warning",
+   "f04_code": "-",
+   "text": "A member with a section placement or end offsets, without a straight axis, or whose profile definition has no IFC profile definition gets no section solid and is listed with IFC_SECTION_OMITTED, which is never fatal. A member with operations keeps the solid of its section before every operation and lists fabrication among its omissions."
+  },
+  {
+   "rule_id": "IFCX-SEC-005",
+   "severity": "mapping",
+   "f04_code": "-",
+   "text": "One profile definition per distinct digest that at least one section solid sweeps, in ascending digest order: the I-shape, the circular hollow and the rectangle as the parametric definitions of section 6.5 with Position unset; every other family and a custom outline as IfcPolyline curves through the points of the kernel's detailed outline, each closed by its first point repeated last. ProfileType is AREA; ProfileName is the designation, cut at 255 characters like every label."
+  },
+  {
+   "rule_id": "IFCX-SEC-006",
+   "severity": "error",
+   "f04_code": "INVALID_ARGUMENT",
+   "text": "A profile definition with a dimension that is not finite and positive, a negative fillet radius or a contour of fewer than three finite points, and a section depth that is not finite and positive, refuse the export before the first byte."
+  },
+  {
+   "rule_id": "IFCX-SEC-007",
+   "severity": "error",
+   "f04_code": "INTEGRITY_ERROR",
+   "text": "Profile definitions not in strictly ascending digest order, and a section solid whose element has no placement or no mesh or that names a profile definition the file does not carry, refuse the export before the first byte."
+  },
+  {
+   "rule_id": "IFCX-SEC-008",
+   "severity": "mapping",
+   "f04_code": "-",
+   "text": "import-ifc reads a written member back from its section solid with the same profile by designation, the same axis and its roll in the placement; where no catalogue row answers for the designation, the outline returns as a custom section of the same points."
   },
   {
    "rule_id": "IFCX-MAT-001",
@@ -660,10 +708,10 @@
   }
  ],
  "case_counts": {
-  "logical_cases": 106,
-  "positive": 52,
-  "negative": 54,
-  "rules": 79
+  "logical_cases": 110,
+  "positive": 53,
+  "negative": 57,
+  "rules": 87
  },
  "cases": [
   {
@@ -2907,10 +2955,13 @@
   },
   {
    "case_id": "E01-POS-41",
-   "title": "No profile, extrusion, boolean, opening or second representation in any element",
+   "title": "No boolean, opening, void or second body in any element; the two members carry their section solid over one profile definition",
    "rules": [
     "IFCX-GEO-007",
-    "IFCX-GEO-001"
+    "IFCX-GEO-001",
+    "IFCX-SEC-001",
+    "IFCX-SEC-002",
+    "IFCX-SEC-005"
    ],
    "polarity": "positive",
    "given": {
@@ -3100,8 +3151,8 @@
    },
    "expected": {
     "entities_of_type": {
-     "IfcExtrudedAreaSolid": 0,
-     "IfcRectangleProfileDef": 0,
+     "IfcExtrudedAreaSolid": 2,
+     "IfcRectangleProfileDef": 1,
      "IfcArbitraryClosedProfileDef": 0,
      "IfcArbitraryProfileDefWithVoids": 0,
      "IfcBooleanResult": 0,
@@ -3110,7 +3161,13 @@
      "IfcPolygonalFaceSet": 0,
      "IfcFacetedBrep": 0
     },
-    "shape_representations_per_element": 1
+    "shape_representations_per_element": {
+     "plate": 1,
+     "beam": 2,
+     "column": 2
+    },
+    "member_representations": "Section, SweptSolid, one IfcExtrudedAreaSolid of the rectangle over the axis length; then Body, Tessellation",
+    "note": "The beam and the column pin one rectangle definition, so the file carries one IfcRectangleProfileDef. Amended 2026-12-25 (contract section 6.5): before it this case expected no profile definition, no solid and one representation per element."
    }
   },
   {
@@ -5730,6 +5787,90 @@
     "primary_code": "INTEGRITY_ERROR",
     "file_written": false
    }
+  },
+  {
+   "case_id": "E01-POS-53",
+   "title": "The section solid of a rolled member sits in the kernel's member frame",
+   "rules": [
+    "IFCX-SEC-003"
+   ],
+   "polarity": "positive",
+   "given": {
+    "elements": "a beam over an asymmetric section with roll_rad 0.5, horizontal; and the same beam along a vertical axis",
+    "options": "contract_version 0.1.0, schema IFC4, format step, strict false"
+   },
+   "action": {
+    "type": "export_ifc"
+   },
+   "expected": {
+    "Position": "an IfcAxis2Placement3D in element coordinates: Location the axis start, Axis the axis direction, RefDirection the rolled section +X, the frame the kernel builds for the member",
+    "ExtrudedDirection": "(0, 0, 1)",
+    "Depth": "the axis length in millimetres"
+   }
+  },
+  {
+   "case_id": "E01-NEG-55",
+   "title": "A member with a section placement and a curved beam get no section solid; a cut member keeps its uncut one",
+   "rules": [
+    "IFCX-SEC-004"
+   ],
+   "polarity": "negative",
+   "given": {
+    "elements": "three beams with usable geometry: one whose section placement is not the default, one cut by a plane, one curved",
+    "options": "contract_version 0.1.0, schema IFC4, format step"
+   },
+   "action": {
+    "type": "export_ifc"
+   },
+   "expected": {
+    "status": "ok_with_losses",
+    "section_solid": "absent for the placed member and for the curved beam; present for the cut member, as its section over the whole axis",
+    "findings": "IFC_SECTION_OMITTED, a warning without an F04 code, for the placed member and for the curved beam",
+    "omissions": "fabrication for the cut member",
+    "strict": "not refused in strict mode either"
+   }
+  },
+  {
+   "case_id": "E01-NEG-56",
+   "title": "A profile definition or a section depth the writer cannot write refuses before the first byte",
+   "rules": [
+    "IFCX-SEC-006"
+   ],
+   "polarity": "negative",
+   "given": {
+    "model": "one at a time: a profile definition with a dimension that is not finite and positive; one with a contour of two points; a section solid whose depth is zero",
+    "options": "contract_version 0.1.0, schema IFC4, format step"
+   },
+   "action": {
+    "type": "write_ifc"
+   },
+   "expected": {
+    "status": "failed",
+    "primary_code": "INVALID_ARGUMENT",
+    "bytes_written": 0
+   },
+   "needs": "a model handed to the writer directly; the adapter builds none of these from a store"
+  },
+  {
+   "case_id": "E01-NEG-57",
+   "title": "A section solid that contradicts the model refuses before the first byte",
+   "rules": [
+    "IFCX-SEC-007"
+   ],
+   "polarity": "negative",
+   "given": {
+    "model": "one at a time: a section solid on an element without its mesh; a section solid naming a profile definition the model does not carry; profile definitions out of digest order",
+    "options": "contract_version 0.1.0, schema IFC4, format step"
+   },
+   "action": {
+    "type": "write_ifc"
+   },
+   "expected": {
+    "status": "failed",
+    "primary_code": "INTEGRITY_ERROR",
+    "bytes_written": 0
+   },
+   "needs": "a model handed to the writer directly; the adapter builds none of these from a store"
   }
  ]
 }

@@ -28,8 +28,11 @@
 //! The recorded-input rules live here too: the connectivity rules, the corner-cut rules and
 //! the derived rule over the recorded derived requirements (contract section 15.5), which
 //! judges what a target's final evaluated body measures — its extent along a world axis, or
-//! a point of it — against the value a recorded calculator rule derived.
+//! a point of it — against the value a recorded calculator rule derived. The audit of those
+//! records (contract section 15.6) runs each recorded rule over its recorded inputs again and
+//! reports a stored value that is no longer the rule's own.
 
+use crate::engine::calc::{self, Audited, Derived, RECORDED_VALUE_MM};
 use crate::engine::committed::{MemberRecord, PlateRecord};
 use crate::engine::transform::placement_to_world;
 use crate::kernel::section::detailed_sagitta_bound;
@@ -38,6 +41,7 @@ use beamcraft_kernel::contact::{self, ContactError, Relation};
 use beamcraft_kernel::topology::Limits;
 use beamcraft_kernel::trimesh::TriMesh;
 use beamcraft_model::command::Placement;
+use beamcraft_model::error::ErrorCode;
 use beamcraft_model::id::ElementId;
 use std::collections::BTreeMap;
 
@@ -1398,8 +1402,20 @@ fn body_point(
 }
 
 /// What a finding of the derived rule rests on (contract section 6): the requirement's id,
-/// the calculator rule, its inputs and where they were read from, and the identity of the
-/// measurement.
+/// the calculator rule, its inputs and where they were read from.
+fn derivation_origin(record: &ElementId, requirement: &DerivedRequirement) -> String {
+    format!(
+        "recorded derived requirement {record} (contract 15.5): calc rule {}, result {}, from {}; \
+         read from: {}",
+        requirement.rule,
+        requirement.result,
+        requirement.inputs.join("; "),
+        requirement.read_from
+    )
+}
+
+/// What a finding of the derived rule rests on (contract section 6): the derivation, and the
+/// identity of the measurement.
 fn derivation_basis(record: &ElementId, requirement: &DerivedRequirement) -> String {
     let measured_as = match requirement.measure {
         DerivedMeasure::Extent { axis, .. } => {
@@ -1408,13 +1424,16 @@ fn derivation_basis(record: &ElementId, requirement: &DerivedRequirement) -> Str
         DerivedMeasure::Point { of, .. } => measured_as(of).to_owned(),
     };
     format!(
-        "recorded derived requirement {record} (contract 15.5): calc rule {}, result {}, from {}; \
-         read from: {}; measured as {measured_as}",
-        requirement.rule,
-        requirement.result,
-        requirement.inputs.join("; "),
-        requirement.read_from
+        "{}; measured as {measured_as}",
+        derivation_origin(record, requirement)
     )
+}
+
+/// Whether a recorded requirement's target is judged by a check of this scope: a target inside
+/// the scope, and one the model does not carry at all, which is itself a finding. A target the
+/// model carries and a subtree check omits is outside the checked scope.
+pub fn judged(target: &ElementId, scope: &[ElementId], model_elements: &[ElementId]) -> bool {
+    scope.binary_search(target).is_ok() || model_elements.binary_search(target).is_err()
 }
 
 /// What a point measure reads of the body, as a finding names it.
@@ -1467,9 +1486,7 @@ pub fn derived_findings(
         let elements = vec![requirement.target];
         let basis = derivation_basis(record, requirement);
         let Some(body) = checked.get(&requirement.target).copied() else {
-            if scope.binary_search(&requirement.target).is_ok()
-                || model_elements.binary_search(&requirement.target).is_err()
-            {
+            if judged(&requirement.target, scope, model_elements) {
                 findings.push(ConnectivityFinding {
                     rule: "DERIVED_MISMATCH",
                     status: "unknown",
@@ -1650,6 +1667,139 @@ fn required_bound(required_mm: f64, tolerance_mm: f64) -> NamedBound {
         tolerance_mm,
         source: "derived",
     }
+}
+
+/// Why a recorded derivation is unjudged, as its finding names it: the rule is no longer pinned.
+const RULE_UNPINNED: &str = "rule_unpinned";
+/// Why a recorded derivation is unjudged, as its finding names it: the rule refuses the recorded
+/// inputs or the result now.
+const RULE_REFUSED: &str = "rule_refused";
+
+/// A derived value as the message of a finding shows it: a length in millimetres, or a point.
+fn shown(value: Derived) -> String {
+    match value {
+        Derived::Length(mm) => format!("{} mm", microns(mm)),
+        Derived::Point(point) => place(point),
+    }
+}
+
+/// The audit of the stored values (contract section 15.6, `check-calculations`). The
+/// calculator runs every recorded rule of the scope over its recorded inputs again, as
+/// `record-create` did before the value was stored. A stored value that is the rule's own is no
+/// finding. One that is not — moved by hand, or left behind by a rule that changed — is one
+/// `DERIVED_VALUE_STALE` finding with the rule, the inputs and both values. A rule that does not
+/// answer the record, because it is no longer pinned or refuses the record now, is `unknown`
+/// with what is missing named: never green, never a wrong red. Only the value is audited here;
+/// what the target's body measures against it is [`derived_findings`], whose findings are not
+/// this function's. Every finding of this audit names the target and then its record.
+pub fn stored_value_findings(
+    inputs: &RecordedInputs,
+    scope: &[ElementId],
+    model_elements: &[ElementId],
+) -> Vec<ConnectivityFinding> {
+    inputs
+        .derived
+        .iter()
+        .filter(|(_, requirement)| judged(&requirement.target, scope, model_elements))
+        .filter_map(|(record, requirement)| derivation_audit(record, requirement))
+        .collect()
+}
+
+/// The audit of one recorded derivation, and nothing when the stored value is the rule's own.
+fn derivation_audit(
+    record: &ElementId,
+    requirement: &DerivedRequirement,
+) -> Option<ConnectivityFinding> {
+    let recorded = match requirement.measure {
+        DerivedMeasure::Extent { required_mm, .. } => Derived::Length(required_mm),
+        DerivedMeasure::Point { required, .. } => Derived::Point(required),
+    };
+    let (derived, unanswered) = match calc::audited(
+        &requirement.rule,
+        &requirement.inputs,
+        &requirement.result,
+        recorded,
+    ) {
+        Audited::Current => return None,
+        Audited::Stale(derived) => (derived, None),
+        Audited::Unanswered(refused) => (recorded, Some(refused)),
+    };
+    let (rule, result) = (requirement.rule.as_str(), requirement.result.as_str());
+    let origin = derivation_origin(record, requirement);
+    let Some(refused) = unanswered else {
+        // The measurement is what the rule derives now: the derived size against the recorded
+        // one, or the distance between the two points. Values of two forms are named by the
+        // message alone.
+        let gap = match (derived, recorded) {
+            (Derived::Point(a), Derived::Point(b)) => Some(distance(a, b)),
+            _ => None,
+        };
+        let message = match gap {
+            Some(gap) => format!(
+                "the stored point {} is not the point {} that rule {rule} derives for {result} \
+                 from the recorded inputs: {} mm apart",
+                shown(recorded),
+                shown(derived),
+                microns(gap)
+            ),
+            None => format!(
+                "the stored value {} is not the one rule {rule} derives for {result} from the \
+                 recorded inputs, {}",
+                shown(recorded),
+                shown(derived)
+            ),
+        };
+        let size = match (derived, recorded) {
+            (Derived::Length(derived), Derived::Length(recorded)) => {
+                (Some(derived), Some(recorded))
+            }
+            _ => (None, None),
+        };
+        return Some(ConnectivityFinding {
+            rule: "DERIVED_VALUE_STALE",
+            status: "fail",
+            elements: vec![requirement.target, *record],
+            message,
+            basis: format!("{origin}; recomputed by the recorded rule over the recorded inputs"),
+            measured_mm: size.0.or(gap),
+            required_mm: size.1.or(gap.map(|_| 0.0)),
+            tolerance_mm: Some(RECORDED_VALUE_MM),
+            bounds: Vec::new(),
+            mesh_bound_mm: None,
+            delta_mm: None,
+            missing_inputs: Vec::new(),
+        });
+    };
+    let missing = if refused.missing_inputs.is_empty() {
+        String::new()
+    } else {
+        format!("; missing: {}", refused.missing_inputs.join("; "))
+    };
+    Some(ConnectivityFinding {
+        rule: "DERIVED_VALUE_STALE",
+        status: "unknown",
+        elements: vec![requirement.target, *record],
+        message: format!(
+            "rule {rule} does not derive the recorded value {} for {result} now: {}{missing}",
+            shown(recorded),
+            refused.message
+        ),
+        basis: format!("{origin}; not recomputed: the recorded rule did not answer"),
+        measured_mm: None,
+        required_mm: match recorded {
+            Derived::Length(mm) => Some(mm),
+            Derived::Point(_) => Some(0.0),
+        },
+        tolerance_mm: None,
+        bounds: Vec::new(),
+        mesh_bound_mm: None,
+        delta_mm: None,
+        missing_inputs: vec![if refused.code == ErrorCode::NotFound {
+            RULE_UNPINNED
+        } else {
+            RULE_REFUSED
+        }],
+    })
 }
 
 /// One finding of the corner-cut rules: the shared finding shape plus the derived
@@ -3832,6 +3982,211 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    // The audit of the recorded derivations (contract section 15.6).
+
+    /// The recorded requirements of the audit, judged over a scope of the ids `scope` and a
+    /// model of the ids `model`.
+    fn audited(inputs: RecordedInputs, scope: &[u8], model: &[u8]) -> Vec<ConnectivityFinding> {
+        let ids = |ns: &[u8]| ns.iter().map(|n| id(*n)).collect::<Vec<_>>();
+        stored_value_findings(&inputs, &ids(scope), &ids(model))
+    }
+
+    #[test]
+    fn a_stored_size_the_rule_does_not_derive_is_one_stale_finding_with_both_values() {
+        // The plate-outline rule derives 1000 from the recorded inputs; the record carries 140.
+        let stale = derived_inputs(vec![(0xf0, 1, ExtentAxis::X, 140.0, 1.0)]);
+        let findings = audited(stale, &[1], &[1]);
+        assert_eq!(findings.len(), 1);
+        let finding = &findings[0];
+        assert_eq!(
+            (finding.rule, finding.status),
+            ("DERIVED_VALUE_STALE", "fail")
+        );
+        // The target, then the record.
+        assert_eq!(finding.elements, vec![id(1), id(0xf0)]);
+        assert_eq!(
+            (
+                finding.measured_mm,
+                finding.required_mm,
+                finding.tolerance_mm
+            ),
+            (Some(1000.0), Some(140.0), Some(RECORDED_VALUE_MM))
+        );
+        assert_eq!((finding.mesh_bound_mm, finding.delta_mm), (None, None));
+        assert!(finding.missing_inputs.is_empty());
+        // The finding names both values, and the rule, the inputs and where they were read from.
+        for part in [
+            "140 mm",
+            "1000 mm",
+            "plate-outline",
+            "length_mm",
+            "edge_along=50; edge_across=250; pitch=300; count=4",
+            "read from: the synthetic plate",
+            &id(0xf0).to_string(),
+        ] {
+            assert!(
+                finding.message.contains(part) || finding.basis.contains(part),
+                "{part} is missing from {:?}",
+                finding
+            );
+        }
+        // The rule's own value is no finding: the record is recomputed.
+        let own = derived_inputs(vec![(0xf0, 1, ExtentAxis::X, 1000.0, 1.0)]);
+        assert!(audited(own, &[1], &[1]).is_empty());
+        // A record of the other form is not the rule's answer either: both values are named.
+        let (_, requirement) = derived(0xf0, 1, ExtentAxis::X, 1000.0, 1.0);
+        let other = RecordedInputs {
+            derived: vec![(
+                id(0xf0),
+                DerivedRequirement {
+                    measure: DerivedMeasure::Point {
+                        of: PointOf::Top,
+                        required: [1000.0, 0.0, 0.0],
+                    },
+                    ..requirement
+                },
+            )],
+            ..RecordedInputs::default()
+        };
+        let findings = audited(other, &[1], &[1]);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(
+            (findings[0].status, findings[0].measured_mm),
+            ("fail", None)
+        );
+        assert_eq!(findings[0].required_mm, None);
+        assert!(findings[0].message.contains("1000,0,0"), "{findings:?}");
+    }
+
+    #[test]
+    fn a_stored_point_the_rule_does_not_derive_is_stale_with_both_points() {
+        let RecordedInputs { derived, .. } =
+            derived_point(0xf0, 1, PointOf::AxisEnd, [0.0; 3], 1.0);
+        let (record, requirement) = derived.first().cloned().unwrap();
+        let Ok(Derived::Point(own)) =
+            calc::rederive(&requirement.rule, &requirement.inputs, &requirement.result)
+        else {
+            panic!("the rule derives no point");
+        };
+        let with = |point: [f64; 3]| RecordedInputs {
+            derived: vec![(
+                record,
+                DerivedRequirement {
+                    measure: DerivedMeasure::Point {
+                        of: PointOf::AxisEnd,
+                        required: point,
+                    },
+                    ..requirement.clone()
+                },
+            )],
+            ..RecordedInputs::default()
+        };
+        assert!(audited(with(own), &[1], &[1]).is_empty());
+        // The common axis point of the two chords, where the rule does not put a chord's end.
+        let moved = [0.0, 0.0, 17825.0];
+        let findings = audited(with(moved), &[1], &[1]);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(
+            (findings[0].rule, findings[0].status),
+            ("DERIVED_VALUE_STALE", "fail")
+        );
+        assert_eq!(findings[0].elements, vec![id(1), id(0xf0)]);
+        // The distance between the two points stands as the measurement, against zero.
+        assert_eq!(
+            (findings[0].measured_mm, findings[0].required_mm),
+            (Some(distance(moved, own)), Some(0.0))
+        );
+        for part in [
+            place(moved).as_str(),
+            place(own).as_str(),
+            "mm apart",
+            "end-cut",
+            "axis_end",
+        ] {
+            assert!(
+                findings[0].message.contains(part) || findings[0].basis.contains(part),
+                "{part} is missing from {:?}",
+                findings[0]
+            );
+        }
+    }
+
+    #[test]
+    fn a_rule_that_no_longer_answers_is_unknown_with_what_is_missing_named() {
+        let (_, requirement) = derived(0xf0, 1, ExtentAxis::X, 1000.0, 1.0);
+        for (rule, given, result, token, named) in [
+            // Not pinned.
+            (
+                "sp16-2017-stiffener-thickness",
+                &["t=10"][..],
+                "thickness_mm",
+                "rule_unpinned",
+                "no rule is pinned",
+            ),
+            // A number the standard leaves to the design calculation.
+            (
+                "sp16-2017-fillet-weld",
+                &["t=10", "T=50", "joint=double"],
+                "min_leg_mm",
+                "rule_refused",
+                "missing: the design calculation",
+            ),
+            // An input the rule requires and the record no longer carries.
+            (
+                "plate-outline",
+                &["edge_along=50"],
+                "length_mm",
+                "rule_refused",
+                "missing: edge_across",
+            ),
+        ] {
+            let inputs = RecordedInputs {
+                derived: vec![(
+                    id(0xf0),
+                    DerivedRequirement {
+                        rule: rule.to_owned(),
+                        inputs: given.iter().map(|text| (*text).to_owned()).collect(),
+                        result: result.to_owned(),
+                        ..requirement.clone()
+                    },
+                )],
+                ..RecordedInputs::default()
+            };
+            let findings = audited(inputs, &[1], &[1]);
+            assert_eq!(findings.len(), 1, "{rule}");
+            let finding = &findings[0];
+            assert_eq!(
+                (finding.rule, finding.status),
+                ("DERIVED_VALUE_STALE", "unknown")
+            );
+            assert_eq!(finding.missing_inputs, vec![token], "{rule}");
+            assert!(finding.message.contains(named), "{}", finding.message);
+            // Nothing was measured, and the recorded value stays the requirement.
+            assert_eq!(
+                (finding.measured_mm, finding.required_mm),
+                (None, Some(1000.0))
+            );
+            assert_eq!(finding.tolerance_mm, None);
+        }
+    }
+
+    #[test]
+    fn the_audit_judges_the_records_of_the_scope_like_the_derived_rule() {
+        // In scope; carried by the model and omitted by a subtree check; absent from the model.
+        let inputs = derived_inputs(vec![
+            (0xf0, 1, ExtentAxis::X, 140.0, 1.0),
+            (0xf1, 3, ExtentAxis::X, 140.0, 1.0),
+            (0xf2, 4, ExtentAxis::X, 140.0, 1.0),
+        ]);
+        let found: Vec<Vec<ElementId>> = audited(inputs, &[1, 2], &[1, 2, 3])
+            .iter()
+            .map(|finding| finding.elements.clone())
+            .collect();
+        assert_eq!(found, vec![vec![id(1), id(0xf0)], vec![id(4), id(0xf2)]]);
+        // With no recorded derived requirement nothing is audited.
+        assert!(audited(RecordedInputs::default(), &[1], &[1]).is_empty());
     }
 
     // The point measures of the derived rule (contract section 15.5, issue 858): a straight

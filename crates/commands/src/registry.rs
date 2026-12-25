@@ -74,7 +74,7 @@ pub enum Route {
     Bolt,
     /// `export-bom`.
     Bom,
-    /// `check-model`.
+    /// The check commands: `check-model` and `check-calculations`.
     Check,
     /// `schedule-export`.
     Schedule,
@@ -2754,6 +2754,20 @@ pub const COMMANDS: &[Command] = &[
         Route::Check,
         "checks",
         "check-model",
+        Access::Read,
+        Ids::None,
+        &[
+            req("--store", "ROOT"),
+            opt("--revision", "UUID"),
+            opt("--element", "UUID"),
+            opt("--offset", "N"),
+            opt("--limit", "N"),
+        ],
+    ),
+    entry(
+        Route::Check,
+        "checks",
+        "check-calculations",
         Access::Read,
         Ids::None,
         &[

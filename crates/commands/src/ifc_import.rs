@@ -49,6 +49,7 @@ use beamcraft_model::command::label_is_valid;
 use beamcraft_model::digest::ContentDigest;
 use beamcraft_model::error::ErrorCode;
 use beamcraft_model::id::{ElementId, OpId, ProjectId, RevisionId, WorkspaceId};
+use beamcraft_model::limits::MAX_FOOTPRINT_ENTRIES;
 use session::Refusal;
 use session::pipeline::{
     Base, RevisionSummary, control, digest_of, host_uuid, load_base, open_base, summarize,
@@ -70,10 +71,25 @@ const DIMENSION_TOLERANCE_MM: f64 = 1.0;
 /// Members listed in the reply; the store holds the full truth beyond it.
 const MAX_MEMBERS_LISTED: usize = 256;
 
-/// Members one import admits: the layer engine bounds one prepare at 4096 changes, and a
-/// member costs three (class, create, mesh). A bigger delivery is refused as a whole with
-/// this bound named, never silently truncated.
-pub const MAX_MEMBERS_PER_IMPORT: usize = 4096 / 3;
+/// Members one import admits at most, whatever their sections: the layer engine bounds the
+/// footprint of one prepare at 4096 entries, and a member costs eight of them (the read of its
+/// own lifecycle and its seven written groups) beside the two of every profile definition the
+/// import publishes. A delivery reaches the other bound of one prepare first, its 1 MiB of
+/// input: a member with a catalogue I-section mesh costs about 3.5 KB of it, so about 300.
+pub const MAX_MEMBERS_PER_IMPORT: usize = (MAX_FOOTPRINT_ENTRIES - 2) / 8;
+
+// The refusal spells the bound out; this keeps the number and the constant together.
+const _: () = assert!(MAX_MEMBERS_PER_IMPORT == 511);
+
+/// The refusal of a delivery that does not fit one revision. Nothing is written: the delivery
+/// is split and imported in parts.
+fn over_one_revision() -> Refusal {
+    refusal(
+        ErrorCode::LimitExceeded,
+        "the file holds more members than one revision admits (511 by its footprint, fewer \
+         by the 1 MiB of input one revision takes); split the delivery and import it in parts",
+    )
+}
 
 /// Inputs of one `import-ifc` call beyond the file bytes themselves.
 #[derive(Debug, Clone)]
@@ -270,11 +286,7 @@ pub fn import_ifc(
         ));
     }
     if members.members.len() > MAX_MEMBERS_PER_IMPORT {
-        return Err(refusal(
-            ErrorCode::LimitExceeded,
-            "the file holds more members than one revision admits (1365); split the \
-             delivery and import it in parts",
-        ));
+        return Err(over_one_revision());
     }
     let fingerprint = import_fingerprint(&members, request)?;
     let op_host = host_uuid(&request.op_id.to_string())?;
@@ -651,13 +663,26 @@ fn section_record(
             cavities_mm,
         } => DefinitionRecord::SectionProfile {
             shape: SectionShape::Custom(CustomSection {
-                outer: outer_mm.clone(),
-                cavities: cavities_mm.clone(),
+                outer: without_closing_point(outer_mm).to_vec(),
+                cavities: cavities_mm
+                    .iter()
+                    .map(|cavity| without_closing_point(cavity).to_vec())
+                    .collect(),
             }),
             section,
         },
     };
     Ok((record, false))
+}
+
+/// A contour's points without its closing point: a closed polyline repeats the first point
+/// last (`IfcPolyline` is closed exactly then), and a section keeps that point once. A contour
+/// whose last point differs is returned as it is.
+fn without_closing_point(points: &[[f64; 2]]) -> &[[f64; 2]] {
+    match points.split_last() {
+        Some((last, head)) if head.first() == Some(last) => head,
+        _ => points,
+    }
 }
 
 /// Whether the extent of a catalogue record disagrees with the file's declared dimensions
@@ -837,7 +862,9 @@ fn author_and_publish(
             )
         })?;
         footprint = Some(match footprint.take() {
-            Some(previous) => previous.union(outcome.footprint.clone())?,
+            Some(previous) => previous
+                .union(outcome.footprint.clone())
+                .map_err(|_| over_one_revision())?,
             None => outcome.footprint.clone(),
         });
         let record = MemberRecord {
@@ -877,7 +904,7 @@ fn author_and_publish(
     for record in derived.profiles.values() {
         let define = Footprint::for_define(record.resource()?.digest);
         footprint = Some(match footprint.take() {
-            Some(previous) => previous.union(define)?,
+            Some(previous) => previous.union(define).map_err(|_| over_one_revision())?,
             None => define,
         });
     }
@@ -892,17 +919,24 @@ fn author_and_publish(
     let schema = schema_identity()?;
     let (mut author, opened) =
         crate::scope::open_author(store, base_request, false, schema, &control())?;
-    let prepared = author.prepare(
-        Prepare {
-            context: opened.context.clone(),
-            op_id: request.op_id.to_string(),
-            actor: request.actor.to_string(),
-            schema,
-            resources,
-            changes,
-        },
-        &control(),
-    )?;
+    // One prepare refuses the input it cannot charge before anything is written; the refusal
+    // then names the delivery's remedy, not the engine's budget.
+    let prepared = author
+        .prepare(
+            Prepare {
+                context: opened.context.clone(),
+                op_id: request.op_id.to_string(),
+                actor: request.actor.to_string(),
+                schema,
+                resources,
+                changes,
+            },
+            &control(),
+        )
+        .map_err(|error| match error.code {
+            ErrorCode::LimitExceeded => over_one_revision(),
+            _ => Refusal::from(error),
+        })?;
     check_footprint(&prepared, &footprint)?;
     publish_revision(
         store,
@@ -988,6 +1022,11 @@ mod tests {
     use beamcraft_host::ids::IdSource;
     use beamcraft_host::revision::{NoFault, RevisionStore};
     use beamcraft_host::storage::BlobStore;
+    use beamcraft_ifc::{
+        ElementData, Entity, ExportModel, Limits, Mesh, Pose, ProfileData, ProfileShape,
+        SectionSolid, write_ifc,
+    };
+    use beamcraft_model::digest::Sha256;
     use beamcraft_model::id::Uuid7 as ModelUuid7;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -1284,6 +1323,252 @@ mod tests {
             "{:?}",
             outcome.losses
         );
+    }
+
+    /// The catalogue rows of the `russia` environment (GOST 26020-83) the round trip uses:
+    /// designation, depth, width, web, flange and root radius, in millimetres.
+    const ROWS: [(&str, f64, f64, f64, f64, f64); 10] = [
+        ("20B1", 200.0, 100.0, 5.6, 8.5, 12.0),
+        ("23B1", 230.0, 110.0, 5.6, 9.0, 12.0),
+        ("26B1", 258.0, 120.0, 5.8, 8.5, 12.0),
+        ("26B2", 261.0, 120.0, 6.0, 10.0, 12.0),
+        ("30B1", 296.0, 140.0, 5.8, 8.5, 15.0),
+        ("30B2", 299.0, 140.0, 6.0, 10.0, 15.0),
+        ("35B1", 346.0, 155.0, 6.2, 8.5, 18.0),
+        ("40B1", 392.0, 165.0, 7.0, 9.5, 21.0),
+        ("45B1", 443.0, 180.0, 7.8, 11.0, 21.0),
+        ("50B1", 492.0, 200.0, 8.8, 12.0, 21.0),
+    ];
+
+    /// Members of the round trip at scale: the ten rows arrayed by 25. One revision takes at
+    /// most 1 MiB of input and a member with these meshes about 3.5 KB of it (296 import and
+    /// 299 are refused), so this is the acceptance's thousand members as far as one import
+    /// goes.
+    const SCALE: usize = 250;
+
+    /// The catalogue rows of the round trip as profile definitions, in row order.
+    fn row_profiles() -> Vec<ProfileData> {
+        ROWS.iter()
+            .enumerate()
+            .map(|(i, (name, h, b, tw, tf, r))| ProfileData {
+                digest: Sha256::digest(format!("row-{i}").as_bytes()).unwrap(),
+                designation: Some((*name).into()),
+                shape: ProfileShape::IShape {
+                    b_mm: *b,
+                    h_mm: *h,
+                    tw_mm: *tw,
+                    tf_mm: *tf,
+                    r_mm: *r,
+                },
+            })
+            .collect()
+    }
+
+    /// The file `export-ifc` writes for a store of `count` members over `rows`: the writer over
+    /// a plain model, member `i` over row `i` modulo the rows, a six-metre beam along +X from
+    /// the frame the engine gives that axis (the section's x along +Y, the extrusion along +X).
+    fn exported_store(rows: Vec<ProfileData>, count: usize) -> Vec<u8> {
+        let mut profiles = rows.clone();
+        profiles.sort_by_key(|p| *p.digest.as_bytes());
+        let mesh = Mesh {
+            points: vec![[0.0; 3], [6000.0, 0.0, 0.0], [0.0, 100.0, 0.0]],
+            triangles: vec![[0, 1, 2]],
+            closed: false,
+        };
+        let elements = (0..count)
+            .map(|i| {
+                let [y, z] = [
+                    (i % rows.len()) as f64 * 2000.0,
+                    (i / rows.len()) as f64 * 500.0,
+                ];
+                ElementData {
+                    id: ModelUuid7::parse(&format!("019a7bf0-0000-7000-8000-{i:012x}")).unwrap(),
+                    entity: Entity::Beam,
+                    kind_token: "beam".into(),
+                    name: format!("B{}", i + 1),
+                    schema_version: "1".into(),
+                    geometry_mode: "parametric".into(),
+                    pose: Some(Pose {
+                        translation_mm: [0.0; 3],
+                        axis: [0.0, 0.0, 1.0],
+                        ref_direction: [1.0, 0.0, 0.0],
+                    }),
+                    mesh: Some(mesh.clone()),
+                    section: Some(SectionSolid {
+                        position: Pose {
+                            translation_mm: [0.0, y, z],
+                            axis: [1.0, 0.0, 0.0],
+                            ref_direction: [0.0, 1.0, 0.0],
+                        },
+                        depth_mm: 6000.0,
+                    }),
+                    level: None,
+                    material: None,
+                    profile: Some(rows[i % rows.len()].digest),
+                    hole_count: None,
+                    quantities: None,
+                    declared: None,
+                    assembly: None,
+                }
+            })
+            .collect();
+        let model = ExportModel {
+            project_id: ModelUuid7::parse("019a7bf0-0000-7000-8000-0000000000ff").unwrap(),
+            project_name: None,
+            revision_unix_ms: 0,
+            levels: Vec::new(),
+            materials: Vec::new(),
+            profiles,
+            elements,
+        };
+        write_ifc(&model, &Limits::DEFAULT, Vec::new()).unwrap().0
+    }
+
+    #[test]
+    fn a_written_catalogue_store_imports_back_member_for_member() {
+        let (root, store) = fresh_project();
+        let mut request = request();
+        request.environment = Some(format!(
+            "{}/../../environments/russia/environment.usda",
+            env!("CARGO_MANIFEST_DIR")
+        ));
+        // No firm library of the machine that runs the test joins the lookup.
+        let config = root.join("config");
+        std::fs::create_dir_all(&config).unwrap();
+        request.config_dir = Some(config);
+        let outcome = import_ifc(
+            &store,
+            &exported_store(row_profiles(), SCALE),
+            &request,
+            &mut NoFault,
+        )
+        .unwrap();
+        assert_eq!(outcome.imported, SCALE);
+        assert_eq!(outcome.skipped, 0);
+        assert!(outcome.losses.is_empty(), "{:?}", outcome.losses);
+        assert_eq!(outcome.profiles_published, ROWS.len());
+        // The reply lists its first members with the world axis the file declared.
+        let close = |a: [f64; 3], b: [f64; 3]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-6);
+        for (i, member) in outcome.members.iter().enumerate() {
+            let [y, z] = [
+                (i % ROWS.len()) as f64 * 2000.0,
+                (i / ROWS.len()) as f64 * 500.0,
+            ];
+            assert!(member.profile_from_catalogue, "member {i}");
+            assert_eq!(member.designation.as_deref(), Some(ROWS[i % ROWS.len()].0));
+            assert!(
+                close(member.axis_world_mm[0], [0.0, y, z])
+                    && close(member.axis_world_mm[1], [6000.0, y, z]),
+                "member {i}: {:?}",
+                member.axis_world_mm
+            );
+        }
+        // The store holds every member over a catalogue profile, with its local axis.
+        let inspection = inspect(&store).unwrap();
+        assert_eq!(inspection.members.len(), SCALE);
+        for member in &inspection.members {
+            let record = &inspection.definitions[&member.authored.profile];
+            assert!(ROWS.iter().any(|row| record.display_name() == Some(row.0)));
+            assert_eq!(
+                member.authored.axis_points_mm,
+                [[0.0; 3], [0.0, 0.0, 6000.0]]
+            );
+        }
+    }
+
+    #[test]
+    fn an_outline_comes_back_as_the_custom_section_of_the_same_points() {
+        // Every family but the I-shape and the circular hollow, and a custom section, leave as
+        // the outline of the section over closed `IfcPolyline` curves, which repeat their first
+        // point last. Where no catalogue row answers for the designation, the outline is what
+        // returns: a custom section of the same points, the closing points gone.
+        let (_root, store) = fresh_project();
+        let custom = DefinitionRecord::SectionProfile {
+            shape: SectionShape::Custom(CustomSection {
+                outer: vec![[-60.0, -40.0], [60.0, -40.0], [60.0, 40.0], [-60.0, 40.0]],
+                cavities: vec![vec![
+                    [-40.0, -20.0],
+                    [-40.0, 20.0],
+                    [40.0, 20.0],
+                    [40.0, -20.0],
+                ]],
+            }),
+            section: Default::default(),
+        };
+        let hollow = DefinitionRecord::SectionProfile {
+            shape: SectionShape::Parametric(
+                ParametricSection::new(SectionFamily::Rhs, vec![100.0, 60.0, 4.0, 8.0]).unwrap(),
+            ),
+            section: Default::default(),
+        };
+        let profiles = [&custom, &hollow]
+            .iter()
+            .enumerate()
+            .map(|(i, record)| ProfileData {
+                digest: Sha256::digest(format!("profile-{i}").as_bytes()).unwrap(),
+                designation: None,
+                shape: crate::export::profile_shape(record).unwrap(),
+            })
+            .collect();
+        let outcome = import_ifc(
+            &store,
+            &exported_store(profiles, 2),
+            &request(),
+            &mut NoFault,
+        )
+        .unwrap();
+        assert_eq!(outcome.imported, 2, "{:?}", outcome.losses);
+        assert_eq!(outcome.profiles_published, 2);
+        let inspection = inspect(&store).unwrap();
+        let returned = |i: usize| &inspection.definitions[&inspection.members[i].authored.profile];
+        // The custom section returns as it was.
+        assert_eq!(returned(0), &custom);
+        // A family's outline returns as the custom section of the same outline: as many
+        // points, each where it was.
+        let contours = |record: &DefinitionRecord| match crate::export::profile_shape(record) {
+            Some(ProfileShape::Outline {
+                outer_mm,
+                cavities_mm,
+            }) => {
+                let mut all = vec![outer_mm];
+                all.extend(cavities_mm);
+                all
+            }
+            _ => panic!("an outline, got {record:?}"),
+        };
+        let (before, after) = (contours(&hollow), contours(returned(1)));
+        assert_eq!(before.len(), after.len());
+        for (written, read) in before.iter().zip(&after) {
+            assert_eq!(written.len(), read.len());
+            assert!(
+                written
+                    .iter()
+                    .flatten()
+                    .zip(read.iter().flatten())
+                    .all(|(x, y)| (x - y).abs() < 1e-9),
+                "{written:?} against {read:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_delivery_beyond_one_revision_is_refused_whole_with_the_bound_named() {
+        // Three hundred members need more than the 1 MiB of input one revision takes, and
+        // 521 more than its footprint: both are refused before anything is written, and the
+        // refusal names the bound and the remedy.
+        for count in [300, MAX_MEMBERS_PER_IMPORT + 10] {
+            let (_root, store) = fresh_project();
+            let refused = import_ifc(
+                &store,
+                &exported_store(row_profiles(), count),
+                &request(),
+                &mut NoFault,
+            );
+            let error = refused.unwrap_err();
+            assert_eq!(error.code, ErrorCode::LimitExceeded);
+            assert!(error.message.contains("split the delivery"), "{error}");
+            assert!(inspect(&store).unwrap().members.is_empty());
+        }
     }
 
     #[test]
