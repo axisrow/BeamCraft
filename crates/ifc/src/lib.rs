@@ -11,7 +11,10 @@
 //!   synthetic ids of entities that are not elements.
 //! * [`step`]: REAL numbers, strings, the UTC time stamp and the bounded hashing sink.
 //! * [`model`]: the plain input structures and the bounds.
-//! * [`write_ifc`]: the fixed entity templates in the order of section 11.2.
+//! * [`write_ifc`]: the fixed entity templates in the order of section 11.2. A member may carry
+//!   a section solid beside its tessellation (issue #857): a second representation, type
+//!   `SweptSolid`, with one `IfcExtrudedAreaSolid` over a profile definition, so the crate's
+//!   own [`members`] reader and other tools read the member's section back.
 //! * [`read`]: a bounded scanner of a received IFC file (the E04 study input contract). It
 //!   inventories and pins what the bytes declare; it builds no elements and converts nothing.
 //! * [`placement`]: the instance index and the placement frames the readers share; it
@@ -48,5 +51,5 @@ pub use emit::{
 };
 pub use model::{
     Declared, ElementData, Entity, ExportModel, LevelData, Limits, MaterialData, Mesh, Pose,
-    QuantityData,
+    ProfileData, ProfileShape, QuantityData, SectionSolid,
 };

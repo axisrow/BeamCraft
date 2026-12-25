@@ -395,13 +395,23 @@ fn volumes_by_name(file: &StepFile) -> BTreeMap<String, f64> {
             let Value::List(reps) = &shape.args[2] else {
                 panic!("representations");
             };
-            let rep = file.target(&reps[0]).unwrap();
-            let Value::List(items) = &rep.args[3] else {
-                panic!("items");
-            };
-            let Value::Ref(set) = items[0] else {
-                panic!("face set");
-            };
+            // The body is the representation whose item is a face set: a member also carries
+            // its section solid, which stands before the body.
+            let set = reps
+                .iter()
+                .find_map(|at| {
+                    let rep = file.target(at)?;
+                    let Value::List(items) = rep.args.get(3)? else {
+                        return None;
+                    };
+                    match items.first()? {
+                        Value::Ref(set) if file.get(*set)?.name == "IFCTRIANGULATEDFACESET" => {
+                            Some(*set)
+                        }
+                        _ => None,
+                    }
+                })
+                .expect("a tessellated body");
             out.insert(
                 str_arg(file, product.args.get(2)).to_owned(),
                 summary.volumes[&set],

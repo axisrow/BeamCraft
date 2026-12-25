@@ -83,6 +83,7 @@ mod ids;
 mod ifc_convert;
 mod ifc_import;
 mod ifc_inspect;
+mod ifc_round_trip;
 mod ifc_shapes;
 mod independent_reader;
 mod india_environment;

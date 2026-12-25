@@ -713,53 +713,77 @@ pub fn declared_section_area_warning(spec: &SectionProfileSpec) -> Option<Declar
     spec.declared_area_warning(reference)
 }
 
+/// The certified frame of a straight member's chord in element coordinates: where the
+/// section sits and how it is turned before the element placement moves it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MemberChord {
+    /// The axis start `p1`, element-local millimetres; the origin of the frame.
+    pub start_mm: [f64; 3],
+    /// The rolled section frame's `X_m`, `Y_m` and `Z_m` axes in element coordinates.
+    pub axes: [[f64; 3]; 3],
+    /// The axis length `|p2 - p1|` in millimetres, before any end offset.
+    pub axis_length_mm: f64,
+}
+
+/// The one construction of a straight member's frame, shared by every reader of it:
+/// [`evaluate_member`] replays hole records through it, [`member_hole_input`] hands it to
+/// the generated-hole decision and the IFC export writes it as the position of a swept
+/// solid. `None` for a curved member or a polybeam: it has no straight chord.
+pub fn straight_chord(
+    authored: &AuthoredMember,
+    profile: &ProfileInfo,
+) -> Result<Option<MemberChord>, CommandError> {
+    if authored.curved || authored.axis_points_mm.len() != 2 {
+        return Ok(None);
+    }
+    let frame_refused = || {
+        CommandError::new(
+            ErrorCode::UnsupportedGeometry,
+            "axis_points_mm",
+            "member frame could not be built",
+        )
+    };
+    let (Some(start), Some(end)) = (
+        authored.axis_points_mm.first(),
+        authored.axis_points_mm.get(1),
+    ) else {
+        return Err(frame_refused());
+    };
+    let (width_mm, height_mm) = profile.extent_mm();
+    let frame = MemberFrame::new(
+        Point3::new(start[0], start[1], start[2]),
+        Point3::new(end[0], end[1], end[2]),
+        width_mm,
+        height_mm,
+        authored.roll_rad,
+    )
+    .map_err(|_| frame_refused())?;
+    let basis = frame.frame();
+    let axis = |v: &beamcraft_geom::Vec3| [v.x(), v.y(), v.z()];
+    Ok(Some(MemberChord {
+        start_mm: *start,
+        axes: [axis(&basis.x()), axis(&basis.y()), axis(&basis.z())],
+        axis_length_mm: frame.scale().axis_length_mm(),
+    }))
+}
+
 /// The member-side facts the generated-hole decision of a bolt group reads (the F06
 /// member-hole amendment section 3, [`crate::engine::bolt::MemberHoleInput`]): the certified
 /// frame of the member's straight chord — the same construction [`evaluate_member`] replays
-/// hole records through — in element coordinates and turned into world coordinates by the
-/// placement, with the world position of the frame origin and the world faces the adapter
-/// carries. `faces` may be empty: the decision then finds no crossed material and writes no
-/// record. A curved member or polybeam reports `straight = false`, and its decision refuses
-/// honestly instead of reading a frame its replay would refuse.
+/// hole records through, by [`straight_chord`] — in element coordinates and turned into world
+/// coordinates by the placement, with the world position of the frame origin and the world
+/// faces the adapter carries. `faces` may be empty: the decision then finds no crossed
+/// material and writes no record. A curved member or polybeam reports `straight = false`, and
+/// its decision refuses honestly instead of reading a frame its replay would refuse.
 pub fn member_hole_input(
     authored: &AuthoredMember,
     profile: &ProfileInfo,
     faces: crate::engine::bolt::Faces,
 ) -> Result<crate::engine::bolt::MemberHoleInput, CommandError> {
     authored.placement.validate()?;
-    let straight = !authored.curved && authored.axis_points_mm.len() == 2;
-    let element_frame = if straight {
-        let (Some(start), Some(end)) = (
-            authored.axis_points_mm.first(),
-            authored.axis_points_mm.get(1),
-        ) else {
-            return Err(CommandError::new(
-                ErrorCode::UnsupportedGeometry,
-                "axis_points_mm",
-                "member frame could not be built",
-            ));
-        };
-        let (width_mm, height_mm) = profile.extent_mm();
-        let frame = MemberFrame::new(
-            Point3::new(start[0], start[1], start[2]),
-            Point3::new(end[0], end[1], end[2]),
-            width_mm,
-            height_mm,
-            authored.roll_rad,
-        )
-        .map_err(|_| {
-            CommandError::new(
-                ErrorCode::UnsupportedGeometry,
-                "axis_points_mm",
-                "member frame could not be built",
-            )
-        })?;
-        let frame = frame.frame();
-        let axis = |v: &beamcraft_geom::Vec3| [v.x(), v.y(), v.z()];
-        [axis(&frame.x()), axis(&frame.y()), axis(&frame.z())]
-    } else {
-        [[0.0; 3]; 3]
-    };
+    let chord = straight_chord(authored, profile)?;
+    let straight = chord.is_some();
+    let element_frame = chord.map_or([[0.0; 3]; 3], |chord| chord.axes);
     let turn = |v: [f64; 3]| {
         beamcraft_engine::solid::rotate_vector(v, authored.placement.orientation_xyzw)
     };
@@ -1444,6 +1468,35 @@ mod tests {
         c.axis_points_mm = [[0.0; 3], [length, 0.0, 0.0]];
         c.material_digest = Some(self::digest(b"steel"));
         create_straight_member(&c, &none, &lookup, &materials).unwrap()
+    }
+
+    #[test]
+    fn the_straight_chord_is_the_member_frame_in_element_coordinates() {
+        let profile = ProfileInfo::Rectangle {
+            width_mm: 200.0,
+            height_mm: 300.0,
+            declared_area_mm2: None,
+        };
+        let close = |a: [f64; 3], b: [f64; 3]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-12);
+        // A beam along +X: the section's x is the engine's +Y and its y the world +Z; the
+        // extrusion runs along the axis over its length.
+        let authored = member_with(profile.clone(), None, 6000.0).authored;
+        let chord = straight_chord(&authored, &profile).unwrap().unwrap();
+        assert_eq!(chord.start_mm, [0.0; 3]);
+        assert!(close(chord.axes[0], [0.0, 1.0, 0.0]));
+        assert!(close(chord.axes[1], [0.0, 0.0, 1.0]));
+        assert!(close(chord.axes[2], [1.0, 0.0, 0.0]));
+        assert!((chord.axis_length_mm - 6000.0).abs() < 1e-9);
+        // A roll turns the section about the axis and leaves the axis where it is.
+        let mut rolled = member_with(profile.clone(), None, 6000.0).authored;
+        rolled.roll_rad = Some(core::f64::consts::FRAC_PI_2);
+        let chord = straight_chord(&rolled, &profile).unwrap().unwrap();
+        assert!(close(chord.axes[0], [0.0, 0.0, 1.0]));
+        assert!(close(chord.axes[1], [0.0, -1.0, 0.0]));
+        assert!(close(chord.axes[2], [1.0, 0.0, 0.0]));
+        // A curved member has no straight chord.
+        rolled.curved = true;
+        assert!(straight_chord(&rolled, &profile).unwrap().is_none());
     }
 
     #[test]
