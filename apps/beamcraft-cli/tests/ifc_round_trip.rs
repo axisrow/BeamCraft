@@ -3,10 +3,11 @@
 // Contributor-original synthetic members over the shipped catalogues, MPL-2.0.
 
 //! The export round trip of issue 857 through the real CLI binary. `export-ifc` writes the
-//! section of every straight member as a swept solid beside its tessellation, and
-//! `import-ifc` brings the members of that file back into a new project: the same count, the
-//! same catalogue profiles by designation, the same world axis. What the round trip does not
-//! carry is listed on both sides, never silent.
+//! section of every straight member as a swept solid beside its tessellation, in the kernel's
+//! own member frame, and `import-ifc` brings the members of that file back into a new project:
+//! the same count, the same catalogue profiles by designation, the same world axis, the roll
+//! kept inside the placement. What the round trip does not carry is listed on both sides,
+//! never silent.
 
 #![allow(
     clippy::unwrap_used,
@@ -16,11 +17,16 @@
 )]
 
 use crate::support::{self, StoreFixture, at, list, text};
-use beamcraft_ifc::verify;
+use beamcraft_commands::definition::DefinitionRecord;
+use beamcraft_commands::plate::inspect;
+use beamcraft_engine::solid::rotate_vector;
+use beamcraft_host::{revision::RevisionStore, storage::BlobStore};
+use beamcraft_ifc::{members, verify};
 use beamcraft_json::Json;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+use steel::engine::member::{ProfileInfo, straight_chord};
 
 const ACTOR: &str = "019a7bf0-0000-7000-8000-0000000000a1";
 const RUSSIA: &str = concat!(
@@ -228,6 +234,30 @@ fn same_axis(a: [[f64; 3]; 2], b: [[f64; 3]; 2]) -> bool {
         .all(|(p, q)| (p - q).abs() < 1e-6)
 }
 
+/// The section frames a file carries, by member name: where each member's section sits and
+/// how it is turned in the world, as the crate's reader composes it from the file.
+fn frames_of(path: &str) -> Vec<(String, [[f64; 3]; 4])> {
+    members::read(&fs::read(path).unwrap())
+        .unwrap()
+        .members
+        .into_iter()
+        .map(|m| {
+            let frame = m.placement;
+            (
+                m.name.unwrap_or_default(),
+                [frame.origin_mm, frame.x, frame.y, frame.z],
+            )
+        })
+        .collect()
+}
+
+fn same_frame(a: &[[f64; 3]; 4], b: &[[f64; 3]; 4]) -> bool {
+    a.iter()
+        .flatten()
+        .zip(b.iter().flatten())
+        .all(|(p, q)| (p - q).abs() < 1e-6)
+}
+
 #[test]
 fn a_store_of_catalogue_members_round_trips_member_for_member() {
     // Eight straight members over four families of the `russia` catalogue (an I-shape, a
@@ -318,6 +348,48 @@ fn a_store_of_catalogue_members_round_trips_member_for_member() {
         "the tapered I, the channel and the hollow are outlines"
     );
 
+    // The export writes the kernel's own frame, the roll included. For every member of the
+    // source store, the frame `straight_chord` builds, moved as the element's placement moves
+    // it, is the frame the file carries: an export that lost the roll would write another.
+    let blobs = BlobStore::new(&p.store).unwrap();
+    let opened = inspect(&RevisionStore::new(blobs)).unwrap();
+    let written = frames_of(&file);
+    assert_eq!(written.len(), source.len());
+    for record in &opened.members {
+        let authored = &record.authored;
+        let profile = match &opened.definitions[&authored.profile] {
+            DefinitionRecord::RectangleProfile {
+                width_mm,
+                height_mm,
+                section,
+            } => ProfileInfo::Rectangle {
+                width_mm: *width_mm,
+                height_mm: *height_mm,
+                declared_area_mm2: section.area_mm2,
+            },
+            DefinitionRecord::SectionProfile { shape, section } => ProfileInfo::Section {
+                shape: shape.clone(),
+                declared_area_mm2: section.area_mm2,
+            },
+            other => panic!("a member pins a profile, got {other:?}"),
+        };
+        let chord = straight_chord(authored, &profile).unwrap().unwrap();
+        let turn = |v: [f64; 3]| rotate_vector(v, authored.placement.orientation_xyzw);
+        let mut kernel = [chord.start_mm, chord.axes[0], chord.axes[1], chord.axes[2]].map(turn);
+        for (origin, shift) in kernel[0].iter_mut().zip(authored.placement.translation_mm) {
+            *origin += shift;
+        }
+        let (_, in_file) = written
+            .iter()
+            .find(|(name, _)| *name == authored.name)
+            .unwrap();
+        assert!(
+            same_frame(&kernel, in_file),
+            "{}: {kernel:?} against {in_file:?}",
+            authored.name
+        );
+    }
+
     // The import brings the eight members back: every catalogue profile by designation, the
     // rectangle by its dimensions, and the axis of each member where it was, to a micrometre.
     let imported = import(&file, &p.fixture.root, "imported", Some(RUSSIA));
@@ -363,6 +435,19 @@ fn a_store_of_catalogue_members_round_trips_member_for_member() {
         number(&source_counts, &["PART_WITHOUT_MATERIAL", "fail"]),
         "8"
     );
+
+    // The import keeps that frame: a second export of the imported store carries the same.
+    let again = p.path("again.ifc");
+    export(imported_store.to_str().unwrap(), &again);
+    let before = frames_of(&file);
+    let after = frames_of(&again);
+    assert_eq!(after.len(), 8);
+    for ((name, before), (_, after)) in before.iter().zip(&after) {
+        assert!(
+            same_frame(before, after),
+            "{name}: {before:?} against {after:?}"
+        );
+    }
 }
 
 #[test]

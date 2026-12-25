@@ -512,7 +512,8 @@ the first byte.
 
 **What the round trip proves.** `IFCX-SEC-008`. BeamCraft's own `import-ifc` reads the member back
 from the solid: the same profile by designation, the same axis, with the roll inside the member's
-placement. Where no catalogue row answers for the designation, the outline returns as a custom
+placement, so that a second export of the imported store gives every member the same section frame
+in the world. Where no catalogue row answers for the designation, the outline returns as a custom
 section of the same points; a closed curve's repeated last point is dropped on the way, since a
 section keeps it once. It proves BeamCraft against BeamCraft; no file with a section solid has been
 read by an independent program (section 19).
@@ -817,13 +818,13 @@ fatal in strict mode (see below).
 | `IFC_VERSION_UNSUPPORTED` | `UNSUPPORTED_VERSION` | error, request | Contract version or schema identifier not supported | VER-001 |
 | `IFC_FORMAT_UNSUPPORTED` | `UNSUPPORTED_PROPERTY` | error, request | Output format other than STEP | VER-002 |
 | `IFC_IMPORT_UNSUPPORTED` | `UNSUPPORTED_COMMAND` | error, request | Import or any IFC reading requested | SCOPE-003 |
-| `IFC_ARGUMENT_INVALID` | `INVALID_ARGUMENT` | error, request | Missing, unknown, repeated or out-of-range option; existing or link output name; quaternion outside the caps | REQ-002, ERR-003, PLC-003 |
+| `IFC_ARGUMENT_INVALID` | `INVALID_ARGUMENT` | error, request | Missing, unknown, repeated or out-of-range option; existing or link output name; quaternion outside the caps; a profile definition or a section depth the writer cannot write (SEC-006) | REQ-002, ERR-003, PLC-003, SEC-006 |
 | `IFC_ID_INVALID` | `INVALID_ID` | error, request | Malformed RevisionId or ElementId | REQ-001, GUID-002 |
 | `IFC_NOT_FOUND` | `NOT_FOUND` | error, request | Explicit revision does not exist; pinned definition does not resolve | REQ-003, MAT-004 |
 | `IFC_INPUT_UNAVAILABLE` | `DEPENDENCY_UNAVAILABLE` | error, request | Revision, definition or index cannot be read completely; no stored ProjectId | SCOPE-002, PRJ-001, ERR-001 |
 | `IFC_LEVEL_DANGLING` | `DANGLING_RELATIONSHIP` | error, request | Element assigned to a level the revision does not carry | LVL-002 |
 | `IFC_ID_DUPLICATE` | `DUPLICATE_ID` | error, request | Two elements with one ElementId | GUID-005 |
-| `IFC_INTEGRITY` | `INTEGRITY_ERROR` | error, request | Repeated GlobalId; stored mesh differs from re-evaluation; invalid mesh; current record with a bad value; a `part-of` record names a missing or unmapped assembly element | GUID-006, GEO-005, GEO-006, QTY-005, LVL-005 |
+| `IFC_INTEGRITY` | `INTEGRITY_ERROR` | error, request | Repeated GlobalId; stored mesh differs from re-evaluation; invalid mesh; current record with a bad value; a `part-of` record names a missing or unmapped assembly element; profile definitions out of order; a section solid without its element's placement or mesh, or over a profile definition the file does not carry (SEC-007) | GUID-006, GEO-005, GEO-006, QTY-005, LVL-005, SEC-007 |
 | `IFC_LIMIT` | `LIMIT_EXCEEDED` | error, request | Too many elements, levels, mesh vertices or triangles, or output bytes | LIM-001, LIM-002, LIM-005 |
 | `IFC_OUTPUT_FAILED` | `BACKEND_UNAVAILABLE` | error, request | The output sink or file system failed | ERR-002 |
 | `IFC_CANCELLED` | `CANCELLED` | error, request | Cancelled before the install point | ERR-004 |
@@ -943,11 +944,10 @@ outputs; the exit code follows the existing CLI convention.
 
 ## 16. Acceptance cases
 
-[The case file](../../tests/fixtures/contracts/e01-ifc-export-cases-v0.1.json) holds 106 original logical acceptance
-descriptions: 52 positive and 54 negative, with stable IDs `E01-POS-nn` and `E01-NEG-nn`, and
-79 rules `IFCX-<FAMILY>-<NNN>` of which every one is exercised by at least one case. The eight
-rules `IFCX-SEC-001` to `IFCX-SEC-008` of the amendment of 2026-12-25 have no case in the case file
-yet (section 16.1). A
+[The case file](../../tests/fixtures/contracts/e01-ifc-export-cases-v0.1.json) holds 110 original logical acceptance
+descriptions: 53 positive and 57 negative, with stable IDs `E01-POS-nn` and `E01-NEG-nn`, and
+87 rules `IFCX-<FAMILY>-<NNN>` of which every one is exercised by at least one case but
+`IFCX-SEC-008`: the round trip is `import-ifc`'s, and the tests of slice 2 exercise it. A
 negative case is one where the rule fires: an element is exported with a listed loss, a warning is
 raised, or the request is refused with the stated F04 code. A case with a `needs` field depends on
 a limit that is not yet lifted or a harness hook. Acceptance runs them against the real exporter
@@ -962,15 +962,14 @@ and a real store, with an independent check of the written file.
 | Proxies, elements without mesh, scope, headless, report, validation gate | `E01-POS-30` to `E01-POS-38`, `E01-POS-49`, `E01-POS-50`, `E01-NEG-15` to `E01-NEG-17`, `E01-NEG-36`, `E01-NEG-43`, `E01-NEG-50` |
 | Integrity, quantities freshness | `E01-NEG-18` to `E01-NEG-29` |
 | Label limits, optional entities | `E01-POS-51`, `E01-POS-52`, `E01-NEG-51` to `E01-NEG-53` |
+| The section solid of a member (amendment of 2026-12-25) | `E01-POS-41`, `E01-POS-53`, `E01-NEG-55` to `E01-NEG-57` |
 | Request errors, limits, output failures | `E01-NEG-30` to `E01-NEG-35`, `E01-NEG-37` to `E01-NEG-42`, `E01-NEG-44` to `E01-NEG-47` |
 
 ### 16.1 Rule catalogue
 
 Severity `error` rules name the F04 code of the failing condition; `mapping` rules have no runtime
 diagnostic and are checked by the acceptance cases. Counts: 87 rules, 29 error, 6 warning, 3 info,
-49 mapping; the eight `IFCX-SEC` rules of the amendment of 2026-12-25 by the tests of the slice
-(`crates/ifc/tests/writer.rs`, `crates/commands` and `apps/beamcraft-cli/tests/ifc_round_trip.rs`),
-not yet by a case of the case file.
+49 mapping.
 
 | Rule | Severity | F04 code | Statement |
 |------|----------|----------|-----------|

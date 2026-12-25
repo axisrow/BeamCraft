@@ -149,7 +149,9 @@ round trip at the engine level (250 members of ten catalogue rows in one import,
 section and a family outline returning as the same points, a delivery beyond one revision
 refused whole); end to end in `apps/beamcraft-cli/tests/ifc_round_trip.rs` through the real
 binary: eight members of four `russia` families and a rectangle, a circular hollow and a channel
-of `europe`, horizontal, vertical, sloped and rolled, come back member for member on their axes;
+of `europe`, horizontal, vertical, sloped and rolled, come back member for member on their axes,
+and a second export of the imported store gives every member the same section frame in the world,
+the roll included;
 a cut member keeps the solid of its uncut section and lists `fabrication`; a member with a
 section placement and a curved beam get no solid and are listed losses on the import too.
 
@@ -170,7 +172,8 @@ section placement and a curved beam get no solid and are listed losses on the im
   `IfcElementAssembly`, weld, bolt or hole entities.
 * The cases of the contract's case file are not mapped one by one; the ones above are covered by
   the tests, and the rest (limits at their real sizes, a 300-proxy store, cancellation) are not.
-  The size bounds are tested with small limits. The eight `IFCX-SEC` rules have no case there.
+  The size bounds are tested with small limits. Of the section solid's rules `IFCX-SEC-008` has
+  no case in the case file: the round trip is `import-ifc`'s, and `ifc_round_trip.rs` is its test.
 * The round trip stops at what one revision admits: 511 members by its footprint and about 297
   by the 1 MiB of input one prepare takes (250 are proven), where the acceptance of issue 857
   names 1,000 in one import. Importing one delivery as several revisions is not implemented.
