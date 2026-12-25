@@ -5197,7 +5197,12 @@ pub(crate) mod tests {
             config_dir: Some(config),
         };
         let stats = Arc::new(crate::stats::Stats::default());
-        Some(App::new(&cc, source, stats).unwrap())
+        let mut app = App::new(&cc, source, stats).unwrap();
+        // The refresh is forgotten, or it is read after all: `App::ui` polls it in every frame,
+        // and landing in a test's own frames on a slow model worker, its failure cleared the
+        // choices the test had injected (issue 907).
+        app.reload_job = None;
+        Some(app)
     }
 
     /// A window on a received IFC file (`--source FILE`), with no CLI behind it and no real
@@ -5248,7 +5253,11 @@ pub(crate) mod tests {
             config_dir: Some(scratch),
         };
         let stats = Arc::new(crate::stats::Stats::default());
-        Some(App::new(&cc, source, stats).unwrap())
+        let mut app = App::new(&cc, source, stats).unwrap();
+        // Its empty definitions clear a test's choices when they land: forgotten, as in
+        // `headless`.
+        app.reload_job = None;
+        Some(app)
     }
 
     /// Shows `app` on its menu with text, as a user who opened the menu sees it: `App::ui` then
@@ -6786,6 +6795,18 @@ pub(crate) mod tests {
         app.begin_select(rx);
         app.poll_select();
         assert!(app.bench == Bench::View, "an empty click shows the view");
+    }
+
+    #[test]
+    fn a_window_test_starts_with_no_startup_refresh_in_flight() {
+        // A window test injects its own choices; the refresh `App::open` starts must not clear
+        // them from a frame of the test (issue 907).
+        let Some(app) = headless() else { return };
+        assert!(app.reload_job.is_none(), "the store window");
+        let Some(source) = headless_source() else {
+            return;
+        };
+        assert!(source.reload_job.is_none(), "the source window");
     }
 
     #[test]
