@@ -80,9 +80,12 @@ with the bound named. The bound is the F04 contract, kept by the owner's decisio
 ]}
 ```
 
-- `plate`: `id` and either `contour_mm` (element-local, in plane) or `width_mm` with
-  `length_mm`; `thickness_mm`; optional `name`, `class`, `thickness_side`, `translation_mm`,
-  `orientation_xyzw` and `material` (a digest of the head).
+- `plate`: `id` and either `contour_mm` or `width_mm` with `length_mm`; `thickness_mm`; optional
+  `name`, `class`, `thickness_side`, `translation_mm`, `orientation_xyzw` and `material` (a digest
+  of the head). Every point of `contour_mm` lies in the plate's own plane, `z = 0`: a contour out
+  of it is refused, where `create-plate` would create a framed plate. Turn the plate with
+  `orientation_xyzw` instead. A contour of fewer than 3 or more than 1,024 points is refused by
+  the engine, as `create-plate` refuses it.
 - `hole`: `element`, and `hole` as `round`, `rectangle` or `polygon`, for a plate of the head or
   of the document. A member hole is not an entry: `add-hole` remains its road.
 - `bolt_group`: `id`, `name`, `parts` (the main part first), `fastener` (the digest of a
@@ -92,13 +95,16 @@ with the bound named. The bound is the F04 contract, kept by the owner's decisio
 - `weld`: `id`, `main`, `secondary`, `size_mm`, `location`, `side`; optional `name`, `assemble`,
   `path_mm`, `all_around`, `contour`.
 
-The document is capped at 8 MiB.
+The document is capped at 8 MiB and at 65,536 entries. Both caps are refused before anything is
+kept for an entry.
 
 ## Replay and limits
 
 - The same `--op-id` with the same bytes replays (`elements_import_replayed`): the reply names
-  each entry as present in the accepted revision or not. The fingerprint compared is the one the
-  revision's evidence pinned, so other bytes under the same id are `OP_ID_REUSE`.
+  each entry as authored exactly when the accepted revision holds what it creates and the
+  revision before it did not, so an entry refused for an identity the head already held stays
+  refused on the retry. The fingerprint compared is the one the revision's evidence pinned, so
+  other bytes under the same id are `OP_ID_REUSE`.
 - Inside a session batch the command is refused, as `import-ifc` is.
 - Not in this slice: members (`import-ifc` is their road), corner treatments and bent plates, a
   catalogue lookup for the fastener, a hole on a part that shares its definition with other
