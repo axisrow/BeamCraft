@@ -6789,6 +6789,173 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_window_test_starts_with_no_startup_refresh_in_flight() {
+        let Some(app) = headless() else { return };
+        assert!(app.reload_job.is_none(), "the store window");
+        let Some(source) = headless_source() else { return };
+        assert!(source.reload_job.is_none(), "the source window");
+    }
+
+    /// The steps of `the_levels_list_closes_on_esc_and_on_a_picked_element`, frame for frame.
+    /// `before_frame` runs before each frame. The first step whose result differs from what the
+    /// test expects ends the walk with the line of that expectation in the test.
+    fn levels_walk(
+        app: &mut App,
+        ctx: &egui::Context,
+        mut before_frame: impl FnMut(&mut App),
+    ) -> Result<(), &'static str> {
+        use super::workbench::Bench;
+        let mut draw = |app: &mut App, events: Vec<egui::Event>| {
+            before_frame(app);
+            app_frame(app, ctx, events)
+        };
+        let level_row = |labels: &[(String, egui::Pos2)]| {
+            labels
+                .iter()
+                .find(|(label, _)| label.starts_with("Level 1"))
+                .map(|(_, pos)| *pos)
+        };
+        app.text = true;
+        app.set_bench(Bench::Levels);
+        draw(app, vec![]);
+        draw(app, escape());
+        if app.bench != Bench::Select {
+            return Err("6721: Esc does not leave the levels list");
+        }
+        app.tools.definitions.levels = vec![crate::tools::LevelChoice {
+            id: "01990000-0000-7000-8000-000000000c02".into(),
+            name: "Level 1".into(),
+            elevation_mm: 3000.0,
+            elements: 0,
+        }];
+        app.set_bench(Bench::Levels);
+        let labels = draw(app, vec![]);
+        let Some(row) = level_row(&labels) else {
+            return Err("6734: no Level 1 row in the second list");
+        };
+        draw(app, click(row));
+        if !app
+            .level_panel
+            .selected_ids()
+            .contains("01990000-0000-7000-8000-000000000c02")
+        {
+            return Err("6740: the clicked row is not selected");
+        }
+        draw(app, escape());
+        if app.bench != Bench::Select {
+            return Err("6744: Esc does not leave it from a clicked row");
+        }
+        app.set_bench(Bench::Levels);
+        let labels = draw(app, vec![]);
+        let Some(row) = level_row(&labels) else {
+            return Err("6753: no Level 1 row in the third list");
+        };
+        draw(app, click(row));
+        let labels = draw(app, vec![]);
+        let Some(field) = labels
+            .iter()
+            .find(|(label, _)| label == "3000")
+            .map(|(_, pos)| *pos)
+        else {
+            return Err("6757: no 3000 field under the clicked row");
+        };
+        draw(app, click(field));
+        draw(app, vec![]);
+        if !ctx.text_edit_focused() {
+            return Err("6760: the elevation field has not the focus");
+        }
+        draw(app, escape());
+        draw(app, vec![]);
+        draw(app, escape());
+        if app.bench != Bench::Select {
+            return Err("6765: Esc does not leave it from a text field");
+        }
+        app.set_bench(Bench::Levels);
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Ok(Some(crate::command::Selected {
+            id: "01990000-0000-7000-8000-000000000c01".into(),
+            info: Err(ToolError::local("NOT_FOUND", "no store in this test")),
+            details: Err(ToolError::local("NOT_FOUND", "no store in this test")),
+        })))
+        .unwrap();
+        app.begin_select(rx);
+        app.poll_select();
+        if app.bench != Bench::Select {
+            return Err("6780: a picked element does not leave it");
+        }
+        app.set_bench(Bench::Levels);
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Ok(None)).unwrap();
+        app.begin_select(rx);
+        app.poll_select();
+        if app.bench != Bench::View {
+            return Err("6788: an empty click does not show the view");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn probe_release_frame() {
+        let mut table = Vec::new();
+        for release in 0..=13 {
+            let Some(mut app) = headless() else { return };
+            // What the startup refresh really delivers, taken off the window so that it lands
+            // only when this probe releases it.
+            let startup = app.reload_job.take().unwrap();
+            let Ok(startup) = startup.recv_timeout(std::time::Duration::from_secs(60)) else {
+                panic!("the startup refresh did not land within 60 s");
+            };
+            let ctx = egui::Context::default();
+            crate::theme::install(&ctx);
+            let mut frame = 0;
+            let mut held = Some(startup);
+            let outcome = levels_walk(&mut app, &ctx, |app| {
+                if frame == release && let Some(startup) = held.take() {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    app.reload_job = Some(rx);
+                    tx.send(startup).unwrap();
+                }
+                frame += 1;
+            });
+            table.push(format!("{release}={}", outcome.unwrap_or("ok")));
+        }
+        panic!("PROBE release frame -> outcome: {}", table.join(" | "));
+    }
+
+    #[test]
+    fn probe_natural_arrival() {
+        let mut rows = Vec::new();
+        for _ in 0..24 {
+            let started = std::time::Instant::now();
+            let Some(mut app) = headless() else { return };
+            let ctx = egui::Context::default();
+            crate::theme::install(&ctx);
+            let mut frame = 0;
+            let mut landed: Option<(usize, u128)> = None;
+            let mut watch = |app: &mut App| {
+                if landed.is_none() && app.reload_job.is_none() {
+                    landed = Some((frame.saturating_sub(1), started.elapsed().as_millis()));
+                }
+                frame += 1;
+            };
+            let outcome = levels_walk(&mut app, &ctx, &mut watch);
+            // A walk the test itself survives may end before the refresh lands: keep drawing.
+            while landed.is_none() && frame < 400 {
+                app_frame(&mut app, &ctx, vec![]);
+                watch(&mut app);
+            }
+            rows.push(format!(
+                "{} {}",
+                outcome.unwrap_or("ok"),
+                landed.map_or("never landed".to_owned(), |(at, ms)| {
+                    format!("frame {at} at {ms} ms")
+                })
+            ));
+        }
+        panic!("PROBE natural arrival: {}", rows.join(" | "));
+    }
+
+    #[test]
     fn menu_sub_pages_go_back_to_their_section_and_escape_walks_up() {
         use super::workbench::MenuSection;
         let Some(mut app) = headless() else { return };
