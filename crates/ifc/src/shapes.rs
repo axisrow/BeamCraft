@@ -1206,6 +1206,7 @@ mod tests {
                     ref_direction: [1.0, 0.0, 0.0],
                 }),
                 mesh: Some(mesh.clone()),
+                section: None,
                 level: None,
                 material: None,
                 profile: None,
@@ -1214,6 +1215,7 @@ mod tests {
                 declared: None,
                 assembly: None,
             }],
+            profiles: Vec::new(),
         };
         let (bytes, _) = crate::write_ifc(&model, &Limits::DEFAULT, Vec::new()).unwrap();
         let out = read(&bytes).ok().unwrap();

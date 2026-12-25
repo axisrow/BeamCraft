@@ -1,9 +1,9 @@
-# Steel IFC import — slice 1: members (issue #857)
+# Steel IFC import (issue #857)
 
 `import-ifc` turns one received steel IFC4 file into native members of an editable project,
-or refuses it as a whole. This slice delivers the member skeleton; the slices plan is pinned
-in the issue thread (slice 2: the export round trip; slice 3: plates with holes and the
-completed loss list).
+or refuses it as a whole. Slice 1 delivered the member skeleton and slice 2 the export round
+trip (both below); the slices plan is pinned in the issue thread (slice 3: plates with holes,
+materials and the completed loss list).
 
 ## Reading side (`beamcraft-ifc::members`)
 
@@ -47,15 +47,21 @@ Decisions pinned here:
   is a listed loss (`DESIGNATION_DIMENSION_MISMATCH`).
 - **Otherwise the file's own dimensions**: an I-shape or circular hollow becomes the
   corresponding parametric family, a rectangle profile a centred rectangle, an arbitrary
-  polyline a custom section (outer plus cavities). No declared area, mass or surface is
+  polyline a custom section (outer plus cavities), the last point of a closed curve dropped
+  since slice 2 (below). No declared area, mass or surface is
   invented: only a catalogue row carries declared values. A section the kernel's own rules
   refuse (for example a web thicker than the flange spacing) skips the member with a loss.
 - **One revision per import.** All members are admitted through the straight-member engine
   path (`create_straight_member`, so the kernel evaluates exactly what `create-member`
   would), and all members plus all new profile definitions are published as one revision,
   with the union footprint checked against the engine's write set. The layer engine bounds
-  one prepare at 4096 changes; a member costs three, so one import admits at most 1365
-  members and a bigger delivery is refused as a whole with that bound named.
+  one prepare at 4096 footprint entries and at 1 MiB of input. A member costs eight entries
+  (its own and the seven groups its evaluation writes) and a new profile definition two, so
+  one import admits at most 511 members by the footprint; the input bound comes first in
+  practice (an I-shape member is about 3.5 KB of it: 296 import and 299 are refused, measured
+  on 2026-12-25 — slice 1's figure of 1365 counted a member as three entries). A bigger
+  delivery is refused as a whole before anything is written, with that bound and the remedy
+  named: split the delivery and import it in parts.
 - **Identities derive from the file digest and the file order** (`01990000-0000-7000-8000-`
   plus 48 bits: the digest's leading 32 bits over the 16-bit ordinal). The same file always
   resolves to the same identities; re-importing already-imported bytes refuses the members
@@ -81,7 +87,33 @@ leaves that empty project in place. The reply carries the source facts, the coun
 capped loss list and the imported members (capped at 256 in the reply; the store holds the
 full truth).
 
-## Out of this slice
+## Slice 2: the export round trip (2026-12-25)
+
+`export-ifc` (contract E01 section 6.5, `e02-ifc-export.md` decision 15) writes the section of
+every straight member as an `IfcExtrudedAreaSolid` in a second representation beside its
+tessellation. The reader above is unchanged: it selects by representation type and returns at
+the first solid, so a file of BeamCraft's own reads back with no loss for the body beside it.
+
+- **Catalogue first is what makes it a round trip.** The designation in `ProfileName` answers
+  in the catalogue of the import, the member pins the catalogue's definition and its frame is
+  the solid's position: the same profile and the same axis, to a micrometre. A rectangle comes
+  back by its dimensions, the roll inside the member's placement.
+- **An outline returns as a custom section of the same points.** Every family but the I-shape
+  and the circular hollow leaves as the kernel's detailed outline; where no catalogue row
+  answers for the designation (another environment, a custom section), the mapping builds a
+  custom section from it and drops the last point of every closed curve. Without that the
+  engine refused the section and the import died as a whole (`INVALID_ARGUMENT`, "a planned
+  member was refused by the engine").
+- **What is not carried is listed on both sides.** A member with operations keeps the solid of
+  its uncut section (`fabrication` among the export's omissions) and returns uncut; a member
+  with a section placement or end offsets and a curved beam get no solid
+  (`IFC_SECTION_OMITTED`) and are listed losses of the import; materials are not carried, so
+  the imported store checks exactly like a source whose members have no material.
+- **Proven at 250 members in one import** (engine level) and end to end with ten members of
+  six families and a rectangle. The acceptance's thousand in one import is beyond one revision
+  (the bound above).
+
+## Out of these slices
 
 Plates and their holes; materials; members carried only as tessellations; skewed
-extrusions; profile-level placement offsets; the round trip with `export-ifc` (slice 2).
+extrusions; profile-level placement offsets; one delivery imported as several revisions.

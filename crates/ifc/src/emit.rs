@@ -10,6 +10,7 @@
 use crate::guid::{self, GlobalId};
 use crate::model::{
     Declared, ElementData, Entity, ExportModel, LevelData, Limits, MaterialData, Mesh, Pose,
+    ProfileData, ProfileShape, SectionSolid,
 };
 use crate::step::{self, BoundedSink, SinkError};
 use beamcraft_model::digest::ContentDigest;
@@ -56,6 +57,8 @@ pub enum Subject {
     Element(Uuid7),
     /// A material.
     Material(ContentDigest),
+    /// A profile definition.
+    Profile(ContentDigest),
 }
 
 /// A text written shorter than it is (`IFC_NAME_TRUNCATED`, `IFCX-PSET-004`).
@@ -128,6 +131,8 @@ struct Writer<W: Write> {
     used: BTreeSet<GlobalId>,
     truncations: Vec<Truncation>,
     project: [u8; 16],
+    /// The extrusion direction of the section solids, one instance of `IfcDirection`.
+    extrusion: Option<Ref>,
 }
 
 impl<W: Write> Writer<W> {
@@ -178,18 +183,36 @@ impl<W: Write> Writer<W> {
         self.line(&format!("IFCDIRECTION({})", real3(d)?))
     }
 
-    /// An `IfcLocalPlacement` over an axis placement of `pose`, relative to `rel`.
-    fn placement(&mut self, rel: Option<Ref>, pose: &Pose) -> Result<Ref, WriteError> {
+    /// An `IfcAxis2Placement3D` of `pose`.
+    fn axis_placement(&mut self, pose: &Pose) -> Result<Ref, WriteError> {
         let location = self.point(pose.translation_mm)?;
         let axis = self.direction(pose.axis)?;
         let reference = self.direction(pose.ref_direction)?;
-        let axes = self.line(&format!(
+        self.line(&format!(
             "IFCAXIS2PLACEMENT3D({},{},{})",
             location.s(),
             axis.s(),
             reference.s()
-        ))?;
+        ))
+    }
+
+    /// An `IfcLocalPlacement` over an axis placement of `pose`, relative to `rel`.
+    fn placement(&mut self, rel: Option<Ref>, pose: &Pose) -> Result<Ref, WriteError> {
+        let axes = self.axis_placement(pose)?;
         self.local_placement(rel, axes)
+    }
+
+    /// The extrusion direction of every section solid, the solid position's own +Z: one
+    /// instance, written with the first solid that uses it.
+    fn extrusion_direction(&mut self) -> Result<Ref, WriteError> {
+        match self.extrusion {
+            Some(at) => Ok(at),
+            None => {
+                let at = self.direction([0.0, 0.0, 1.0])?;
+                self.extrusion = Some(at);
+                Ok(at)
+            }
+        }
     }
 
     fn local_placement(&mut self, rel: Option<Ref>, axes: Ref) -> Result<Ref, WriteError> {
@@ -251,13 +274,18 @@ fn validate(model: &ExportModel, limits: &Limits) -> Result<(), WriteError> {
     if !check_order(&model.elements, |e| e.id)
         || !check_order(&model.levels, |l| l.id)
         || !check_order(&model.materials, |m| *m.digest.as_bytes())
+        || !check_order(&model.profiles, |p| *p.digest.as_bytes())
     {
         return Err(WriteError::Integrity(
-            "elements, levels or materials are not in strictly ascending order",
+            "elements, levels, materials or profiles are not in strictly ascending order",
         ));
     }
     let levels: BTreeSet<Uuid7> = model.levels.iter().map(|l| l.id).collect();
     let materials: BTreeSet<ContentDigest> = model.materials.iter().map(|m| m.digest).collect();
+    let profiles: BTreeSet<ContentDigest> = model.profiles.iter().map(|p| p.digest).collect();
+    for profile in &model.profiles {
+        check_shape(&profile.shape)?;
+    }
     let assemblies: BTreeSet<Uuid7> = model
         .elements
         .iter()
@@ -299,8 +327,63 @@ fn validate(model: &ExportModel, limits: &Limits) -> Result<(), WriteError> {
                 return Err(WriteError::Integrity("a mesh is empty or inconsistent"));
             }
         }
+        if let Some(section) = &e.section {
+            if e.pose.is_none() || e.mesh.is_none() {
+                return Err(WriteError::Integrity(
+                    "a section solid without a placement or a mesh",
+                ));
+            }
+            if !e.profile.is_some_and(|digest| profiles.contains(&digest)) {
+                return Err(WriteError::Integrity(
+                    "a section solid names a profile the file does not carry",
+                ));
+            }
+            if !section.depth_mm.is_finite() || section.depth_mm <= 0.0 {
+                return Err(WriteError::Invalid(
+                    "a section depth is not finite and positive",
+                ));
+            }
+        }
     }
     Ok(())
+}
+
+/// A profile definition the schema admits: positive dimensions, a non-negative fillet radius,
+/// and contours of at least three finite points.
+fn check_shape(shape: &ProfileShape) -> Result<(), WriteError> {
+    let positive = |value: &f64| value.is_finite() && *value > 0.0;
+    let contour = |points: &[[f64; 2]]| {
+        points.len() >= 3 && points.iter().all(|p| p.iter().all(|v| v.is_finite()))
+    };
+    let valid = match shape {
+        ProfileShape::IShape {
+            b_mm,
+            h_mm,
+            tw_mm,
+            tf_mm,
+            r_mm,
+        } => {
+            [b_mm, h_mm, tw_mm, tf_mm].into_iter().all(positive) && r_mm.is_finite() && *r_mm >= 0.0
+        }
+        ProfileShape::Rectangle {
+            width_mm,
+            height_mm,
+        } => [width_mm, height_mm].into_iter().all(positive),
+        ProfileShape::CircleHollow { radius_mm, wall_mm } => {
+            [radius_mm, wall_mm].into_iter().all(positive)
+        }
+        ProfileShape::Outline {
+            outer_mm,
+            cavities_mm,
+        } => contour(outer_mm) && cavities_mm.iter().all(|c| contour(c)),
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(WriteError::Invalid(
+            "a profile dimension is not positive or a profile contour is not three finite points",
+        ))
+    }
 }
 
 /// Writes the model as one IFC4 STEP file to `out` and returns the writer with the outcome.
@@ -319,11 +402,13 @@ pub fn write_ifc<W: Write>(
         used: BTreeSet::new(),
         truncations: Vec::new(),
         project: *model.project_id.as_bytes(),
+        extrusion: None,
     };
     header(&mut w, model)?;
     let (ctx, units) = units_and_context(&mut w)?;
     let spatial = spatial_structure(&mut w, model, ctx, units)?;
     let materials = materials(&mut w, model)?;
+    let profiles = profiles(&mut w, model)?;
     let mut contained: BTreeMap<Option<Uuid7>, Vec<Ref>> = BTreeMap::new();
     let mut associated: BTreeMap<ContentDigest, Vec<Ref>> = BTreeMap::new();
     // The parts of an assembly are aggregated under it, so they are not also contained in the
@@ -331,7 +416,7 @@ pub fn write_ifc<W: Write>(
     let mut aggregated: BTreeMap<Uuid7, Vec<Ref>> = BTreeMap::new();
     let mut products: BTreeMap<Uuid7, Ref> = BTreeMap::new();
     for element in &model.elements {
-        let product = emit_element(&mut w, element, &spatial, ctx.body)?;
+        let product = emit_element(&mut w, element, &spatial, &profiles, ctx.body)?;
         products.insert(element.id, product);
         match element.assembly {
             Some(assembly) => aggregated.entry(assembly).or_default().push(product),
@@ -570,7 +655,136 @@ fn emit_material<W: Write>(w: &mut Writer<W>, material: &MaterialData) -> Result
     Ok(at)
 }
 
-fn mesh_items<W: Write>(w: &mut Writer<W>, mesh: &Mesh, body: Ref) -> Result<Ref, WriteError> {
+/// The profile definitions at least one section solid sweeps (E01 section 6.5), in ascending
+/// digest order. A definition no solid sweeps is not written (`IFCX-EMIT-001`).
+fn profiles<W: Write>(
+    w: &mut Writer<W>,
+    model: &ExportModel,
+) -> Result<BTreeMap<ContentDigest, Ref>, WriteError> {
+    let swept: BTreeSet<ContentDigest> = model
+        .elements
+        .iter()
+        .filter(|e| e.section.is_some())
+        .filter_map(|e| e.profile)
+        .collect();
+    let mut out = BTreeMap::new();
+    for profile in model.profiles.iter().filter(|p| swept.contains(&p.digest)) {
+        out.insert(profile.digest, emit_profile(w, profile)?);
+    }
+    Ok(out)
+}
+
+/// One profile definition (E01 section 6.5), `ProfileType` `.AREA.`. The `Position` of a
+/// parameterized profile is unset: the profile sits at the origin of its solid's position,
+/// where the kernel centres every section. The designation is an `IfcLabel`, so it is cut at
+/// 255 characters like every label (`IFCX-PSET-004`).
+fn emit_profile<W: Write>(w: &mut Writer<W>, profile: &ProfileData) -> Result<Ref, WriteError> {
+    let name = match &profile.designation {
+        Some(text) => {
+            w.label(text, Subject::Profile(profile.digest), "profile.name")
+                .0
+        }
+        None => "$".to_owned(),
+    };
+    // IfcProfileDef(ProfileType, ProfileName). A parameterized definition adds Position, unset
+    // here; an arbitrary one extends IfcProfileDef directly, so its curve follows the name.
+    let named = format!(".AREA.,{name}");
+    let head = format!("{named},$");
+    Ok(match &profile.shape {
+        ProfileShape::IShape {
+            b_mm,
+            h_mm,
+            tw_mm,
+            tf_mm,
+            r_mm,
+        } => w.line(&format!(
+            "IFCISHAPEPROFILEDEF({head},{},{},{},{},{},$,$)",
+            real(*b_mm)?,
+            real(*h_mm)?,
+            real(*tw_mm)?,
+            real(*tf_mm)?,
+            real(*r_mm)?
+        ))?,
+        ProfileShape::Rectangle {
+            width_mm,
+            height_mm,
+        } => w.line(&format!(
+            "IFCRECTANGLEPROFILEDEF({head},{},{})",
+            real(*width_mm)?,
+            real(*height_mm)?
+        ))?,
+        ProfileShape::CircleHollow { radius_mm, wall_mm } => w.line(&format!(
+            "IFCCIRCLEHOLLOWPROFILEDEF({head},{},{})",
+            real(*radius_mm)?,
+            real(*wall_mm)?
+        ))?,
+        ProfileShape::Outline {
+            outer_mm,
+            cavities_mm,
+        } => {
+            let outer = polyline(w, outer_mm)?;
+            if cavities_mm.is_empty() {
+                w.line(&format!(
+                    "IFCARBITRARYCLOSEDPROFILEDEF({named},{})",
+                    outer.s()
+                ))?
+            } else {
+                let mut curves = Vec::with_capacity(cavities_mm.len());
+                for cavity in cavities_mm {
+                    curves.push(polyline(w, cavity)?);
+                }
+                w.line(&format!(
+                    "IFCARBITRARYPROFILEDEFWITHVOIDS({named},{},{})",
+                    outer.s(),
+                    refs(&curves)
+                ))?
+            }
+        }
+    })
+}
+
+/// An `IfcPolyline` through a closed contour, its first point repeated as its last.
+fn polyline<W: Write>(w: &mut Writer<W>, points: &[[f64; 2]]) -> Result<Ref, WriteError> {
+    let mut list = Vec::with_capacity(points.len() + 1);
+    for [x, y] in points {
+        list.push(w.line(&format!("IFCCARTESIANPOINT(({},{}))", real(*x)?, real(*y)?))?);
+    }
+    let first = list
+        .first()
+        .copied()
+        .ok_or(WriteError::Invalid("a profile contour is empty"))?;
+    list.push(first);
+    w.line(&format!("IFCPOLYLINE({})", refs(&list)))
+}
+
+/// The section representation of a member (E01 section 6.5): one `IfcExtrudedAreaSolid` of
+/// its profile along the position's own +Z, identifier `Section`, type `SweptSolid`. The body
+/// a consumer reads stays the tessellation.
+fn swept_solid<W: Write>(
+    w: &mut Writer<W>,
+    section: &SectionSolid,
+    profile: Ref,
+    body: Ref,
+) -> Result<Ref, WriteError> {
+    let direction = w.extrusion_direction()?;
+    let position = w.axis_placement(&section.position)?;
+    let solid = w.line(&format!(
+        "IFCEXTRUDEDAREASOLID({},{},{},{})",
+        profile.s(),
+        position.s(),
+        direction.s(),
+        real(section.depth_mm)?
+    ))?;
+    w.line(&format!(
+        "IFCSHAPEREPRESENTATION({},'Section','SweptSolid',{})",
+        body.s(),
+        refs(&[solid])
+    ))
+}
+
+/// The tessellated body of an element (E01 section 6.2): the point list, the face set and
+/// the `Body` representation.
+fn tessellation<W: Write>(w: &mut Writer<W>, mesh: &Mesh, body: Ref) -> Result<Ref, WriteError> {
     let mut points = String::from("(");
     for (i, p) in mesh.points.iter().enumerate() {
         if i > 0 {
@@ -602,14 +816,10 @@ fn mesh_items<W: Write>(w: &mut Writer<W>, mesh: &Mesh, body: Ref) -> Result<Ref
         "IFCTRIANGULATEDFACESET({},$,{closed},{triangles},$)",
         list.s()
     ))?;
-    let representation = w.line(&format!(
+    w.line(&format!(
         "IFCSHAPEREPRESENTATION({},'Body','Tessellation',{})",
         body.s(),
         refs(&[set])
-    ))?;
-    w.line(&format!(
-        "IFCPRODUCTDEFINITIONSHAPE($,$,{})",
-        refs(&[representation])
     ))
 }
 
@@ -617,15 +827,31 @@ fn emit_element<W: Write>(
     w: &mut Writer<W>,
     e: &ElementData,
     spatial: &Spatial,
+    profiles: &BTreeMap<ContentDigest, Ref>,
     body: Ref,
 ) -> Result<Ref, WriteError> {
     let placement = match &e.pose {
         Some(pose) => Some(w.placement(Some(spatial.building_placement), pose)?),
         None => None,
     };
-    let shape = match &e.mesh {
-        Some(mesh) => Some(mesh_items(w, mesh, body)?),
-        None => None,
+    // The section solid stands before the body, so a reader that selects by type meets it
+    // first and lists no loss for the body beside it.
+    let mut representations = Vec::new();
+    if let Some(section) = &e.section
+        && let Some(profile) = e.profile.and_then(|digest| profiles.get(&digest))
+    {
+        representations.push(swept_solid(w, section, *profile, body)?);
+    }
+    if let Some(mesh) = &e.mesh {
+        representations.push(tessellation(w, mesh, body)?);
+    }
+    let shape = if representations.is_empty() {
+        None
+    } else {
+        Some(w.line(&format!(
+            "IFCPRODUCTDEFINITIONSHAPE($,$,{})",
+            refs(&representations)
+        ))?)
     };
     let gid = w.gid(guid::encode(&e.id))?;
     let (name, name_cut) = w.label(&e.name, Subject::Element(e.id), "element.name");
