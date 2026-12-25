@@ -1582,7 +1582,7 @@ const NO_CASE: &[(&str, &str)] = &[
     ("array-linear", "copies, which are parts nothing requires"),
     ("array-polar", "copies, which are parts nothing requires"),
     ("create-workspace", "a fork of the store; until a write changes the draft it equals the base"),
-    ("rebase-workspace", "blocked: a rebase of a draft that deleted a part is refused with INTEGRITY_ERROR once the published head has moved (see the thread of issue 634)"),
+    ("rebase-workspace", "blocked: a rebase of a draft that deleted a part is refused with INTEGRITY_ERROR once the published head has moved (issue 913)"),
     ("attach-reference", "a reference model, which is not a part of the task"),
     ("move-reference", "a reference model, which is not a part of the task"),
     ("update-reference", "a reference model, which is not a part of the task"),
@@ -2150,15 +2150,15 @@ fn shared_seed() -> Seed {
         }
     }
     Seed {
+        spec: dir.join("approved-task.json"),
         dir,
         values,
-        spec: dir.join("approved-task.json"),
         digest,
     }
 }
 
 /// The rooted writers that are not exempt, except those `skip` names.
-fn rows(skip: &[&str]) -> Vec<(usize, &Recipe)> {
+fn rows(skip: &[&str]) -> Vec<(usize, &'static Recipe)> {
     RECIPES
         .iter()
         .enumerate()
@@ -2196,7 +2196,7 @@ fn route_part(
 
 /// The rooted writers that answer inside a session: every one that is not exempt, is not
 /// refused by the session, and does not meet its lease.
-fn session_rows() -> Vec<(usize, &Recipe)> {
+fn session_rows() -> Vec<(usize, &'static Recipe)> {
     rows(&[])
         .into_iter()
         .filter(|(_, recipe)| {
@@ -2207,7 +2207,7 @@ fn session_rows() -> Vec<(usize, &Recipe)> {
 
 /// The rooted writers a batch refuses: every one that is not exempt, is not batchable and
 /// has a batch route.
-fn refused_rows() -> Vec<(usize, &Recipe)> {
+fn refused_rows() -> Vec<(usize, &'static Recipe)> {
     let skip: Vec<&str> = NO_BATCH.iter().map(|(writer, _)| *writer).collect();
     rows(&skip)
         .into_iter()
@@ -2276,7 +2276,7 @@ fn every_rooted_writer_breaks_the_task_or_is_recorded() {
     }
     for writer in NO_SESSION.iter().chain(SESSION_BUSY) {
         if row(writer).is_none() {
-            problems.push(format!("{word} is recorded with no row of its own"));
+            problems.push(format!("{writer} is recorded with no row of its own"));
         }
     }
     if batchable_row(row("commit-revision").expect("commit-revision has a row")) {
