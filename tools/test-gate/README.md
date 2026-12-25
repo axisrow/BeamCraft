@@ -199,6 +199,35 @@ the selection, source run, test evidence and result under
 No status, issue, email, PR comment or receipt is published. A local pass leaves the
 original GitHub failure intact. GitHub may still send its own workflow notifications.
 
+## Hosted Linux run for axisrow/BeamCraft
+
+`.github/workflows/recorded-gate.yml` runs the same recorded gate on a GitHub-hosted
+`ubuntu-latest` runner, for a branch whose owner cannot run it on the Mac. Nothing in the gate
+changes: `check --scope full` with its fixed budgets, then `publish`, and only after the gate
+passes. A pull request that changes the workflow gates its own head the same way; no other
+pull request runs it.
+
+```sh
+gh workflow run recorded-gate.yml --ref master -f pr_number=NUMBER
+gh workflow run ci.yml --ref BRANCH -f pr_number=NUMBER
+```
+
+`BRANCH` is the gated pull request's own branch: the `ci.yml` run checks out the head of the ref
+it is dispatched on. The gated head must already contain the tip of `master`, because the gate
+refuses a head that does not include its base; merge `master` first. The second command is
+needed because the CI run triggered by the push stops after its two-minute wait for a receipt,
+and a cold gate takes longer; the dispatch reads the published receipt. The receipt lands in the
+PR description as the `beamcraft-test-gate:v1` block. Publication edits that description, so a
+later edit of the description removes the receipt unless the block is carried over verbatim.
+
+Measured cold, without a cache, on 2026-12-24: the whole gate took 13 and a half minutes, and
+its tests stage 410 of the 600-second budget.
+
+The workflow grants its job `contents: read` and `pull-requests: write`. Only the publication
+step needs the write scope; it uses the default `GITHUB_TOKEN` through `GH_TOKEN`. The checkout
+keeps no git credentials, because the job runs the pull request's own code: the base fetch and
+the gate are anonymous on a public repository.
+
 ## Fixed execution budgets
 
 Nextest profiles enforce 120 seconds per test, 180 seconds per CI partition, 300 seconds per
