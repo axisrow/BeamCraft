@@ -27,13 +27,27 @@
 //!
 //! The seed is the base joint of issue 559 as `task_checks.rs` builds it, with far parts for
 //! the writers that need one. Two corners are not cut and both records are missing, so a
-//! checked reply carries those findings unless the writer itself changed them.
+//! checked reply carries those findings unless the writer itself changed them. The approved
+//! task also asks for the paint of the base plate, which the seed meets.
 //!
 //! The last line of a row is the writer's own. A line that names no destination of its own
 //! gets `{store}`. `{store}`, `{tmp}`, `{seed}` and `{source}` are paths of the copy, the
 //! other names are the seed's identities and definitions, and `{n:a.b}` is the value at
 //! `a.b` of the nth earlier reply. `screenshot-view` needs the window program beside the
 //! CLI, which a whole-workspace build puts there.
+//!
+//! Three more tests cover the rest of the bullet, over the same seed:
+//!
+//! - **A writer that breaks the task is told so in its own reply.** `BREACHES` holds, per
+//!   writer that can, one way to omit, misvalue or misdirect something the task requires,
+//!   and the writer's reply must name what was broken: the rule, the element or attribute
+//!   and the status. Every other rooted writer is in `NO_CASE` with why no case applies.
+//! - **A session.** The writer's own line inside a session that holds its store answers as
+//!   it does on the command line, or with the typed refusal of a route that takes no line
+//!   inside a session.
+//! - **A batch.** A batchable writer answers `draft_not_evaluated` for its drafted line, and
+//!   the commit carries the check of the published revision. Any other writer is refused
+//!   inside the batch, and the batch writes nothing.
 
 #![allow(
     clippy::unwrap_used,
@@ -43,16 +57,19 @@
 )]
 
 use crate::support::{StoreFixture, at, list, process_config_dir, synthetic_steel_ifc, text};
-use beamcraft_commands::registry::{Access, COMMANDS};
+use beamcraft_commands::batch::batchable;
+use beamcraft_commands::registry::{Access, COMMANDS, route};
 use beamcraft_json::{Json, Limits};
 use beamcraft_model::digest::Sha256;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsStr;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Mutex;
 
+use Cause::{Omission, WrongTarget, WrongValue};
 use Expect::{Bound, Exempt, Unknown};
 
 /// The values a line's placeholders name.
@@ -104,9 +121,14 @@ const fn in_(
     }
 }
 
-/// The lines of a row, the writer's own last.
+/// The lines of a script, the writer's own last.
+fn script_lines(script: &str) -> Vec<&'static str> {
+    script.split(" ;; ").collect()
+}
+
+/// The lines of a row.
 fn lines(recipe: &Recipe) -> Vec<&'static str> {
-    recipe.script.split(" ;; ").collect()
+    script_lines(recipe.script)
 }
 
 /// The options by which a registered command names a model store root.
@@ -151,8 +173,8 @@ fn id(tail: &str) -> String {
     format!("019a7bf0-0000-7000-8000-000000000{tail}")
 }
 
-/// One real invocation of the binary; `task` binds the approved specification.
-fn cli<S: AsRef<OsStr>>(args: &[S], task: Option<(&Path, &str)>) -> (i32, Json) {
+/// The configured invocation of the binary; `task` binds the approved specification.
+fn command<S: AsRef<OsStr>>(args: &[S], task: Option<(&Path, &str)>) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_beamcraft"));
     command.args(args);
     command.env("BEAMCRAFT_CONFIG_DIR", process_config_dir());
@@ -163,7 +185,12 @@ fn cli<S: AsRef<OsStr>>(args: &[S], task: Option<(&Path, &str)>) -> (i32, Json) 
         command.env_remove("BEAMCRAFT_TASK_SPEC");
         command.env_remove("BEAMCRAFT_TASK_SPEC_SHA256");
     }
-    let output = command.output().unwrap();
+    command
+}
+
+/// One real invocation of the binary.
+fn cli<S: AsRef<OsStr>>(args: &[S], task: Option<(&Path, &str)>) -> (i32, Json) {
+    let output = command(args, task).output().unwrap();
     (
         output.status.code().unwrap_or(3),
         beamcraft_json::decode(&output.stdout, &Limits::DEFAULT).unwrap_or(Json::Null),
@@ -479,6 +506,16 @@ fn seed(shared: &StoreFixture) -> Seed {
     for name in ["paint", "note"] {
         ok(&["attribute-define", "--name", name, "--type", "text"]);
     }
+    // The approved task asks for the paint of the base plate, and the seed meets it.
+    ok(&[
+        "attribute-set",
+        "--element",
+        &values["base"],
+        "--name",
+        "paint",
+        "--value",
+        "Grey",
+    ]);
     let survey = |height: &str| {
         format!(
             "#usda 1.0\n(defaultPrim=\"Survey\"\nmetersPerUnit=0.001\nupAxis=\"Z\")\n\
@@ -606,6 +643,7 @@ fn seed(shared: &StoreFixture) -> Seed {
             "requirements",
             Json::Array(vec![
                 requirement("base", "steel:plate:thicknessMm", Json::uint(20)),
+                requirement("base", "bim:attr:paint", Json::text("Grey")),
                 requirement(
                     "column",
                     "steel:cut:operationId",
@@ -928,8 +966,10 @@ const RECIPES: &[Recipe] = &[
     // User attributes.
     r("attribute-define", "attribute-define --name colour --type choice --options red,green", Bound),
     r("attribute-undefine", "attribute-undefine --name note", Bound),
-    r("attribute-set", "attribute-set --element {base} --name paint --value Grey", Bound),
-    r("attribute-clear", "attribute-set --element {base} --name paint --value Grey ;; attribute-clear --element {base} --name paint", Bound),
+    // User attributes. The base plate's paint is something the task requires, so the
+    // valid rows write a spare plate; the breaches change the base plate's.
+    r("attribute-set", "attribute-set --element {spare} --name paint --value Grey", Bound),
+    r("attribute-clear", "attribute-set --element {spare} --name paint --value Grey ;; attribute-clear --element {spare} --name paint", Bound),
     // Grids and construction: a regular grid's lines come from its expression, so the
     // edits address the drawn one; a grid keeps at least one line, and only a member
     // binds to a grid.
@@ -1087,19 +1127,7 @@ const UNROOTED: &[(&str, &str)] = &[
 /// here does the state its setup lines create exist; a row of one line is refused on the
 /// seed before any copy is made.
 fn exercise(seed: &Seed, index: usize, recipe: &Recipe) -> Result<(), String> {
-    let scratch = seed.dir.parent().unwrap().join(format!("r{index}"));
-    copy_tree(&seed.dir, &scratch);
-    fs::create_dir_all(scratch.join("raw")).unwrap();
-    let tmp = scratch.to_str().unwrap().to_owned();
-    let mut values = seed.values.clone();
-    for (name, value) in [
-        ("store", format!("{tmp}/store")),
-        ("tmp", tmp.clone()),
-        ("seed", tmp.clone()),
-        ("source", format!("{tmp}/source")),
-    ] {
-        values.insert(name, value);
-    }
+    let (scratch, mut values) = fork(seed, &format!("r{index}"));
     // A script line names its store, so the script row reads one written for this copy.
     let script = Json::Array(vec![Json::Array(
         [
@@ -1359,5 +1387,610 @@ fn every_rooted_writer_answers_on_the_cli_route() {
         failures.push("a refusal moved the head of the seed".to_owned());
     }
     failures.sort();
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
+/// How a writer breaks the approved task.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Cause {
+    /// A required part, cut, record, value or membership is gone.
+    Omission,
+    /// A required value is other than the approved one, or a required part changed so that
+    /// its check can no longer be decided.
+    WrongValue,
+    /// The change landed on something other than what the task requires.
+    WrongTarget,
+}
+
+/// One way a writer breaks the approved task, and what its own reply must then say.
+///
+/// An item of `says` names a finding the reply has to carry. `RULE:tail:status` is a model
+/// finding of that rule and status whose first element's id ends with `tail`. `CODE:tail`
+/// is a task finding of that code whose target ends with `tail`. A tail is the end of an
+/// element's id (`105` is the first rib, `103` the base plate) or of its prim and
+/// attribute (`103.steel:plate:thicknessMm`, `106.bim:partOf`). A wrong value that is a
+/// task finding must also say what was expected.
+struct Breach {
+    writer: &'static str,
+    cause: Cause,
+    /// The lines, the writer's own last.
+    script: &'static str,
+    says: &'static [&'static str],
+}
+
+const fn b(
+    writer: &'static str,
+    cause: Cause,
+    script: &'static str,
+    says: &'static [&'static str],
+) -> Breach {
+    Breach {
+        writer,
+        cause,
+        script,
+        says,
+    }
+}
+
+/// One breach per way a writer can omit, misvalue or misdirect something the approved
+/// task requires, in the order of `RECIPES`.
+#[rustfmt::skip]
+const BREACHES: &[Breach] = &[
+    // A hole through the base plate where the ribs' corners sit: neither corner can be
+    // decided any more.
+    b("add-hole", WrongValue, "add-hole --id {base} --hole-round 230,230,40 --operation-id 019a7bf0-0000-7000-8000-000000000730",
+        &["CORNER_NOT_CUT:105:unknown", "CORNER_NOT_CUT:106:unknown"]),
+    b("update-element", WrongValue, "update-element --id {base} --thickness 30",
+        &["TASK_MODEL_MISMATCH:103.steel:plate:thicknessMm"]),
+    b("move-plate-vertex", WrongValue, "move-plate-vertex --id {rib_a} --vertex 2 --to 250,250",
+        &["CORNER_NOT_CUT:105:unknown"]),
+    b("move-plate-edge", WrongValue, "move-plate-edge --id {rib_a} --edge 1 --delta 0,20",
+        &["CORNER_NOT_CUT:105:unknown"]),
+    b("set-plate-corner", WrongValue, "set-plate-corner --id {rib_a} --vertex 1 --corner chamfer:20",
+        &["CORNER_OVERCUT:105:fail"]),
+    b("set-plate-corner", WrongTarget, "set-plate-corner --id {base} --vertex 0 --corner chamfer:10",
+        &["CORNER_NOT_CUT:105:fail", "CORNER_NOT_CUT:106:fail"]),
+    b("update-element", WrongTarget, "update-element --id {rib_a} --corners 0=chamfer:10",
+        &["CORNER_NOT_CUT:105:fail"]),
+    b("cut-by-plane", WrongValue, "cut-by-plane --id {column} --operation-id 019a7bf0-0000-7000-8000-00000000070f --point 0,0,700 --normal 0,0,1 --keep positive",
+        &["TASK_MODEL_MISMATCH:104.steel:cut:operationId", "CORNER_NOT_CUT:105:unknown"]),
+    b("update-cut", WrongValue, "update-cut --id {column} --operation-id {column_trim} --point 0,0,1800 --normal 0,0,1 --keep positive",
+        &["CORNER_NOT_CUT:105:unknown", "CORNER_NOT_CUT:106:unknown"]),
+    b("remove-cut", Omission, "remove-cut --id {column} --operation-id {column_trim}",
+        &["TASK_MODEL_MISMATCH:104.steel:cut:operationId"]),
+    b("chamfer-part", WrongTarget, "chamfer-part --id {base} --operation-id 019a7bf0-0000-7000-8000-000000000711 --vertex-index 0 --first-distance 10 --second-distance 10",
+        &["CORNER_NOT_CUT:105:fail", "CORNER_NOT_CUT:106:fail"]),
+    b("split-part", WrongValue, "split-part --id {base} --new-id 019a7bf0-0000-7000-8000-000000000744 --new-name Half --operation-id 019a7bf0-0000-7000-8000-000000000745 --point 100,0,610 --normal 1,0,0 --keep positive",
+        &["CORNER_NOT_CUT:106:unknown"]),
+    b("delete-element", Omission, "delete-element --id {rib_b}",
+        &["TASK_MODEL_MISMATCH:106", "TASK_MODEL_MISMATCH:106.bim:partOf", "CORNER_NOT_CUT:106:unknown"]),
+    // A draft that deleted a rib, published, packaged, or rebased onto a new head.
+    b("publish-workspace", Omission, "create-workspace --store {store} --workspace-dir {tmp}/w ;; \
+        delete-element --store {tmp}/w --id {rib_b} ;; publish-workspace --store {store} --workspace-dir {tmp}/w",
+        &["TASK_MODEL_MISMATCH:106"]),
+    b("apply-changeset", Omission, "create-workspace --store {store} --workspace-dir {tmp}/w --user-id 019a7bf0-0000-7000-8000-0000000009a1 ;; \
+        delete-element --store {tmp}/w --id {rib_b} ;; create-changeset --store {store} --workspace-dir {tmp}/w ;; \
+        apply-changeset --store {store} --workspace-dir {tmp}/w --changeset {3:changeset.digest} --actor-id 019a7bf0-0000-7000-8000-0000000009a1",
+        &["TASK_MODEL_MISMATCH:106"]),
+    b("resolve-workspace", Omission, "create-workspace --store {store} --workspace-dir {tmp}/w ;; \
+        set-plate-corner --store {tmp}/w --id {rib_a} --vertex 1 --corner chamfer:10 ;; \
+        resolve-workspace --workspace-dir {tmp}/w --op-id 019a7bf0-0000-7000-8000-000000000902 --discard {2:revision.manifest.op_id} \
+        --expected-draft {2:revision.revision_id}",
+        &["CORNER_NOT_CUT:105:fail"]),
+    // The fix is published, then compensated back: the corner is not cut again.
+    b("compensate-workspace", Omission, "create-workspace --store {store} --workspace-dir {tmp}/w ;; \
+        set-plate-corner --store {tmp}/w --id {rib_a} --vertex 1 --corner chamfer:10 ;; \
+        publish-workspace --store {store} --workspace-dir {tmp}/w ;; \
+        compensate-workspace --store {store} --workspace-dir {tmp}/w --target-revision {3:revision.revision_id} \
+        --op-id 019a7bf0-0000-7000-8000-000000000903 --expected-head {3:revision.revision_id}",
+        &["CORNER_NOT_CUT:105:fail"]),
+    b("rebase-workspace", Omission, "create-workspace --store {store} --workspace-dir {tmp}/w ;; \
+        delete-element --store {tmp}/w --id {rib_b} ;; update-element --id {rib_a} --name Remote ;; \
+        rebase-workspace --store {store} --workspace-dir {tmp}/w --op-id 019a7bf0-0000-7000-8000-000000000901 \
+        --expected-head {3:revision.revision_id} --expected-draft {2:revision.revision_id}",
+        &["TASK_MODEL_MISMATCH:106"]),
+    // The cut of the first rib, and then its record, are undone.
+    b("undo-revision", Omission, "set-plate-corner --id {rib_a} --vertex 1 --corner chamfer:10 ;; undo-revision",
+        &["CORNER_NOT_CUT:105:fail"]),
+    b("undo-revision", Omission, "record-create --new-id 019a7bf0-0000-7000-8000-00000000060d --kind corner_cut \
+        --name Cut --target {rib_a} --neighbours {base},{column} --required-mm 10 --tolerance-mm 1 --purpose clearance ;; undo-revision",
+        &["TASK_CORNER_RECORD_MISSING:105"]),
+    b("redo-revision", Omission, "delete-element --id {rib_b} ;; undo-revision ;; redo-revision",
+        &["TASK_MODEL_MISMATCH:106"]),
+    b("undo-workspace", Omission, "create-workspace --store {store} --workspace-dir {tmp}/w ;; \
+        set-plate-corner --store {tmp}/w --id {rib_a} --vertex 1 --corner chamfer:10 ;; undo-workspace --workspace-dir {tmp}/w",
+        &["CORNER_NOT_CUT:105:fail"]),
+    b("redo-workspace", Omission, "create-workspace --store {store} --workspace-dir {tmp}/w ;; \
+        delete-element --store {tmp}/w --id {rib_b} ;; undo-workspace --workspace-dir {tmp}/w ;; redo-workspace --workspace-dir {tmp}/w",
+        &["TASK_MODEL_MISMATCH:106"]),
+    // The record of the first rib's cut says 20 mm where 10 mm is approved.
+    b("record-create", WrongValue, "record-create --new-id 019a7bf0-0000-7000-8000-00000000060d \
+        --kind corner_cut --name Cut --target {rib_a} --neighbours {base},{column} --required-mm 20 --tolerance-mm 1 --purpose clearance",
+        &["TASK_CORNER_RECORD_MISMATCH:105"]),
+    // A record for the base plate leaves both ribs without one.
+    b("record-create", WrongTarget, "record-create --new-id 019a7bf0-0000-7000-8000-00000000060e \
+        --kind corner_cut --name Cut --target {base} --neighbours {column},{rib_a} --required-mm 10 --tolerance-mm 1 --purpose clearance",
+        &["TASK_CORNER_RECORD_MISSING:105", "TASK_CORNER_RECORD_MISSING:106"]),
+    b("create-weld", WrongValue, "create-weld --name W1 --main {base} --secondary {column} --size 6 \
+        --location workshop --side both --new-id 019a7bf0-0000-7000-8000-00000000030a",
+        &["CORNER_NOT_CUT:105:unknown", "CORNER_NOT_CUT:106:unknown"]),
+    b("detach-from-assembly", Omission, "detach-from-assembly --id {pedestal}",
+        &["TASK_MODEL_MISMATCH:102.bim:partOf"]),
+    b("explode-assembly", Omission, "explode-assembly --id {assembly}",
+        &["TASK_MODEL_MISMATCH:107", "TASK_MODEL_MISMATCH:101.bim:partOf"]),
+    b("attribute-set", WrongValue, "attribute-set --element {base} --name paint --value Red",
+        &["TASK_MODEL_MISMATCH:103.bim:attr:paint"]),
+    b("attribute-clear", Omission, "attribute-clear --element {base} --name paint",
+        &["TASK_MODEL_MISMATCH:103.bim:attr:paint"]),
+];
+
+/// The rooted writers with no breach, and what each writes that nothing the approved task
+/// requires depends on. Every rooted writer that is not exempt has a breach or a row here.
+#[rustfmt::skip]
+const NO_CASE: &[(&str, &str)] = &[
+    ("put-blob", "a blob; no revision is written"),
+    ("commit-revision", "stored bytes as they are; its row already answers for a revision that cannot be read"),
+    ("recover-revision", "what an interrupted commit left; the content of the head stays"),
+    ("create-plate", "a part nothing requires; a clash it causes is a model finding"),
+    ("create-lofted-plate", "a part nothing requires; a clash it causes is a model finding"),
+    ("update-hole", "the position and size of a hole; no required part carries one"),
+    ("remove-hole", "a hole; no required part carries one"),
+    ("define-material", "a definition, which is not a part"),
+    ("define-profile", "a definition, which is not a part"),
+    ("define-fastener", "a definition, which is not a part"),
+    ("create-member", "a member nothing requires; a clash it causes is a model finding"),
+    ("create-polybeam", "a member nothing requires; a clash it causes is a model finding"),
+    ("create-curved-beam", "a member nothing requires; a clash it causes is a model finding"),
+    ("insert-plate-vertex", "a contour vertex; no case is exercised against a part of the sample"),
+    ("delete-plate-vertex", "a contour vertex; a rib of the sample has three and is never reduced"),
+    ("cut-by-line", "a cut of a spare plate; no case is exercised against a part of the sample"),
+    ("cut-by-polygon", "a cut of a spare plate; no case is exercised against a part of the sample"),
+    ("cut-by-part", "a cut of a spare plate; no case is exercised against a part of the sample"),
+    ("fit-end-to-part", "the end of a web plate; no case is exercised against a part of the sample"),
+    ("fit-end-to-line", "the end of a web plate; no case is exercised against a part of the sample"),
+    ("combine-parts", "two abutting members; no two required parts abut"),
+    ("bend-plate", "a fold of a blank of its own; no required part is folded"),
+    ("cut-by-pass", "a hole through a folded plate; no required part is folded"),
+    ("copy-element", "a copy, which is a part nothing requires"),
+    ("copy-instance", "a copy, which is a part nothing requires"),
+    ("array-linear", "copies, which are parts nothing requires"),
+    ("array-polar", "copies, which are parts nothing requires"),
+    ("create-workspace", "a fork of the store; until a write changes the draft it equals the base"),
+    ("attach-reference", "a reference model, which is not a part of the task"),
+    ("move-reference", "a reference model, which is not a part of the task"),
+    ("update-reference", "a reference model, which is not a part of the task"),
+    ("correct-reference-units", "a reference model, which is not a part of the task"),
+    ("create-assembly", "an assembly beside the one the task names"),
+    ("attach-to-assembly", "a member of an assembly; the memberships the task requires stay"),
+    ("set-main-part", "the main part of an assembly; the task names no main part"),
+    ("create-bolt-group", "a bolt group over the spare plates; nothing required depends on bolts"),
+    ("update-bolt-group", "a bolt group over the spare plates; nothing required depends on bolts"),
+    ("create-level", "a level, which is not a part of the task"),
+    ("create-levels", "levels, which are not parts of the task"),
+    ("update-level", "a level, which is not a part of the task"),
+    ("set-project-metadata", "the project descriptor; nothing required reads it"),
+    ("define-section", "a registry of the project; nothing required reads it"),
+    ("define-zone", "a registry of the project; nothing required reads it"),
+    ("connect-project", "a link to a second project; it adds no required part and removes none"),
+    ("update-connection", "a link to a second project; it adds no required part and removes none"),
+    ("remove-connection", "a link to a second project; it adds no required part and removes none"),
+    ("attribute-define", "a definition; the values on the elements stay"),
+    ("attribute-undefine", "a definition; the required value stays on the element"),
+    ("create-grid", "a grid, which is not a part of the task"),
+    ("update-grid", "a grid, which is not a part of the task"),
+    ("draw-grid-line", "a grid line, which is not a part of the task"),
+    ("reshape-grid-line", "a grid line, which is not a part of the task"),
+    ("remove-grid-line", "a grid line, which is not a part of the task"),
+    ("relabel-grid-line", "a grid line, which is not a part of the task"),
+    ("bind-grid", "a grid binding; no required member is bound"),
+    ("unbind-grid", "a grid binding; no required member is bound"),
+    ("create-construction", "a construction object, which is not a part of the task"),
+    ("export-ifc", "a file; the store does not change"),
+    ("import-ifc", "the members of a delivery; nothing required is replaced"),
+    ("approve-numbering", "marks; no geometry changes"),
+    ("create-changeset", "a package of a draft; the store does not change"),
+    ("save-view", "a view file; the store does not change"),
+    ("update-view", "a view file; the store does not change"),
+    ("remove-view", "a view file; the store does not change"),
+    ("save-view-filter", "a view file; the store does not change"),
+    ("remove-view-filter", "a view file; the store does not change"),
+    ("rename-view-folder", "a view file; the store does not change"),
+    ("remove-view-folder", "a view file; the store does not change"),
+    ("define-preset", "a preset file; the store does not change"),
+    ("remove-preset", "a preset file; the store does not change"),
+    ("apply-preset", "a view file; the store does not change"),
+    ("annotation-create", "an annotation, which is not a part of the task"),
+    ("compact-history", "the history; the head and its content stay"),
+    ("export-view", "a byte stream; the store does not change"),
+    ("screenshot-view", "a picture; the store does not change"),
+    ("export-bom", "a file; the store does not change"),
+    ("schedule-export", "a schedule file; the store does not change"),
+    ("schedule-define", "a schedule definition; nothing required reads it"),
+    ("schedule-undefine", "a schedule definition; nothing required reads it"),
+    ("preview-drawing", "a drawing preview, which is not a part of the task"),
+    ("create-drawing", "a drawing document, which is not the model"),
+    ("refresh-drawing", "a drawing document, which is not the model"),
+    ("run-script", "other writers, line by line; each line answers for itself"),
+];
+
+/// A copy of the seed under `tag`, with the placeholders of a row's lines bound to it.
+fn fork(seed: &Seed, tag: &str) -> (PathBuf, Values) {
+    let scratch = seed.dir.parent().unwrap().join(tag);
+    copy_tree(&seed.dir, &scratch);
+    fs::create_dir_all(scratch.join("raw")).unwrap();
+    let tmp = scratch.to_str().unwrap().to_owned();
+    let mut values = seed.values.clone();
+    for (name, value) in [
+        ("store", format!("{tmp}/store")),
+        ("tmp", tmp.clone()),
+        ("seed", tmp.clone()),
+        ("source", format!("{tmp}/source")),
+    ] {
+        values.insert(name, value);
+    }
+    (scratch, values)
+}
+
+/// The lines run one by one through the real binary; each must exit 0.
+fn run(script: &[&str], values: &Values, task: Option<(&Path, &str)>) -> Result<Vec<Json>, String> {
+    let mut replies = Vec::new();
+    for line in script {
+        let (code, reply) = cli(&tokens(line, values, &replies)?, task);
+        if code != 0 {
+            return Err(format!("`{line}` exited {code}: {}", brief(&reply)));
+        }
+        replies.push(reply);
+    }
+    Ok(replies)
+}
+
+/// Runs `check` over `items` on `WORKERS` threads and returns every failure, sorted, each
+/// named by its item.
+fn parallel<T: Sync>(
+    items: &[T],
+    name: fn(&T) -> &str,
+    check: impl Fn(usize, &T) -> Result<(), String> + Sync,
+) -> Vec<String> {
+    let pending = Mutex::new((0..items.len()).collect::<VecDeque<_>>());
+    let found = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..WORKERS {
+            scope.spawn(|| {
+                loop {
+                    let next = pending.lock().unwrap().pop_front();
+                    let Some(index) = next else { break };
+                    if let Err(failure) = check(index, &items[index]) {
+                        found
+                            .lock()
+                            .unwrap()
+                            .push(format!("{}: {failure}", name(&items[index])));
+                    }
+                }
+            });
+        }
+    });
+    let mut failures = found.into_inner().unwrap();
+    failures.sort();
+    failures
+}
+
+/// The finding an item of `says` names, when `checks` carries it.
+fn finding<'a>(checks: &'a Json, item: &str) -> Option<&'a Json> {
+    let parts: Vec<&str> = item.split(':').collect();
+    match parts.as_slice() {
+        [rule, tail, status] => checks
+            .get("findings")
+            .ok()?
+            .array()
+            .ok()?
+            .iter()
+            .find(|finding| {
+                word(finding, "rule") == Some(*rule)
+                    && word(finding, "status") == Some(*status)
+                    && finding
+                        .get("elements")
+                        .ok()
+                        .and_then(|elements| elements.array().ok())
+                        .and_then(|elements| elements.first())
+                        .and_then(|element| element.get("id").ok())
+                        .and_then(|id| id.string().ok())
+                        .is_some_and(|id| id.ends_with(tail))
+            }),
+        [code, tail] => checks
+            .get("task")
+            .ok()?
+            .get("findings")
+            .ok()?
+            .array()
+            .ok()?
+            .iter()
+            .find(|finding| {
+                word(finding, "code") == Some(*code)
+                    && word(finding, "target").is_some_and(|target| target.ends_with(tail))
+            }),
+        _ => None,
+    }
+}
+
+/// What `checks` says, for the message of a failure.
+fn said(checks: &Json) -> Vec<String> {
+    let mut said: Vec<String> = checks
+        .get("findings")
+        .ok()
+        .and_then(|findings| findings.array().ok())
+        .map(|findings| {
+            findings
+                .iter()
+                .map(|finding| {
+                    format!(
+                        "{}:{}:{}",
+                        word(finding, "rule").unwrap_or("-"),
+                        word(finding, "status").unwrap_or("-"),
+                        finding
+                            .get("elements")
+                            .ok()
+                            .and_then(|elements| elements.array().ok())
+                            .and_then(|elements| elements.first())
+                            .and_then(|element| element.get("id").ok())
+                            .and_then(|id| id.string().ok())
+                            .map_or("-", |id| &id[id.len().saturating_sub(3)..])
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Ok(task) = checks.get("task")
+        && let Ok(findings) = task.get("findings")
+        && let Ok(findings) = findings.array()
+    {
+        said.extend(findings.iter().map(|finding| {
+            format!(
+                "{}:{}",
+                word(finding, "code").unwrap_or("-"),
+                word(finding, "target").unwrap_or("-")
+            )
+        }));
+    }
+    said
+}
+
+/// One breach on its own copy of the seed: the lines run, and the writer's own reply
+/// names everything `says` names.
+fn breach(seed: &Seed, index: usize, case: &Breach) -> Result<(), String> {
+    let (_, values) = fork(seed, &format!("b{index}"));
+    let task = Some((seed.spec.as_path(), seed.digest.as_str()));
+    let replies = run(&script_lines(case.script), &values, task)?;
+    let own = &replies[replies.len() - 1];
+    let Ok(checks) = own.get("checks") else {
+        return Err(format!("no `checks` in the reply: {}", brief(own)));
+    };
+    let mut missing = Vec::new();
+    for item in case.says {
+        let Some(found) = finding(checks, item) else {
+            missing.push(format!("{item}, which is not said"));
+            continue;
+        };
+        let task_finding = item.split(':').count() == 2;
+        if case.cause == WrongValue
+            && task_finding
+            && found
+                .get("expected")
+                .ok()
+                .is_none_or(|expected| *expected == Json::Null)
+        {
+            missing.push(format!("{item}, said without what was expected"));
+        }
+    }
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "it does not say {missing:?}; it says {:?}",
+            said(checks)
+        ))
+    }
+}
+
+/// The writers a session refuses: they take no line inside one.
+const NO_SESSION: &[&str] = &["export-ifc", "export-view", "run-script", "screenshot-view"];
+
+/// Lines through one `session` process that holds `store`: every reply after
+/// `session_ready`, in order.
+fn session(store: &str, lines: &[String], task: Option<(&Path, &str)>) -> Vec<Json> {
+    let mut child = command(&["session", "--store", store], task)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    input.write_all(lines.join("\n").as_bytes()).unwrap();
+    input.write_all(b"\n").unwrap();
+    drop(input);
+    let output = child.wait_with_output().unwrap();
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .skip(1)
+        .map(|line| beamcraft_json::decode(line.as_bytes(), &Limits::DEFAULT).unwrap_or(Json::Null))
+        .collect()
+}
+
+/// The store a session must hold for a line: the one it names, or the seeded store.
+fn held(values: &Values, line: &[String]) -> String {
+    line.iter()
+        .position(|token| token == "--store")
+        .and_then(|index| line.get(index + 1))
+        .cloned()
+        .unwrap_or_else(|| values["store"].clone())
+}
+
+/// The writer's own line, with its setup lines run first, as the tokens a session takes.
+fn own_line(seed: &Seed, tag: &str, recipe: &Recipe) -> Result<(Values, Vec<String>), String> {
+    let (_, values) = fork(seed, tag);
+    let task = Some((seed.spec.as_path(), seed.digest.as_str()));
+    let lines = lines(recipe);
+    let setup = run(&lines[..lines.len() - 1], &values, task)?;
+    let own = tokens(lines[lines.len() - 1], &values, &setup)?;
+    Ok((values, own))
+}
+
+/// The writer's own line inside a session that holds the store it names. A route that
+/// takes no line inside a session answers its typed refusal; any other answers as it does
+/// on the command line.
+fn in_session(seed: &Seed, index: usize, recipe: &Recipe) -> Result<(), String> {
+    let (values, own) = own_line(seed, &format!("s{index}"), recipe)?;
+    let task = Some((seed.spec.as_path(), seed.digest.as_str()));
+    let replies = session(&held(&values, &own), &[own.join(" ")], task);
+    let Some(reply) = replies.last() else {
+        return Err("the session answered nothing".to_owned());
+    };
+    if NO_SESSION.contains(&recipe.name) {
+        let typed = word(reply, "outcome") == Some("rejected")
+            && word(reply, "message").is_some_and(|message| message.contains("session"));
+        return if typed {
+            Ok(())
+        } else {
+            Err(format!(
+                "expected the refusal of a session, got {}",
+                brief(reply)
+            ))
+        };
+    }
+    verdict(seed, recipe, &values, std::slice::from_ref(reply))
+}
+
+/// The writer's own line inside a batch. A batchable writer answers `draft_not_evaluated`
+/// for the drafted line and its commit carries the check of the published revision. Any
+/// other writer is refused inside the batch, and the batch writes nothing.
+fn in_batch(seed: &Seed, index: usize, recipe: &Recipe) -> Result<(), String> {
+    let (values, own) = own_line(seed, &format!("k{index}"), recipe)?;
+    let task = Some((seed.spec.as_path(), seed.digest.as_str()));
+    let held = held(&values, &own);
+    let before = head(&held);
+    let input = [
+        "batch-open".to_owned(),
+        own.join(" "),
+        "batch-commit".to_owned(),
+    ];
+    let replies = session(&held, &input, task);
+    let Some(drafted) = replies.get(1) else {
+        return Err(format!("the batch answered {replies:?}"));
+    };
+    let name = recipe.name;
+    if route(name).is_some_and(|registered| batchable(registered, name)) {
+        let undetermined = drafted
+            .get("checks")
+            .ok()
+            .is_some_and(|checks| word(checks, "reason") == Some("draft_not_evaluated"));
+        let Some(committed) = replies.get(2) else {
+            return Err(format!("no commit after the drafted line: {drafted:?}"));
+        };
+        let landed = word(committed, "outcome") == Some("batch_committed");
+        match (undetermined, landed) {
+            (true, true) => verdict(seed, recipe, &values, std::slice::from_ref(committed)),
+            _ => Err(format!("drafted line {drafted:?}, commit {committed:?}")),
+        }
+    } else {
+        let typed = word(drafted, "outcome") == Some("rejected")
+            && word(drafted, "message").is_some_and(|message| message.contains("batch"));
+        if typed && head(&held) == before {
+            Ok(())
+        } else {
+            Err(format!(
+                "inside a batch: {}; head {}",
+                brief(drafted),
+                head(&held)
+            ))
+        }
+    }
+}
+
+/// Every breach, through the real binary: the writer's own reply names what it broke.
+#[test]
+fn a_writer_that_breaks_the_task_is_told_so_in_its_own_reply() {
+    let shared = StoreFixture::new("writer-breaches");
+    let seed = seed(&shared);
+    let failures = parallel(
+        BREACHES,
+        |case| case.writer,
+        |index, case| breach(&seed, index, case),
+    );
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
+/// Every rooted writer that is not exempt breaks the task in a breach or is recorded
+/// with the reason no case applies, and every breach is such a writer's own line.
+#[test]
+fn every_rooted_writer_breaks_the_task_or_is_recorded() {
+    let mut problems = Vec::new();
+    for recipe in RECIPES {
+        if matches!(recipe.expect, Exempt(_)) {
+            continue;
+        }
+        let breaches = BREACHES
+            .iter()
+            .filter(|case| case.writer == recipe.name)
+            .count();
+        let reasons = NO_CASE
+            .iter()
+            .filter(|(writer, _)| *writer == recipe.name)
+            .count();
+        if breaches == 0 && reasons != 1 {
+            problems.push(format!(
+                "{} has {breaches} breaches and {reasons} reasons",
+                recipe.name
+            ));
+        }
+    }
+    for case in BREACHES {
+        let lines = script_lines(case.script);
+        let own = lines[lines.len() - 1].split_whitespace().next();
+        if own != Some(case.writer) {
+            problems.push(format!(
+                "a breach of {} does not end with its own line",
+                case.writer
+            ));
+        }
+    }
+    for (writer, reason) in NO_CASE {
+        if reason.trim().is_empty() {
+            problems.push(format!("{writer} is recorded with an empty reason"));
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+/// Every rooted writer that is not exempt, its own line inside a session.
+#[test]
+fn every_rooted_writer_answers_inside_a_session() {
+    let shared = StoreFixture::new("writer-session");
+    let seed = seed(&shared);
+    let rows: Vec<&Recipe> = RECIPES
+        .iter()
+        .filter(|recipe| !matches!(recipe.expect, Exempt(_)))
+        .collect();
+    let failures = parallel(
+        &rows,
+        |recipe| recipe.name,
+        |index, recipe| in_session(&seed, index, recipe),
+    );
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
+/// Every rooted writer that is not exempt, its own line inside a batch.
+#[test]
+fn every_rooted_writer_answers_inside_a_batch() {
+    let shared = StoreFixture::new("writer-batch");
+    let seed = seed(&shared);
+    let rows: Vec<&Recipe> = RECIPES
+        .iter()
+        .filter(|recipe| !matches!(recipe.expect, Exempt(_)))
+        .collect();
+    let failures = parallel(
+        &rows,
+        |recipe| recipe.name,
+        |index, recipe| in_batch(&seed, index, recipe),
+    );
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
 }
