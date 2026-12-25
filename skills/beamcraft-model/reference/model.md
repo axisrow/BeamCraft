@@ -264,7 +264,8 @@ report under `diagnostics`. The same `--op-id` with the same file replays
 
 What one document may hold: at most 512 created elements (plates, bolt groups, welds), the
 footprint of one revision; a larger document is refused whole with the bound named, so split it.
-Members are not an entry (`import-ifc` is their road). A plate takes either `contour_mm` (its
+Every created element has its own id: a document that names one twice is refused whole (a hole
+names the part it goes into, as the cleat's does above). Members are not an entry (`import-ifc` is their road). A plate takes either `contour_mm` (its
 points in the plate's own plane, z = 0: a contour out of it is refused, so turn the plate with
 `orientation_xyzw`) or `width_mm` with `length_mm`; the other fields of each kind are those of
 `create-plate`, `add-hole`, `create-bolt-group` and `create-weld`

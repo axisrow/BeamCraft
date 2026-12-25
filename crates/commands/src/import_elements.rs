@@ -15,8 +15,8 @@
 //!   so their rules, caps and refusals hold unchanged.
 //! * A refused entry is skipped and reported with its index, kind, identity, code and message.
 //!   The others are authored. Nothing is written only for an unreadable or empty document, a
-//!   document beyond the bound of one revision, or one whose every entry was refused (that one
-//!   answers with the report and no revision).
+//!   document that names one element id twice, a document beyond the bound of one revision, or
+//!   one whose every entry was refused (that one answers with the report and no revision).
 //! * One revision is bounded by the F04 footprint of [`MAX_FOOTPRINT_ENTRIES`] entries, 8 for a
 //!   created element: a document that creates more than [`MAX_CREATED_PER_IMPORT`] elements is
 //!   refused before any work.
@@ -321,6 +321,7 @@ pub fn import_elements(
              import it in parts",
         ));
     }
+    once_per_element(&entries)?;
     let digest = digest_of(bytes)?;
     let size = u64::try_from(bytes.len()).map_err(|_| limited("the document is too large"))?;
     let op_host = host_uuid(&request.op_id.to_string())?;
@@ -798,6 +799,29 @@ fn read(bytes: &[u8]) -> Result<Vec<Read>, Refusal> {
             }
         })
         .collect())
+}
+
+/// A document names each element it creates once. The report of a retry goes by the elements
+/// the accepted revision holds, which cannot tell two entries under one id apart, so a second
+/// entry under an id refuses the document before any work. A hole names the part it goes into
+/// and an entry that is not readable creates nothing: neither counts. The bound of created
+/// elements was checked first, so the set holds at most that many identities.
+fn once_per_element(entries: &[Read]) -> Result<(), Refusal> {
+    let mut created = BTreeSet::new();
+    for read in entries {
+        if let Some(entry) = read
+            .entry
+            .as_ref()
+            .filter(|entry| !matches!(entry, Entry::Hole(_)))
+            && !created.insert(entry.id())
+        {
+            return Err(invalid(
+                "the document names one element id twice; every element it creates needs its \
+                 own id",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn shared_instance() -> Refusal {
@@ -1574,6 +1598,7 @@ mod tests {
     const BAD_PLATE: &str = r#"{"kind":"plate","id":"019a7bf0-0000-7000-8000-00000000a001","width_mm":100,"length_mm":100,"thickness_mm":0}"#;
     const SMALL_PLATE: &str = r#"{"kind":"plate","id":"019a7bf0-0000-7000-8000-00000000a005","width_mm":100,"length_mm":100,"thickness_mm":10}"#;
     const LOW_SMALL: &str = r#"{"kind":"plate","id":"019a7bf0-0000-7000-8000-00000000a001","width_mm":100,"length_mm":100,"thickness_mm":10}"#;
+    const SMALL_HOLE: &str = r#"{"kind":"hole","element":"019a7bf0-0000-7000-8000-00000000a001","hole":{"round":{"centre_mm":[50,50],"diameter_mm":10}}}"#;
     const LOST_GROUP: &str = r#"{"kind":"bolt_group","id":"019a7bf0-0000-7000-8000-00000000a003","name":"G1","parts":["019a7bf0-0000-7000-8000-00000000a001"],"fastener":"{FASTENER}","point1_mm":[0,0,0],"point2_mm":[0,0,100],"plane_normal_mm":[1,0,0],"spacing":{"spacings":{"spacings_mm":[]}}}"#;
     const LOST_WELD: &str = r#"{"kind":"weld","id":"019a7bf0-0000-7000-8000-00000000a004","main":"019a7bf0-0000-7000-8000-00000000a001","secondary":"019a7bf0-0000-7000-8000-00000000a005","size_mm":6,"location":"site","side":"both"}"#;
 
@@ -1783,6 +1808,24 @@ mod tests {
         let other = import_elements(&store, document(&[SMALL_PLATE]).as_bytes(), &request, &mut NoFault).unwrap_err();
         assert_eq!(other.code, ErrorCode::OpIdReuse);
         assert_eq!(head_sequence(&store), landed);
+    }
+
+    #[test]
+    fn a_document_that_names_one_element_id_twice_is_refused_whole() {
+        let (_root, store) = fresh_project();
+        let head = head_sequence(&store);
+        // The report of a retry goes by the elements the accepted revision holds, which could
+        // not tell the second plate under one id from the first: refused before any work.
+        let twice = document(&[SMALL_PLATE, SMALL_PLATE]);
+        let error = import_elements(&store, twice.as_bytes(), &request(), &mut NoFault).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidArgument);
+        assert!(error.message.contains("names one element id twice"), "{}", error.message);
+        assert_eq!(head_sequence(&store), head);
+        // A hole names the part it goes into, which an earlier entry created: it creates
+        // nothing, so the document lands.
+        let outcome = import(&store, &document(&[LOW_SMALL, SMALL_HOLE]), &request());
+        assert_eq!(report(&outcome), [(0, "plate", None, true), (1, "hole", None, true)]);
+        assert_eq!(hole_count(&store, LOW), 1);
     }
 
     #[test]

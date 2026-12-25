@@ -47,6 +47,9 @@ others are authored. Nothing is written for:
 
 - a document that is not JSON, or whose `elements` is not an array;
 - a document without entries;
+- a document that names one element id twice: the report of a retry goes by the elements the
+  accepted revision holds, which could not tell two entries under one id apart. A hole names the
+  part it goes into and creates nothing, so it does not count;
 - a document that creates more than 512 elements (below);
 - a document whose footprint passes the 4,096 entries of one revision while it is staged.
 

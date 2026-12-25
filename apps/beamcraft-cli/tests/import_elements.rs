@@ -7,8 +7,8 @@
 //! JSON document of plates, holes, bolt groups and welds lands as one revision with a report
 //! per entry, a refused entry is named while the rest are authored, a retried operation
 //! replays and other bytes under its id are reuse, a document beyond the bound of one revision
-//! is refused whole, and a document whose every entry is refused answers as a rejection that
-//! carries the report.
+//! is refused whole, a document that names one element id twice likewise, and a document whose
+//! every entry is refused answers as a rejection that carries the report.
 
 #![allow(
     clippy::unwrap_used,
@@ -266,6 +266,28 @@ fn a_document_beyond_the_bound_of_one_revision_is_refused_whole() {
     assert_eq!(text(&body, "code"), "LIMIT_EXCEEDED");
     assert!(
         text(&body, "message").contains("512"),
+        "{}",
+        text(&body, "message")
+    );
+    assert_eq!(head(&store), before);
+}
+
+/// A document that names one element id twice is refused whole before any work: the report of
+/// a retry could not tell the two entries apart.
+#[test]
+fn a_document_that_names_one_element_id_twice_is_refused_whole() {
+    let (fixture, _fastener) = prepared("import-elements-twice");
+    let store = store_of(&fixture);
+    let before = head(&store);
+    let plate = format!(
+        r#"{{"kind":"plate","id":"{CLEAT}","width_mm":100,"length_mm":100,"thickness_mm":10}}"#
+    );
+    let file = write(&fixture, "twice.json", &format!("{plate},{plate}"));
+    let (code, body) = run(&["import-elements", "--file", &file, "--store", &store]);
+    assert_eq!(code, 2, "{body:?}");
+    assert_eq!(text(&body, "code"), "INVALID_ARGUMENT");
+    assert!(
+        text(&body, "message").contains("names one element id twice"),
         "{}",
         text(&body, "message")
     );
