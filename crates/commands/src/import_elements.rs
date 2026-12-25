@@ -1,18 +1,18 @@
 // SPDX-License-Identifier: MPL-2.0
 // SPDX-FileCopyrightText: 2026 Apibim
 
-//! `import-elements` (issue #854, slice 3, part 1): one JSON document of plates, holes and welds
-//! becomes one revision of a store, and the result says what became of every entry. Bolt groups
-//! are the second part of the slice.
+//! `import-elements` (issue #854, slice 3): one JSON document of plates, holes, bolt groups and
+//! welds becomes one revision of a store, and the result says what became of every entry.
 //!
 //! This is the bulk path of the batch authoring: one document, one `prepare`, one revision,
 //! whatever the number of entries. A session batch drafts one command at a time, and every
 //! drafted command re-opens the accumulated draft; here the stage is composed once.
 //!
 //! * An entry is decided in document order against the head plus the entries before it, so a
-//!   weld can name a plate of the same document.
+//!   bolt group or a weld can name a plate of the same document.
 //! * Every entry is decided by the engine function of its single command (`admit_create_plate`,
-//!   `add_hole_after`, `Parts::plan`), so their rules, caps and refusals hold unchanged.
+//!   `create_bolt_group_with_members` with the hole decisions, `Parts::plan`, `add_hole_after`),
+//!   so their rules, caps and refusals hold unchanged.
 //! * A refused entry is skipped and reported with its index, kind, identity, code and message.
 //!   The others are authored. Nothing is written only for an unreadable or empty document, a
 //!   document beyond the bound of one revision, or one whose every entry was refused (that one
@@ -26,8 +26,9 @@
 //!   entry, the hole records, the assembly of a workshop weld) are functions of it, so a retry
 //!   rebuilds the same request; other bytes under the same id are `OP_ID_REUSE`.
 
+use crate::bolt::{self, GroupInput, PinnedFastener};
 use crate::copy::creation_changes;
-use crate::definition::material_lookup;
+use crate::definition::{material_lookup, profile_lookup};
 use crate::plate::{
     Decoded, Inspection, check_footprint, decode, evaluate_decoded, inspect_revision, kernel_mesh,
     part_mesh_change, prior_op_with,
@@ -53,16 +54,21 @@ use session::pipeline::{
     open_base, summarize,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use steel::engine::command::{add_hole_after, origin_rectangle_contour};
+use steel::engine::bolt::{generate_holes, generate_member_holes};
+use steel::engine::command::{add_hole_after, evaluate_plate, origin_rectangle_contour};
 use steel::engine::committed::{MemberRecord, PlateRecord};
+use steel::engine::member::{evaluate_member, member_quantities};
 use steel::engine::part::PartRecord;
 use steel::engine::transaction::{Admission, PriorOp, admit_create_plate};
 use steel::engine::weld::{AssemblyWork, PartKind, Parts, WeldPlan};
 use steel::layer as steel_layer;
 use steel::model::command::{
-    AddHole, CreatePlate, CreateWeld, HoleSpec, PlateSide, WeldAssemble, WeldContour, WeldGeometry,
-    WeldLocation, WeldSide, WeldSpec, WeldSymbol, WeldType,
+    AddHole, BoltLength, BoltSpacing, CreateBoltGroup, CreatePlate, CreateWeld, HoleKind,
+    HoleRecord, HoleSpec, MAX_HOLES, MemberHoleKind, MemberHoleRecord, PlateSide, WeldAssemble,
+    WeldContour, WeldGeometry, WeldLocation, WeldSide, WeldSpec, WeldSymbol, WeldType,
+    derived_op_id,
 };
+use steel::model::fastener::{HoleMode, HoleType, SlotAxis};
 
 /// Entries the result lists; the counts cover the whole document.
 pub const MAX_ENTRIES_LISTED: usize = 256;
@@ -105,7 +111,8 @@ pub struct ImportRequest {
 pub struct EntryReport {
     /// Position of the entry in the document, from zero.
     pub index: usize,
-    /// `plate`, `hole`, `weld`, or `unknown` for an entry whose kind is not one of them.
+    /// `plate`, `hole`, `bolt_group`, `weld`, or `unknown` for an entry whose kind is not one
+    /// of them.
     pub kind: &'static str,
     /// The element the entry creates, or the part a hole goes into.
     pub id: Option<ElementId>,
@@ -136,6 +143,8 @@ pub struct ImportOutcome {
     pub plates: usize,
     /// Holes among them.
     pub holes: usize,
+    /// Bolt groups among them.
+    pub bolt_groups: usize,
     /// Welds among them.
     pub welds: usize,
     /// The entries, skipped ones first, each in document order; capped for the reply.
@@ -149,6 +158,7 @@ pub struct ImportOutcome {
 enum Kind {
     Plate,
     Hole,
+    BoltGroup,
     Weld,
 }
 
@@ -157,6 +167,7 @@ impl Kind {
         match self {
             Self::Plate => "plate",
             Self::Hole => "hole",
+            Self::BoltGroup => "bolt_group",
             Self::Weld => "weld",
         }
     }
@@ -165,6 +176,7 @@ impl Kind {
         match token {
             "plate" => Some(Self::Plate),
             "hole" => Some(Self::Hole),
+            "bolt_group" => Some(Self::BoltGroup),
             "weld" => Some(Self::Weld),
             _ => None,
         }
@@ -188,20 +200,23 @@ fn retired(history: &Histories) -> impl Iterator<Item = OpId> + '_ {
         .flat_map(|entry| entry.retired.iter().copied())
 }
 
-/// Whether a plate's new body stores as a mesh. Checked where a record is produced, so a body
-/// that does not store refuses its entry alone and `finish` fails for no record.
-fn stores(record: &PlateRecord) -> Result<(), Refusal> {
-    kernel_mesh(&record.body.solid).map(|_| ())
+/// The current record of a part the import has touched: a plate or a member.
+#[derive(Clone)]
+enum Part {
+    Plate(Box<PlateRecord>),
+    Member(Box<MemberRecord>),
 }
 
-/// What an identity names in the head plus what the document staged so far.
-enum Named<'a> {
-    /// A plate, as it stands.
-    Plate(&'a PlateRecord),
-    /// A beam or a column.
-    Member,
-    /// Nothing the head or the document holds.
-    Nothing,
+impl Part {
+    /// Whether the part's new body stores as a mesh. Checked where a record is produced, so a
+    /// body that does not store refuses its entry alone and `finish` fails for no record.
+    fn stores(&self) -> Result<(), Refusal> {
+        let solid = match self {
+            Self::Plate(record) => &record.body.solid,
+            Self::Member(record) => &record.body.solid,
+        };
+        kernel_mesh(solid).map(|_| ())
+    }
 }
 
 #[derive(Default)]
@@ -209,6 +224,7 @@ struct Counts {
     authored: usize,
     plates: usize,
     holes: usize,
+    bolt_groups: usize,
     welds: usize,
 }
 
@@ -218,6 +234,7 @@ impl Counts {
         match kind {
             Kind::Plate => self.plates += 1,
             Kind::Hole => self.holes += 1,
+            Kind::BoltGroup => self.bolt_groups += 1,
             Kind::Weld => self.welds += 1,
         }
     }
@@ -389,6 +406,7 @@ pub fn import_elements(
         authored: counts.authored,
         plates: counts.plates,
         holes: counts.holes,
+        bolt_groups: counts.bolt_groups,
         welds: counts.welds,
         report,
         report_truncated,
@@ -507,6 +525,7 @@ fn replayed(
         authored: counts.authored,
         plates: counts.plates,
         holes: counts.holes,
+        bolt_groups: counts.bolt_groups,
         welds: counts.welds,
         report,
         report_truncated,
@@ -541,6 +560,7 @@ struct Document {
 enum Entry {
     Plate(PlateEntry),
     Hole(HoleEntry),
+    BoltGroup(BoltGroupEntry),
     Weld(WeldEntry),
 }
 
@@ -549,6 +569,7 @@ impl Entry {
         match self {
             Self::Plate(_) => Kind::Plate,
             Self::Hole(_) => Kind::Hole,
+            Self::BoltGroup(_) => Kind::BoltGroup,
             Self::Weld(_) => Kind::Weld,
         }
     }
@@ -558,6 +579,7 @@ impl Entry {
         match self {
             Self::Plate(entry) => entry.id,
             Self::Hole(entry) => entry.element,
+            Self::BoltGroup(entry) => entry.id,
             Self::Weld(entry) => entry.id,
         }
     }
@@ -644,6 +666,74 @@ impl HoleWire {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum SpacingWire {
+    Pitch { count: usize, pitch_mm: f64 },
+    OffsetEnd { count: usize, offset_end_mm: f64 },
+    Spacings { spacings_mm: Vec<f64> },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum LengthWire {
+    Auto,
+    Fixed { mm: f64 },
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum HoleTypeWire {
+    #[default]
+    Round,
+    Slotted {
+        length_mm: f64,
+        axis: String,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BoltGroupEntry {
+    #[serde(with = "crate::view::identity")]
+    id: ElementId,
+    name: String,
+    #[serde(with = "crate::view::identity::list")]
+    parts: Vec<ElementId>,
+    #[serde(default, with = "crate::digest_wire::option")]
+    fastener: Option<ContentDigest>,
+    point1_mm: [f64; 3],
+    point2_mm: [f64; 3],
+    plane_normal_mm: [f64; 3],
+    #[serde(default)]
+    rotation_rad: f64,
+    #[serde(default)]
+    on_plane_mm: f64,
+    #[serde(default)]
+    depth_mm: f64,
+    #[serde(default)]
+    offset_start_mm: f64,
+    spacing: SpacingWire,
+    #[serde(default)]
+    row_spacings_mm: Option<Vec<f64>>,
+    #[serde(default)]
+    washer_under_head: Option<bool>,
+    #[serde(default)]
+    washer_under_nut: Option<bool>,
+    #[serde(default)]
+    length: Option<LengthWire>,
+    #[serde(default)]
+    hole_mode: Option<String>,
+    #[serde(default)]
+    hole_clearance_mm: Option<f64>,
+    #[serde(default)]
+    hole_diameter_mm: Option<f64>,
+    #[serde(default)]
+    cut_depth_mm: Option<f64>,
+    #[serde(default)]
+    hole_type: HoleTypeWire,
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WeldEntry {
     #[serde(with = "crate::view::identity")]
@@ -726,14 +816,17 @@ struct Staged<'a> {
     head_members: &'a [MemberRecord],
     /// Plates of the document, in document order.
     new_plates: Vec<ElementId>,
-    /// Every plate whose record differs from the head's: a plate of the document, or a plate
-    /// of the head that gained hole records.
-    touched: BTreeMap<ElementId, PlateRecord>,
-    /// Hole records the import added to a plate so far; its ordinals continue after them.
+    /// Every part whose record differs from the head's: a plate of the document, or a part of
+    /// the head that gained hole records.
+    touched: BTreeMap<ElementId, Part>,
+    /// Hole records the import added to a part so far; its ordinals continue after them.
     added: BTreeMap<ElementId, usize>,
     /// Every record identity of the head, and those the import derived.
     record_ids: BTreeSet<OpId>,
-    /// The creates of the welds.
+    /// The world geometry a bolt group is decided against: built at the first group, then
+    /// extended by every later plate.
+    geometry: Option<bolt::Geometry>,
+    /// The creates of the bolt groups and of the welds.
     changes: Vec<Change>,
     footprint: Footprint,
 }
@@ -775,6 +868,7 @@ impl<'a> Staged<'a> {
             touched: BTreeMap::new(),
             added: BTreeMap::new(),
             record_ids,
+            geometry: None,
             changes: Vec::new(),
             footprint: Footprint::default(),
         }
@@ -786,6 +880,7 @@ impl<'a> Staged<'a> {
         match entry {
             Entry::Plate(plate) => self.stage_plate(plate, op),
             Entry::Hole(hole) => self.stage_hole(hole, op),
+            Entry::BoltGroup(group) => self.stage_group(group, op),
             Entry::Weld(weld) => self.stage_weld(weld, op),
         }
     }
@@ -857,51 +952,32 @@ impl<'a> Staged<'a> {
             quantities: outcome.quantities,
         };
         // Decided before anything is staged, so a plate whose body does not store as a mesh is
-        // refused here, alone, and stages nothing.
-        stores(&record)?;
+        // refused here, alone, and stages nothing. The same mesh serves a group placed after it.
+        let mesh = kernel_mesh(&record.body.solid)?;
         self.parts.insert(entry.id, PartKind::Part);
         self.parts.insert_member(entry.id, MemberKind::Plate);
         self.parts.set_name(entry.id, record.authored.name.clone());
+        if let Some(geometry) = &mut self.geometry {
+            geometry.extend(&[(record.authored.clone(), Some(mesh))])?;
+        }
         self.new_plates.push(entry.id);
-        self.touched.insert(entry.id, record);
+        self.touched.insert(entry.id, Part::Plate(Box::new(record)));
         Ok(outcome.footprint)
-    }
-
-    /// The plate an entry names as it stands: what an earlier entry staged, else the head's.
-    fn named(&self, id: &ElementId) -> Named<'_> {
-        if let Some(record) = self.touched.get(id) {
-            return Named::Plate(record);
-        }
-        if let Some(record) = self
-            .head_plates
-            .iter()
-            .find(|record| record.authored.id == *id)
-        {
-            return Named::Plate(record);
-        }
-        if self
-            .head_members
-            .iter()
-            .any(|record| record.authored.id == *id)
-        {
-            return Named::Member;
-        }
-        Named::Nothing
     }
 
     fn stage_hole(&mut self, entry: &HoleEntry, op: OpId) -> Result<Footprint, Refusal> {
         if self.shared(&entry.element) {
             return Err(shared_instance());
         }
-        let head = match self.named(&entry.element) {
-            Named::Plate(record) => record.authored.clone(),
-            Named::Member => {
+        let head = match self.current(&[], &entry.element) {
+            Some(Part::Plate(record)) => record,
+            Some(Part::Member(_)) => {
                 return Err(refusal(
                     ErrorCode::UnsupportedGeometry,
                     "a hole entry drills a plate; add a member hole with add-hole",
                 ));
             }
-            Named::Nothing => {
+            None => {
                 return Err(missing(
                     "the element is not in the head revision or earlier in the document",
                 ));
@@ -913,27 +989,149 @@ impl<'a> Staged<'a> {
             hole: entry.hole.spec(),
         };
         let used = |id: OpId| self.record_ids.contains(&id);
-        // The ordinal continues after the head's counter and the records the import added.
-        let next_ordinal = self
-            .decoded
-            .hole_history
-            .get(&entry.element)
-            .map_or(0, |entry| usize::from(entry.next_ordinal))
-            + self.added.get(&entry.element).copied().unwrap_or(0);
-        let (authored, body) = add_hole_after(&head, &command, &used, next_ordinal)?;
+        let next_ordinal = self.ordinal_of(&self.decoded.hole_history, &entry.element, &[]);
+        let (authored, body) = add_hole_after(&head.authored, &command, &used, next_ordinal)?;
         let materials = material_lookup(&self.decoded.definitions);
         let quantities =
             body.quantities_for(authored.material.as_ref().map(&materials).transpose()?)?;
-        let record = PlateRecord {
+        let part = Part::Plate(Box::new(PlateRecord {
             authored,
             body,
             quantities,
-        };
-        stores(&record)?;
-        self.touched.insert(entry.element, record);
+        }));
+        part.stores()?;
+        self.touched.insert(entry.element, part);
         *self.added.entry(entry.element).or_default() += 1;
         self.record_ids.insert(op);
         drilled(entry.element)
+    }
+
+    /// Decides one bolt group against the staged model and stages the group with the holes it
+    /// generates. The holes land whole or not at all: one that does not fit skips the group.
+    fn stage_group(&mut self, entry: &BoltGroupEntry, op: OpId) -> Result<Footprint, Refusal> {
+        let fastener = match entry.fastener {
+            Some(digest) => {
+                let Some(record) = self.decoded.definitions.get(&digest) else {
+                    return Err(missing(
+                        "no fastener definition in the head has this digest",
+                    ));
+                };
+                Some(PinnedFastener::from_record(record)?)
+            }
+            None => None,
+        };
+        let hole_mode = entry
+            .hole_mode
+            .as_deref()
+            .map(|token| {
+                HoleMode::from_token(token)
+                    .ok_or_else(|| invalid("hole_mode is generate, none or only"))
+            })
+            .transpose()?;
+        let hole_type = match &entry.hole_type {
+            HoleTypeWire::Round => None,
+            HoleTypeWire::Slotted { length_mm, axis } => Some(HoleType::Slotted {
+                length_mm: *length_mm,
+                axis: SlotAxis::from_token(axis)
+                    .ok_or_else(|| invalid("the slot axis is x or y"))?,
+            }),
+        };
+        let input = GroupInput {
+            parts: entry.parts.clone(),
+            point1_mm: entry.point1_mm,
+            point2_mm: entry.point2_mm,
+            plane_normal_mm: bolt::normalize_group_plane(entry.plane_normal_mm)?,
+            rotation_rad: entry.rotation_rad,
+            on_plane_mm: entry.on_plane_mm,
+            depth_mm: entry.depth_mm,
+            offset_start_mm: entry.offset_start_mm,
+            spacing: match &entry.spacing {
+                SpacingWire::Pitch { count, pitch_mm } => BoltSpacing::Pitch {
+                    count: *count,
+                    pitch_mm: *pitch_mm,
+                },
+                SpacingWire::OffsetEnd {
+                    count,
+                    offset_end_mm,
+                } => BoltSpacing::OffsetEnd {
+                    count: *count,
+                    offset_end_mm: *offset_end_mm,
+                },
+                SpacingWire::Spacings { spacings_mm } => BoltSpacing::Spacings(spacings_mm.clone()),
+            },
+            row_spacings_mm: entry.row_spacings_mm.clone(),
+            washer_under_head: entry.washer_under_head,
+            washer_under_nut: entry.washer_under_nut,
+            length: entry.length.as_ref().map(|length| match length {
+                LengthWire::Auto => BoltLength::Auto,
+                LengthWire::Fixed { mm } => BoltLength::Fixed(*mm),
+            }),
+            hole_mode,
+            hole_clearance_mm: entry.hole_clearance_mm,
+            hole_diameter_mm: entry.hole_diameter_mm,
+            cut_depth_mm: entry.cut_depth_mm,
+            hole_type,
+        };
+        let command = CreateBoltGroup {
+            new_id: entry.id,
+            name: entry.name.clone(),
+            inputs: input.bind(fastener, None),
+        };
+        let (placed, group_footprint, holes, member_holes) = {
+            self.ensure_geometry()?;
+            let geometry = self.staged_geometry()?;
+            let (placed, footprint) = self.parts.create_bolt_group_with_members(
+                &command,
+                &geometry.bounds,
+                &geometry.faces,
+                &geometry.member_inputs,
+            )?;
+            bolt::admit_drilled(&geometry.folded, &command.inputs)?;
+            let row = placed.row();
+            let holes = generate_holes(
+                &command.inputs,
+                &row,
+                &geometry.slabs,
+                &geometry.placements,
+                &geometry.members,
+            )?;
+            let member_holes = generate_member_holes(
+                &command.inputs,
+                &row,
+                &placed.seats_mm,
+                &geometry.member_inputs,
+            )?;
+            (placed, footprint, holes, member_holes)
+        };
+        let mut pending: Vec<(ElementId, Part)> = Vec::new();
+        let mut serial = 0usize;
+        for hole in &holes {
+            let record = derived_op_id(op, serial)?;
+            serial += 1;
+            let part = self.plate_with_record(
+                &pending,
+                &hole.part,
+                entry.id,
+                hole.polygon_mm.clone(),
+                record,
+            )?;
+            pending.push((hole.part, part));
+        }
+        for hole in &member_holes {
+            let record = derived_op_id(op, serial)?;
+            serial += 1;
+            let part = self.member_with_record(&pending, &hole.part, entry.id, hole, record)?;
+            pending.push((hole.part, part));
+        }
+        let mut footprint = group_footprint;
+        for (part, record) in pending {
+            *self.added.entry(part).or_default() += 1;
+            self.touched.insert(part, record);
+            footprint = footprint.union(drilled(part)?)?;
+        }
+        self.changes.push(bolt::created_group(&command, &placed));
+        self.parts.insert(entry.id, PartKind::Other);
+        Ok(footprint)
     }
 
     fn stage_weld(&mut self, entry: &WeldEntry, op: OpId) -> Result<Footprint, Refusal> {
@@ -1010,6 +1208,54 @@ impl<'a> Staged<'a> {
         Ok(footprint)
     }
 
+    /// The world geometry a bolt group is decided against: the head's, extended by the plates
+    /// staged so far. Built once, at the first group; a plate staged later extends it.
+    fn ensure_geometry(&mut self) -> Result<(), Refusal> {
+        if self.geometry.is_none() {
+            let mut geometry = bolt::world_geometry(self.decoded)?;
+            let mut plates = Vec::new();
+            for id in &self.new_plates {
+                let Part::Plate(record) = self.touched.get(id).ok_or_else(not_staged)? else {
+                    return Err(not_staged());
+                };
+                plates.push((
+                    record.authored.clone(),
+                    Some(kernel_mesh(&record.body.solid)?),
+                ));
+            }
+            geometry.extend(&plates)?;
+            self.geometry = Some(geometry);
+        }
+        Ok(())
+    }
+
+    fn staged_geometry(&self) -> Result<&bolt::Geometry, Refusal> {
+        self.geometry.as_ref().ok_or_else(not_staged)
+    }
+
+    /// The record of part `id` as it stands: the last one waiting in `pending`, then what an
+    /// earlier entry staged, then the head's.
+    fn current(&self, pending: &[(ElementId, Part)], id: &ElementId) -> Option<Part> {
+        let staged = pending
+            .iter()
+            .rev()
+            .find(|(part_id, _)| part_id == id)
+            .map(|(_, part)| part.clone())
+            .or_else(|| self.touched.get(id).cloned());
+        staged.or_else(|| {
+            self.head_plates
+                .iter()
+                .find(|record| record.authored.id == *id)
+                .map(|record| Part::Plate(Box::new(record.clone())))
+                .or_else(|| {
+                    self.head_members
+                        .iter()
+                        .find(|record| record.authored.id == *id)
+                        .map(|record| Part::Member(Box::new(record.clone())))
+                })
+        })
+    }
+
     /// Whether `part` shares its definition with other instances (P11): its records are not
     /// written here.
     fn shared(&self, part: &ElementId) -> bool {
@@ -1019,26 +1265,152 @@ impl<'a> Staged<'a> {
             .is_ok_and(|group| group.len() > 1)
     }
 
+    /// The ordinal the next hole record of `part` takes: after the head's counter, the records
+    /// the import added and those waiting in `pending`.
+    fn ordinal_of(
+        &self,
+        history: &Histories,
+        part: &ElementId,
+        pending: &[(ElementId, Part)],
+    ) -> usize {
+        history
+            .get(part)
+            .map_or(0, |entry| usize::from(entry.next_ordinal))
+            + self.added.get(part).copied().unwrap_or(0)
+            + pending.iter().filter(|(id, _)| id == part).count()
+    }
+
+    /// The plate `part` as it stands, with one more group-owned record. The replay is the
+    /// refusal gate, as for a single group. Nothing is staged here.
+    fn plate_with_record(
+        &self,
+        pending: &[(ElementId, Part)],
+        part: &ElementId,
+        owner: ElementId,
+        polygon_mm: Vec<[f64; 2]>,
+        operation_id: OpId,
+    ) -> Result<Part, Refusal> {
+        if self.shared(part) {
+            return Err(shared_instance());
+        }
+        let Some(Part::Plate(head)) = self.current(pending, part) else {
+            return Err(integrity(
+                "a generating group named a plate the model does not hold",
+            ));
+        };
+        let mut next = head.authored.clone();
+        let ordinal = self.ordinal_of(&self.decoded.hole_history, part, pending);
+        if next.hole_records.len() >= MAX_HOLES {
+            return Err(limited("more than 64 holes on one plate"));
+        }
+        if ordinal > 999 {
+            return Err(limited("hole ordinal capacity exhausted"));
+        }
+        next.hole_records.push(HoleRecord {
+            operation_id,
+            ordinal,
+            polygon_mm,
+            kind: HoleKind::Hole,
+            axis_direction_mm: [0.0, 0.0, 1.0],
+            owner: Some(owner),
+        });
+        next.hole_records.sort_by_key(|record| record.ordinal);
+        let body = evaluate_plate(&next).map_err(bolt::generated_hole_refusal)?;
+        let materials = material_lookup(&self.decoded.definitions);
+        let quantities =
+            body.quantities_for(next.material.as_ref().map(&materials).transpose()?)?;
+        let part = Part::Plate(Box::new(PlateRecord {
+            authored: next,
+            body,
+            quantities,
+        }));
+        part.stores()?;
+        Ok(part)
+    }
+
+    /// The member `part` as it stands, with one more group-owned record.
+    fn member_with_record(
+        &self,
+        pending: &[(ElementId, Part)],
+        part: &ElementId,
+        owner: ElementId,
+        hole: &steel::engine::bolt::GeneratedMemberHole,
+        operation_id: OpId,
+    ) -> Result<Part, Refusal> {
+        if self.shared(part) {
+            return Err(shared_instance());
+        }
+        let Some(Part::Member(head)) = self.current(pending, part) else {
+            return Err(integrity(
+                "a generating group named a member the model does not hold",
+            ));
+        };
+        let mut next = head.authored.clone();
+        let ordinal = self.ordinal_of(&self.decoded.member_hole_history, part, pending);
+        if next.hole_records.len() >= MAX_HOLES {
+            return Err(limited("more than 64 holes on one member"));
+        }
+        if ordinal > 999 {
+            return Err(limited("hole ordinal capacity exhausted"));
+        }
+        next.hole_records.push(MemberHoleRecord {
+            operation_id,
+            ordinal,
+            kind: MemberHoleKind::Hole,
+            axis_point_mm: hole.axis_point_mm,
+            axis_direction: hole.axis_direction,
+            extent: hole.extent,
+            polygon_mm: hole.polygon_mm.clone(),
+            owner: Some(owner),
+        });
+        next.hole_records.sort_by_key(|record| record.ordinal);
+        let body = evaluate_member(
+            &next,
+            profile_lookup(&self.decoded.definitions)(&next.profile)?,
+        )?;
+        let materials = material_lookup(&self.decoded.definitions);
+        let quantities =
+            member_quantities(&body, next.material.as_ref().map(&materials).transpose()?)?;
+        let part = Part::Member(Box::new(MemberRecord {
+            authored: next,
+            body,
+            quantities,
+        }));
+        part.stores()?;
+        Ok(part)
+    }
+
     /// The changes of everything staged, and the footprint they declared.
     fn finish(self) -> Result<(Vec<Change>, Footprint), Refusal> {
         let mut changes = Vec::new();
         // A plate of the document is created with the records later entries gave it, as a copy
         // of a drilled plate is.
         for id in &self.new_plates {
-            let record = self.touched.get(id).ok_or_else(not_staged)?;
-            changes.extend(creation_changes(&PartRecord::Plate(Box::new(
-                record.clone(),
-            )))?);
+            let Part::Plate(record) = self.touched.get(id).ok_or_else(not_staged)? else {
+                return Err(not_staged());
+            };
+            changes.extend(creation_changes(&PartRecord::Plate(record.clone()))?);
         }
-        for (id, record) in &self.touched {
+        for (id, part) in &self.touched {
             if self.new_plates.contains(id) {
                 continue;
             }
-            changes.push(steel_layer::hole_records(
-                id.to_string(),
-                record.authored.hole_records.clone(),
-            ));
-            changes.push(part_mesh_change(record)?);
+            match part {
+                Part::Plate(record) => {
+                    changes.push(steel_layer::hole_records(
+                        id.to_string(),
+                        record.authored.hole_records.clone(),
+                    ));
+                    changes.push(part_mesh_change(record)?);
+                }
+                Part::Member(record) => {
+                    changes.push(steel_layer::member_holes(
+                        id.to_string(),
+                        record.authored.hole_records.clone(),
+                    ));
+                    changes.push(part_mesh_change(record)?);
+                }
+            }
         }
         changes.extend(self.changes);
         Ok((changes, self.footprint))
@@ -1052,6 +1424,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
     use super::*;
+    use crate::definition::{DefineRequest, DefinitionRecord, define};
     use crate::plate::inspect;
     use beamcraft_host::ids::IdSource;
     use beamcraft_host::revision::{NoFault, Uuid7 as HostUuid7};
@@ -1059,11 +1432,13 @@ mod tests {
     use beamcraft_model::id::Uuid7 as ModelUuid7;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU32, Ordering};
+    use steel::model::fastener::{FastenerKind, FastenerSpec, HeadKind, HoleMode, WasherSpec};
 
     static NEXT: AtomicU32 = AtomicU32::new(0);
 
     const LOW: &str = "019a7bf0-0000-7000-8000-00000000a001";
     const HIGH: &str = "019a7bf0-0000-7000-8000-00000000a002";
+    const GROUP: &str = "019a7bf0-0000-7000-8000-00000000a003";
 
     /// A project created in a fresh temporary folder, opened as a store. The steel discipline is
     /// installed first, as the binary installs it: nextest runs every test in its own process.
@@ -1108,8 +1483,52 @@ mod tests {
         ImportRequest { op_id, revision_id, actor, project, workspace }
     }
 
+    /// A contributor-original bolt definition: it follows no national standard.
+    fn bolt() -> DefinitionRecord {
+        DefinitionRecord::Fastener {
+            spec: FastenerSpec {
+                kind: FastenerKind::Bolt,
+                head_kind: HeadKind::Hex,
+                nominal_diameter_mm: 16.0,
+                head_across_flats_mm: 24.0,
+                head_height_mm: 10.0,
+                nut_across_flats_mm: Some(24.0),
+                nut_height_mm: Some(13.0),
+                washer: Some(WasherSpec {
+                    outer_diameter_mm: 30.0,
+                    inner_diameter_mm: 17.0,
+                    thickness_mm: 3.0,
+                }),
+                hole_clearance_mm: 2.0,
+                lengths_mm: vec![30.0, 40.0, 50.0, 60.0, 80.0],
+                thread_protrusion_mm: 5.0,
+                washer_under_head: true,
+                washer_under_nut: true,
+                hole_mode: HoleMode::Generate,
+                designation: Some("TEST-BOLT-16".to_owned()),
+                standard: None,
+                grade: None,
+                display_name: None,
+                mass_each_kg: None,
+            },
+        }
+    }
+
+    /// Publishes the bolt definition and answers its digest.
+    fn define_bolt(store: &RevisionStore) -> ContentDigest {
+        let (op_id, revision_id, actor, project, workspace) = five();
+        define(store, &DefineRequest { op_id, revision_id, actor, project, workspace, definition: bolt() }, &mut NoFault)
+            .unwrap()
+            .digest
+    }
+
     fn document(entries: &[&str]) -> String {
         format!("{{\"elements\":[{}]}}", entries.join(","))
+    }
+
+    /// The entries as one document, the fastener digest named where an entry asks for it.
+    fn document_of(entries: &[&str], fastener: &ContentDigest) -> String {
+        document(entries).replace("{FASTENER}", &fastener.to_string())
     }
 
     /// A document of `count` tiny plates.
@@ -1150,28 +1569,37 @@ mod tests {
     const LOW_ENTRY: &str = r#"{"kind":"plate","id":"019a7bf0-0000-7000-8000-00000000a001","name":"Low","width_mm":1000,"length_mm":500,"thickness_mm":10}"#;
     const HIGH_ENTRY: &str = r#"{"kind":"plate","id":"019a7bf0-0000-7000-8000-00000000a002","name":"High","contour_mm":[[0,0,0],[1000,0,0],[1000,500,0],[0,500,0]],"thickness_mm":10,"translation_mm":[0,0,10]}"#;
     const HOLE_ENTRY: &str = r#"{"kind":"hole","element":"019a7bf0-0000-7000-8000-00000000a001","hole":{"round":{"centre_mm":[500,250],"diameter_mm":22}}}"#;
+    const GROUP_ENTRY: &str = r#"{"kind":"bolt_group","id":"019a7bf0-0000-7000-8000-00000000a003","name":"G1","parts":["019a7bf0-0000-7000-8000-00000000a001","019a7bf0-0000-7000-8000-00000000a002"],"fastener":"{FASTENER}","point1_mm":[0,250,0],"point2_mm":[600,250,0],"plane_normal_mm":[0,0,1],"offset_start_mm":100,"spacing":{"spacings":{"spacings_mm":[150]}}}"#;
     const WELD_ENTRY: &str = r#"{"kind":"weld","id":"019a7bf0-0000-7000-8000-00000000a004","main":"019a7bf0-0000-7000-8000-00000000a001","secondary":"019a7bf0-0000-7000-8000-00000000a002","size_mm":6,"location":"workshop","side":"both"}"#;
     const BAD_PLATE: &str = r#"{"kind":"plate","id":"019a7bf0-0000-7000-8000-00000000a001","width_mm":100,"length_mm":100,"thickness_mm":0}"#;
     const SMALL_PLATE: &str = r#"{"kind":"plate","id":"019a7bf0-0000-7000-8000-00000000a005","width_mm":100,"length_mm":100,"thickness_mm":10}"#;
     const LOW_SMALL: &str = r#"{"kind":"plate","id":"019a7bf0-0000-7000-8000-00000000a001","width_mm":100,"length_mm":100,"thickness_mm":10}"#;
+    const LOST_GROUP: &str = r#"{"kind":"bolt_group","id":"019a7bf0-0000-7000-8000-00000000a003","name":"G1","parts":["019a7bf0-0000-7000-8000-00000000a001"],"fastener":"{FASTENER}","point1_mm":[0,0,0],"point2_mm":[0,0,100],"plane_normal_mm":[1,0,0],"spacing":{"spacings":{"spacings_mm":[]}}}"#;
     const LOST_WELD: &str = r#"{"kind":"weld","id":"019a7bf0-0000-7000-8000-00000000a004","main":"019a7bf0-0000-7000-8000-00000000a001","secondary":"019a7bf0-0000-7000-8000-00000000a005","size_mm":6,"location":"site","side":"both"}"#;
 
     #[test]
     fn a_document_lands_as_one_revision_and_names_its_entries() {
         let (_root, store) = fresh_project();
+        let fastener = define_bolt(&store);
         let head = head_sequence(&store);
-        // Two stacked plates of the document, a hand-placed hole in the lower one and a workshop
-        // weld between them.
-        let outcome = import(&store, &document(&[LOW_ENTRY, HIGH_ENTRY, HOLE_ENTRY, WELD_ENTRY]), &request());
+        // Two stacked plates of the document, a hand-placed hole, a bolt group of two fasteners
+        // through both plates and a workshop weld between them: one joint in five entries.
+        let outcome = import(&store, &document_of(&[LOW_ENTRY, HIGH_ENTRY, HOLE_ENTRY, GROUP_ENTRY, WELD_ENTRY], &fastener), &request());
         assert!(!outcome.replayed);
-        assert_eq!(outcome.entries, 4);
-        assert_eq!((outcome.authored, outcome.plates, outcome.holes, outcome.welds), (4, 2, 1, 1));
-        assert_eq!(report(&outcome), [(0, "plate", None, true), (1, "plate", None, true), (2, "hole", None, true), (3, "weld", None, true)]);
+        assert_eq!(outcome.entries, 5);
+        assert_eq!((outcome.authored, outcome.plates, outcome.holes, outcome.bolt_groups, outcome.welds), (5, 2, 1, 1, 1));
+        assert_eq!(report(&outcome), [(0, "plate", None, true), (1, "plate", None, true), (2, "hole", None, true), (3, "bolt_group", None, true), (4, "weld", None, true)]);
         assert_eq!(outcome.revision.unwrap().sequence, head + 1);
-        // The lower plate is created with the record the later entry gave it, as a copy of a
-        // drilled plate is; the upper plate holds none.
-        assert_eq!((hole_count(&store, LOW), hole_count(&store, HIGH)), (1, 0));
+        // Each plate carries the holes the later entries gave it: the lower one its hand-placed
+        // record and the two the group generated, the upper one the two generated ones.
+        assert_eq!(hole_count(&store, LOW), 3);
+        assert_eq!(hole_count(&store, HIGH), 2);
+        let low = inspect(&store).unwrap().plates.into_iter().find(|p| p.authored.id.to_string() == LOW).unwrap();
+        let mut owners: Vec<Option<String>> = low.authored.hole_records.iter().map(|r| r.owner.map(|o| o.to_string())).collect();
+        owners.sort();
+        assert_eq!(owners, [None, Some(GROUP.to_owned()), Some(GROUP.to_owned())]);
         assert_eq!(crate::weld::welds(&store).unwrap().len(), 1);
+        assert_eq!(crate::bolt::bolt_groups(&store).unwrap().len(), 1);
         // The workshop weld joined the two plates of the document into one assembly, in the same
         // revision.
         let assemblies = inspect(&store).unwrap().elements.values().filter(|meta| meta.kind == "assembly").count();
@@ -1181,14 +1609,15 @@ mod tests {
     #[test]
     fn a_later_import_edits_the_parts_of_the_head() {
         let (_root, store) = fresh_project();
-        import(&store, &document(&[LOW_ENTRY, HIGH_ENTRY]), &request());
+        let fastener = define_bolt(&store);
+        import(&store, &document_of(&[LOW_ENTRY, HIGH_ENTRY], &fastener), &request());
         let head = head_sequence(&store);
-        let outcome = import(&store, &document(&[HOLE_ENTRY, WELD_ENTRY]), &request());
-        assert_eq!(report(&outcome), [(0, "hole", None, true), (1, "weld", None, true)]);
+        let outcome = import(&store, &document_of(&[HOLE_ENTRY, GROUP_ENTRY, WELD_ENTRY], &fastener), &request());
+        assert_eq!(report(&outcome), [(0, "hole", None, true), (1, "bolt_group", None, true), (2, "weld", None, true)]);
         assert_eq!(outcome.revision.unwrap().sequence, head + 1);
-        // The lower plate of the head keeps its hand-placed record and takes the welded assembly.
-        assert_eq!((hole_count(&store, LOW), hole_count(&store, HIGH)), (1, 0));
+        assert_eq!((hole_count(&store, LOW), hole_count(&store, HIGH)), (3, 2));
         assert_eq!(crate::weld::welds(&store).unwrap().len(), 1);
+        assert_eq!(crate::bolt::bolt_groups(&store).unwrap().len(), 1);
     }
 
     #[test]
@@ -1196,8 +1625,8 @@ mod tests {
         use ErrorCode::{InvalidArgument, NotFound};
         // (the case, the entries, what the reply says of each, the plates the revision holds)
         for (case, entries, expected, plates_left) in [
-            ("an engine refusal", vec![BAD_PLATE, LOST_WELD, SMALL_PLATE],
-                vec![(0, "plate", Some(InvalidArgument), false), (1, "weld", Some(NotFound), false), (2, "plate", None, true)], 1),
+            ("an engine refusal", vec![BAD_PLATE, LOST_GROUP, LOST_WELD, SMALL_PLATE],
+                vec![(0, "plate", Some(InvalidArgument), false), (1, "bolt_group", Some(NotFound), false), (2, "weld", Some(NotFound), false), (3, "plate", None, true)], 1),
             ("an entry that is not readable", vec![
                 r#"{"kind":"plate","id":"019a7bf0-0000-7000-8000-00000000a001","width_mm":100}"#,
                 r#"{"kind":"weld","id":"019a7bf0-0000-7000-8000-00000000a004"}"#,
@@ -1213,8 +1642,9 @@ mod tests {
             ], 1),
         ] {
             let (_root, store) = fresh_project();
+            let fastener = define_bolt(&store);
             let head = head_sequence(&store);
-            let outcome = import(&store, &document(&entries), &request());
+            let outcome = import(&store, &document_of(&entries, &fastener), &request());
             assert_eq!(outcome.entries, entries.len(), "{case}");
             assert_eq!(report(&outcome), expected, "{case}");
             assert_eq!(outcome.revision.unwrap().sequence, head + 1, "{case}");
@@ -1262,18 +1692,93 @@ mod tests {
         assert_eq!(head_sequence(&store), head);
     }
 
+    /// A straight bar of the head above the two plates: 100 by 20 along X at y = 250, its wall
+    /// from z = 35 to z = 55. Answers the bar's identity.
+    fn define_bar(store: &RevisionStore) -> String {
+        use steel::model::command::{CreateStraightMember, MemberKind};
+        let (op_id, revision_id, actor, project, workspace) = five();
+        let profile = define(store, &DefineRequest {
+            op_id, revision_id, actor, project, workspace,
+            definition: DefinitionRecord::RectangleProfile {
+                width_mm: 100.0,
+                height_mm: 20.0,
+                section: steel::model::definition::SectionProperties {
+                    designation: Some("BAR 100x20".to_owned()),
+                    standard: None,
+                    area_mm2: None,
+                    mass_per_meter_kg: None,
+                    surface_per_meter_m2: None,
+                    display_name: None,
+                    area_convention: Default::default(),
+                },
+            },
+        }, &mut NoFault).unwrap().digest;
+        let bar = "019a7bf0-0000-7000-8000-00000000a010";
+        let (op_id, revision_id, actor, project, workspace) = five();
+        crate::member::create_member(store, &crate::member::CreateMemberRequest {
+            op_id, revision_id, actor, project, workspace,
+            command: CreateStraightMember {
+                new_id: ElementId::parse(bar).unwrap(),
+                kind: MemberKind::Beam,
+                name: "Bar".to_owned(),
+                class: 0,
+                axis_points_mm: [[0.0, 250.0, 45.0], [3000.0, 250.0, 45.0]],
+                profile_digest: profile,
+                placement: Placement::IDENTITY,
+                roll_rad: None,
+                section_placement: None,
+                material_digest: None,
+            },
+        }, &mut NoFault).unwrap();
+        bar.to_owned()
+    }
+
+    const TOP_ENTRY: &str = r#"{"kind":"plate","id":"019a7bf0-0000-7000-8000-00000000a006","name":"Top","width_mm":1000,"length_mm":500,"thickness_mm":10,"translation_mm":[0,0,20]}"#;
+    const GROUP2_ENTRY: &str = r#"{"kind":"bolt_group","id":"019a7bf0-0000-7000-8000-00000000a007","name":"G2","parts":["019a7bf0-0000-7000-8000-00000000a001","019a7bf0-0000-7000-8000-00000000a002","019a7bf0-0000-7000-8000-00000000a006"],"fastener":"{FASTENER}","point1_mm":[0,100,0],"point2_mm":[600,100,0],"plane_normal_mm":[0,0,1],"offset_start_mm":100,"spacing":{"spacings":{"spacings_mm":[150]}}}"#;
+
+    /// The first group builds the staged geometry over the plates of the head; the top plate
+    /// comes after it, and the second group is placed through all three plates.
+    #[test]
+    fn a_group_sees_a_plate_staged_after_the_geometry_was_built() {
+        let (_root, store) = fresh_project();
+        let fastener = define_bolt(&store);
+        import(&store, &document_of(&[LOW_ENTRY, HIGH_ENTRY], &fastener), &request());
+        let outcome = import(&store, &document_of(&[GROUP_ENTRY, TOP_ENTRY, GROUP2_ENTRY], &fastener), &request());
+        assert_eq!(report(&outcome), [(0, "bolt_group", None, true), (1, "plate", None, true), (2, "bolt_group", None, true)]);
+        assert_eq!((hole_count(&store, LOW), hole_count(&store, HIGH), hole_count(&store, "019a7bf0-0000-7000-8000-00000000a006")), (4, 4, 2));
+    }
+
+    /// The shank crosses the two plates and then the bar's wall: the bar takes one record per
+    /// fastener, owned by the group, beside the records of the plates.
+    #[test]
+    fn a_group_drills_a_member_of_the_head_as_well_as_the_plates() {
+        let (_root, store) = fresh_project();
+        let fastener = define_bolt(&store);
+        import(&store, &document_of(&[LOW_ENTRY, HIGH_ENTRY], &fastener), &request());
+        let bar = define_bar(&store);
+        let group = GROUP_ENTRY.replace(r#"a002"],"fastener""#, &format!(r#"a002","{bar}"],"fastener""#));
+        let outcome = import(&store, &document_of(&[&group], &fastener), &request());
+        assert_eq!(report(&outcome), [(0, "bolt_group", None, true)]);
+        let members = inspect(&store).unwrap().members;
+        let records = &members[0].authored.hole_records;
+        assert_eq!(records.len(), 2);
+        assert!(records.iter().all(|record| record.owner.is_some()));
+        assert_eq!((hole_count(&store, LOW), hole_count(&store, HIGH)), (2, 2));
+    }
+
     #[test]
     fn a_retried_import_replays_and_other_bytes_under_the_id_are_reuse() {
         let (_root, store) = fresh_project();
+        let fastener = define_bolt(&store);
         let request = request();
-        let joint = document(&[LOW_ENTRY, HIGH_ENTRY, HOLE_ENTRY, WELD_ENTRY]);
+        let joint = document_of(&[LOW_ENTRY, HIGH_ENTRY, HOLE_ENTRY, GROUP_ENTRY, WELD_ENTRY], &fastener);
         let first = import(&store, &joint, &request);
         let landed = first.revision.clone().unwrap().sequence;
         let again = import(&store, &joint, &request);
         assert!(again.replayed);
         assert_eq!(again.revision, first.revision);
-        assert_eq!((again.authored, again.entries), (4, 4));
-        assert_eq!(report(&again), [(0, "plate", None, true), (1, "plate", None, true), (2, "hole", None, true), (3, "weld", None, true)]);
+        assert_eq!((again.authored, again.entries), (5, 5));
+        assert_eq!(report(&again), [(0, "plate", None, true), (1, "plate", None, true), (2, "hole", None, true), (3, "bolt_group", None, true), (4, "weld", None, true)]);
         // The same operation id over other bytes is reuse, and nothing moves.
         let other = import_elements(&store, document(&[SMALL_PLATE]).as_bytes(), &request, &mut NoFault).unwrap_err();
         assert_eq!(other.code, ErrorCode::OpIdReuse);
