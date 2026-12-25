@@ -552,26 +552,13 @@ fn seed(shared: &StoreFixture) -> Seed {
         text(&there(&["open-revision"]), "revision_id"),
     );
 
-    // The files the rows read: a schedule template, a script, a steel delivery and two
-    // blobs for the raw door.
+    // The files the rows read: a schedule template, a steel delivery and two blobs for
+    // the raw door.
     let file = |name: &str, body: &[u8]| fs::write(dir.join(name), body).unwrap();
     file(
         "schedule.json",
         br#"{"version":1,"columns":[{"column":"mark"}]}"#,
     );
-    let script = Json::Array(vec![Json::Array(
-        [
-            "update-element",
-            "--id",
-            values["rib_a"].as_str(),
-            "--name",
-            "Scripted",
-        ]
-        .iter()
-        .map(|token| Json::text(*token))
-        .collect(),
-    )]);
-    file("script.json", &script.encode(&Limits::DEFAULT).unwrap());
     file("steel.ifc", synthetic_steel_ifc().as_bytes());
     file("root.txt", b"#usda 1.0\n# root\n");
     file("derived.txt", b"#usda 1.0\n# derived\n");
@@ -796,12 +783,10 @@ const CROSSED: &str = "draw-grid-line --id {drawn} --family v --label B --from 0
 /// Where the revision of a row lands when not in the seeded store.
 const WORKSPACE: &str = "{tmp}/w";
 const RAW_STORE: &str = "{tmp}/raw";
-const NEW_PROJECT: &str = "{tmp}/steel";
 
 /// A reply that names no revision.
 const NO_REVISION: Expect = Unknown("does not identify its revision");
-/// A revision of a store other than the one the reply is read against first: a drawing
-/// document, or the draft head of a workspace that was just created.
+/// A drawing document's revision, which the model store does not hold.
 const OTHER_STORE: Expect = Unknown("does not match the opened snapshot");
 
 /// One row per rooted writer, in the order the registry lists them. A row's lines are
@@ -871,9 +856,8 @@ const RECIPES: &[Recipe] = &[
     r("array-linear", "array-linear --id {spare} --count 3 --direction 0,1,0 --spacing 1000", Bound),
     r("array-polar", "array-polar --id {spare} --count 3 --point 0,0,10000 --axis 0,0,1 --angle 1.5707963267948966", Bound),
     // Workspaces: a workspace is a store of its own, bound to the published one. A fork
-    // with one drafted edit is the state the workspace commands need. A new fork's reply
-    // names its draft head, which the published store does not hold.
-    in_("create-workspace", WORKSPACE, FORK, OTHER_STORE),
+    // with one drafted edit is the state the workspace commands need.
+    in_("create-workspace", WORKSPACE, FORK, Bound),
     r("publish-workspace", "create-workspace --store {store} --workspace-dir {tmp}/w ;; \
          update-element --store {tmp}/w --id {base} --name Renamed ;; \
          publish-workspace --store {store} --workspace-dir {tmp}/w", Bound),
@@ -951,9 +935,10 @@ const RECIPES: &[Recipe] = &[
     r("bind-grid", "bind-grid --id {bar_a} --grid {grid}", Bound),
     r("unbind-grid", "bind-grid --id {bar_a} --grid {grid} ;; unbind-grid --id {bar_a}", Bound),
     r("create-construction", "create-construction --name P1 --kind point --a 0,0,0 --new-id 019a7bf0-0000-7000-8000-00000000060b", Bound),
-    // Export, import and numbering.
+    // Export, import and numbering. The import is the rooted form: the delivery lands in
+    // the seeded store as one more revision.
     r("export-ifc", "export-ifc --out {tmp}/out.ifc", Bound),
-    in_("import-ifc", NEW_PROJECT, "import-ifc --source {seed}/steel.ifc --parent {tmp} --name steel", Bound),
+    r("import-ifc", "import-ifc --source {seed}/steel.ifc", Bound),
     r("approve-numbering", "preview-numbering ;; approve-numbering --preview-token {1:preview_token}", Bound),
     // Changesets: a package's revision exists only once it is applied, and it is applied
     // for the actor who claimed the workspace.
@@ -1038,6 +1023,26 @@ fn exercise(seed: &Seed, index: usize, recipe: &Recipe) -> Result<(), String> {
     ] {
         values.insert(name, value);
     }
+    // A script line names its store, so the script row reads one written for this copy.
+    let script = Json::Array(vec![Json::Array(
+        [
+            "update-element",
+            "--store",
+            values["store"].as_str(),
+            "--id",
+            values["rib_a"].as_str(),
+            "--name",
+            "Scripted",
+        ]
+        .iter()
+        .map(|token| Json::text(*token))
+        .collect(),
+    )]);
+    fs::write(
+        scratch.join("script.json"),
+        script.encode(&Limits::DEFAULT).unwrap(),
+    )
+    .unwrap();
     let task = Some((seed.spec.as_path(), seed.digest.as_str()));
     let mut replies = Vec::new();
     let mut failures = Vec::new();
