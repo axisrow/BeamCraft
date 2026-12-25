@@ -646,14 +646,18 @@ fn a_script_token_may_be_a_number_a_boolean_or_an_inline_option() {
     let f = fixture("script-scalars");
     let store_arg = f.root.join("store").to_str().unwrap().to_owned();
     let file = f.root.join("scalars.json");
+    // A Windows store path carries backslashes; raw in this hand-written JSON text they
+    // read as escapes and the reader refuses the whole file before any line ran (#900),
+    // so the interpolated spelling is JSON-escaped like any string value.
+    let json_store = store_arg.replace('\\', "\\\\");
     fs::write(
         &file,
         format!(
             r#"[
                 ["id-new", "--count", 2],
-                ["create-plate", "--store", "{store_arg}", "--width", 300, "--length", 400,
+                ["create-plate", "--store", "{json_store}", "--width", 300, "--length", 400,
                  "--thickness", 10, "--normalize-winding", true],
-                ["create-plate", "--store={store_arg}", "--thickness=5",
+                ["create-plate", "--store={json_store}", "--thickness=5",
                  "--contour=-150,-200;150,-200;150,200;-150,200"]
             ]"#
         ),
