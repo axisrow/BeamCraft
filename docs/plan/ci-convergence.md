@@ -44,7 +44,8 @@ strictly better machinery:
 
 Fork-only workflows beside the canonical file: `attribution.yml` (this change),
 `ci-platform.yml` (amended 2026-11-05), `no-python.yml`, `fork-sync.yml`,
-`fork-sync-test.yml`, `macos-icon-acceptance.yml`, `upstream-mirror.yml`. None of them
+`fork-sync-test.yml`, `fork-tools-test.yml` (added 2026-12-25, the self-tests of the fork's
+shell tools), `macos-icon-acceptance.yml`, `upstream-mirror.yml`. None of them
 exists upstream, so no sync ever touches them.
 `ci-queue-alert.yml`, `label-to-status.yml`, `platform-icon-screenshots.yml`,
 `release.yml` and `ubuntu-benchmark.yml` exist on both sides; converging those paths is
