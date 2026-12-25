@@ -120,14 +120,34 @@ identity and no body. Required: the common base only. Its members point to it wi
 (section 5.1); an assembly may itself be part of another assembly, without cycles. An assembly
 that still has parts cannot be deleted. Undefined: assembly types, multi-element copy.
 
-**`connection`** (owner steel, path `/World/Steel/Connections/CON_<uuid>`). An element with no
-body that joins parts with one ordered `connects` record: exactly two distinct parts (plate, beam
+**`connection`** (owner steel, path `/World/Steel/Connections/CON_<uuid>`). An element that
+joins parts with one ordered `connects` record: exactly two distinct parts (plate, beam
 or column), the main part first. The parts are only read. A connected part cannot be deleted while
-the connection exists. Required `steel:connection:type`: `weld` or `bolt_group`, which also
+the connection exists. It has no body of its own except a weld with a line, whose derived solid is
+drawn like any other body. Required `steel:connection:type`: `weld` or `bolt_group`, which also
 names its attribute group:
 
-- **Weld:** `steel:weld:type` (`fillet`), `steel:weld:sizeMm`, `steel:weld:location` (`workshop` or
-  `site`), `steel:weld:side` (`arrow`, `other` or `both`). No value has a default.
+- **Weld:** `steel:weld:type` (`fillet` or `butt`, a square butt weld without edge preparation),
+  `steel:weld:sizeMm` (the leg of a fillet weld, the depth of a butt weld),
+  `steel:weld:location` (`workshop` or `site`), `steel:weld:side` (`arrow`, `other` or `both`).
+  No value has a default. `steel:weld:widthMm`, the width of the weld face, is required for `butt`
+  and refused for `fillet`; it has the bounds of the size.
+  A weld may have a **line**:
+  - `steel:weld:pathSource`: `contact` (the engine finds the line where the two parts meet) or
+    `manual` (the line is the user's). Absent on a weld without a line.
+  - `steel:weld:pathMm` and `steel:weld:pathCounts`: the world points of all runs in order, and the
+    number of points of each run. A run is a polyline of at least 2 points; a weld holds at most
+    1024 points in total. Two runs are never joined.
+  - `steel:weld:legsMm`: two unit world directions for each segment, in segment order, along
+    which the cross-section is built. They are derived from the parts when the line is written, so
+    the solid is rebuilt from the weld's record alone.
+  - `steel:weld:allAround` (`true` or `false`) and `steel:weld:contour` (`none`, `flush`, `concave`
+    or `convex`): symbol data. On a `contact` line `allAround` also makes the weld follow the whole
+    outline of the contact.
+
+  The points, counts and legs are authored together or not at all. A `contact` weld without them is
+  valid: its parts do not meet now, it keeps its link and symbol data and has no solid. A `manual`
+  weld always has them.
 - **Bolt group:** `steel:bolt:count`, `steel:bolt:pitchMm`, `steel:bolt:diameterMm`,
   `steel:bolt:originMm`, `steel:bolt:directionMm` (unit vector): `count` bolts on a straight line
   from the origin along the direction, `pitch` apart, each inside both parts' bounds. No value has

@@ -220,7 +220,9 @@ certifies the weld.
 
 **Which weld counts.** Among the model's welds connecting the two recorded neighbours, the
 judged weld is one whose local attachment is validated (section 5.1) and whose authored path
-passes the derived corner: the corner lies within the product tolerance of the path polyline.
+passes the derived corner: the corner lies within the product tolerance of one of its runs. Only a
+fillet weld is judged: the identity below is that of a fillet, so a butt weld counts as no
+qualifying weld.
 A validated path that misses the corner is a weld elsewhere between the same parts (section
 4.3): it produces no corner finding. With no qualifying weld and no unvalidated weld between
 the neighbours the clearance check is `not_applicable` for that requirement — an established
@@ -322,6 +324,10 @@ attached: the dependent checks (clearance, gap) are `unknown` with reason
 `attachment_unvalidated`, while independent checks (the corner requirement, clash,
 completeness) are unaffected. A path stored on the weld is a hint for the validation, not
 proof.
+
+A weld's line may have several runs (F10 section 2.2). Every point of every run is judged, and a
+segment exists only inside a run: the space between the end of one run and the start of the next
+is not part of the weld and is never measured.
 
 ### 5.2 Recorded shape (slice 3, 2026-11-15)
 
