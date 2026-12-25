@@ -25,17 +25,37 @@ assert_eq() {
 	}
 }
 
-# doubled_keys <file>: the first cell of every table row that occurs more than
-# once, the asset that two rows name. Separator rows carry no asset.
-doubled_keys() {
-	awk -F'|' '/^\|/ { cell = $2; gsub(/^[ \t]+|[ \t]+$/, "", cell); if (cell !~ /^-+$/) print cell }' "$1" |
-		LC_ALL=C sort | LC_ALL=C uniq -d
+# row_keys <file>: the key of every table row in file order. A row is keyed by
+# its first backticked path, the lead asset: a slice that ships a new library
+# appends a path to the first cell of its environment's row, so the whole cell
+# is no key. A row without a backticked path keeps its whole first cell.
+# Separator rows carry no asset.
+row_keys() {
+	awk -F'|' '/^\|/ {
+		cell = $2
+		gsub(/^[ \t]+|[ \t]+$/, "", cell)
+		if (cell ~ /^-+$/) next
+		key = cell
+		if (match(cell, /`[^`]+`/)) key = substr(cell, RSTART + 1, RLENGTH - 2)
+		print key
+	}' "$1"
 }
 
-# keys: the assets the synthetic file names, sorted and joined: +A+B+ifc+one.
+# doubled_keys <file>: the key of every row that occurs more than once, the
+# asset that two rows name.
+doubled_keys() {
+	row_keys "$1" | LC_ALL=C sort | LC_ALL=C uniq -d
+}
+
+# keys: the assets of the synthetic file's rows that start with one, sorted and
+# joined: +A+B+ifc+one.
 keys() {
-	awk -F'|' '/^\| `/ { cell = $2; gsub(/[^A-Za-z0-9]/, "", cell); print cell }' "$R/$FILE" |
-		LC_ALL=C sort | sed 's/^/+/' | tr -d '\n'
+	awk -F'|' '/^\| `/ {
+		cell = $2
+		gsub(/^[ \t`]+|[ \t]+$/, "", cell)
+		sub(/`.*/, "", cell)
+		print cell
+	}' "$R/$FILE" | LC_ALL=C sort | sed 's/^/+/' | tr -d '\n'
 }
 
 ## 1. The committed tree: the rule is bound and no row is doubled.
@@ -54,6 +74,7 @@ printf '* -text\n' >"$R/.gitattributes"
 	echo '| Asset | Author | Source | SPDX licence | Use |'
 	echo '|-------|--------|--------|--------------|-----|'
 	echo '| `one` | Author | Source | `MPL-2.0` | Use |'
+	echo '| Test data: `fixtures/**` and the fixtures the tests generate | Author | Source | `MPL-2.0` | Use |'
 	echo
 	echo '| Package and version | Use |'
 	echo '|---------------------|-----|'
@@ -74,6 +95,19 @@ add_row() {
 edit_use() {
 	awk -v asset="$1" -v use="$2" \
 		'index($0, "`" asset "`") { sub(/\| Use \|$/, "| " use " |") } { print }' "$R/$FILE" >"$R/$FILE.new"
+	mv "$R/$FILE.new" "$R/$FILE"
+}
+
+# add_path <asset> <path>: appends a path to the first cell of the asset's row,
+# as a slice that ships a new library in an environment does.
+add_path() {
+	awk -v asset="$1" -v path="$2" '
+		index($0, "`" asset "`") {
+			at = index($0, "`" asset "`") + length(asset) + 1
+			print substr($0, 1, at) ", `" path "`" substr($0, at + 1)
+			next
+		}
+		{ print }' "$R/$FILE" >"$R/$FILE.new"
 	mv "$R/$FILE.new" "$R/$FILE"
 }
 
@@ -117,16 +151,31 @@ assert_eq "0:+A+B+ifc+one" "$(merge ours-with-rule theirs-with-rule)" \
 assert_eq "" "$(doubled_keys "$R/$FILE")" "the merged file names each asset once"
 
 ## 5. The blind spot of the rule: one row edited on both sides merges without a
-## word and keeps both versions; the row check names it.
+## word and keeps both versions, also when one side appended a path to the
+## first cell; the row check names the asset either way.
 git -C "$R" checkout -q -b edit-ours master
 edit_use one "the use ours describes"
+add_path one one-extra.lib
 git -C "$R" commit -qam "edit a row"
 git -C "$R" checkout -q -b edit-theirs master
 edit_use one "the use theirs describes"
 git -C "$R" commit -qam "edit a row"
 assert_eq "0:+ifc+one+one" "$(merge edit-ours edit-theirs)" \
 	"two edits of one row merge without a conflict marker"
-assert_eq '`one`' "$(doubled_keys "$R/$FILE")" "the row check names the doubled asset"
+assert_eq "one" "$(doubled_keys "$R/$FILE")" "the row check names the doubled asset"
+
+## 6. The same for a row that does not start with a path: two slices that each
+## add a fixture directory leave two rows; the row check names the asset.
+git -C "$R" checkout -q -b data-ours master
+add_path 'fixtures/**' 'more-ours/**'
+git -C "$R" commit -qam "add a fixture directory"
+git -C "$R" checkout -q -b data-theirs master
+add_path 'fixtures/**' 'more-theirs/**'
+git -C "$R" commit -qam "add a fixture directory"
+assert_eq "0:+ifc+one" "$(merge data-ours data-theirs)" \
+	"two edits of a row without a leading path merge without a conflict marker"
+assert_eq "fixtures/**" "$(doubled_keys "$R/$FILE")" \
+	"the row check names the asset of a row that does not start with one"
 
 if [ "$FAILED" -ne 0 ]; then
 	echo 'attribution-merge tests failed.'
