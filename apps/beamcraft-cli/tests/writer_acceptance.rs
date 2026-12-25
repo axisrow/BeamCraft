@@ -6,17 +6,21 @@
 //! Every registered `write` command that names a model store root runs once, for real,
 //! against a seeded store whose approved task is not met, and the reply the LLM reads must
 //! carry the check of the revision that command produced, or `unknown` with the reason the
-//! result could not be verified. A guard fails when such a command has no row, so a new
-//! writer cannot appear without evidence.
+//! result could not be verified. A guard fails when a registered writer has neither a row
+//! nor a recorded reason, so a new writer cannot appear without evidence.
 //!
 //! Each row runs on its own copy of the seed, so one verdict never depends on another:
 //!
 //! - the valid result: every line of the row exits 0, and the writer's own reply (the last
 //!   line's) carries `checks` that is either a checked status bound to the head its store
-//!   then has and equal to `check-model` on that revision, or `unknown` with the pinned
-//!   reason;
+//!   then has and equal to `check-model` on that head, or `unknown` with the pinned reason;
 //! - the refusal: the writer's line with an unlisted option answers a typed refusal, exit 2,
-//!   no `checks`, and leaves the head of the store it addresses where it was.
+//!   no `checks`, and leaves the head where it was.
+//!
+//! The refusals that need no earlier reply run on the seed itself, before any copy is made,
+//! and the seed's head at the end speaks for all of them at once. Nextest gives a test one
+//! process, so one seed serves every row, and the rows run in parallel threads to keep the
+//! suite cheap for the gate.
 //!
 //! The seed is the base joint of issue 559 as `task_checks.rs` builds it, with far parts for
 //! the writers that need one. Two corners are not cut and both records are missing, so a
@@ -39,11 +43,12 @@ use crate::support::{StoreFixture, at, list, process_config_dir, synthetic_steel
 use beamcraft_commands::registry::{Access, COMMANDS};
 use beamcraft_json::{Json, Limits};
 use beamcraft_model::digest::Sha256;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
 
 use Expect::{Bound, Exempt, Unknown};
 
@@ -1008,7 +1013,75 @@ const RECIPES: &[Recipe] = &[
     r("run-script", "run-script --store {store} --file {seed}/script.json", Bound),
 ];
 
-/// One row on its own copy of the seed: the valid result, then the refusal.
+/// The registered writers that name no model store root, and why each has no row. Every
+/// registered `write` command is in exactly one of this list and `RECIPES`.
+const UNROOTED: &[(&str, &str)] = &[
+    (
+        "add-library",
+        "adds a profile to a library file; no model store is read or written",
+    ),
+    (
+        "ifc-convert",
+        "converts a received IFC file into USD; no model store is involved",
+    ),
+    (
+        "publish-changeset",
+        "a coordinator client: it sends a package over the network, and serve-coordinator \
+         answers each request (tests/coordinator.rs, tests/coordinator_rebase.rs)",
+    ),
+    (
+        "coordinator-compensate",
+        "a coordinator client: it asks the server to compensate, and serve-coordinator \
+         answers the request (tests/coordinator.rs, tests/coordinator_rebase.rs)",
+    ),
+    (
+        "coordinator-rebase",
+        "a coordinator client: it asks the server to rebase, and serve-coordinator answers \
+         the request (tests/coordinator.rs, tests/coordinator_rebase.rs)",
+    ),
+    (
+        "batch-commit",
+        "a word of a running session, with no process of its own (tests/session.rs and \
+         task_checks.rs drive it)",
+    ),
+    (
+        "create-project",
+        "creates a project rather than changing one: no store exists before it, and the \
+         approved task names another project",
+    ),
+    (
+        "edit-drafting",
+        "edits a drawing document by --document-dir; a document is not a model store. Its \
+         store-taking commands create-drawing and refresh-drawing have rows",
+    ),
+    (
+        "edit-views",
+        "edits a drawing document by --document-dir; a document is not a model store. Its \
+         store-taking commands create-drawing and refresh-drawing have rows",
+    ),
+    (
+        "edit-sheet",
+        "edits a drawing document by --document-dir; a document is not a model store. Its \
+         store-taking commands create-drawing and refresh-drawing have rows",
+    ),
+    (
+        "publish-drawing",
+        "publishes a version of a drawing document by --document-dir; a document is not a \
+         model store. Its store-taking commands create-drawing and refresh-drawing have rows",
+    ),
+    (
+        "export-drawing",
+        "renders a published drawing document to SVG or PDF; no model store is written",
+    ),
+    (
+        "print-drawing",
+        "prints a published drawing document; no model store is written",
+    ),
+];
+
+/// One row on its own copy of the seed: the valid result and its verdict. A row whose own
+/// line reads an earlier reply is refused here too, on the same copy, once those replies
+/// exist; every other row is refused on the seed before any copy is made.
 fn exercise(seed: &Seed, index: usize, recipe: &Recipe) -> Result<(), String> {
     let scratch = seed.dir.parent().unwrap().join(format!("r{index}"));
     copy_tree(&seed.dir, &scratch);
@@ -1044,9 +1117,10 @@ fn exercise(seed: &Seed, index: usize, recipe: &Recipe) -> Result<(), String> {
     )
     .unwrap();
     let task = Some((seed.spec.as_path(), seed.digest.as_str()));
+    let lines = lines(recipe);
+    let own = lines[lines.len() - 1];
     let mut replies = Vec::new();
     let mut failures = Vec::new();
-    let lines = lines(recipe);
     if !matches!(recipe.expect, Exempt(_)) {
         for line in &lines {
             let (code, reply) = cli(&tokens(line, &values, &replies)?, task);
@@ -1057,30 +1131,44 @@ fn exercise(seed: &Seed, index: usize, recipe: &Recipe) -> Result<(), String> {
         }
         failures.extend(verdict(seed, recipe, &values, &replies).err());
     }
-    // The refusal.
-    let root = render(recipe.root, &values, &replies)?;
-    let before = head(&root);
-    let mut refused = tokens(lines[lines.len() - 1], &values, &replies)?;
-    refused.extend(["--no-such-option".to_owned(), "x".to_owned()]);
-    let (code, reply) = cli(&refused, task);
-    if code != 2 || reply.get("checks").is_ok() || word(&reply, "outcome") != Some("rejected") {
-        let exemption = match recipe.expect {
+    if reads_a_reply(own) {
+        let root = render(recipe.root, &values, &replies)?;
+        let before = head(&root);
+        let exempt = match recipe.expect {
             Exempt(reason) => format!(" The row is exempt: {reason}"),
             _ => String::new(),
         };
-        failures.push(format!(
-            "the refusal exited {code}: {}{exemption}",
-            brief(&reply)
-        ));
-    }
-    if head(&root) != before {
-        failures.push("the refusal moved the head".to_owned());
+        if let Err(failure) = refusal(&tokens(own, &values, &replies)?, task) {
+            failures.push(format!("{failure}{exempt}"));
+        }
+        if head(&root) != before {
+            failures.push("the refusal moved the head".to_owned());
+        }
     }
     if failures.is_empty() {
         Ok(())
     } else {
         Err(failures.join("; "))
     }
+}
+
+/// The writer's line with an unlisted option: a typed refusal that carries no `checks`.
+fn refusal(args: &[String], task: Option<(&Path, &str)>) -> Result<(), String> {
+    let mut refused = args.to_vec();
+    refused.extend(["--no-such-option".to_owned(), "x".to_owned()]);
+    let (code, reply) = cli(&refused, task);
+    if code == 2 && reply.get("checks").is_err() && word(&reply, "outcome") == Some("rejected") {
+        Ok(())
+    } else {
+        Err(format!("the refusal exited {code}: {}", brief(&reply)))
+    }
+}
+
+/// Whether a line reads an earlier reply (`{n:…}`), which only its own row can supply.
+fn reads_a_reply(line: &str) -> bool {
+    line.split('{')
+        .skip(1)
+        .any(|rest| rest.starts_with(|first: char| first.is_ascii_digit()))
 }
 
 /// Whether the writer's own reply carries what its row expects.
@@ -1123,30 +1211,19 @@ fn verdict(seed: &Seed, recipe: &Recipe, values: &Values, replies: &[Json]) -> R
             if approved != Some(seed.digest.as_str()) {
                 return Err("the summary does not name the approved task".to_owned());
             }
+            // One `check-model` on the head of the row's store: the revision the summary
+            // names is that head, and the report is the summary.
             let root = render(recipe.root, values, replies)?;
-            let head = head(&root);
-            if head != format!("{revision} {manifest}") {
-                return Err(format!(
-                    "`checks` names {revision} but its store's head is {head}"
-                ));
-            }
             let (_, report) = cli(
-                &[
-                    "check-model",
-                    "--store",
-                    root.as_str(),
-                    "--revision",
-                    revision,
-                ],
+                &["check-model", "--store", root.as_str()],
                 Some((seed.spec.as_path(), &seed.digest)),
             );
             if report.get("task").is_err() {
-                return Err(format!(
-                    "check-model refused {revision}: {}",
-                    brief(&report)
-                ));
+                return Err(format!("check-model refused the head: {}", brief(&report)));
             }
-            let same = word(&report, "status") == word(checks, "status")
+            let same = word(&report, "revision_id") == Some(revision)
+                && word(&report, "manifest_digest") == Some(manifest)
+                && word(&report, "status") == word(checks, "status")
                 && report.get("counts") == checks.get("counts")
                 && sorted_codes(at(&report, &["task"])) == sorted_codes(at(checks, &["task"]))
                 && report.get("findings_total") == checks.get("findings_total");
@@ -1154,8 +1231,9 @@ fn verdict(seed: &Seed, recipe: &Recipe, values: &Values, replies: &[Json]) -> R
                 Ok(())
             } else {
                 Err(format!(
-                    "differs from check-model on {revision}: {}",
-                    brief(&report)
+                    "`checks` names {revision} but the head of its store answers {} ({})",
+                    brief(&report),
+                    word(&report, "revision_id").unwrap_or("-")
                 ))
             }
         }
@@ -1163,32 +1241,47 @@ fn verdict(seed: &Seed, recipe: &Recipe, values: &Values, replies: &[Json]) -> R
     }
 }
 
-/// Every rooted writer has exactly one row, every row is a rooted writer, and a row ends
-/// with the writer's own line.
+/// Every registered writer has exactly one row or one recorded reason, a row is a
+/// registered writer with a root and ends with its own line, and nothing else is listed.
 #[test]
-fn every_rooted_writer_has_exactly_one_row() {
-    let rooted: Vec<&str> = COMMANDS
+fn every_registered_writer_has_a_row_or_a_reason() {
+    let writers: Vec<&str> = COMMANDS
         .iter()
-        .filter(|command| {
-            command.access == Access::Write
+        .filter(|command| command.access == Access::Write)
+        .map(|command| command.name)
+        .collect();
+    let rooted = |name: &str| {
+        COMMANDS.iter().any(|command| {
+            command.name == name
                 && command
                     .params
                     .iter()
                     .any(|param| ROOT_OPTIONS.contains(&param.name))
         })
-        .map(|command| command.name)
-        .collect();
+    };
     let mut problems = Vec::new();
-    for name in &rooted {
+    for name in &writers {
         let rows = RECIPES.iter().filter(|recipe| recipe.name == *name).count();
-        if rows != 1 {
+        let reasons = UNROOTED.iter().filter(|(word, _)| word == name).count();
+        if rows + reasons != 1 {
             problems.push(format!(
-                "{name} has {rows} rows: add one to RECIPES, or say why it has none"
+                "{name} has {rows} rows and {reasons} reasons: it needs exactly one of the two"
             ));
         }
     }
+    for (word, reason) in UNROOTED {
+        if !writers.contains(word) {
+            problems.push(format!("{word} is not a registered writer"));
+        }
+        if rooted(word) {
+            problems.push(format!("{word} names a model store root: it needs a row"));
+        }
+        if reason.trim().is_empty() {
+            problems.push(format!("{word} has an empty reason"));
+        }
+    }
     for recipe in RECIPES {
-        if !rooted.contains(&recipe.name) {
+        if !rooted(recipe.name) {
             problems.push(format!(
                 "{} is not a registered writer with a root",
                 recipe.name
@@ -1203,82 +1296,66 @@ fn every_rooted_writer_has_exactly_one_row() {
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
-/// The rows are dealt round-robin over the parts, so each part gets its share of the slow
-/// ones and stays well inside the default budget.
-const GROUPS: usize = 12;
+/// How many rows run at once. The rows are independent processes; eight keep the four
+/// cores of the stand busy without starving the other tests.
+const WORKERS: usize = 8;
 
-fn part(group: usize) {
-    let shared = StoreFixture::new(&format!("writer-acceptance-{group}"));
+/// Every row, through the real binary. Nextest gives a test one process, so one seed
+/// serves them all, and each row runs on its own copy, so one verdict never depends on
+/// another.
+#[test]
+fn every_rooted_writer_answers_on_the_cli_route() {
+    let shared = StoreFixture::new("writer-acceptance");
     let seed = seed(&shared);
+    let task = Some((seed.spec.as_path(), seed.digest.as_str()));
+    let store = seed.dir.join("store");
+    let store = store.to_str().unwrap();
+    let before = head(store);
+    // The refusals that need no earlier reply run on the seed itself: a refused write
+    // changes nothing, and the seed's head at the end says so for all of them at once.
+    let seed_dir = seed.dir.to_str().unwrap().to_owned();
+    let mut on_seed = seed.values.clone();
+    for (name, value) in [
+        ("store", store.to_owned()),
+        ("tmp", seed_dir.clone()),
+        ("seed", seed_dir.clone()),
+        ("source", format!("{seed_dir}/source")),
+    ] {
+        on_seed.insert(name, value);
+    }
     let mut failures = Vec::new();
-    for (index, recipe) in RECIPES
-        .iter()
-        .enumerate()
-        .filter(|(index, _)| index % GROUPS == group)
-    {
-        if let Err(failure) = exercise(&seed, index, recipe) {
-            failures.push(format!("{}: {failure}", recipe.name));
+    for recipe in RECIPES {
+        let lines = lines(recipe);
+        let own = lines[lines.len() - 1];
+        if !reads_a_reply(own) {
+            let refused = tokens(own, &on_seed, &[]).and_then(|args| refusal(&args, task));
+            if let Err(failure) = refused {
+                failures.push(format!("{}: {failure}", recipe.name));
+            }
         }
     }
+    let pending = Mutex::new((0..RECIPES.len()).collect::<VecDeque<_>>());
+    let found = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..WORKERS {
+            scope.spawn(|| {
+                loop {
+                    let index = pending.lock().unwrap().pop_front();
+                    let Some(index) = index else { break };
+                    if let Err(failure) = exercise(&seed, index, &RECIPES[index]) {
+                        found
+                            .lock()
+                            .unwrap()
+                            .push(format!("{}: {failure}", RECIPES[index].name));
+                    }
+                }
+            });
+        }
+    });
+    failures.extend(found.into_inner().unwrap());
+    if head(store) != before {
+        failures.push("a refusal moved the head of the seed".to_owned());
+    }
+    failures.sort();
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
-}
-
-#[test]
-fn rooted_writers_01() {
-    part(0);
-}
-
-#[test]
-fn rooted_writers_02() {
-    part(1);
-}
-
-#[test]
-fn rooted_writers_03() {
-    part(2);
-}
-
-#[test]
-fn rooted_writers_04() {
-    part(3);
-}
-
-#[test]
-fn rooted_writers_05() {
-    part(4);
-}
-
-#[test]
-fn rooted_writers_06() {
-    part(5);
-}
-
-#[test]
-fn rooted_writers_07() {
-    part(6);
-}
-
-#[test]
-fn rooted_writers_08() {
-    part(7);
-}
-
-#[test]
-fn rooted_writers_09() {
-    part(8);
-}
-
-#[test]
-fn rooted_writers_10() {
-    part(9);
-}
-
-#[test]
-fn rooted_writers_11() {
-    part(10);
-}
-
-#[test]
-fn rooted_writers_12() {
-    part(11);
 }
