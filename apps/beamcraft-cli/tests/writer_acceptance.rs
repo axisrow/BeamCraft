@@ -17,8 +17,11 @@
 //! - the refusal: the writer's line with an unlisted option answers a typed refusal, exit 2,
 //!   no `checks`, and leaves the head where it was.
 //!
-//! The refusals that need no earlier reply run on the seed itself, before any copy is made,
-//! and the seed's head at the end speaks for all of them at once. Nextest gives a test one
+//! The refusal of a row of one line runs on the seed itself, before any copy is made: the
+//! row's valid line succeeds on a copy of that same state, so the unlisted option is the
+//! only thing that can refuse it, and the seed's head at the end speaks for all of them at
+//! once. A row of several lines is refused on its own copy, after its valid lines, with
+//! the head of the store it addresses probed before and after. Nextest gives a test one
 //! process, so one seed serves every row, and the rows run in parallel threads to keep the
 //! suite cheap for the gate.
 //!
@@ -1079,9 +1082,10 @@ const UNROOTED: &[(&str, &str)] = &[
     ),
 ];
 
-/// One row on its own copy of the seed: the valid result and its verdict. A row whose own
-/// line reads an earlier reply is refused here too, on the same copy, once those replies
-/// exist; every other row is refused on the seed before any copy is made.
+/// One row on its own copy of the seed: the valid result, its verdict and, for a row of
+/// several lines, the refusal. Such a row is refused here, on the same copy, because only
+/// here does the state its setup lines create exist; a row of one line is refused on the
+/// seed before any copy is made.
 fn exercise(seed: &Seed, index: usize, recipe: &Recipe) -> Result<(), String> {
     let scratch = seed.dir.parent().unwrap().join(format!("r{index}"));
     copy_tree(&seed.dir, &scratch);
@@ -1131,15 +1135,11 @@ fn exercise(seed: &Seed, index: usize, recipe: &Recipe) -> Result<(), String> {
         }
         failures.extend(verdict(seed, recipe, &values, &replies).err());
     }
-    if reads_a_reply(own) {
+    if lines.len() > 1 {
         let root = render(recipe.root, &values, &replies)?;
         let before = head(&root);
-        let exempt = match recipe.expect {
-            Exempt(reason) => format!(" The row is exempt: {reason}"),
-            _ => String::new(),
-        };
         if let Err(failure) = refusal(&tokens(own, &values, &replies)?, task) {
-            failures.push(format!("{failure}{exempt}"));
+            failures.push(failure);
         }
         if head(&root) != before {
             failures.push("the refusal moved the head".to_owned());
@@ -1157,18 +1157,15 @@ fn refusal(args: &[String], task: Option<(&Path, &str)>) -> Result<(), String> {
     let mut refused = args.to_vec();
     refused.extend(["--no-such-option".to_owned(), "x".to_owned()]);
     let (code, reply) = cli(&refused, task);
-    if code == 2 && reply.get("checks").is_err() && word(&reply, "outcome") == Some("rejected") {
+    let typed = code == 2
+        && reply.get("checks").is_err()
+        && word(&reply, "outcome") == Some("rejected")
+        && word(&reply, "code") == Some("INVALID_ARGUMENT");
+    if typed {
         Ok(())
     } else {
         Err(format!("the refusal exited {code}: {}", brief(&reply)))
     }
-}
-
-/// Whether a line reads an earlier reply (`{n:…}`), which only its own row can supply.
-fn reads_a_reply(line: &str) -> bool {
-    line.split('{')
-        .skip(1)
-        .any(|rest| rest.starts_with(|first: char| first.is_ascii_digit()))
 }
 
 /// Whether the writer's own reply carries what its row expects.
@@ -1292,6 +1289,11 @@ fn every_registered_writer_has_a_row_or_a_reason() {
         if own != Some(recipe.name) {
             problems.push(format!("{} does not end with its own line", recipe.name));
         }
+        if let Exempt(reason) = recipe.expect
+            && reason.trim().is_empty()
+        {
+            problems.push(format!("{} is exempt without a reason", recipe.name));
+        }
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
@@ -1311,8 +1313,9 @@ fn every_rooted_writer_answers_on_the_cli_route() {
     let store = seed.dir.join("store");
     let store = store.to_str().unwrap();
     let before = head(store);
-    // The refusals that need no earlier reply run on the seed itself: a refused write
-    // changes nothing, and the seed's head at the end says so for all of them at once.
+    // A row of one line is refused on the seed itself: its valid line succeeds on a copy
+    // of this state, so the unlisted option is the only thing that can refuse it, and the
+    // seed's head at the end speaks for all of them at once.
     let seed_dir = seed.dir.to_str().unwrap().to_owned();
     let mut on_seed = seed.values.clone();
     for (name, value) in [
@@ -1326,9 +1329,8 @@ fn every_rooted_writer_answers_on_the_cli_route() {
     let mut failures = Vec::new();
     for recipe in RECIPES {
         let lines = lines(recipe);
-        let own = lines[lines.len() - 1];
-        if !reads_a_reply(own) {
-            let refused = tokens(own, &on_seed, &[]).and_then(|args| refusal(&args, task));
+        if lines.len() == 1 {
+            let refused = tokens(lines[0], &on_seed, &[]).and_then(|args| refusal(&args, task));
             if let Err(failure) = refused {
                 failures.push(format!("{}: {failure}", recipe.name));
             }
