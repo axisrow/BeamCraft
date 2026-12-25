@@ -22,6 +22,8 @@ const ASSEMBLY: &str = "019a7bf0-0000-7000-8000-000000000107";
 const COLUMN_TRIM: &str = "019a7bf0-0000-7000-8000-000000000108";
 const RECORD_A: &str = "019a7bf0-0000-7000-8000-000000000201";
 const RECORD_B: &str = "019a7bf0-0000-7000-8000-000000000202";
+/// A derived size the base plate does not meet, for the audit of the recorded calculations.
+const DERIVED: &str = "019a7bf0-0000-7000-8000-000000000203";
 
 struct TaskFixture {
     shared: StoreFixture,
@@ -562,6 +564,80 @@ fn an_approved_task_reports_omissions_and_keeps_writes_and_exports_available() {
     assert_eq!(
         text(checks, "revision_id"),
         text(at(&published, &["revision"]), "revision_id")
+    );
+}
+
+/// A red audit is a completed check and not a refusal (contract 8.2), as a red `check-model`
+/// is above: inside an open batch it abandons nothing, and a task script that carries it is
+/// not a refused script.
+#[test]
+fn a_red_audit_keeps_an_open_batch_and_is_not_a_refused_script_command() {
+    let fixture = prepare();
+    let store = fixture.store();
+    let store = store.to_str().unwrap();
+    // The 1 mm the rule derives is nowhere near the 460 mm the base plate measures along x.
+    fixture.ok(
+        "record-create",
+        &[
+            "--new-id",
+            DERIVED,
+            "--kind",
+            "derived_requirement",
+            "--name",
+            "Base_along_x",
+            "--target",
+            BASE,
+            "--axis",
+            "x",
+            "--rule",
+            "points",
+            "--input",
+            "p1=0,0,0",
+            "--input",
+            "p2=1,0,0",
+            "--result",
+            "length_mm",
+            "--required-mm",
+            "1",
+            "--tolerance-mm",
+            "1",
+            "--read-from",
+            "drawing",
+        ],
+    );
+    let (code, audited) = fixture.run("check-calculations", &[]);
+    assert_eq!(code, 2, "{audited:?}");
+    assert_eq!(text(&audited, "outcome"), "calculations_checked");
+    assert_eq!(text(&audited, "status"), "red");
+
+    let lines = format!(
+        "batch-open\ncheck-calculations --store {store}\nupdate-element --store {store} --id {BASE} --name Renamed\nbatch-commit\n"
+    );
+    let replies = fixture.session(&lines);
+    let outcomes: Vec<String> = replies.iter().map(|reply| text(reply, "outcome")).collect();
+    assert_eq!(outcomes.len(), 5, "{outcomes:?}");
+    assert_eq!(outcomes[0], "session_ready");
+    assert_eq!(outcomes[1], "batch_opened");
+    // The red audit kept the batch open: the write after it is still a drafted one, and the
+    // commit lands. No line answers `batch_abandoned`.
+    assert_eq!(text(&replies[2], "status"), "red");
+    assert_eq!(
+        text(at(&replies[3], &["checks"]), "reason"),
+        "draft_not_evaluated"
+    );
+    assert_eq!(outcomes[4], "batch_committed");
+
+    // The same red audit in a task script is a completed line, not a refused one: the delivery
+    // carries the checks of the head and no refusal.
+    let delivered = fixture.blocked_screenshot(fixture.screenshot_script(&[&[
+        "check-calculations",
+        "--store",
+        store,
+    ]]));
+    assert_eq!(
+        text(at(&delivered, &["checks"]), "status"),
+        "red",
+        "{delivered:?}"
     );
 }
 

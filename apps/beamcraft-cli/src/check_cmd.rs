@@ -8,8 +8,14 @@
 //! model, 2 for a red one. A refusal keeps the ordinary rejected-reply shape
 //! with its own exit 2, so a scripted consumer branches on the reply, not on
 //! the code alone.
+//!
+//! `check-calculations` rides the same route (issue 858): the audit of the recorded
+//! derivations, over the same options, with exit 0 for a green or unknown audit and 2 for a
+//! red one.
 
-use beamcraft_commands::check::{self, Bucket, CheckReport, Coverage};
+use beamcraft_commands::check::{
+    self, Bucket, CALCULATION_RULES, CheckReport, Coverage, RecordBucket, RuleCounts,
+};
 use beamcraft_commands::plate::inspect_revision;
 use beamcraft_commands::registry::{self, Route};
 use beamcraft_commands::task_check::{MAX_SPEC_BYTES, TaskFinding, TaskSpec, VERSION};
@@ -255,17 +261,43 @@ fn inputs_of(revision: &Revision) -> Run<steel::engine::check::RecordedInputs> {
     Ok(inputs)
 }
 
-/// Runs `check-model` and returns the JSON result and the process exit code:
-/// 0 green or yellow (not fully checked), 2 red, and the shared rejection
-/// envelope for an operational failure.
+/// Runs `check-model`, or `check-calculations` when that is the command word, and returns the
+/// JSON result and the process exit code: 0 green or yellow (not fully checked), 2 red, and the
+/// shared rejection envelope for an operational failure.
 pub fn execute(args: &[OsString]) -> (Json, u8) {
-    match run(args) {
+    let audit = args.first().and_then(|word| word.to_str()) == Some("check-calculations");
+    let result = if audit {
+        run_calculations(args)
+    } else {
+        run(args)
+    };
+    match result {
         Ok((json, exit)) => (json, exit),
         Err(refusal) => crate::report::report(Err(refusal)),
     }
 }
 
-fn run(args: &[OsString]) -> Run<(Json, u8)> {
+/// Whether a reply is a completed check of a check command, `check-model` or
+/// `check-calculations`: it may carry exit 2 for a red result and is then not a refusal
+/// (contract section 8.2). The session and `run-script` tell a red check from a refused command
+/// by this, never by the exit code alone.
+pub(crate) fn completed_check(json: &Json) -> bool {
+    matches!(
+        json.get("outcome").and_then(Json::string),
+        Ok("model_checked") | Ok("calculations_checked")
+    )
+}
+
+/// The revision a check command audits, with its scope and page options: `check-model` and
+/// `check-calculations` take the same ones.
+struct Target {
+    revision: Revision,
+    element: Option<ElementId>,
+    offset: usize,
+    limit: usize,
+}
+
+fn target(args: &[OsString]) -> Run<Target> {
     let options: BTreeMap<&str, &str> = crate::bom_cmd::pairs(
         args,
         &["--store", "--revision", "--element", "--offset", "--limit"],
@@ -294,6 +326,21 @@ fn run(args: &[OsString]) -> Run<(Json, u8)> {
         Some(id) => revision_by_id(&store, id)?,
         None => store.open()?,
     };
+    Ok(Target {
+        revision,
+        element,
+        offset,
+        limit,
+    })
+}
+
+fn run(args: &[OsString]) -> Run<(Json, u8)> {
+    let Target {
+        revision,
+        element,
+        offset,
+        limit,
+    } = target(args)?;
     let (report, task) = check_revision(&revision, element, offset, limit)?;
     let buckets = report
         .coverage
@@ -328,7 +375,7 @@ fn run(args: &[OsString]) -> Run<(Json, u8)> {
         ),
         ("status", Json::text(report.status)),
         ("contact_tolerance_mm", number(report.tolerance_mm)),
-        ("counts", counts_json(&report)),
+        ("counts", counts_json(&report.counts, &check::RULES)),
         (
             "coverage",
             Json::object([
@@ -375,13 +422,13 @@ fn run(args: &[OsString]) -> Run<(Json, u8)> {
     Ok((json, exit))
 }
 
-/// The per-rule counts of a report: one entry per supported rule, whole-scope,
-/// with the `fail` and `unknown` finding counts of that rule.
-fn counts_json(report: &CheckReport) -> Json {
-    let counts = check::RULES
+/// The per-rule counts of a report: one entry per rule the command supports,
+/// whole-scope, with the `fail` and `unknown` finding counts of that rule.
+fn counts_json(counts: &BTreeMap<&'static str, RuleCounts>, rules: &[&'static str]) -> Json {
+    let entries = rules
         .iter()
         .map(|rule| {
-            let entry = report.counts.get(rule).cloned().unwrap_or_default();
+            let entry = counts.get(rule).cloned().unwrap_or_default();
             (
                 (*rule).to_owned(),
                 Json::object([
@@ -391,7 +438,89 @@ fn counts_json(report: &CheckReport) -> Json {
             )
         })
         .collect::<BTreeMap<_, _>>();
-    Json::Object(counts)
+    Json::Object(entries)
+}
+
+/// Runs `check-calculations`, the audit of the recorded calculations (issue 858), and returns
+/// the JSON reply and the process exit code: 0 for a green or unknown audit, 2 for a red one.
+fn run_calculations(args: &[OsString]) -> Run<(Json, u8)> {
+    let Target {
+        revision,
+        element,
+        offset,
+        limit,
+    } = target(args)?;
+    let inputs = inputs_of(&revision)?;
+    let inspection = inspect_revision(&revision)?;
+    let report = check::check_calculations(&inspection, &inputs, element, offset, limit)?;
+    // Every record of the scope, in one bucket.
+    let records = Json::Array(
+        report
+            .records
+            .iter()
+            .map(|row| {
+                let (bucket, reason) = match row.bucket {
+                    RecordBucket::Recomputed => ("recomputed", None),
+                    RecordBucket::Stale => ("stale", None),
+                    RecordBucket::Unjudged(reason) => ("unjudged", Some(reason)),
+                };
+                Json::object([
+                    ("id", Json::text(row.id.to_string())),
+                    ("target", Json::text(row.target.to_string())),
+                    ("bucket", Json::text(bucket)),
+                    ("reason", reason.map_or(Json::Null, Json::text)),
+                ])
+            })
+            .collect(),
+    );
+    let json = Json::object([
+        ("outcome", Json::text("calculations_checked")),
+        ("revision_id", Json::text(report.revision_id.clone())),
+        (
+            "scope",
+            Json::object([
+                ("mode", Json::text(report.scope_mode)),
+                (
+                    "element",
+                    report
+                        .scope_element
+                        .map_or(Json::Null, |id| Json::text(id.to_string())),
+                ),
+                ("records", Json::uint(report.scope_records as u64)),
+            ]),
+        ),
+        ("status", Json::text(report.status)),
+        ("contact_tolerance_mm", number(report.tolerance_mm)),
+        ("counts", counts_json(&report.counts, &CALCULATION_RULES)),
+        (
+            "coverage",
+            Json::object([
+                ("recomputed", Json::uint(report.recomputed as u64)),
+                ("stale", Json::uint(report.stale as u64)),
+                ("unjudged", Json::uint(report.unjudged as u64)),
+                ("records", records),
+                ("limitations", Json::text(report.limitations.clone())),
+            ]),
+        ),
+        ("findings_total", Json::uint(report.findings_total as u64)),
+        (
+            "findings",
+            Json::Array(report.findings.iter().map(finding_json).collect()),
+        ),
+        (
+            "manifest_digest",
+            Json::text(revision.info().manifest_digest().to_string()),
+        ),
+        (
+            "next_offset",
+            next_offset(
+                report.findings_total,
+                offset.saturating_add(report.findings.len()),
+            ),
+        ),
+    ]);
+    let exit = if report.status == "red" { 2 } else { 0 };
+    Ok((json, exit))
 }
 
 /// One coverage row of the reply.
@@ -718,7 +847,7 @@ fn revision_summary(revision: &Revision) -> Run<Json> {
     let mut result = Json::object([
         ("revision_id", Json::text(report.revision_id.clone())),
         ("status", Json::text(report.status)),
-        ("counts", counts_json(&report)),
+        ("counts", counts_json(&report.counts, &check::RULES)),
         ("findings_total", Json::uint(report.findings_total as u64)),
     ]);
     if let Json::Object(entries) = &mut result {

@@ -11,7 +11,8 @@
 //! ([`MemberFrame`]), so the answer is the frame the kernel builds, not a second convention. A
 //! number a standard leaves to the design calculation is refused with that named. A length or
 //! a point an agent records as a derived requirement is re-derived here from the recorded rule
-//! and inputs before it is stored ([`verified`]). The design note is `docs/design/calc.md`;
+//! and inputs before it is stored ([`verified`]), and audited the same way when a check reads the
+//! record back ([`audited`]). The design note is `docs/design/calc.md`;
 //! the pinned clauses and their retrieval are in section 15 of
 //! `docs/contracts/q03-model-checks-draft-v0.1.md`.
 
@@ -459,7 +460,7 @@ pub fn calculate(id: &str, given: Vec<(String, Value, Option<String>)>) -> Resul
 }
 
 /// The largest gap between a recorded value and the one its rule derives, in millimetres.
-const RECORDED_VALUE_MM: f64 = 1e-6;
+pub const RECORDED_VALUE_MM: f64 = 1e-6;
 
 /// The value a rule derives for one named result, in the form a record stores it (contract
 /// section 15.5).
@@ -481,6 +482,32 @@ impl Derived {
             Self::Length(value) => value.to_string(),
             Self::Point(point) => Self::place(point),
         }
+    }
+}
+
+/// The calculator's verdict on a recorded derivation, for a check that reports it instead of
+/// refusing it (contract section 15.6).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Audited {
+    /// The recorded value is the one the rule derives from the recorded inputs.
+    Current,
+    /// The rule derives another value, or one of the other form: the recorded one is not its own.
+    Stale(Derived),
+    /// The rule does not answer the recorded derivation: it is not pinned, or it refuses the
+    /// recorded inputs or the result. A value the rule does not derive is `Stale`, never this.
+    Unanswered(Refused),
+}
+
+/// Audits a recorded derivation (contract section 15.6): [`verified`] as a verdict instead of a
+/// refusal, for a check that reads records back. The calculator verified the value when the
+/// record was created; this says whether the stored value is still the rule's own.
+pub fn audited(rule: &str, inputs: &[String], result: &str, recorded: Derived) -> Audited {
+    if verified(rule, inputs, result, recorded).is_ok() {
+        return Audited::Current;
+    }
+    match rederive(rule, inputs, result) {
+        Ok(derived) => Audited::Stale(derived),
+        Err(refused) => Audited::Unanswered(refused),
     }
 }
 
@@ -1276,6 +1303,59 @@ mod tests {
                 .code,
             ErrorCode::InvalidArgument
         );
+    }
+
+    #[test]
+    fn a_recorded_value_is_audited_as_current_stale_or_unanswered() {
+        let inputs = |text: &str| text.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+        let (size, point) = (Derived::Length, Derived::Point);
+        let tube = inputs("p1=0,0,0 p2=0,0,3000 h=180 b=140");
+        assert_eq!(
+            audited("section-frame", &tube, "x_extent_mm", size(140.0)),
+            Audited::Current
+        );
+        assert_eq!(
+            audited("section-frame", &tube, "x_extent_mm", size(140.0000005)),
+            Audited::Current
+        );
+        // The hand-made 180 of the issue, and a point where the rule derives a size.
+        assert_eq!(
+            audited("section-frame", &tube, "x_extent_mm", size(180.0)),
+            Audited::Stale(size(140.0))
+        );
+        assert_eq!(
+            audited("section-frame", &tube, "x_extent_mm", point([140.0; 3])),
+            Audited::Stale(size(140.0))
+        );
+        let station = inputs("p1=0,0,15025 p2=12000,0,17825 h=346 station=6000,0,0");
+        let Ok(Derived::Point(top)) = rederive("member-station", &station, "top") else {
+            panic!("top is not a point");
+        };
+        assert_eq!(
+            audited("member-station", &station, "top", point(top)),
+            Audited::Current
+        );
+        assert_eq!(
+            audited("member-station", &station, "top", point(add(top, [9.0, 0.0, 0.0]))),
+            Audited::Stale(point(top))
+        );
+        // A rule that is not pinned, and a number the standard leaves to a design calculation.
+        for (rule, given, code) in [
+            ("stiffener", "t=10", ErrorCode::NotFound),
+            (
+                "sp16-2017-fillet-weld",
+                "t=10 T=50 joint=double",
+                ErrorCode::DependencyUnavailable,
+            ),
+            ("plate-outline", "edge_along=50", ErrorCode::InvalidArgument),
+        ] {
+            let Audited::Unanswered(refused) =
+                audited(rule, &inputs(given), "min_leg_mm", size(10.0))
+            else {
+                panic!("{rule} answers");
+            };
+            assert_eq!(refused.code, code, "{rule}");
+        }
     }
 
     #[test]

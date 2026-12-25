@@ -1693,6 +1693,15 @@ check-model --store ROOT [--revision UUID] [--element UUID] [--offset N] [--limi
     [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
+### check-calculations
+
+read.
+
+```text
+check-calculations --store ROOT [--revision UUID] [--element UUID] [--offset N] [--limit N]
+    [--timeout-ms MS] [--cancel-after-ms MS]
+```
+
 ## schedules
 
 ### schedule-export

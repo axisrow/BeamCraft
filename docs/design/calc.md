@@ -7,7 +7,8 @@ Date 2026-12-18. Status: **experimental slice 1** of [#858](https://github.com/a
 2026-12-19 by its next slice, the recorded derived size and `check-model` against it: branch
 `feat/858-derived-requirement`, from `origin/master` `bb4e5ce1`. Amended the same day by the
 slice of the recorded derived point: branch `feat/858-derived-points`, from `origin/master`
-`e38e2938`.
+`e38e2938`. Amended 2026-12-25 by the audit of the recorded calculations: branch
+`ao/beamcraft-528/check-calculations`, from `origin/master` `cedf5b77`.
 
 ## Problem
 
@@ -17,8 +18,8 @@ calculation: the replica attempt of 2026-12-17 carried four mistakes in hand-mad
 issue is delivered in slices because the whole of it exceeds the repository's diff limit. Slice 1
 is the calculator; slice 2a adds the derived requirement as a `record-create` kind and
 `check-model` against it (contract section 15.5) for one size; slice 2b extends both to a point,
-with the two measures a point needs; the `check-calculations` audit and the rest of the `model`
-skill remain open.
+with the two measures a point needs; slice 3 adds `check-calculations`, the audit of every
+recorded derivation (contract section 15.6). The rest of the `model` skill remains open.
 
 ## What is implemented
 
@@ -28,6 +29,7 @@ beamcraft record-create --store ROOT --name TEXT --kind derived_requirement --ta
     [--axis x|y|z | --measure axis-start|axis-end|top|underside]
     --rule ID --input NAME=VALUE [--input NAME=VALUE ...] --result NAME
     --required-mm MM|X,Y,Z --tolerance-mm MM --read-from TEXT
+beamcraft check-calculations --store ROOT [--revision UUID] [--element UUID] [--offset N] [--limit N]
 ```
 
 | Area | What exists |
@@ -37,8 +39,11 @@ beamcraft record-create --store ROOT --name TEXT --kind derived_requirement --ta
 | `beamcraft_model::record` | `DerivedRequirement`, the fourth payload of a record: the target, the measure (`DerivedMeasure`: the extent along a world axis with its size, or a `PointOf` the body must give with its coordinates), the rule, the inputs, the result name, the tolerance and what the inputs were read from. |
 | `beamcraft_commands::record` | `derivation` is the calculator's verdict on a recorded derivation; `create_record` refuses a derivation the calculator refuses, so the engine API keeps the guarantee without the CLI. |
 | `steel::engine::check` `derived_findings` | The `DERIVED_MISMATCH` rule. A size judges the extent of the target's final evaluated body along the recorded axis against the recorded size. A point is read by `axis_end` or `line_exit` and judged by its distance from the recorded point. Both go through the recorded tolerance and the near-threshold rule. |
-| Registry | `Route::Calc`, family `calc`, and the `derived_requirement` kind of `record-create` (help, `COMMANDS.md`). |
-| Q03 contract | Section 15: the rules, the pinned clauses of SP 16.13330.2017 with their retrieval, and a correction to source S2. Section 15.5: the recorded derived requirement, its size and its point. |
+| `steel::engine::calc` `audited` | [`verified`] as a verdict instead of a refusal: the stored value is the rule's own (`Current`), the rule derives another value (`Stale`), or the rule does not answer the record (`Unanswered`, with the calculator's refusal). |
+| `steel::engine::check` `stored_value_findings` | The audit of the stored values. Each recorded rule runs again over its recorded inputs; a value that is not the rule's own is one `DERIVED_VALUE_STALE` finding with both values, and a rule that does not answer is the same token as `unknown` with what is missing named. |
+| `beamcraft_commands::check` `check_calculations` | `check-calculations`: the audit of the stored values and the `DERIVED_MISMATCH` rule over the same records, in the shape of a `check-model` report whose coverage has one row and one bucket per record. |
+| Registry | `Route::Calc`, family `calc`, and the `derived_requirement` kind of `record-create` (help, `COMMANDS.md`). `check-calculations` rides `Route::Check` with the options of `check-model`. |
+| Q03 contract | Section 15: the rules, the pinned clauses of SP 16.13330.2017 with their retrieval, and a correction to source S2. Section 15.5: the recorded derived requirement, its size and its point. Section 15.6: the audit. |
 
 ## Decisions
 
@@ -74,8 +79,8 @@ Decisions of the recorded derived size:
   mesh approximation bound), it satisfies the contract's rule that checks run on final evaluated
   bodies, and it is decided by the existing near-threshold rule with no new geometry.
 - **The recorded size is the requirement.** `check-model` compares the model with it and never
-  recomputes it: recomputing every derivation against the authored geometry is the audit the
-  issue calls `check-calculations`, which is not delivered.
+  recomputes it. Recomputing every derivation is the audit `check-calculations`, a command of
+  its own (below), so that the check of every write reply keeps the cost of the geometry alone.
 - **Provenance is required.** `--read-from` states what the inputs were read from. A derivation
   whose inputs came from nowhere would close none of the issue's gap.
 - **The calculator's words at the command, a fixed message at the engine API.** A refusal of the
@@ -117,6 +122,42 @@ Decisions of the recorded derived point:
   attribute: a record of the previous slice reads as it did. A point stores
   `bim:record:measure` and `bim:record:requiredPointMm`, and no axis.
 
+Decisions of the audit:
+
+- **The audit reports and replaces nothing.** A stored value that is no longer what its rule
+  derives is a finding, never a correction: the record is model data, and whether the value or
+  the rule moved is the owner's to decide. `check-model` keeps its meaning — it compares the
+  model with the recorded value — and the audit is the command that asks whether the recorded
+  value is still the rule's own.
+- **One command, two verdicts.** The audit recomputes each value and judges it on the body. An
+  agent needs both to know what to do: a current value and a body that misses it is a modelling
+  error; a stale value and a body that meets it is a record to make again.
+- **No clash rule inside the audit.** `PART_CLASH` is the expensive part of `check-model` (23.8 of
+  26 s at 1,000 elements, as measured in the thread of issue 851) and says nothing about a
+  calculation. The two commands run side by side: a store that clashes and whose records are
+  current is green under the audit and red under `check-model`, by design. Only the audited
+  records' targets get a world body.
+- **`DERIVED_VALUE_STALE` for both verdicts on the value.** A value the rule no longer derives is
+  `fail`; a rule that does not answer the record — no longer pinned, or refusing the recorded
+  inputs now, a number a standard leaves to the design calculation among them — is `unknown` with
+  the token `rule_unpinned` or `rule_refused` and the calculator's words and missing inputs in
+  the message. A record that cannot be judged is never green and never a wrong red.
+- **The coverage counts records.** `check-model` places every element in a bucket; the audit
+  places every recorded derivation in one of `recomputed`, `stale` and `unjudged`, with its
+  target in the row. The three totals say how much of the model's arithmetic the audit proved.
+- **The same scope as the derived rule.** A record is audited when its target is in the scope or
+  absent from the model; a target the model carries and a subtree check omits is outside it. One
+  predicate decides for both findings, so a record is never in one and out of the other.
+- **A `DERIVED_VALUE_STALE` finding names the target and then the record.** The first element
+  is the part, as under every finding of the derived rule; the second is the record, with its
+  label, so a reply can be followed without `record-list`. A `DERIVED_MISMATCH` finding stays
+  the derived rule's own finding, as under `check-model`: the target alone, with the record in
+  its basis, so one rule token keeps one shape in both commands.
+- **A red audit is a completed check, not a refusal.** The session and `run-script` tell a red
+  check from a refused command by the check outcomes, `model_checked` and
+  `calculations_checked`, never by the exit code alone: a red audit inside an open batch
+  abandons nothing.
+
 ## The numbers of the issue
 
 The chord is 35Б1 (GOST 26020-83: h 346, b 155) on the 2800/12000 slope of the hall: angle
@@ -146,17 +187,23 @@ the chord at x = 6000. Each record takes the value of its `calc` reply and a tol
 | The end of the post | `member-intersection` `point` at `side=underside`, `--measure axis-end` on the post | z 16247.353 | z 16602.647: the chord's top line | `DERIVED_MISMATCH`, 355.294 mm |
 | The ridge end of each chord | `end-cut` `axis_end` with the lower corner anchored, `--measure axis-end` on each chord | x ±39.311, z 17815.827 | x 0, z 17825: the common axis point | two `DERIVED_MISMATCH`, 40.367 mm each |
 
-On the derived numbers the same four records leave `check-model` green. The post there is
-trimmed flush with the chord's underside by a plane cut through the derived point, which also
-shows the axis end read at a cut: the cut is where the record says the axis ends.
+On the derived numbers the same four records leave `check-model` green, and `check-calculations`
+green with the four records `recomputed`. On the hand-made roof the audit is red with the same
+four `DERIVED_MISMATCH` findings, every record still `recomputed`: the arithmetic is right and
+the geometry is wrong, and none of the clashes `check-model` reports there is the audit's. The
+post of the green model is trimmed flush with the chord's underside by a plane cut through the
+derived point, which also shows the axis end read at a cut: the cut is where the record says the
+axis ends.
 
 ## Not in this slice
 
 - Every measure but the extent along a world axis, the end of a member's axis and a top or
   underside surface on a vertical line: the corners of an end face, the axis of a member at a
   station, a weld leg, a bolt distance. A point is judged by its distance, not axis by axis.
-- `check-calculations`, the audit of all the agent's numbers, and the rest of the `model`
-  skill.
+- The rest of the `model` skill: telling the agent to record what it derives and to finish with
+  `check-model` and `check-calculations`.
+- The dimensions without a basis: the audit covers the recorded derivations, and a dimension
+  with no record is not listed.
 - Every clause of the other standards; the stiffener rules of SP 16.13330.2017 (the thickness
   formula is an image in the retrieved mirror); the items of Table 40 and 14.1.7 that section
   15.2 of the Q03 contract lists as not computed.
@@ -201,6 +248,33 @@ shows the axis end read at a cut: the cut is where the record says the axis ends
   `DERIVED_MISMATCH` findings on the hand-made one; `unknown` (`measure_unresolved`) for a point
   whose station lies beside the tube; refused at `record-create` for a hand-made point, a size
   recorded as a point, a direction, and every malformation of the point form.
+- `steel::engine::calc::tests`, `audited`: `Current` for the rule's own size and point, `Stale`
+  for the hand-made 180 and for a point moved, `Unanswered` for a rule that is not pinned, a
+  design calculation and a missing input.
+- `steel::engine::check::tests`, `stored_value_findings`: a stored size the rule does not derive
+  is one `DERIVED_VALUE_STALE` finding with both values, the rule, the inputs and the record,
+  and the rule's own value is no finding; a stored point likewise, with both points and their
+  distance; a rule that no longer answers is `unknown` with `rule_unpinned` or `rule_refused`
+  and what is missing in the message; a target outside a subtree check is not audited, and one
+  absent from the model is.
+- `apps/beamcraft-cli` `tests/calc.rs`, `check-calculations` through the real binary: the
+  derived roof is green with its four records `recomputed`, one coverage row each; the hand-made
+  roof is red with the same four `DERIVED_MISMATCH` findings `check-model` gives and no stale
+  record; a store whose two tubes clash is green under the audit and red under `check-model`;
+  the findings page and `--element` narrow the reply while the status, counts and coverage stay
+  whole; a record whose target is no part is `unknown` (`target_unresolved`); a store without
+  records is green and says so. The stale and the unjudged verdicts reach the binary through a
+  record edited in the authored layer and committed by the raw door: 140.5 where the rule
+  derives 140 leaves `check-model` green and the audit red with one `DERIVED_VALUE_STALE`
+  finding, both values, the record's own label as the second element and the row `stale`; the
+  hand-made 180 is stale and missed by the body, two findings for one record; a rule id that is
+  no longer pinned is `unknown` (`rule_unpinned`), the row `unjudged`, and the exit 0.
+- `apps/beamcraft-cli` `tests/task_checks.rs`: a red audit inside an open batch abandons
+  nothing — the write after it is still a drafted one and `batch-commit` lands — and a task
+  script that carries it is not a refused script.
+- Both ways, for the audit: with the two session sites back on the literal `model_checked` and
+  the audit's own call removed, those three suites fail — the session answers `batch_abandoned`,
+  `element_updated` and `rejected`; the stale store exits 0; the unpinned rule is `green`.
 - Both ways: with the derived rule disabled in the command layer the two negative suites fail
   (the rolled body stays green, the unresolved target is not reported) and the positive ones
   pass; with the calculator's verdict disabled the hand-made 180 is recorded and its suite
@@ -211,4 +285,5 @@ shows the axis end read at a cut: the cut is where the record says the axis ends
 - No USD field, schema version or binary snapshot of an existing element changes: `calc` reads
   libraries and writes nothing, and a derived requirement is a record payload whose point form
   carries two attributes no record carried before (`bim:record:measure`,
-  `bim:record:requiredPointMm`); a size carries what it carried.
+  `bim:record:requiredPointMm`); a size carries what it carried. `check-calculations` reads
+  the store and writes nothing.
