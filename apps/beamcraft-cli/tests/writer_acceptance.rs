@@ -21,9 +21,9 @@
 //! row's valid line succeeds on a copy of that same state, so the unlisted option is the
 //! only thing that can refuse it, and the seed's head at the end speaks for all of them at
 //! once. A row of several lines is refused on its own copy, after its valid lines, with
-//! the head of the store it addresses probed before and after. Nextest gives a test one
-//! process, so one seed serves every row, and the rows run in parallel threads to keep the
-//! suite cheap for the gate.
+//! the head of the store it addresses probed before and after. The rows are dealt over four
+//! tests, each with one seed and two rows at a time: one test for all of them ran close to
+//! its slow-timeout on a slow runner, and twelve seeds cost the gate a minute.
 //!
 //! The seed is the base joint of issue 559 as `task_checks.rs` builds it, with far parts for
 //! the writers that need one. Two corners are not cut and both records are missing, so a
@@ -36,7 +36,7 @@
 //! `a.b` of the nth earlier reply. `screenshot-view` needs the window program beside the
 //! CLI, which a whole-workspace build puts there.
 //!
-//! Three more tests cover the rest of the bullet, over the same seed:
+//! Five more tests cover the rest of the bullet, over the same seed:
 //!
 //! - **A writer that breaks the task is told so in its own reply.** `BREACHES` holds, per
 //!   writer that can, one way to omit, misvalue or misdirect something the task requires,
@@ -122,7 +122,7 @@ const fn in_(
 }
 
 /// The lines of a script, the writer's own last.
-fn script_lines(script: &str) -> Vec<&'static str> {
+fn script_lines(script: &'static str) -> Vec<&'static str> {
     script.split(" ;; ").collect()
 }
 
@@ -1127,7 +1127,7 @@ const UNROOTED: &[(&str, &str)] = &[
 /// here does the state its setup lines create exist; a row of one line is refused on the
 /// seed before any copy is made.
 fn exercise(seed: &Seed, index: usize, recipe: &Recipe) -> Result<(), String> {
-    let (scratch, mut values) = fork(seed, &format!("r{index}"));
+    let (scratch, values) = fork(seed, &format!("r{index}"));
     // A script line names its store, so the script row reads one written for this copy.
     let script = Json::Array(vec![Json::Array(
         [
@@ -1326,16 +1326,18 @@ fn every_registered_writer_has_a_row_or_a_reason() {
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
-/// How many rows run at once. The rows are independent processes; eight keep the four
-/// cores of the stand busy without starving the other tests.
-const WORKERS: usize = 8;
+/// How many tests the rows are dealt over, and how many rows run at once in each. Nextest
+/// gives a test one process, so every part seeds its own store. Four parts of two rows at
+/// a time are the eight threads of one test in all, and each part stays well inside the
+/// slow-timeout of a test on a runner slower than the stand's.
+const PARTS: usize = 4;
+const WORKERS: usize = 2;
 
-/// Every row, through the real binary. Nextest gives a test one process, so one seed
-/// serves them all, and each row runs on its own copy, so one verdict never depends on
-/// another.
-#[test]
-fn every_rooted_writer_answers_on_the_cli_route() {
-    let shared = StoreFixture::new("writer-acceptance");
+/// One part of the rows, through the real binary. The rows are dealt round-robin, so each
+/// part gets its share of the slow ones, and each row runs on its own copy of the part's
+/// seed, so one verdict never depends on another.
+fn part(part: usize) {
+    let shared = StoreFixture::new(&format!("writer-acceptance-{part}"));
     let seed = seed(&shared);
     let task = Some((seed.spec.as_path(), seed.digest.as_str()));
     let store = seed.dir.join("store");
@@ -1354,24 +1356,27 @@ fn every_rooted_writer_answers_on_the_cli_route() {
     ] {
         on_seed.insert(name, value);
     }
+    let rows: Vec<usize> = (0..RECIPES.len())
+        .filter(|index| index % PARTS == part)
+        .collect();
     let mut failures = Vec::new();
-    for recipe in RECIPES {
-        let lines = lines(recipe);
+    for index in &rows {
+        let lines = lines(&RECIPES[*index]);
         if lines.len() == 1 {
             let refused = tokens(lines[0], &on_seed, &[]).and_then(|args| refusal(&args, task));
             if let Err(failure) = refused {
-                failures.push(format!("{}: {failure}", recipe.name));
+                failures.push(format!("{}: {failure}", RECIPES[*index].name));
             }
         }
     }
-    let pending = Mutex::new((0..RECIPES.len()).collect::<VecDeque<_>>());
+    let pending = Mutex::new(rows.into_iter().collect::<VecDeque<_>>());
     let found = Mutex::new(Vec::new());
     std::thread::scope(|scope| {
         for _ in 0..WORKERS {
             scope.spawn(|| {
                 loop {
-                    let index = pending.lock().unwrap().pop_front();
-                    let Some(index) = index else { break };
+                    let next = pending.lock().unwrap().pop_front();
+                    let Some(index) = next else { break };
                     if let Err(failure) = exercise(&seed, index, &RECIPES[index]) {
                         found
                             .lock()
@@ -1390,6 +1395,26 @@ fn every_rooted_writer_answers_on_the_cli_route() {
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
 }
 
+#[test]
+fn rooted_writers_1() {
+    part(0);
+}
+
+#[test]
+fn rooted_writers_2() {
+    part(1);
+}
+
+#[test]
+fn rooted_writers_3() {
+    part(2);
+}
+
+#[test]
+fn rooted_writers_4() {
+    part(3);
+}
+
 /// How a writer breaks the approved task.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Cause {
@@ -1404,12 +1429,12 @@ enum Cause {
 
 /// One way a writer breaks the approved task, and what its own reply must then say.
 ///
-/// An item of `says` names a finding the reply has to carry. `RULE:tail:status` is a model
-/// finding of that rule and status whose first element's id ends with `tail`. `CODE:tail`
-/// is a task finding of that code whose target ends with `tail`. A tail is the end of an
-/// element's id (`105` is the first rib, `103` the base plate) or of its prim and
-/// attribute (`103.steel:plate:thicknessMm`, `106.bim:partOf`). A wrong value that is a
-/// task finding must also say what was expected.
+/// An item of `says` names a finding the reply has to carry. `TASK_CODE:tail` is a task
+/// finding of that code whose target ends with `tail`. Any other item is a model finding,
+/// `RULE:tail:status`: that rule, that status, and the id of its first element ending with
+/// `tail`. A tail is the end of an element's id (`105` is the first rib, `103` the base
+/// plate) or of its prim and attribute (`103.steel:plate:thicknessMm`,
+/// `106.bim:partOf`). A wrong value that is a task finding must also say what was expected.
 struct Breach {
     writer: &'static str,
     cause: Cause,
@@ -1644,17 +1669,18 @@ fn run(script: &[&str], values: &Values, task: Option<(&Path, &str)>) -> Result<
     Ok(replies)
 }
 
-/// Runs `check` over `items` on `WORKERS` threads and returns every failure, sorted, each
+/// Runs `check` over `items` on `workers` threads and returns every failure, sorted, each
 /// named by its item.
 fn parallel<T: Sync>(
     items: &[T],
+    workers: usize,
     name: fn(&T) -> &str,
     check: impl Fn(usize, &T) -> Result<(), String> + Sync,
 ) -> Vec<String> {
     let pending = Mutex::new((0..items.len()).collect::<VecDeque<_>>());
     let found = Mutex::new(Vec::new());
     std::thread::scope(|scope| {
-        for _ in 0..WORKERS {
+        for _ in 0..workers {
             scope.spawn(|| {
                 loop {
                     let next = pending.lock().unwrap().pop_front();
@@ -1674,29 +1700,13 @@ fn parallel<T: Sync>(
     failures
 }
 
-/// The finding an item of `says` names, when `checks` carries it.
+/// The finding an item of `says` names, when `checks` carries it. A task item is cut at
+/// its first colon. A model item is cut from the right, because its tail carries colons
+/// of its own.
 fn finding<'a>(checks: &'a Json, item: &str) -> Option<&'a Json> {
-    let parts: Vec<&str> = item.split(':').collect();
-    match parts.as_slice() {
-        [rule, tail, status] => checks
-            .get("findings")
-            .ok()?
-            .array()
-            .ok()?
-            .iter()
-            .find(|finding| {
-                word(finding, "rule") == Some(*rule)
-                    && word(finding, "status") == Some(*status)
-                    && finding
-                        .get("elements")
-                        .ok()
-                        .and_then(|elements| elements.array().ok())
-                        .and_then(|elements| elements.first())
-                        .and_then(|element| element.get("id").ok())
-                        .and_then(|id| id.string().ok())
-                        .is_some_and(|id| id.ends_with(tail))
-            }),
-        [code, tail] => checks
+    if item.starts_with("TASK_") {
+        let (code, tail) = item.split_once(':')?;
+        return checks
             .get("task")
             .ok()?
             .get("findings")
@@ -1705,11 +1715,30 @@ fn finding<'a>(checks: &'a Json, item: &str) -> Option<&'a Json> {
             .ok()?
             .iter()
             .find(|finding| {
-                word(finding, "code") == Some(*code)
+                word(finding, "code") == Some(code)
                     && word(finding, "target").is_some_and(|target| target.ends_with(tail))
-            }),
-        _ => None,
+            });
     }
+    let (rest, status) = item.rsplit_once(':')?;
+    let (rule, tail) = rest.rsplit_once(':')?;
+    checks
+        .get("findings")
+        .ok()?
+        .array()
+        .ok()?
+        .iter()
+        .find(|finding| {
+            word(finding, "rule") == Some(rule)
+                && word(finding, "status") == Some(status)
+                && finding
+                    .get("elements")
+                    .ok()
+                    .and_then(|elements| elements.array().ok())
+                    .and_then(|elements| elements.first())
+                    .and_then(|element| element.get("id").ok())
+                    .and_then(|id| id.string().ok())
+                    .is_some_and(|id| id.ends_with(tail))
+        })
 }
 
 /// What `checks` says, for the message of a failure.
@@ -1770,7 +1799,7 @@ fn breach(seed: &Seed, index: usize, case: &Breach) -> Result<(), String> {
             missing.push(format!("{item}, which is not said"));
             continue;
         };
-        let task_finding = item.split(':').count() == 2;
+        let task_finding = item.starts_with("TASK_");
         if case.cause == WrongValue
             && task_finding
             && found
@@ -1878,7 +1907,7 @@ fn in_batch(seed: &Seed, index: usize, recipe: &Recipe) -> Result<(), String> {
         return Err(format!("the batch answered {replies:?}"));
     };
     let name = recipe.name;
-    if route(name).is_some_and(|registered| batchable(registered, name)) {
+    if route(OsStr::new(name)).is_some_and(|registered| batchable(registered, name)) {
         let undetermined = drafted
             .get("checks")
             .ok()
@@ -1913,6 +1942,7 @@ fn a_writer_that_breaks_the_task_is_told_so_in_its_own_reply() {
     let seed = seed(&shared);
     let failures = parallel(
         BREACHES,
+        4,
         |case| case.writer,
         |index, case| breach(&seed, index, case),
     );
@@ -1961,36 +1991,49 @@ fn every_rooted_writer_breaks_the_task_or_is_recorded() {
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
-/// Every rooted writer that is not exempt, its own line inside a session.
-#[test]
-fn every_rooted_writer_answers_inside_a_session() {
-    let shared = StoreFixture::new("writer-session");
+/// How many tests the session and the batch routes are dealt over, and how many rows run
+/// at once in each: two rows at a time, as the command-line parts, so no test of the
+/// suite runs close to its slow-timeout.
+const ROUTE_PARTS: usize = 2;
+const ROUTE_WORKERS: usize = 2;
+
+/// One part of the rooted writers that are not exempt, each through `in_route` on its own
+/// copy of this part's seed.
+fn route_part(part: usize, in_route: fn(&Seed, usize, &Recipe) -> Result<(), String>) {
+    let shared = StoreFixture::new(&format!("writer-route-{part}"));
     let seed = seed(&shared);
-    let rows: Vec<&Recipe> = RECIPES
+    let rows: Vec<(usize, &Recipe)> = RECIPES
         .iter()
-        .filter(|recipe| !matches!(recipe.expect, Exempt(_)))
+        .enumerate()
+        .filter(|(index, recipe)| {
+            index % ROUTE_PARTS == part && !matches!(recipe.expect, Exempt(_))
+        })
         .collect();
     let failures = parallel(
         &rows,
-        |recipe| recipe.name,
-        |index, recipe| in_session(&seed, index, recipe),
+        ROUTE_WORKERS,
+        |(_, recipe)| recipe.name,
+        |_, (index, recipe)| in_route(&seed, *index, recipe),
     );
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
 }
 
-/// Every rooted writer that is not exempt, its own line inside a batch.
 #[test]
-fn every_rooted_writer_answers_inside_a_batch() {
-    let shared = StoreFixture::new("writer-batch");
-    let seed = seed(&shared);
-    let rows: Vec<&Recipe> = RECIPES
-        .iter()
-        .filter(|recipe| !matches!(recipe.expect, Exempt(_)))
-        .collect();
-    let failures = parallel(
-        &rows,
-        |recipe| recipe.name,
-        |index, recipe| in_batch(&seed, index, recipe),
-    );
-    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+fn rooted_writers_in_a_session_1() {
+    route_part(0, in_session);
+}
+
+#[test]
+fn rooted_writers_in_a_session_2() {
+    route_part(1, in_session);
+}
+
+#[test]
+fn rooted_writers_in_a_batch_1() {
+    route_part(0, in_batch);
+}
+
+#[test]
+fn rooted_writers_in_a_batch_2() {
+    route_part(1, in_batch);
 }
