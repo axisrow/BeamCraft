@@ -1,0 +1,31 @@
+name: Fork tooling tests
+
+# The committed self-tests of the fork's shell tools, after the
+# fork-sync-test.yml precedent: one workflow for all of them, so a new tool adds
+# a step instead of a file. ATTRIBUTION.md and .gitattributes are listed because
+# their test checks the committed file itself: a merge of master that left one
+# row twice fails here. No sync automation runs.
+on:
+  pull_request:
+    paths:
+      - .github/workflows/fork-tools-test.yml
+      - .gitattributes
+      - ATTRIBUTION.md
+      - tools/test-attribution-merge.sh
+      - tools/pr-overlap.sh
+      - tools/test-pr-overlap.sh
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Test the ATTRIBUTION.md merge rule
+        run: bash tools/test-attribution-merge.sh
+      - name: Test the pull request overlap check
+        run: bash tools/test-pr-overlap.sh
