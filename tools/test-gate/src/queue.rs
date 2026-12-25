@@ -1149,7 +1149,7 @@ impl Ticket {
     }
 
     fn admit(&mut self, quiet: bool, admission: Admission) -> Result<(File, u64)> {
-        let lock = process::heavy_file()?;
+        let heavy = process::heavy_path()?;
         let mut window = Window::default();
         let mut said = None;
         let mut load_ms = 0u64;
@@ -1158,11 +1158,10 @@ impl Ticket {
             let turn = self.turn(&entries, index, quiet);
             if turn && (!quiet || window.sample(clock(), pressure, admission)) {
                 self.publish(Ready, window.calm, None, None)?;
-                if process::try_take(&lock)? {
-                    if self.confirm(quiet, &window, admission)? {
-                        return Ok((lock, load_ms));
-                    }
-                    lock.unlock()?;
+                if let Some(lock) = process::try_take_heavy(&heavy)?
+                    && self.confirm(quiet, &window, admission)?
+                {
+                    return Ok((lock, load_ms));
                 }
                 window = Window::default();
             } else if !turn {
