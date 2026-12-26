@@ -560,14 +560,18 @@ fn seed(shared: &StoreFixture) -> Seed {
         text(&there(&["open-revision"]), "revision_id"),
     );
 
-    // The files the rows read: a schedule template, a steel delivery and two blobs for
-    // the raw door.
+    // The files the rows read: a schedule template, a steel delivery, a document of elements
+    // and two blobs for the raw door.
     let file = |name: &str, body: &[u8]| fs::write(dir.join(name), body).unwrap();
     file(
         "schedule.json",
         br#"{"version":1,"columns":[{"column":"mark"}]}"#,
     );
     file("steel.ifc", synthetic_steel_ifc().as_bytes());
+    file(
+        "elements.json",
+        br#"{"elements":[{"kind":"plate","id":"019a7bf0-0000-7000-8000-000000000a21","name":"Cleat","width_mm":100,"length_mm":100,"thickness_mm":10,"translation_mm":[7000,5000,0]}]}"#,
+    );
     file("root.txt", b"#usda 1.0\n# root\n");
     file("derived.txt", b"#usda 1.0\n# derived\n");
 
@@ -947,6 +951,7 @@ const RECIPES: &[Recipe] = &[
     // the seeded store as one more revision.
     r("export-ifc", "export-ifc --out {tmp}/out.ifc", Bound),
     r("import-ifc", "import-ifc --source {seed}/steel.ifc", Bound),
+    r("import-elements", "import-elements --file {seed}/elements.json --store {store}", Bound),
     r("approve-numbering", "preview-numbering ;; approve-numbering --preview-token {1:preview_token}", Bound),
     // Changesets: a package's revision exists only once it is applied, and it is applied
     // for the actor who claimed the workspace.

@@ -264,9 +264,10 @@ report under `diagnostics`. The same `--op-id` with the same file replays
 
 What one document may hold: at most 512 created elements (plates, bolt groups, welds), the
 footprint of one revision; a larger document is refused whole with the bound named, so split it.
-The 512 is not reached: the layer engine counts a plate as 10 of the 4,096 footprint entries of
-one batch, so 409 plates fit, and a document with many holes or bolt groups is stopped earlier
-by the bytes of that batch. Both refusals answer `LIMIT_EXCEEDED`: split the document.
+The 512 is not reached: the layer engine counts a plate as 12 of the 4,096 footprint entries of
+one batch, as 10 for plates that share one body, so 341 plates fit and 409 that are all alike,
+and a document with many holes or bolt groups is stopped earlier by the bytes of that batch.
+Both refusals answer `LIMIT_EXCEEDED`: split the document.
 Every created element has its own id: a document that names one twice is refused whole (a hole
 names the part it goes into, as the cleat's does above). Members are not an entry (`import-ifc` is their road). A plate takes either `contour_mm` (its
 points in the plate's own plane, z = 0: a contour out of it is refused, so turn the plate with

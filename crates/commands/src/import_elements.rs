@@ -21,10 +21,10 @@
 //!   created element: a document that creates more than [`MAX_CREATED_PER_IMPORT`] elements is
 //!   refused before any work.
 //! * Two bounds of the layer engine hold a document under that one, and each refuses it whole
-//!   after its entries were decided, with the remedy named: its own observed footprint of one
-//!   batch, 4,096 entries, of which a plate costs 10 where the import declares 8, so 409 plates
-//!   land; and the 1 MiB of one batch of authored change, which holes and bolt groups spend
-//!   much faster than plates.
+//!   after its entries were decided, with the remedy named. Its observed footprint of one batch
+//!   holds 4,096 entries, and a plate costs 12 of them where the import declares 8, so 341 plates
+//!   land; plates that share one body cost 10 each, so 409 such plates land. And one batch of
+//!   authored change holds 1 MiB, which holes and bolt groups spend much faster than plates.
 //! * A plate of the document is created with the hole records later entries gave it, as a copy
 //!   of a drilled plate is.
 //! * The operation id is the retry key. The identities an import derives (one operation per
@@ -94,9 +94,9 @@ const FOOTPRINT_OF_A_CREATED_ELEMENT: usize = 8;
 /// [`MAX_FOOTPRINT_ENTRIES`] entries and a created element costs 8, so a document beyond this
 /// bound can never land; it is refused as a whole before any work, never silently truncated.
 /// Holes are not counted: they write into parts the document or the head already holds. The
-/// layer engine holds a document under this bound as well: it observes 10 footprint entries for
-/// a plate where this bound counts 8, so 409 plates land, and it bounds one batch of authored
-/// change by bytes too.
+/// layer engine holds a document under this bound as well: it observes 12 footprint entries for
+/// a plate where this bound counts 8, 10 for plates that share one body, so 341 plates land and
+/// 409 only when they are all alike; and it bounds one batch of authored change by bytes too.
 pub const MAX_CREATED_PER_IMPORT: usize = MAX_FOOTPRINT_ENTRIES / FOOTPRINT_OF_A_CREATED_ELEMENT;
 
 /// Inputs of one `import-elements` call beyond the document bytes.
@@ -1486,6 +1486,10 @@ mod tests {
 
     static NEXT: AtomicU32 = AtomicU32::new(0);
 
+    /// Entries the layer engine observes for a plate of a body of its own: the 10 of a plate
+    /// that shares one body, and a read and a write under the digest of its mesh.
+    const OWN_BODY_ENTRIES: usize = 12;
+
     const LOW: &str = "019a7bf0-0000-7000-8000-00000000a001";
     const HIGH: &str = "019a7bf0-0000-7000-8000-00000000a002";
     const GROUP: &str = "019a7bf0-0000-7000-8000-00000000a003";
@@ -1596,6 +1600,20 @@ mod tests {
     /// A document of `count` tiny plates.
     fn plates(count: u32) -> String {
         document(&tiny_plates(count, 1).iter().map(String::as_str).collect::<Vec<_>>())
+    }
+
+    /// A document of `count` tiny plates of distinct bodies: each has a width of its own.
+    fn distinct_plates(count: u32) -> String {
+        let entries: Vec<String> = (0..count)
+            .map(|index| {
+                format!(
+                    r#"{{"kind":"plate","id":"019a7bf0-0000-7000-8000-{:012x}","width_mm":{},"length_mm":10,"thickness_mm":1}}"#,
+                    0x3000 + index,
+                    10 + index
+                )
+            })
+            .collect();
+        document(&entries.iter().map(String::as_str).collect::<Vec<_>>())
     }
 
     fn import(store: &RevisionStore, text: &str, request: &ImportRequest) -> ImportOutcome {
@@ -1870,10 +1888,11 @@ mod tests {
         assert_eq!(outcome.authored, 64);
         assert_eq!(outcome.revision.unwrap().sequence, head + 1);
         assert_eq!(inspect(&store).unwrap().plates.len(), 64);
-        // The layer engine observes 10 footprint entries for a plate where the import declares
-        // 8, so its 4,096 stop a document at 409 plates: plates never reach the footprint
-        // bound. A document at that bound is refused whole after its entries were decided, the
-        // remedy named, and nothing is written.
+        // The layer engine observes 10 footprint entries for a plate of one shared body where
+        // the import declares 8, and 12 for a plate of a body of its own, so its 4,096 stop a
+        // document at 409 such plates and at 341 distinct ones: plates never reach the
+        // footprint bound. A document at that bound is refused whole after its entries were
+        // decided, the remedy named, and nothing is written.
         let at_bound = plates(u32::try_from(MAX_CREATED_PER_IMPORT).unwrap());
         let error = import_elements(&store, at_bound.as_bytes(), &request(), &mut NoFault).unwrap_err();
         assert_eq!(error.code, ErrorCode::LimitExceeded);
@@ -1893,6 +1912,18 @@ mod tests {
         assert_eq!(error.code, ErrorCode::LimitExceeded);
         assert!(error.message.contains("65536"), "{}", error.message);
         assert_eq!(head_sequence(&store), head + 1);
+        // A plate of a body of its own costs the layer engine 12 entries, not 10: 341 land in
+        // one revision, and the 342nd is refused the same way, with nothing written.
+        let (_root, store) = fresh_project();
+        let head = head_sequence(&store);
+        let distinct = u32::try_from(MAX_FOOTPRINT_ENTRIES / OWN_BODY_ENTRIES).unwrap();
+        let error = import_elements(&store, distinct_plates(distinct + 1).as_bytes(), &request(), &mut NoFault).unwrap_err();
+        assert_eq!(error.code, ErrorCode::LimitExceeded);
+        assert!(error.message.contains("split it"), "{}", error.message);
+        assert_eq!(head_sequence(&store), head);
+        let outcome = import(&store, &distinct_plates(distinct), &request());
+        assert_eq!(outcome.authored, usize::try_from(distinct).unwrap());
+        assert_eq!(outcome.revision.unwrap().sequence, head + 1);
     }
 
     #[test]
