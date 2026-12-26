@@ -22,6 +22,15 @@ Open questions are at the end.
   are unchanged, so the cap counts commits again instead of elements; the `definitions`
   `used_by` list and the 4,096-entry footprint cap stay open.
 
+- **Weld line, types and edits in the window (A15, [#843](https://github.com/Apibim-com/BeamCraft/issues/843)).**
+  The line of a weld is found automatically where its two parts meet, and the user can instead
+  give it by two points for a partial weld. The weld types are fillet and square butt, without edge
+  preparation. When a welded part moves, a weld found from the contact is derived again in the same
+  revision; if the parts no longer meet, the weld stays as a link without a line or a solid and the
+  move is not blocked. The attributes are in the
+  [domain vocabulary](../contracts/f10-domain-vocabulary-v0.1.md) section 2.2 and the command rules in
+  [F04](../contracts/f04-model-and-commands-v0.1.md).
+
 ## 2026-12-23
 
 - **Write replies carry `layer_count`, not the layer list; the list is the `open-revision`

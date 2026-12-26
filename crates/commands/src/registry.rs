@@ -30,7 +30,8 @@ pub enum Route {
     Export,
     /// The IFC input study commands, which read a received file and change nothing.
     Ifc,
-    /// `import-ifc`, which turns a received steel IFC file into native members of a store.
+    /// `import-ifc` and `import-elements`: a received steel IFC file, or a JSON document of
+    /// plates, holes, bolt groups and welds, becomes native elements of a store.
     Import,
     /// The view snapshot commands.
     View,
@@ -2056,6 +2057,14 @@ pub const COMMANDS: &[Command] = &[
             opt("--user-library", "FILE"),
             opt("--config-dir", "DIR"),
         ],
+    ),
+    entry(
+        Route::Import,
+        "import",
+        "import-elements",
+        Access::Write,
+        Ids::Common,
+        &[req("--file", "FILE"), req("--store", "ROOT")],
     ),
     entry(
         Route::Numbering,

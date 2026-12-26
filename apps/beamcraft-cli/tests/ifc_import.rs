@@ -14,54 +14,11 @@
     clippy::panic
 )]
 
-use crate::support::{self, StoreFixture, at};
+use crate::support::{self, StoreFixture, at, synthetic_steel_ifc as steel_file};
 
 use beamcraft_json::Json;
 use std::fs;
 use std::process::Command;
-
-/// A contributor-original synthetic IFC4 steel file: one column over an I-shape profile
-/// with the designation `HEA200`, one rotated beam over a circular hollow profile.
-fn steel_file() -> String {
-    [
-        "ISO-10303-21;",
-        "HEADER;",
-        "FILE_DESCRIPTION(('synthetic steel delivery'),'2;1');",
-        "FILE_NAME('steel.ifc','2026-12-21T00:00:00',('study'),('apibim'),'none',\
-         'beamcraft import tests','');",
-        "FILE_SCHEMA(('IFC4'));",
-        "ENDSEC;",
-        "DATA;",
-        "#1=IFCPROJECT('0YvucVMOX9kw8jhtQ9abcd',*,$,$,$,$,$,(#2),#3);",
-        "#2=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-05,#4,$);",
-        "#3=IFCUNITASSIGNMENT((#5));",
-        "#4=IFCAXIS2PLACEMENT3D(#6,$,$);",
-        "#5=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);",
-        "#6=IFCCARTESIANPOINT((0.,0.,0.));",
-        "#20=IFCCOLUMN('1Anr5VMOX0PO8jvHqZabcd',*,'C-1',$,$,#21,#22,$,.NOTDEFINED.);",
-        "#21=IFCLOCALPLACEMENT($,#23);",
-        "#22=IFCPRODUCTDEFINITIONSHAPE($,$,(#24));",
-        "#23=IFCAXIS2PLACEMENT3D(#6,$,$);",
-        "#24=IFCSHAPEREPRESENTATION(#2,'Body','SweptSolid',(#25));",
-        "#25=IFCEXTRUDEDAREASOLID(#26,$,#27,3000.);",
-        "#26=IFCISHAPEPROFILEDEF(.AREA.,'HEA200',$,200.,190.,6.5,10.,8.);",
-        "#27=IFCDIRECTION((0.,0.,1.));",
-        "#30=IFCBEAM('2Bnr5VMOX0PO8jvHqZabcd',*,'B-1',$,$,#31,#32,$,.NOTDEFINED.);",
-        "#31=IFCLOCALPLACEMENT($,#33);",
-        "#32=IFCPRODUCTDEFINITIONSHAPE($,$,(#34));",
-        "#33=IFCAXIS2PLACEMENT3D(#35,#36,#37);",
-        "#34=IFCSHAPEREPRESENTATION(#2,'Body','SweptSolid',(#38));",
-        "#38=IFCEXTRUDEDAREASOLID(#39,$,#27,2500.);",
-        "#39=IFCCIRCLEHOLLOWPROFILEDEF(.AREA.,'CHS219',$,109.5,8.);",
-        "#35=IFCCARTESIANPOINT((10.,20.,30.));",
-        "#36=IFCDIRECTION((0.,0.,1.));",
-        "#37=IFCDIRECTION((0.,1.,0.));",
-        "ENDSEC;",
-        "END-ISO-10303-21;",
-        "",
-    ]
-    .join("\n")
-}
 
 fn write_source(fixture: &StoreFixture, name: &str, text: &str) -> String {
     let path = fixture.root.join(name);

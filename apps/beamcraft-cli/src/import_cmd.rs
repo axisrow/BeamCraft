@@ -9,10 +9,18 @@
 //! creation committed). The catalogue the designations answer to is named like
 //! `create-member` names it (`--library` or `--environment`, with an optional
 //! `--user-library`), so an import is never answered from a hidden global.
+//!
+//! `import-elements` (issue #854, slice 3) takes one JSON document of plates, holes, bolt groups
+//! and welds with `--file` and lands it in the store named by `--store` as one revision: the
+//! bulk path of the batch authoring. Its reply says what became of every entry; a document
+//! whose every entry was refused is a rejection whose `diagnostics` carry that report.
 
 use crate::plate_cmd::{Run, context_id_error, revision_json};
-use crate::report::report;
+use crate::report::{report, report_with};
 use beamcraft_commands::ifc_import::{ImportOutcome, ImportRequest};
+use beamcraft_commands::import_elements::{
+    self, EntryReport, ImportOutcome as ElementsOutcome, ImportRequest as ElementsRequest,
+};
 use beamcraft_host::ids::IdSource;
 use beamcraft_host::revision::{NoFault, RevisionStore};
 use beamcraft_host::storage::BlobStore;
@@ -43,9 +51,238 @@ const IMPORT_OPTIONS: &[&str] = &[
 /// The largest source the import reads: the same ceiling the reader enforces again inside.
 const SOURCE_CAP: usize = MAX_INPUT_BYTES as usize;
 
-/// Runs one `import-ifc` command and returns the JSON result and the process exit code.
+/// The options `import-elements` takes, apart from the control options of the seam.
+const ELEMENTS_OPTIONS: &[&str] = &[
+    "--file",
+    "--store",
+    "--op-id",
+    "--revision-id",
+    "--actor-id",
+    "--project-id",
+    "--workspace-id",
+];
+
+/// Runs one `import-ifc` or `import-elements` command and returns the JSON result and the
+/// process exit code.
 pub fn execute(args: &[OsString]) -> (Json, u8) {
+    if args.first().and_then(|arg| arg.to_str()) == Some("import-elements") {
+        return match run_elements(args) {
+            Ok(Answer::Imported(reply)) => (reply, 0),
+            // Nothing was written and the report names why: a rejection whose diagnostics carry
+            // the report, as an ambiguous name's diagnostics carry its candidates.
+            Ok(Answer::Refused(entries)) => report_with(Err(all_refused()), entries),
+            Err(refusal) => report(Err(refusal)),
+        };
+    }
     report(run(args))
+}
+
+/// What one `import-elements` run answered: a revision, or a document whose every entry was
+/// refused (its report; nothing was written).
+enum Answer {
+    Imported(Json),
+    Refused(Vec<Json>),
+}
+
+fn all_refused() -> Refusal {
+    Refusal {
+        rule_id: None,
+        code: beamcraft_model::ErrorCode::InvalidArgument,
+        message: "every entry of the document was refused; nothing was written",
+    }
+}
+
+fn run_elements(args: &[OsString]) -> Run<Answer> {
+    let args: Vec<&str> = args
+        .iter()
+        .map(|a| {
+            a.to_str()
+                .filter(|s| s.len() <= 4096)
+                .ok_or_else(|| invalid("argument is not bounded UTF-8"))
+        })
+        .collect::<Run<_>>()?;
+    let (command, tail) = args
+        .split_first()
+        .ok_or_else(|| invalid("missing command"))?;
+    if *command != "import-elements" {
+        return Err(invalid("missing command"));
+    }
+    if !tail.len().is_multiple_of(2) {
+        return Err(invalid("options are KEY VALUE pairs"));
+    }
+    let mut options = BTreeMap::new();
+    for pair in tail.as_chunks::<2>().0 {
+        let [key, value] = pair;
+        if !ELEMENTS_OPTIONS.contains(key) || options.insert(*key, *value).is_some() {
+            return Err(invalid("unknown or repeated option"));
+        }
+    }
+    let given = |key: &str| options.get(key).copied();
+    let file = given("--file").ok_or_else(|| invalid("--file is required"))?;
+    let root = given("--store").ok_or_else(|| invalid("--store is required"))?;
+    let bytes =
+        beamcraft_commands::source_file::read_file(file, import_elements::MAX_DOCUMENT_BYTES)
+            .map_err(|code| Refusal {
+                rule_id: None,
+                code,
+                message: "the document file is not readable",
+            })?;
+    let mut next = fresh_source();
+    let (op_id, revision_id, actor, project, workspace) = identities(&options, &mut next)?;
+    let store = open_store(root)?;
+    let outcome = import_elements::import_elements(
+        &store,
+        &bytes,
+        &ElementsRequest {
+            op_id,
+            revision_id,
+            actor,
+            project,
+            workspace,
+        },
+        &mut NoFault,
+    )?;
+    match &outcome.revision {
+        Some(_) => Ok(Answer::Imported(elements_reply(outcome))),
+        None => Ok(Answer::Refused(refused_entries(&outcome))),
+    }
+}
+
+/// The reply of one import: the source facts, the counts, the per-entry report (skipped
+/// entries first) and the revision.
+fn elements_reply(outcome: ElementsOutcome) -> Json {
+    let count = |value: usize| Json::uint(u64::try_from(value).unwrap_or(u64::MAX));
+    let skipped = outcome.entries.saturating_sub(outcome.authored);
+    Json::object([
+        (
+            "outcome",
+            Json::text(if outcome.replayed {
+                "elements_import_replayed"
+            } else {
+                "elements_imported"
+            }),
+        ),
+        (
+            "source",
+            Json::object([
+                ("digest", Json::text(outcome.digest.to_string())),
+                ("bytes", Json::uint(outcome.bytes)),
+            ]),
+        ),
+        (
+            "counts",
+            Json::object([
+                ("entries", count(outcome.entries)),
+                ("authored", count(outcome.authored)),
+                ("skipped", count(skipped)),
+                ("plates", count(outcome.plates)),
+                ("holes", count(outcome.holes)),
+                ("bolt_groups", count(outcome.bolt_groups)),
+                ("welds", count(outcome.welds)),
+            ]),
+        ),
+        (
+            "entries",
+            Json::Array(outcome.report.iter().map(entry_json).collect()),
+        ),
+        ("entries_truncated", Json::Bool(outcome.report_truncated)),
+        (
+            "revision",
+            outcome.revision.as_ref().map_or(Json::Null, revision_json),
+        ),
+    ])
+}
+
+fn refused_entries(outcome: &ElementsOutcome) -> Vec<Json> {
+    outcome
+        .report
+        .iter()
+        .filter(|entry| entry.refusal.is_some())
+        .map(entry_json)
+        .collect()
+}
+
+/// One entry of the report: its position, kind, identity, whether it is in the revision, and
+/// why not when it is not.
+fn entry_json(entry: &EntryReport) -> Json {
+    let mut fields = vec![
+        (
+            "index",
+            Json::uint(u64::try_from(entry.index).unwrap_or(u64::MAX)),
+        ),
+        ("kind", Json::text(entry.kind)),
+        (
+            "id",
+            entry.id.map_or(Json::Null, |id| Json::text(id.to_string())),
+        ),
+        ("authored", Json::Bool(entry.authored)),
+    ];
+    if let Some(why) = &entry.refusal {
+        fields.push(("code", Json::text(why.code.as_str())));
+        fields.push(("message", Json::text(why.message)));
+        if let Some(rule) = why.rule_id {
+            fields.push(("rule", Json::text(rule)));
+        }
+    }
+    Json::Object(
+        fields
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), value))
+            .collect(),
+    )
+}
+
+/// The identity source of an import: the model's UUIDv7, every draw a fresh one.
+fn fresh_source() -> impl FnMut() -> Result<beamcraft_model::id::Uuid7, Refusal> {
+    let mut source_ids = IdSource::system();
+    move || {
+        source_ids.next_id().map_err(|_| Refusal {
+            rule_id: None,
+            code: beamcraft_model::ErrorCode::BackendUnavailable,
+            message: "no identity could be generated",
+        })
+    }
+}
+
+/// The five identities of an import: each given on the command line, or fresh from `next`. The
+/// actor id is the host's context identity, parsed from the same fresh UUID.
+type Identities = (
+    OpId,
+    RevisionId,
+    beamcraft_host::revision::Uuid7,
+    ProjectId,
+    WorkspaceId,
+);
+
+fn identities(
+    options: &BTreeMap<&str, &str>,
+    next: &mut dyn FnMut() -> Result<beamcraft_model::id::Uuid7, Refusal>,
+) -> Run<Identities> {
+    let given = |key: &str| options.get(key).copied();
+    let actor_of = |uuid: beamcraft_model::id::Uuid7| -> Run<beamcraft_host::revision::Uuid7> {
+        beamcraft_host::revision::Uuid7::parse(&uuid.to_string()).map_err(Refusal::from)
+    };
+    let op_id = match given("--op-id") {
+        Some(text) => OpId::parse(text).map_err(context_id_error)?,
+        None => OpId::from_uuid(next()?),
+    };
+    let revision_id = match given("--revision-id") {
+        Some(text) => RevisionId::parse(text).map_err(context_id_error)?,
+        None => RevisionId::from_uuid(next()?),
+    };
+    let actor = match given("--actor-id") {
+        Some(text) => beamcraft_host::revision::Uuid7::parse(text).map_err(Refusal::from)?,
+        None => actor_of(next()?)?,
+    };
+    let project = match given("--project-id") {
+        Some(text) => ProjectId::parse(text).map_err(context_id_error)?,
+        None => ProjectId::from_uuid(next()?),
+    };
+    let workspace = match given("--workspace-id") {
+        Some(text) => WorkspaceId::parse(text).map_err(context_id_error)?,
+        None => WorkspaceId::from_uuid(next()?),
+    };
+    Ok((op_id, revision_id, actor, project, workspace))
 }
 
 fn run(args: &[OsString]) -> Run<Json> {
@@ -83,37 +320,8 @@ fn run(args: &[OsString]) -> Run<Json> {
         })?;
     // The identity source produces the model's UUIDv7; the actor id is the host's
     // context identity, parsed from the same fresh UUID.
-    let mut source_ids = IdSource::system();
-    let mut next = || -> Result<beamcraft_model::id::Uuid7, Refusal> {
-        source_ids.next_id().map_err(|_| Refusal {
-            rule_id: None,
-            code: beamcraft_model::ErrorCode::BackendUnavailable,
-            message: "no identity could be generated",
-        })
-    };
-    let actor_of = |uuid: beamcraft_model::id::Uuid7| -> Run<beamcraft_host::revision::Uuid7> {
-        beamcraft_host::revision::Uuid7::parse(&uuid.to_string()).map_err(Refusal::from)
-    };
-    let op_id = match given("--op-id") {
-        Some(text) => OpId::parse(text).map_err(context_id_error)?,
-        None => OpId::from_uuid(next()?),
-    };
-    let revision_id = match given("--revision-id") {
-        Some(text) => RevisionId::parse(text).map_err(context_id_error)?,
-        None => RevisionId::from_uuid(next()?),
-    };
-    let actor = match given("--actor-id") {
-        Some(text) => beamcraft_host::revision::Uuid7::parse(text).map_err(Refusal::from)?,
-        None => actor_of(next()?)?,
-    };
-    let project = match given("--project-id") {
-        Some(text) => ProjectId::parse(text).map_err(context_id_error)?,
-        None => ProjectId::from_uuid(next()?),
-    };
-    let workspace = match given("--workspace-id") {
-        Some(text) => WorkspaceId::parse(text).map_err(context_id_error)?,
-        None => WorkspaceId::from_uuid(next()?),
-    };
+    let mut next = fresh_source();
+    let (op_id, revision_id, actor, project, workspace) = identities(&options, &mut next)?;
     let request = ImportRequest {
         op_id,
         revision_id,

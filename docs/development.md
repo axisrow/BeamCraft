@@ -131,6 +131,24 @@ real-binary grid integration tests, which also fail when that executable is miss
   kind needs a new vocabulary version ([F10 vocabulary
   contract](contracts/f10-domain-vocabulary-v0.1.md), section 2.1).
 
+**A shared test helper changes additively.** A helper of a crate's `tests/support`, and any other
+test helper that a later change may call as it is (another suite, an open branch, or upstream's
+next edit of the same file), keeps its old name and signature when its arguments or behaviour
+change. The change gets a new name; the old one stays beside it as a wrapper marked
+`#[deprecated(note = "…")]` and `#[allow(dead_code)]` until a sync wave has delivered the new
+name upstream. The pull request moves its callers to the new name at once, because the gate's
+Clippy runs with warnings denied: it refuses a call of the wrapper as deprecated and an uncalled
+wrapper as dead code, which is what the second attribute is for. Git merges text, so a caller
+written against the old form arrives in a clean merge. With the old name kept, that caller still
+compiles and runs, and the gate refuses it with a lint that names the replacement; with the
+signature changed in place it is a compile error in the merged tree, and where the old call still
+compiles it is a silent change of meaning. In the sync of
+2026-12-24 ([#891](https://github.com/axisrow/BeamCraft/pull/891)) upstream's new test in
+`apps/beamcraft-cli/tests/a13.rs` called `authored_text` with the reply that
+[#889](https://github.com/axisrow/BeamCraft/pull/889) had removed from the helper the same
+day: the merge was clean, the merged tree did not compile, and the call was adapted by hand in a
+file upstream owns.
+
 ### Acceptance first
 
 The acceptance criteria of a feature or a fix are formulated before the implementation: the
@@ -411,6 +429,25 @@ icon, so the UI loads that file and applies it, falling back to the coded I-sect
 missing. `cargo test -p beamcraft-cli --test macos_icon` checks the committed ICNS structure
 without a Rust build of the UI or macOS. On macOS, also confirm the icon in Finder, the Dock and
 the app switcher. The brand terms in `docs/brand/LICENSE-brand.txt` apply to the icon.
+
+## Merge conflicts
+
+**A generated file is regenerated, never merged.**
+[`apps/beamcraft-cli/COMMANDS.md`](../apps/beamcraft-cli/COMMANDS.md) is written by the command
+registry, and its first lines name the command that writes it. When a merge of `master` or of
+upstream conflicts there, take either side and run that command:
+
+```sh
+BEAMCRAFT_BLESS=1 cargo test -p beamcraft-cli --test cli registry::the_reference_is_current
+```
+
+`registry::the_reference_is_current` compares the file with what the registry produces and fails
+the full recorded gate on any difference, so a conflict resolved by hand inside the file is at
+best a slower way to the same text. The command builds the `cli` test target, so settle the other
+conflicts of the merge first. Since 2026-11-17 the file was edited by hand in
+eight merges on the fork's branches: six merges of upstream on sync and ancestry branches, and
+two merges of `master` into working branches. `tools/fork-sync.sh` stops on such a conflict as on
+any other; the rule is the same there.
 
 ## Fork and mirror maintenance
 

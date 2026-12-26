@@ -1241,6 +1241,17 @@ import-ifc --source FILE [--store ROOT] [--parent DIR] [--name TEXT] [--library 
     [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
+## import
+
+### import-elements
+
+write.
+
+```text
+import-elements --file FILE --store ROOT [--op-id UUID] [--revision-id UUID] [--actor-id UUID]
+    [--project-id UUID] [--workspace-id UUID] [--timeout-ms MS] [--cancel-after-ms MS]
+```
+
 ## numbering
 
 ### preview-numbering

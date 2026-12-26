@@ -2475,6 +2475,9 @@ pub struct Inspection {
     /// Every coordination connection of the revision's descriptor, with whether it is drawn
     /// and how much of it is (issue 855).
     pub connections: Vec<ConnectionView>,
+    /// The numbering marks stored on the supported parts and assemblies (A09), in element-id
+    /// order; empty when nothing is numbered.
+    pub marks: Vec<beamcraft_engine::numbering_approval::StoredMark>,
 }
 
 impl Inspection {
@@ -2597,7 +2600,14 @@ fn inspect_manifest_assets_observing(
     }
     let index = reader.element_index(&opened.context, &control)?;
     reader.verify_index(&index, &control)?;
-    let decoded = decode_observing(&reader, &opened, &control, observe)?;
+    // The stored numbering marks (A09) are read from the same validated prims as everything
+    // else, in the same open: the drawing export's member position marks come from here.
+    let mut marks = Ok(Vec::new());
+    let decoded = decode_observing(&reader, &opened, &control, |prims| {
+        marks = crate::numbering_approval::marks_of_prims(prims);
+        observe(prims);
+    })?;
+    let marks = marks?;
     let (plates, members) = evaluate_decoded(&decoded)?;
     let unsupported_plates = evaluate_committed_drafts_with_cache(&decoded)?;
     let quantities = verify_derived(&plates, &members, &decoded, false)?;
@@ -2684,6 +2694,7 @@ fn inspect_manifest_assets_observing(
         annotations: decoded.annotations,
         elements: decoded.elements,
         connections,
+        marks,
     })
 }
 

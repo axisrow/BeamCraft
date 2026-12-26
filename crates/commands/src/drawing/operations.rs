@@ -14,6 +14,8 @@ use beamcraft_engine::drawing::{
     DetailSpec, DraftingSpec, Drawing, DrawingFont, LayerSpec, SectionSpec, ViewSpec, print, sheet,
     svg,
 };
+use beamcraft_engine::numbering::{GroupKind, PartKind};
+use beamcraft_engine::numbering_approval::StoredMark;
 use beamcraft_host::revision::ExpectedBase;
 use beamcraft_model::drawing::{Freshness, LiveSource, SourceModelPin};
 use beamcraft_model::error::ErrorCode;
@@ -292,7 +294,8 @@ impl Format {
 /// A verified immutable version with projections resolved from its own source archive.
 /// Every view carries the whole document subject: the primary member first, then the
 /// assembly subjects. `marks` holds the member position marks resolved from the same
-/// archive; an empty table draws no marks.
+/// archive at export time, never cached in the document and never read from a live head; an
+/// empty table draws no marks.
 pub struct PublishedDrawing {
     /// The revision that published the version.
     pub revision: DocumentRevision,
@@ -305,7 +308,18 @@ pub struct PublishedDrawing {
     marks: BTreeMap<ElementId, String>,
 }
 
-/// Resolves all geometry needed to render an exact published version.
+/// The member position marks of a pinned source (fork issue 825): every stored mark in the
+/// part form, keyed by element. All part kinds share that form, and an assembly is never a
+/// member body, so no assembly mark is ever looked up.
+fn member_marks(stored: &[StoredMark]) -> BTreeMap<ElementId, String> {
+    stored
+        .iter()
+        .map(|mark| (mark.id, mark.mark.text(GroupKind::Part(PartKind::Beam))))
+        .collect()
+}
+
+/// Resolves all geometry and the member position marks needed to render an exact published
+/// version.
 pub fn resolve_published(
     documents: &DocumentStore,
     version: DocumentVersionId,
@@ -319,7 +333,11 @@ pub fn resolve_published(
                 "no published document version carries this id",
             )
         })?;
-    let snapshot = revision.source.inspect()?.snapshot;
+    // One strict open of the pinned source serves the geometry and the marks alike: a mark
+    // approved after the document's capture stays out of its export until a refresh moves
+    // the pin.
+    let inspection = revision.source.inspect()?;
+    let snapshot = inspection.snapshot;
     let drawing = &revision.drawing;
     let projection = projection::resolve(drawing, &snapshot)?;
     let primary_members = projection::resolve_members(drawing, &drawing.spec().view, &snapshot)?;
@@ -349,7 +367,7 @@ pub fn resolve_published(
         placed_members,
         section_members,
         detail_members,
-        marks: BTreeMap::new(),
+        marks: member_marks(&inspection.marks),
     })
 }
 

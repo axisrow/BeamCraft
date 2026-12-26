@@ -85,6 +85,7 @@ mod ifc_import;
 mod ifc_inspect;
 mod ifc_round_trip;
 mod ifc_shapes;
+mod import_elements;
 mod independent_reader;
 mod india_environment;
 mod india_fasteners;
@@ -162,6 +163,7 @@ mod welds;
 mod work_planes;
 mod workspace;
 mod workspace_state;
+mod writer_acceptance;
 
 /// With `autotests = false` a suite file missing from the list above would never build or run,
 /// so every `tests/*.rs` file must be one of its modules (or the separate `macos_icon` target).
