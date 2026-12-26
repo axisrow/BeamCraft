@@ -860,6 +860,8 @@ fn comparing_warm_series_requires_six_distinct_runs_and_the_same_product_cases()
                 std::fs::write(item.join(name), text).unwrap();
             }
             std::fs::write(item.join("active-ms"), (100 + index).to_string()).unwrap();
+            std::fs::write(item.join("resources.json"), "{}").unwrap();
+            std::fs::write(item.join("responsiveness.json"), "{}").unwrap();
         }
         let context = serde_json::json!({"runner":"a".repeat(40),"environment":"b".repeat(40),"logical_cpus":4});
         std::fs::write(dest.join("context.json"), context.to_string()).unwrap();

@@ -168,6 +168,69 @@ struct Series {
     cases: Cases,
     runs: BTreeSet<String>,
     millis: [u64; 5],
+    peaks: serde_json::Value,
+}
+
+// Show the worst warm trial alongside the median completion time. A missing
+// sensor on even one run leaves the corresponding series peak unknown.
+fn peaks(base: &Path) -> Result<serde_json::Value> {
+    let mut peaks = serde_json::Map::new();
+    for (name, keys) in [
+        (
+            "resources.json",
+            &[
+                "peak_compressor_bytes",
+                "peak_swap_bytes",
+                "peak_macos_pressure_level",
+            ][..],
+        ),
+        ("responsiveness.json", &["p99_late_us", "max_late_us"][..]),
+    ] {
+        let mut trials = Vec::new();
+        for n in 1..=5 {
+            let data = read(&base.join(n.to_string()).join(name))?;
+            let trial: serde_json::Value = serde_json::from_str(&data)?;
+            trials.push(trial);
+        }
+        for &key in keys {
+            let peak = trials.iter().try_fold(0_u64, |peak, trial| {
+                trial.get(key)?.as_u64().map(|value| peak.max(value))
+            });
+            peaks.insert(key.to_owned(), serde_json::json!(peak));
+        }
+    }
+    Ok(serde_json::Value::Object(peaks))
+}
+
+#[test]
+fn warm_peaks_exclude_warmup_and_never_fill_missing_readings_with_zero() -> Result<()> {
+    let root = std::env::temp_dir().join(format!("gate-peaks-{}", std::process::id()));
+    fs::create_dir(&root)?;
+    for (n, late) in [
+        ("warmup", 100),
+        ("1", 1),
+        ("2", 7),
+        ("3", 3),
+        ("4", 5),
+        ("5", 4),
+    ] {
+        let dir = root.join(n);
+        fs::create_dir(&dir)?;
+        let memory = serde_json::json!({"peak_swap_bytes": 0, "peak_compressor_bytes": (n != "3").then_some(100)});
+        fs::write(dir.join("resources.json"), memory.to_string())?;
+        fs::write(
+            dir.join("responsiveness.json"),
+            responsiveness(vec![late]).to_string(),
+        )?;
+    }
+    let observed = peaks(&root)?;
+    assert_eq!(observed.get("peak_swap_bytes"), Some(&serde_json::json!(0)));
+    assert_eq!(
+        observed.get("peak_compressor_bytes"),
+        Some(&serde_json::Value::Null)
+    );
+    assert_eq!(observed.get("p99_late_us"), Some(&serde_json::json!(7)));
+    Ok(fs::remove_dir_all(&root)?)
 }
 
 impl Series {
@@ -189,6 +252,7 @@ impl Series {
             self.millis,
             self.median()
         );
+        println!("{label} warm-run maxima {}", self.peaks);
     }
 }
 
@@ -244,6 +308,7 @@ fn load(root: &Path, base: &Path) -> Result<Series> {
         cases,
         runs,
         millis,
+        peaks: peaks(base)?,
     })
 }
 
