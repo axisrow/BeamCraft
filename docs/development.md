@@ -132,16 +132,16 @@ real-binary grid integration tests, which also fail when that executable is miss
   contract](contracts/f10-domain-vocabulary-v0.1.md), section 2.1).
 
 **A shared test helper changes additively.** A helper of a crate's `tests/support`, and any other
-test item that code beyond its own file calls (upstream writes new callers into the same files),
-keeps its old name and signature when its arguments or behaviour change. The change gets a new
-name; the old one stays beside it as a wrapper marked `#[deprecated(note = "…")]` until a sync
-wave has delivered the new name upstream, and the pull request moves its callers to the new name
-at once, because the gate's Clippy runs with warnings denied. Git merges text, so a caller
-written against the old form arrives in a clean merge. With the old name kept, that caller still
-compiles and runs, and the gate refuses it with a lint that names the replacement; with the
-signature changed in place it is a compile error in the merged tree, and where the old call still
-compiles it is a silent change of meaning. In the sync of 2026-12-24
-([#891](https://github.com/axisrow/BeamCraft/pull/891)) upstream's new test in
+test helper that a later change may call as it is (another suite, an open branch, or upstream's
+next edit of the same file), keeps its old name and signature when its arguments or behaviour
+change. The change gets a new name; the old one stays beside it as a wrapper marked
+`#[deprecated(note = "…")]` until a sync wave has delivered the new name upstream, and the pull
+request moves its callers to the new name at once, because the gate's Clippy runs with warnings
+denied. Git merges text, so a caller written against the old form arrives in a clean merge. With
+the old name kept, that caller still compiles and runs, and the gate refuses it with a lint that
+names the replacement; with the signature changed in place it is a compile error in the merged
+tree, and where the old call still compiles it is a silent change of meaning. In the sync of
+2026-12-24 ([#891](https://github.com/axisrow/BeamCraft/pull/891)) upstream's new test in
 `apps/beamcraft-cli/tests/a13.rs` called `authored_text` with the reply that
 [#889](https://github.com/axisrow/BeamCraft/pull/889) had removed from the helper the same
 day: the merge was clean, the merged tree did not compile, and the call was adapted by hand in a
@@ -440,11 +440,11 @@ BEAMCRAFT_BLESS=1 cargo test -p beamcraft-cli --test cli registry::the_reference
 ```
 
 `registry::the_reference_is_current` compares the committed file with what the registry produces
-and fails the full recorded gate on any difference. A conflict resolved by hand inside the file
-is therefore work that the gate redoes or refuses: since 2026-11-17 the file was edited by hand
-in eight merges on the fork's branches, six merges of upstream on sync and ancestry branches and
+and fails the full recorded gate on any difference, so a conflict resolved by hand inside the
+file is at best a slower way to the same text. Since 2026-11-17 the file was edited by hand in
+eight merges on the fork's branches: six merges of upstream on sync and ancestry branches, and
 two merges of `master` into working branches. `tools/fork-sync.sh` stops on such a conflict as on
-any other, and the rule is the same there.
+any other; the rule is the same there.
 
 ## Fork and mirror maintenance
 
