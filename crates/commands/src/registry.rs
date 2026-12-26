@@ -1412,7 +1412,11 @@ pub const COMMANDS: &[Command] = &[
         "assemblies",
         Access::Read,
         Ids::None,
-        &[req("--store", "ROOT")],
+        &[
+            req("--store", "ROOT"),
+            opt("--offset", "N"),
+            opt("--limit", "N"),
+        ],
     ),
     entry(
         Route::Weld,
@@ -1600,7 +1604,11 @@ pub const COMMANDS: &[Command] = &[
         "levels",
         Access::Read,
         Ids::None,
-        &[req("--store", "ROOT")],
+        &[
+            req("--store", "ROOT"),
+            opt("--offset", "N"),
+            opt("--limit", "N"),
+        ],
     ),
     entry(
         Route::Coordination,
@@ -2926,6 +2934,7 @@ pub const COMMANDS: &[Command] = &[
             req("--op-id", "UUID"),
             req("--revision-id", "UUID"),
             req("--actor-id", "UUID"),
+            opt("--layer", "UUID:name:on|off"),
             opt("--drafting", "UUID:kind:X,Y,..."),
         ],
     ),

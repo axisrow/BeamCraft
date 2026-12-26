@@ -778,7 +778,7 @@ explode-assembly --store ROOT --id UUID [--op-id UUID] [--revision-id UUID] [--a
 read.
 
 ```text
-assemblies --store ROOT [--timeout-ms MS] [--cancel-after-ms MS]
+assemblies --store ROOT [--offset N] [--limit N] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ## weld
@@ -894,7 +894,7 @@ update-level --store ROOT --id UUID [--name TEXT] [--elevation MM] [--move-eleme
 read.
 
 ```text
-levels --store ROOT [--timeout-ms MS] [--cancel-after-ms MS]
+levels --store ROOT [--offset N] [--limit N] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ## coordination
@@ -1792,7 +1792,8 @@ write.
 
 ```text
 edit-drafting --document-dir DIR --expected-head UUID --op-id UUID --revision-id UUID
-    --actor-id UUID [--drafting UUID:kind:X,Y,...] [--timeout-ms MS] [--cancel-after-ms MS]
+    --actor-id UUID [--layer UUID:name:on|off] [--drafting UUID:kind:X,Y,...] [--timeout-ms MS]
+    [--cancel-after-ms MS]
 ```
 
 ### edit-views
