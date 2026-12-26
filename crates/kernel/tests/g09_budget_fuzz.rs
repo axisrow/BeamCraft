@@ -124,18 +124,33 @@ fn every_budget_succeeds_at_its_value_and_fails_one_below_without_a_result() {
     let generic = CutPlane::new([1.3, 0.0, 0.0], [1.0, 0.7, 0.2]);
     let r = plane_cut_with(&cube, &generic, Keep::Negative, 0, &limit(0), never).unwrap();
     assert_eq!(r.stats().exact_predicates, 0);
-    // The certification budget (G06): no pair may be examined, so nothing can be certified.
-    let starved = with(|l| {
-        l.analysis = Limits {
+    // Certification budgets (G06) keep numeric uncertainty at kernel level,
+    // with an explicit limit field for the command layer (F06 section 2).
+    for analysis in [
+        Limits {
             max_candidate_pairs: 0,
             ..Limits::DEFAULT
-        }
-    });
-    let e = plane_cut_with(&cube, &generic, Keep::Negative, 0, &starved, never).unwrap_err();
-    assert_eq!(
-        (e.code, e.defect),
-        (OpCode::NumericUncertain, OpDefect::ResultUncertain)
-    );
+        },
+        Limits {
+            max_index_nodes: 0,
+            ..Limits::DEFAULT
+        },
+        Limits {
+            max_exact_predicates: 0,
+            ..Limits::DEFAULT
+        },
+    ] {
+        let starved = with(|l| l.analysis = analysis);
+        let e = plane_cut_with(&cube, &generic, Keep::Negative, 0, &starved, never).unwrap_err();
+        assert_eq!(
+            (e.code, e.field, e.defect),
+            (
+                OpCode::NumericUncertain,
+                OpField::Limits,
+                OpDefect::ResultUncertain
+            )
+        );
+    }
 }
 
 #[test]

@@ -34,7 +34,7 @@ use crate::model::command::{
 use beamcraft_engine::footprint::Footprint;
 use beamcraft_engine::solid::SolidMesh;
 use beamcraft_geom::Frame3;
-use beamcraft_kernel::ops::{Body, OpCode, OpDefect, OpFailure};
+use beamcraft_kernel::ops::{Body, OpCode, OpDefect, OpFailure, OpField};
 use beamcraft_kernel::profile::{Cavity, Point2};
 use beamcraft_model::command::CommandError;
 use beamcraft_model::digest::ContentDigest;
@@ -449,6 +449,13 @@ pub(crate) fn pending_member_holes(reason: &'static str) -> CommandError {
 /// reaches a free edge or meets another hole, so the member keeps its last valid state (F04
 /// section 4). The replay runs in ordinal order, so the first unfit record refuses.
 fn record_refusal(failure: &OpFailure) -> CommandError {
+    if failure.code == OpCode::NumericUncertain && failure.field == OpField::Limits {
+        return CommandError::new(
+            ErrorCode::LimitExceeded,
+            "kernel_capacity",
+            "a member hole record exceeds the kernel capacity",
+        );
+    }
     CommandError::new(
         failure.code.f04_code(),
         "hole",
@@ -833,6 +840,25 @@ mod tests {
 
     fn evaluate(authored: &AuthoredMember, width: f64, height: f64) -> MemberBody {
         evaluate_member(authored, rectangle(width, height)).unwrap()
+    }
+
+    #[test]
+    fn member_hole_certification_budget_is_capacity_only_for_limits() {
+        use beamcraft_kernel::diagnostic::Stage;
+
+        let refusal = |field| {
+            record_refusal(&OpFailure::numeric(
+                field,
+                OpDefect::ResultUncertain,
+                Stage::Checks,
+            ))
+        };
+        let budget = refusal(OpField::Limits);
+        assert_eq!(budget.code, ErrorCode::LimitExceeded);
+        assert_eq!(budget.field, "kernel_capacity");
+        let uncertain = refusal(OpField::Mesh);
+        assert_eq!(uncertain.code, ErrorCode::UnsupportedGeometry);
+        assert_eq!(uncertain.field, "hole");
     }
 
     #[test]
