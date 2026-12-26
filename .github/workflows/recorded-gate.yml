@@ -3,7 +3,7 @@ name: Recorded gate
 # Fork-only. The recorded gate of tools/test-gate, run on a GitHub-hosted Linux runner for a
 # branch whose owner cannot run it on the Mac. Nothing in the gate changes: the same command,
 # the same budgets, and a receipt bound to the exact head, base and tree it checked out.
-# The guide is tools/test-gate/README.md, "Hosted Linux run for axisrow/BeamCraft": how to
+# The guide is tools/test-gate/hosted-run.md, "Hosted Linux run for axisrow/BeamCraft": how to
 # dispatch it, what the gated head must contain, and how the receipt travels. In short:
 #
 # - Dispatch it with the number of an open PR: that PR's head is gated and, only after the gate
