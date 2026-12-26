@@ -8,7 +8,9 @@ Date 2026-12-18. Status: **experimental slice 1** of [#858](https://github.com/a
 `feat/858-derived-requirement`, from `origin/master` `bb4e5ce1`. Amended the same day by the
 slice of the recorded derived point: branch `feat/858-derived-points`, from `origin/master`
 `e38e2938`. Amended 2026-12-25 by the audit of the recorded calculations: branch
-`ao/beamcraft-528/check-calculations`, from `origin/master` `cedf5b77`.
+`ao/beamcraft-528/check-calculations`, from `origin/master` `cedf5b77`. Amended 2026-12-26 by
+the records the audit reads and the rest of the `model` skill: branch
+`ao/underscore-input-names/records-and-skill`, from `origin/master` `11fc3f5d`.
 
 ## Problem
 
@@ -19,7 +21,8 @@ issue is delivered in slices because the whole of it exceeds the repository's di
 is the calculator; slice 2a adds the derived requirement as a `record-create` kind and
 `check-model` against it (contract section 15.5) for one size; slice 2b extends both to a point,
 with the two measures a point needs; slice 3 adds `check-calculations`, the audit of every
-recorded derivation (contract section 15.6). The rest of the `model` skill remains open.
+recorded derivation (contract section 15.6), and the `model` skill tells the agent to compute,
+to record what it derives and to finish with both checks.
 
 ## What is implemented
 
@@ -36,13 +39,14 @@ beamcraft check-calculations --store ROOT [--revision UUID] [--element UUID] [--
 |---|---|
 | `steel::engine::calc` | The rule registry. A rule has an id, a title, a basis (a geometric statement, or the document, edition, clause and retrieval of a standard), its declared inputs and its computation. `calculate` admits the inputs (declared names, finite values inside the coordinate range, bounded tokens), runs the rule and refuses anything else with a code, a message and the missing inputs named. `verified` re-derives a recorded size or point from its rule, inputs and result name, and refuses a value that is not the rule's own or has the other form. |
 | `apps/beamcraft-cli` `calc_cmd` | The read-only command. With no `--rule` it lists the pinned rules. A reply carries `rule`, `basis`, `inputs` and `results`, each result with `value`, `unit` and `formula`. `--profile` resolves a catalogue designation through the project's library chain and enters `h` and `b` with the library and the standard as their source. |
-| `beamcraft_model::record` | `DerivedRequirement`, the fourth payload of a record: the target, the measure (`DerivedMeasure`: the extent along a world axis with its size, or a `PointOf` the body must give with its coordinates), the rule, the inputs, the result name, the tolerance and what the inputs were read from. |
+| `beamcraft_model::record` | `DerivedRequirement`, the fourth payload of a record: the target, the measure (`DerivedMeasure`: the extent along a world axis with its size, or a `PointOf` the body must give with its coordinates), the rule, the inputs, the result name, the tolerance and what the inputs were read from. An input name is a word of letters, digits and underscores, so the inputs of every rule record, `plate-outline`'s among them. The creation of a derived requirement refuses a tolerance at or below `DERIVED_TOLERANCE_FLOOR_MM` and names the floor; the reader admits a stored record that carries one. |
 | `beamcraft_commands::record` | `derivation` is the calculator's verdict on a recorded derivation; `create_record` refuses a derivation the calculator refuses, so the engine API keeps the guarantee without the CLI. |
 | `steel::engine::check` `derived_findings` | The `DERIVED_MISMATCH` rule. A size judges the extent of the target's final evaluated body along the recorded axis against the recorded size. A point is read by `axis_end` or `line_exit` and judged by its distance from the recorded point. Both go through the recorded tolerance and the near-threshold rule. |
 | `steel::engine::calc` `audited` | [`verified`] as a verdict instead of a refusal: the stored value is the rule's own (`Current`), the rule derives another value (`Stale`), or the rule does not answer the record (`Unanswered`, with the calculator's refusal). |
 | `steel::engine::check` `stored_value_findings` | The audit of the stored values. Each recorded rule runs again over its recorded inputs; a value that is not the rule's own is one `DERIVED_VALUE_STALE` finding with both values, and a rule that does not answer is the same token as `unknown` with what is missing named. |
 | `beamcraft_commands::check` `check_calculations` | `check-calculations`: the audit of the stored values and the `DERIVED_MISMATCH` rule over the same records, in the shape of a `check-model` report whose coverage has one row and one bucket per record. |
 | Registry | `Route::Calc`, family `calc`, and the `derived_requirement` kind of `record-create` (help, `COMMANDS.md`). `check-calculations` rides `Route::Check` with the options of `check-model`. |
+| `skills/beamcraft-model` | The `model` skill: compute with `calc`, record the derivation, finish with `check-model` and `check-calculations`, and treat an unreadable dimension as the start of a calculation. `reference/calc.md` carries captured replies of one run. |
 | Q03 contract | Section 15: the rules, the pinned clauses of SP 16.13330.2017 with their retrieval, and a correction to source S2. Section 15.5: the recorded derived requirement, its size and its point. Section 15.6: the audit. |
 
 ## Decisions
@@ -158,6 +162,37 @@ Decisions of the audit:
   `calculations_checked`, never by the exit code alone: a red audit inside an open batch
   abandons nothing.
 
+Decisions of the records the audit reads:
+
+- **An input name may carry an underscore.** The shape of a recorded input admitted letters and
+  digits, and one pinned rule names two of its inputs with an underscore: `plate-outline`,
+  `edge_along` and `edge_across`. Its results could be computed and could not be recorded. The
+  shape now admits the underscore and nothing else; whether the rule takes the name stays the
+  calculator's, as before. The shape sits in the one validator the creator and the reader share
+  (`Record::validate`), so what a creation admits, a read admits, and no stored record changes
+  its meaning.
+- **A tolerance that cannot pass a correct model is refused at the creation, and only there.**
+  Half the contact tolerance is the least uncertainty of any measurement the check judges, so a
+  body that meets a value exactly is `indeterminate` under a tolerance at or below 0.25 mm: a
+  model that is right is never green under it. `record-create` refuses it and names the floor,
+  by the analogy of the calculator refusing a clearance outside its set — a record that cannot
+  pass is not a requirement. The floor is in `CreateRecord::validate_arguments` and not in
+  `Record::validate`, which is also the reader's validator: a floor there would make every
+  stored record with such a tolerance unreadable, and with it the store. A record that is
+  already stored, or arrives through the raw door, keeps reading and is judged as any record
+  is. It is green in one corner only: a recorded size no larger than its own tolerance, hence
+  under a quarter of a millimetre, whose lower edge falls at or below zero. The floor is judged
+  before a replay is looked for, as the derivation is: a retry under the operation id of a
+  creation that an earlier binary stored with such a tolerance is refused instead of replayed,
+  and writes nothing either way. The number lives with the record, because the model crate
+  cannot see the check's constant, and an assertion that fails the build keeps it half the
+  contact tolerance. The floor is a derived requirement's alone; the other kinds of record are
+  not touched.
+- **The skill shows what it asks for.** The `model` skill names the four steps — compute with
+  `calc`, record the value it derived, finish with `check-model` and `check-calculations`, treat
+  an unreadable dimension as the start of a calculation — and its reference carries the replies
+  of one run of each, as every reference of the skill does.
+
 ## The numbers of the issue
 
 The chord is 35Б1 (GOST 26020-83: h 346, b 155) on the 2800/12000 slope of the hall: angle
@@ -200,8 +235,6 @@ axis ends.
 - Every measure but the extent along a world axis, the end of a member's axis and a top or
   underside surface on a vertical line: the corners of an end face, the axis of a member at a
   station, a weld leg, a bolt distance. A point is judged by its distance, not axis by axis.
-- The rest of the `model` skill: telling the agent to record what it derives and to finish with
-  `check-model` and `check-calculations`.
 - The dimensions without a basis: the audit covers the recorded derivations, and a dimension
   with no record is not listed.
 - Every clause of the other standards; the stiffener rules of SP 16.13330.2017 (the thickness
@@ -272,6 +305,29 @@ axis ends.
 - `apps/beamcraft-cli` `tests/task_checks.rs`: a red audit inside an open batch abandons
   nothing — the write after it is still a drafted one and `batch-commit` lands — and a task
   script that carries it is not a refused script.
+- `beamcraft_model::record::tests`: an input name with an underscore is admitted, and a name
+  with a hyphen, a space, a dot or no name is not; the creation refuses a tolerance at the
+  floor, below it and zero and names the floor, while the reader's validator admits the same
+  records; a tolerance above the floor records, and a corner-cut requirement keeps a tolerance
+  of zero.
+- `apps/beamcraft-cli` `tests/calc.rs`, `plate-outline` through the real binary: the rule gives
+  600 by 400 for the bolt rows; the size records with its underscored inputs, reads back with
+  each as it was given, leaves `check-model` green on a 600 plate and is `recomputed` by the
+  audit. On a plate cut 650 the record is red with one `DERIVED_MISMATCH` finding, 650 against
+  600, carrying the rule, the inputs, the provenance and both values, and the audit is red with
+  the same finding and no stale record.
+- `apps/beamcraft-cli` `tests/calc.rs`, the floor through the real binary: 0.25, 0.2 and 0 are
+  refused with the floor in the message and nothing is stored; 0.3 records and the body meets
+  it; the same record edited to 0.25 in the authored layer and committed by the raw door still
+  lists, and `check-model` answers `unknown` — the body meets the value exactly and stays
+  undecidable, which is why the creation refuses the tolerance.
+- Both ways, for the records: with the two changes absent and the tests kept, the two model
+  suites and the two binary suites fail — `edge_along` is refused as the shape of an input, and
+  a tolerance of 0.25 is recorded, its own write summary `unknown`.
+- The skill reference, read against its captured run: each JSON block of
+  `skills/beamcraft-model/reference/calc.md` is contained, key for key and value for value, in
+  a reply of that run, and the binary of the final head prints the same replies (the ids are
+  time-based and differ per run).
 - Both ways, for the audit: with the two session sites back on the literal `model_checked` and
   the audit's own call removed, those three suites fail — the session answers `batch_abandoned`,
   `element_updated` and `rejected`; the stale store exits 0; the unpinned rule is `green`.

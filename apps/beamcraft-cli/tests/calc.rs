@@ -1254,3 +1254,141 @@ fn a_record_whose_rule_is_no_longer_pinned_is_unjudged_and_the_audit_is_unknown(
     let message = text(finding, "message");
     assert!(message.contains("no rule is pinned") && message.contains("140 mm"), "{message}");
 }
+
+// The records the audit reads (issue 858, contract 15.5): an input name with an underscore, so
+// the outline of a plate records; and the floor of a recorded tolerance.
+
+/// The ids of a plate and of the derived requirement of its outline, pinned so the lines of
+/// one script can name them.
+const PLATE: &str = "0199e7a0-0000-7000-8000-0000000000f1";
+const OUTLINE: &str = "0199e7a0-0000-7000-8000-0000000000f2";
+
+/// The bolt rows of the plate as `calc` and `record-create` take them: eight bolts at a pitch
+/// of 70 from 55 of each end make 600 along a row, and two rows 340 apart and 30 from each
+/// edge make 400 across them.
+const BOLTS: &str = "--input edge_along=55 --input edge_across=30 --input pitch=70 --input count=8 --input rows=2 --input gauge=340";
+
+/// A plate 400 wide and of the given length: `create-plate` lays its width along X and its
+/// length along Y.
+fn plate_line(store: &str, material: &str, length: u32) -> Scripted {
+    Scripted::ok(&words(&format!(
+        "create-plate --store {store} --name plate --new-id {PLATE} --width 400 --length {length} \
+         --thickness 12 --material-digest {material}"
+    )))
+}
+
+/// The `record-create` line of the plate's outline: the 600 the rule derives for `length_mm`,
+/// judged as the plate's extent along Y.
+fn outline_line(store: &str) -> Scripted {
+    Scripted::ok(&words(&format!(
+        "record-create --store {store} --name plate_length --kind derived_requirement \
+         --target {PLATE} --axis y --rule plate-outline {BOLTS} --result length_mm \
+         --required-mm 600 --tolerance-mm 1 --read-from drawing_sheet_5 --new-id {OUTLINE}"
+    )))
+}
+
+#[rustfmt::skip]
+#[test]
+fn a_plate_outline_records_with_underscored_inputs_and_is_judged() {
+    let f = Fixture::new();
+    let store = f.project();
+    let steel = material(&f, &store);
+    // The agent computes first: the rule gives the plate's length and width from its bolt rows.
+    let outline = ok(&format!("--store {store} --rule plate-outline {BOLTS}"));
+    close(scalar(&outline, "length_mm"), 600.0);
+    close(scalar(&outline, "width_mm"), 400.0);
+    let replies = f.script(&store, &[
+        plate_line(&store, &steel, 600),
+        outline_line(&store),
+        Scripted::ok(&words(&format!("record-list --store {store}"))),
+    ]);
+    // The size records, and the recording write's own summary is green: the body meets it.
+    let created = &replies[1];
+    assert_eq!(text(created, "outcome"), "record_created");
+    assert_eq!(text(at(created, &["checks"]), "status"), "green", "{created:?}");
+    // It reads back unchanged, with every input as it was given, underscored names among them.
+    let record = derived_record(&replies[2]);
+    assert_eq!(
+        (text(record, "id").as_str(), text(record, "target").as_str(), text(record, "rule").as_str(), text(record, "result").as_str()),
+        (OUTLINE, PLATE, "plate-outline", "length_mm")
+    );
+    assert_eq!(at(record, &["required_mm"]).float().unwrap(), 600.0);
+    let inputs: Vec<&str> = list(record, "inputs").iter().map(|i| i.string().unwrap()).collect();
+    assert_eq!(inputs, ["edge_along=55", "edge_across=30", "pitch=70", "count=8", "rows=2", "gauge=340"]);
+    // Judged on the plate: green under the check, and recomputed by the audit.
+    let checked = f.check(&store);
+    assert_eq!(text(&checked, "status"), "green", "{checked:?}");
+    assert_eq!(rule_count(&checked, "DERIVED_MISMATCH", "fail"), 0);
+    let (exit, audited) = audit(&store, &[]);
+    assert_eq!((exit, text(&audited, "status").as_str(), landed(&audited, "recomputed")), (0, "green", 1));
+
+    // The plate was cut 650 long where its bolts need 600: the value is still the rule's own,
+    // and the body misses it.
+    let other = f.project();
+    let steel = material(&f, &other);
+    let replies = f.script(&other, &[plate_line(&other, &steel, 650), outline_line(&other)]);
+    assert_eq!(text(at(&replies[1], &["checks"]), "status"), "red");
+    let checked = f.check(&other);
+    assert_eq!(text(&checked, "status"), "red", "{checked:?}");
+    assert_eq!(rule_count(&checked, "DERIVED_MISMATCH", "fail"), 1);
+    let finding = list(&checked, "findings").iter().find(|finding| text(finding, "rule") == "DERIVED_MISMATCH").unwrap();
+    assert_eq!(
+        (at(finding, &["measured_mm"]).float().unwrap(), at(finding, &["required_mm"]).float().unwrap()),
+        (650.0, 600.0)
+    );
+    assert_eq!(text(&list(finding, "elements")[0], "id"), PLATE);
+    // The finding carries the rule, the inputs as recorded, where they were read from and both.
+    let (message, basis) = (text(finding, "message"), text(finding, "basis"));
+    assert!(message.contains("650") && message.contains("600"), "{message}");
+    for part in [
+        OUTLINE,
+        "calc rule plate-outline",
+        "result length_mm",
+        "edge_along=55; edge_across=30; pitch=70; count=8; rows=2; gauge=340",
+        "read from: drawing_sheet_5",
+        "y extent of the final evaluated body",
+    ] {
+        assert!(basis.contains(part), "{part} is missing from {basis}");
+    }
+    // The audit recomputes the value and reports the same mismatch, and no stale record.
+    let (exit, audited) = audit(&other, &[]);
+    assert_eq!(exit, 2);
+    assert_eq!(text(&audited, "status"), "red", "{audited:?}");
+    assert_eq!((landed(&audited, "recomputed"), landed(&audited, "stale")), (1, 0));
+    assert_eq!((rule_count(&audited, "DERIVED_MISMATCH", "fail"), rule_count(&audited, "DERIVED_VALUE_STALE", "fail")), (1, 0));
+}
+
+#[rustfmt::skip]
+#[test]
+fn a_tolerance_that_can_never_pass_is_refused_and_a_stored_one_still_reads() {
+    let f = Fixture::new();
+    let store = f.project();
+    let steel = material(&f, &store);
+    f.script(&store, &[tube_line(&store, &steel, "")]);
+    let record = |tolerance: &str| {
+        let line = format!("--name tube_along_x --kind derived_requirement --target {TUBE} --axis x {FRAME} --required-mm 140 --tolerance-mm {tolerance} --read-from {READ_FROM} --new-id {DERIVED}");
+        support::StoreFixture::run_in(&store, "record-create", &words(&line))
+    };
+    // At the floor and below it nothing is stored, and the refusal names the floor.
+    for tolerance in ["0.25", "0.2", "0"] {
+        let (exit, reply) = record(tolerance);
+        assert_eq!((exit, text(&reply, "code").as_str()), (2, "INVALID_ARGUMENT"), "{reply:?}");
+        assert!(text(&reply, "message").contains("0.25 mm, half the contact tolerance"), "{reply:?}");
+    }
+    let (_, listed) = support::StoreFixture::run_in(&store, "record-list", &[]);
+    assert!(list(&listed, "records").is_empty(), "{listed:?}");
+    // Just above the floor the same size records, and the body meets it.
+    let (exit, reply) = record("0.3");
+    assert_eq!((exit, text(&reply, "outcome").as_str()), (0, "record_created"), "{reply:?}");
+    assert_eq!(text(at(&reply, &["checks"]), "status"), "green", "{reply:?}");
+    // A record that already carries the floor, committed by the raw door, still reads: the
+    // reader admits what is stored, and the check says why the creation does not.
+    tamper(&store, stored("bim:record:toleranceMm = 0.3", "bim:record:toleranceMm = 0.25"));
+    let (_, listed) = support::StoreFixture::run_in(&store, "record-list", &[]);
+    assert_eq!(at(derived_record(&listed), &["tolerance_mm"]).float().unwrap(), 0.25);
+    let checked = f.check(&store);
+    assert_eq!(text(&checked, "status"), "unknown", "{checked:?}");
+    let finding = &list(&checked, "findings")[0];
+    assert_eq!((text(finding, "rule").as_str(), text(finding, "status").as_str()), ("DERIVED_MISMATCH", "unknown"));
+    assert!(text(finding, "message").contains("stays undecidable"), "{finding:?}");
+}
