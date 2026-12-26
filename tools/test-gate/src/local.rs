@@ -221,6 +221,14 @@ const SCHEDULER: (&str, &[&str]) = ("taskpolicy", &["-c", "utility"]);
 #[cfg(all(unix, not(target_os = "macos")))]
 const SCHEDULER: (&str, &[&str]) = ("nice", &["-n", "10"]);
 
+// `cargo run` exports the gate's package metadata. Nested Cargo supplies each
+// crate's own values, but also fingerprints the inherited CARGO_PKG_VERSION
+// for ifc-lite-processing's rerun-if-env-changed directive. Leaking it makes
+// switching launchers rebuild IFC and its dependents in an unchanged tree.
+fn launcher_metadata(name: &str) -> bool {
+    name.starts_with("CARGO_PKG_") || name.starts_with("CARGO_MANIFEST_")
+}
+
 /// Cargo for the selected checkout: below interactive priority, with the gate's fixed build
 /// settings and, when `jobs` is set, that ceiling on its build jobs.
 pub fn cargo(root: &Path, jobs: Option<u32>) -> Command {
@@ -233,6 +241,11 @@ pub fn cargo(root: &Path, jobs: Option<u32>) -> Command {
     };
     #[cfg(not(unix))]
     let mut command = Command::new("cargo");
+    for (name, _) in std::env::vars_os() {
+        if launcher_metadata(&name.to_string_lossy()) {
+            command.env_remove(name);
+        }
+    }
     // Match CI's compact test artifacts without disabling runtime assertions.
     command
         .current_dir(root)

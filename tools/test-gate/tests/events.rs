@@ -718,6 +718,8 @@ fn simulated_cargo(repo: &Repo) -> std::ffi::OsString {
         &cargo,
         r#"#!/bin/sh
 set -eu
+test -z "${CARGO_PKG_VERSION+x}"
+test -z "${CARGO_MANIFEST_DIR+x}"
 case "$*" in
     --version) echo "cargo 1.99.1 (test)" ;;
     "nextest --version") echo "cargo-nextest 0.9.149" ;;
@@ -795,6 +797,10 @@ fn managed_checks_reuse_one_complete_report_across_worktrees_and_never_look_behi
             .env("CARGO_HOME", repo.temp.join("cargo-home"))
             .env("XDG_CACHE_HOME", repo.temp.join("cache"))
             .env("CARGO_MANIFEST_DIR", dir)
+            .env(
+                "CARGO_PKG_VERSION",
+                if dir == repo.root { "0.0.1" } else { "1.2.3" },
+            )
             .env("RUSTFLAGS", flags)
             .env("PATH", &search)
             .env("FIXTURE", &repo.temp)

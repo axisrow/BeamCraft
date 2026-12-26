@@ -35,7 +35,7 @@ pub(crate) fn environment(root: &Path) -> Result<String> {
                     | "CXXFLAGS"
                     | "LDFLAGS"
                     | "DEVELOPER_DIR"
-            ) || name.starts_with("CARGO") && !name.starts_with("CARGO_MANIFEST_")
+            ) || name.starts_with("CARGO") && !super::launcher_metadata(&name)
                 || name.starts_with("RUST")
                 || name.starts_with("NEXTEST_")
                 || name.starts_with("VK_")
