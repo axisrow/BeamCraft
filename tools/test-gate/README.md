@@ -99,19 +99,29 @@ and allowlist in the older checkout.
 cargo build --locked -p beamcraft-test-gate
 gate="$PWD/target/debug/beamcraft-test-gate"
 runs=$(mktemp -d)
-export BEAMCRAFT_GATE_MAX_JOBS=2
+export CARGO_BUILD_JOBS=2 BEAMCRAFT_GATE_MAX_JOBS=6
 (cd "$BASELINE_WORKTREE" && "$gate" measure --output "$runs/before")
 "$gate" measure --output "$runs/after"
 "$gate" compare --before "$runs/before" --after "$runs/after"
 ```
 
 Each series takes one warm-up and five fresh full measurements, each at its own fixed SHA.
-A trial records active milliseconds from admission through report generation.
-`resources.json` records peak system load, swap and compressor use. A sensor that
-never returned a reading is marked `null`. The console separates startup and waiting
-time from active time. Explicit
-report paths force execution even with managed reuse enabled. Queue time is excluded.
-`compare` verifies the reports, inventories, ignored set and twelve distinct nextest run IDs.
+The example uses the limits for the 10-core Mac. Use the same values for both revisions.
+Run the executable directly from a normal terminal so the supervisor keeps its original
+priority. The child checks enter the Mac dispatcher if installed.
+
+- `active-ms` measures time from admission through report generation. Explicit report
+  paths force execution even with managed reuse enabled. Queue time is excluded.
+- `resources.json` records peak load, swap, compressor use and the macOS pressure level.
+  A sensor that never returned a reading is marked `null`.
+- `responsiveness.json` records how late the supervisor woke up during the run, beyond
+  its normal 20 ms sleep. Compare the median, 95th and 99th percentiles and the maximum
+  in microseconds alongside actual keyboard and editor responsiveness. A supervisor
+  started under the dispatcher inherits utility priority and is marked accordingly.
+- `context.json` identifies the runner, available CPU count and build environment.
+  Environment values are hashed together to avoid recording credentials.
+
+`compare` verifies the context, reports, inventories, ignored set and twelve distinct nextest run IDs.
 It permits added gate tests and requires every original product case. A failed trial stops the
 series with its logs intact. A median over 300 seconds is reported as a missed performance
 target. The correctness verdict and all execution budgets remain independent of that target.
@@ -325,7 +335,8 @@ no budget moves.
   total, against 25 s, 142 s, 257 s and 434 s unclamped on the same master, while a
   normal-priority thread kept its idle wake-up latency of 0.5 ms instead of 2-5 ms.
 - **`BEAMCRAFT_GATE_MAX_JOBS=N` caps concurrency.** A `check` then limits Cargo's build jobs
-  (`CARGO_BUILD_JOBS`) and nextest's test threads (`-j N`) to N. Unset or empty keeps both
+  (`CARGO_BUILD_JOBS`) and nextest's test threads (`-j N`) to N. A lower positive
+  `CARGO_BUILD_JOBS` is respected when starting each stage. Unset or empty keeps both
   tools' defaults, so nothing changes for anyone who does not opt in. Any other value must be a
   positive integer; a mistyped ceiling stops the gate before it builds anything instead of
   silently lifting it. The report records the ceiling as `max_jobs` when it is set and omits

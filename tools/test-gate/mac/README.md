@@ -7,9 +7,10 @@ cloud review. Use trusted code for every installation step.
 ## Measure first
 
 Follow [Comparing full runs](../README.md#comparing-full-runs) on the 10-core, 24 GiB
-Mac with the dispatcher off and identical job ceilings. Run the two series separately.
-Keep Activity Monitor open and record memory pressure, swap, compressor, foreground
-responsiveness and each trial's active time. Repeat on the managed setup before rollout.
+Mac with the dispatcher off and identical limits of two compiler jobs and six test
+threads. Run the two series separately. Keep Activity Monitor open. Compare foreground
+responsiveness with the wake-up delays, pressure levels, swap and compressor peaks and
+active times saved for each trial. Repeat on the managed setup before rollout.
 The target is a warm median of 300 seconds, all baseline tests, zero new ignores, zero
 JUnit skips and the same outcomes. A missing result, a timeout or a stopped process is
 never evidence of a speedup. Keep the existing budgets even if the target is missed.
@@ -61,9 +62,13 @@ unreachable, wait for the service to recover before retrying.
 The non-login `_beamcraftdispatch` launchd service admits one eligible request at a
 time through a local group socket. It accepts a request class and never takes a client
 command or PID. A kernel file lock also protects a surviving build during service
-restart. Each client launches its own work at utility QoS. The terminal ceiling is
-two Cargo jobs and two test threads. A limit of one is preserved. Interactive programs
-keep their standard input and settings. Managed builds and tests have private settings.
+restart. Each client launches its own work at utility QoS. Native builds get up to two
+compiler jobs. Tests get up to six threads, leaving four logical cores for other work
+on the reference Mac. A smaller requested ceiling is preserved. Even four test threads
+left little margin in the [original Mac measurements](../README.md#load-on-a-shared-machine).
+Interactive programs keep their standard input and settings. Managed builds and tests
+have private settings. Test artifacts default to no debug symbols and retain debug
+assertions and overflow checks. Each account keeps its own tools, caches and credentials.
 Identical clean managed full gates can reuse the previous per-user verified report
 under the lock. A new SHA, different base, environment or tools, local Cargo config,
 missing evidence, or explicit `--report` requires a fresh check.
@@ -115,7 +120,8 @@ runner. Only a queued first attempt of the fork's own open PR in `ci.yml` is eli
 The poller stores the exact head/base and stages a public Git bundle from a bare mirror.
 It waits for 15 minutes of observed cloud queue time, or a GitHub outage with a previously
 staged request last confirmed less than an hour ago. It needs the idle slot even to fetch
-source. A missing snapshot during an outage waits for connectivity. Cloud ownership is
+source. A missing snapshot during an outage waits for connectivity. Access denials,
+malformed responses and a closed or superseded PR invalidate the request. Cloud ownership is
 checked again at admission and polled during execution. When GitHub starts or supersedes
 the run the diagnostic stops. A network partition can hide a cloud start. The local
 result stays diagnostic and cannot satisfy or overwrite GitHub checks.
