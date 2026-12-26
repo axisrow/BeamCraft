@@ -2360,7 +2360,7 @@ fn a_writer_of_each_route_answers_in_a_session() {
     let (_fixture, seed) = shared_seed();
     let failures = parallel(
         &first_per_route(session_rows()),
-        1,
+        2,
         |(_, recipe)| recipe.name,
         |index, (_, recipe)| in_session(&seed, index, recipe),
     );
