@@ -32,6 +32,7 @@ slow-timeout = { period = "30s", terminate-after = 8, grace-period = "5s", on-ti
 
 [[profile.default.overrides]]
 filter = 'test(=offline_clients::two_offline_workspaces_publish_independent_elements_and_lose_nothing)'
+threads-required = 2
 slow-timeout = { period = "30s", terminate-after = 8, grace-period = "5s", on-timeout = "fail" }
 
 # #790: the all-namespace position-space proof walks the merged listing one entry
@@ -40,6 +41,37 @@ slow-timeout = { period = "30s", terminate-after = 8, grace-period = "5s", on-ti
 [[profile.default.overrides]]
 filter = 'test(=catalog_namespaces::all_namespaces_page_as_one_position_space)'
 slow-timeout = { period = "30s", terminate-after = 8, grace-period = "5s", on-timeout = "fail" }
+
+# Charge heavy integration tests for the CLI processes they can start in
+# parallel. These overrides affect scheduling only. In particular, keep the
+# concurrent writes inside each test and every per-test and global timeout.
+[[profile.default.overrides]]
+filter = '''test(=writer_acceptance::a_writer_that_breaks_the_task_is_told_so_in_its_own_reply)
+    | test(=plate::concurrent_creates_publish_only_complete_revisions_with_distinct_ids)'''
+threads-required = 4
+
+# The coordinator and two clients can all be running at the same time.
+[[profile.default.overrides]]
+filter = '''test(=coordinator::concurrent_publications_accept_one_and_never_overwrite_the_head)
+    | test(=coordinator_rebase::concurrent_rebases_of_one_workspace_admit_exactly_one_merge)
+    | test(=offline_clients::interleaved_publications_with_retries_admit_one_per_base_and_lose_nothing)'''
+threads-required = 3
+
+# Two workers, or a long-lived session or server alongside a CLI client.
+# Earlier overrides win for the two-client coordinator cases above.
+[[profile.default.overrides]]
+filter = '''test(/^writer_acceptance::rooted_writers_[1-4]$/)
+    | test(=writer_acceptance::a_writer_of_each_route_answers_in_a_session)
+    | test(=writer_acceptance::a_batch_refuses_a_writer_of_each_route)
+    | test(=start::unique_project_names_skip_existing_files_and_reserve_free_folders)
+    | test(=start::here_creates_a_usable_store_in_the_current_directory_once)
+    | test(=history_compact::a_running_coordinator_holds_the_store)
+    | test(=coordinator::a_coordinator_needs_a_token_and_refuses_strangers)
+    | test(=coordinator::the_token_decides_the_actor_and_workspaces_stay_inside_the_root)
+    | test(=coordinator::a_conflicted_draft_refuses_its_stale_changeset_until_resolved)
+    | test(/^(coordinator_rebase|session)::/)
+    | test(/^compensation::(the_wire_|a_published_edit_|a_delete_|a_disjoint_later_)/)'''
+threads-required = 2
 
 [profile.gate-full]
 default-filter = "all()"
