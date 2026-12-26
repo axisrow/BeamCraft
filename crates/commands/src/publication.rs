@@ -306,7 +306,7 @@ mod tests {
     #[test]
     fn the_direct_funnel_refuses_under_an_open_draft() {
         let root = tempfile::tempdir().unwrap();
-        let store = Store::new(BlobStore::new(root.path().to_path_buf()).unwrap());
+        let store = Store::new(BlobStore::new(root.path()).unwrap());
         let mut ids = IdSource::system();
         let mut fresh = || ids.next_id().unwrap().to_string();
         let base = session::pipeline::Base {

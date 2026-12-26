@@ -314,7 +314,7 @@ mod tests {
 
     fn fresh() -> (tempfile::TempDir, Store) {
         let root = tempfile::tempdir().unwrap();
-        let store = Store::new(BlobStore::new(root.path().to_path_buf()).unwrap());
+        let store = Store::new(BlobStore::new(root.path()).unwrap());
         (root, store)
     }
 
