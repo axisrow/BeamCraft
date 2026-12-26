@@ -72,14 +72,22 @@ README, the examples and `tests/` of `crates/steel`, `apps/beamcraft-ui/build.rs
 
 ## What reads the map
 
-Nothing does yet. The last column is a scheduling input: at most that many open pull requests
-write in a zone at once. Before a worker starts,
-[`tools/pr-overlap.sh`](../../tools/pr-overlap.sh) names the open pull requests that write in
-the planned write set.
+The recorded gate's path classifier is the first place the map is code. `zone` in
+[`tools/test-gate/src/report.rs`](../../tools/test-gate/src/report.rs) derives a zone from a path
+by the patterns of this table, by the legend above, and is the one place that does. The table is
+held there row for row and pattern for pattern, and a test of the gate pins it to this note, so
+the two change together, in the `gate and CI` zone. Three items need the tree and not the path,
+so `zone` does not derive them: `apps/beamcraft-cli/tests/<region>_*.rs` and
+`docs/design/<region>-*.md`, whose region is a directory of `environments/`, and the module
+lists, which are found by content. Such a path keeps the zone of the row that names it by path,
+and has none when no row does.
 
-The first place the map becomes code is the recorded gate's path classifier, `selection` in
-[`tools/test-gate/src/report.rs`](../../tools/test-gate/src/report.rs). It derives the scope of a
-receipt from the paths of a diff: it knows two application zones, lists 33 UI-local files by
-hand and sends every path outside them to `full`, reading ordinary Markdown as no change. Until
-it derives a zone from a path by prefix, its lists are the gate's and not this table's; they
-change only in the `gate and CI` zone.
+A zone is not a gate scope. The classifier, `selection` in the same file, derives the scope of a
+receipt from the paths of a diff: it knows two application zones, lists 33 UI-local files by hand
+and sends every path outside them to `full`, reading ordinary Markdown as no change. It takes one
+list from the map, the CLI files of the worker protocol row; its other lists are the gate's own
+and stay.
+
+The last column is a scheduling input: at most that many open pull requests write in a zone at
+once. Before a worker starts, [`tools/pr-overlap.sh`](../../tools/pr-overlap.sh) names the open
+pull requests that write in the planned write set.
