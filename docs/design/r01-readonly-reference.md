@@ -62,8 +62,9 @@ sources up to **32 MiB**, matching the host blob cap. Source inspection uses `Bu
 instead of the original `FIRST_SLICE` profile: 262,144 prims, 1,572,864 scalars per array and the
 existing decoded/snapshot ceilings. Raw USD string/token values have an explicit tightenable
 64 KiB ceiling; paths, identifiers, engineering labels and the dedicated library/drawing
-profiles retain their tighter limits. The complete project still has its 64 MiB and eight-layer
-ceilings. The original small-input profile remains available to callers that select it explicitly.
+profiles retain their tighter limits. The complete project still has its 64 MiB ceiling (and
+had eight layers until the per-element derived layers of U15 raised the budget to 70,000). The
+original small-input profile remains available to callers that select it explicitly.
 
 The CLI regression covers a source over 64 KiB with 303 prims, a 2,048-value array and a
 48,854-byte foreign string. It checks reopening, unchanged source bytes/digest and viewport

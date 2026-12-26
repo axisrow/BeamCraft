@@ -44,7 +44,7 @@ vectors test it independently. The older fixture-tool hasher remains separate an
 ## U06 revision commit
 
 `beamcraft_host::revision` commits and reads one complete revision; see the
-[design record](../../docs/design/u06-commit-revision.md). A revision is a canonical
+[design record](../../docs/design/u06-revision-commit.md). A revision is a canonical
 `Manifest` blob (identities, base, schema digest, optional verified U03 index record, sorted
 layer entries with full digests and sizes) stored through `BlobStore`. The root is an
 append-only head log `revisions/<20-digit sequence>`: each record is a complete synced file

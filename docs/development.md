@@ -468,7 +468,7 @@ These steps are for maintainers of a fork or mirror, not for a contributor sendi
    the whole workflow file as invalid, so without the secret such a sync stops
    at the push (exit 4) until one is set. A PAT push also carries the account
    identity, so every synced master tip gets a CI run. The script doubles as the
-   reference example for the small, single-purpose shell tools that live in [`tools/`](tools/).
+   reference example for the small, single-purpose shell tools that live in [`tools/`](../tools/).
 2. Mirror a merged fork PR to upstream: `bash tools/upstream-mirror.sh mirror <pr-number>`
    replays the PR's reviewed commits (the merge commit's second parent) on a fresh
    `upstream/master` and opens a mirror PR in `Apibim-com/BeamCraft` whose head is the replay
@@ -484,7 +484,7 @@ These steps are for maintainers of a fork or mirror, not for a contributor sendi
    diff summary. The script is read-only: it checks and never pushes, merges or rewrites anything.
 
 Mirrors (forks) of this repository keep their own `master` aligned with this one. This
-repository ships only [`tools/sync.schema.example`](tools/sync.schema.example) — the schema
+repository ships only [`tools/sync.schema.example`](../tools/sync.schema.example) — the schema
 of such a sync, given as an example. No runnable sync script is committed here: upstream has
 no write access to any mirror, so sync automation cannot run from here. Keep your script
 inside your mirror and hold it to the schema: merge upstream commits without rewriting them,

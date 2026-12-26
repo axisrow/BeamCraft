@@ -1,7 +1,10 @@
 # Issue 851: what a write costs against a large store
 
-Date: 2026-12-19. Status: **partly implemented; performance only, no reply changes.** Built and
-measured in the fork on `feat/authoring-write-cost` over `master` `ab980bbe`. Remainder of
+Date: 2026-12-19. Status: **partly implemented.** The composition reuse measured below changed
+performance only; the ceilings lifted later changed more (the compact write reply and the paged
+`used_by` of `definitions` changed the replies, the delta journal intents changed the ledger,
+all of issue 865), and the ceiling table says which. Built and measured in the fork on
+`feat/authoring-write-cost` over `master` `ab980bbe`. Remainder of
 [issue 851](https://github.com/axisrow/BeamCraft/issues/851) of the fork: how many times a write
 composes the stage, and what else stands between a large store and the target of the issue.
 What one composition costs against a per-element derived stack is
@@ -198,11 +201,14 @@ acceptance three times:
 | The `checks` summary: the rules of `check-model` | 25 s at 1,000 elements, 269 s at 3,400 | nothing refuses; the command waits |
 | The layer budgets: `authored.usda` is about 1.4 KB per element against 32 MiB, the whole stage against 64 MiB | about 22,000 and 16,000 elements | `LIMIT_EXCEEDED` |
 
-The second one is a defect before it is a ceiling: at 3,410 elements a `create-member` was
+The second one was a defect before it was a ceiling: at 3,410 elements a `create-member` was
 committed (`inspect-revision-outcome` answers `outcome_committed`) and then reported
-`{"outcome":"rejected","code":"LIMIT_EXCEEDED"}` with exit 2, so the client is told that a
-write which landed was rejected. `compact-history` also exits with 3 while a session has the
-store open.
+`{"outcome":"rejected","code":"LIMIT_EXCEEDED"}` with exit 2, so the client was told that a
+write which landed was rejected. It is fixed twice over: a write that landed answers
+`committed` with exit 0 and its `op_id`, `revision_id` and `sequence` when its reply does not
+fit the budget (since #877; the message names `inspect-revision-outcome --op-id`), and since
+the compact revision the layer list no longer carries a write there. `compact-history` also
+exits with 3 while a session has the store open.
 
 ## Reproduction
 

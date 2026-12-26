@@ -106,7 +106,7 @@ These commands check blob integrity, not USD content: duplicate-ID, dangling-lin
 U03-index checks run only through the host API's injected `ContentVerifier` (exercised in the
 tests with the real layer engine). A CLI commit records `index: null`, and every command that
 later reads the revision parses it under the layer engine's budgets. See the
-[U06 record](../../docs/design/u06-commit-revision.md).
+[U06 record](../../docs/design/u06-revision-commit.md).
 
 ## U07 recovery commands
 
@@ -167,7 +167,8 @@ layers. Output is one JSON object: element id, prim path, dimensions, volume (mm
 algorithm), mass (kg, density and status: `current` only when `--material-digest` pins a material
 that has a density, otherwise `unknown` with no value), the pinned material digest, mesh digest,
 revision id, sequence, manifest digest,
-generation, layer digests and the index record, and the footprint. Ids that are not given are
+generation, the layer count (`layer_count`; `open-revision` lists the layers with their digests,
+issue 865) and the index record, and the footprint. Ids that are not given are
 generated (UUIDv7, strictly increasing, safe inside one millisecond). A retry of the same
 `--op-id` with the same `--new-id` and arguments is `plate_replayed` (nothing written); other
 content (including another material) under that op id is `OP_ID_REUSE`; an owned `--new-id` is
@@ -243,9 +244,14 @@ definition instead, with `used_by_count` and `used_by_next_offset`, for a defini
 plates pin than the output budget holds (issue 865). A pinned digest that
 is not in the model is `NOT_FOUND`; one that names a profile is `INVALID_ARGUMENT`.
 
-Limits: no catalogue, designation lookup or environment default; the physical material carries no display appearance (a separate reference and signature
-later); definitions are not an F04 command, so there is no `op_id` replay for them and publication
-is idempotent by content digest; in-process layer engine as above. See the
+Limits: the physical material carries no display appearance (a separate reference and signature
+later); definitions are not an F04 command, so publication is idempotent by content digest
+(`definition_exists`), and a given `--op-id` is the replay key of the definition (issue 854):
+under the same values it answers `definition_exists` again and under other values `OP_ID_REUSE`.
+Since #636 a definition's values may come from one library entry
+(`define-material (--library FILE | --environment FILE) --designation GRADE`, as `define-profile`
+and `define-fastener` take theirs), and a grade of the project's environment is defined on first
+use; in-process layer engine as above. See the
 [design note](../../docs/design/p02-definitions.md).
 
 ## P03 straight member

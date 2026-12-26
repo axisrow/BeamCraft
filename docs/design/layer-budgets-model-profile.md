@@ -32,6 +32,20 @@ members** (A07.1 probe), and a circular hollow section above about 110 mm exceed
 > triangles = 1,572,864 indices per array (262,144 vertices = 786,432 scalars). Every other row
 > and the first-slice profile are unchanged.
 
+> 2026-11-03 and 2026-11-04 amendments (U12, upstream #440; U15, upstream #454): three rows of
+> the model profile grew again, and the first-slice profile is unchanged. `layers` is 70,000 (one
+> derived layer per element at the 65,536-element view cap, beside the roots, section and grids
+> layers, external wrappers and coordination pins), `prims` 393,216 (six prims per element: the
+> element, its geometry, the three representation levels and a definition or relationship
+> target) and `values` 8,388,608 (128 fields per element, counting a full mesh with its quantity
+> record and every authored representation level). The profile also carries `text_bytes`, 64 KiB
+> since 2026-10-27, the bound of one raw USD string or token value. Depth stays 16 and pages 64.
+> The table above is the profile as decided on 2026-10-18; `Budgets::MODEL` in
+> `crates/layer-engine/src/lib.rs` is the current one.
+>
+> The R01 reference attachment no longer uses the first-slice profile (2026-10-27): it reads its
+> source under the model profile, 32 MiB at most, as the R01 note records.
+
 * Every new value is taken from a limit that already binds the same data further along (host
   blobs and verification, engine view caps), so no stage accepts what a later one refuses.
 * Ceilings stay ceilings: `Budgets::validate` still refuses any value above the default, every cap

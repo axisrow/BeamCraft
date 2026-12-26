@@ -3,6 +3,17 @@
 Date: 2026-10-17. Status: **experimental vertical slice; P02 acceptance is limited as listed below.**
 Branch `feat/p02-definitions`, based on `origin/master` at `3dc1f47` (P01 and U06 merged).
 
+Amended 2026-12-26 by a documentation audit: three statements of this slice no longer hold, and
+the command lines below are those of the slice. A definition takes `--op-id` as its replay key
+(issue 854): under the same values the same id answers `definition_exists`, under other values
+`OP_ID_REUSE`, so decision 1's "without an `op_id` replay record" describes a call that gives no
+id. The catalogue and designation lookup exist (A07.2, A07.3 and #636: `--library`,
+`--environment` and `--designation`), and so does the environment default: a grade of the
+project's environment is defined on first use. `definitions` pages with `--offset` and
+`--limit`, and pages the plates that pin a definition with `--used-by-offset` and
+`--used-by-limit` (issue 865). The current options are in `apps/beamcraft-cli/COMMANDS.md`; the
+lookup is in `a07-section-library.md`.
+
 Plan row: P02 / M, depends on P01 and U05. Result: a synthetic parametric profile and an
 engineering material as immutable USD assets, referenced by pinned digest. Acceptance: the material
 is separate from any shader; digest and units are pinned; an unknown density stays unknown.
