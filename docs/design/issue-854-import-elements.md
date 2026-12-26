@@ -73,15 +73,17 @@ entries were decided; nothing is written, and the refusal names the remedy. Meas
 tree, 2026-12-26, with the accounting of the layer engine itself, and held by tests:
 
 - **Its observed footprint.** The layer engine keeps its own read and write set of one batch and
-  refuses it past 4,096 entries, the number of the F04 cap. A plate costs it 12 entries, where
-  the import declares 8. Two of the 12 are a read and a write under the digest of the plate's
-  body, so plates that share one body share them too and cost 10 each. So 341 plates land in one
-  revision, 409 when they are all alike, and the 512 is a ceiling no document of plates reaches.
+  refuses it past 4,096 entries, the number of the F04 cap. A plate costs it 12 entries: three
+  reads (lifecycle, label and shape inputs) and seven writes under its id, and a read and a write
+  under the digest of its body, where the import declares one read and seven writes. Plates that
+  share one body share the last two and cost 10 each. So 341 plates land in one revision, 409
+  when they are all alike, and the 512 is a ceiling no document of plates reaches.
 - **Its bytes.** One batch of authored change holds at most 1 MiB (`validate::input_bounds`: 256
   bytes a change plus the arrays of the shape and the mesh). Measured with plates that share one
-  body: a plate 1,152 bytes, a weld 256, the first hole into a plate of the document 2,464 more
-  and the second one in the same plate 2,176, a hole into a plate of the head 3,776, and a
-  two-bolt group 12,320.
+  body: a plate 1,152 bytes; a weld 256 for its own change, where a workshop weld between two
+  parts of the head brings three more changes (an assembly and two relationships), 1,024 bytes in
+  all; the first hole into a plate of the document 2,464 more and the second one in the same
+  plate 2,176; a hole into a plate of the head 3,776; a two-bolt group 12,320.
 
 A document of 1,000 entries made of 409 such plates with one hole each, a second hole in 181 of
 them and one bad plate charges 409 × (1,152 + 2,464) + 181 × 2,176 = 1,872,800 bytes, and the
