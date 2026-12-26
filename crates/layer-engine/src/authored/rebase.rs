@@ -785,6 +785,11 @@ pub fn prepare(
                 }
             }
         }
+        // A dropped element file leaves the ownership with its bytes: the candidate is
+        // validated whole below, and an owned layer without bytes is a broken stage.
+        candidate
+            .owned_layers
+            .retain(|name| !dropped.contains(name));
         candidate.assets.retain(|a| !dropped.contains(&a.name));
         reconcile_element_stack(&mut candidate, targets)?;
         candidate.manifest = candidate.manifest_digest()?;

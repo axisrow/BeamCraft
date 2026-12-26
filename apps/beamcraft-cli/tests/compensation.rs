@@ -474,6 +474,26 @@ fn a_delete_compensation_restores_the_element() {
     assert_eq!(code, 0);
 }
 
+/// Issue 913: the compensation of a published creation removes the created part, whose own
+/// derived layer (U15) leaves the candidate with its ownership. While the candidate still
+/// owned the dropped layer, the compensation was refused with `INTEGRITY_ERROR`, like the
+/// rebase of a draft that deleted a part: both go through the same materializer.
+#[test]
+fn a_create_compensation_removes_the_element() {
+    let f = Fixture::new();
+    let added = "019a7bf0-0000-7000-8000-000000000330";
+    f.create_plate("a", added, "Added");
+    let head1 = f.publish_local("a");
+    assert_eq!(f.plate_count(&f.path("published")), 3);
+    let (code, answer) = f.compensate("a", &op(1), &head1, &head1);
+    assert_eq!(code, 0, "{answer:?}");
+    assert_eq!(text(&answer, "outcome"), "compensated");
+    // The draft holds the state before the target, and the ordinary publication accepts it.
+    assert_eq!(f.plate_count(&f.path("workspaces/a")), 2);
+    f.publish_local("a");
+    assert_eq!(f.plate_count(&f.path("published")), 2);
+}
+
 /// C06-02: a later accepted edit of another actor on the same semantic groups refuses the
 /// compensation with a typed report naming that operation; nothing is written anywhere.
 #[test]
