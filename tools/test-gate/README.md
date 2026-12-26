@@ -235,8 +235,9 @@ description, inside the same two-minute window. It is the rerun that puts green 
 
 Dispatching `ci.yml` with `--ref BRANCH -f pr_number=NUMBER` is no substitute. That run reads the
 published receipt and can pass, but GitHub does not attach it to the PR: its checks never reach
-the PR's check card. The card keeps what the push run left, `validate local test report` failed
-and the jobs behind it skipped, and the PR stays red or UNSTABLE until its own run is rerun.
+the PR's check card. The card keeps what the push run left, `validate local test report` and
+`CI verdict` failed and the jobs that need the plan skipped, and the PR stays red or UNSTABLE
+until its own run is rerun.
 
 Measured cold, without a cache, on 2026-12-24: the whole gate took 13 and a half minutes, and
 its tests stage 410 of the 600-second budget.
