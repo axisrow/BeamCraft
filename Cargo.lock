@@ -272,6 +272,7 @@ name = "beamcraft-test-gate"
 version = "0.0.1"
 dependencies = [
  "ctrlc",
+ "nix",
  "quick-xml",
  "serde",
  "serde_json",
@@ -1953,6 +1954,7 @@ dependencies = [
  "cfg-if",
  "cfg_aliases",
  "libc",
+ "memoffset",
 ]
 
 [[package]]

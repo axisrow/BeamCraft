@@ -179,13 +179,6 @@ fn terminal(layout: &Layout, class: Class, exe: &OsStr, args: &[OsString]) -> Re
     let gate = crate::local::max_jobs(std::env::var_os("BEAMCRAFT_GATE_MAX_JOBS").as_deref())?
         .unwrap_or(TESTS)
         .min(TESTS);
-    // The dedicated account's ordinary commands run only while the owner is
-    // away. Use the actual uid's name, never USER or LOGNAME from the shell.
-    let class = if crate::capture(Command::new("/usr/bin/id").arg("-un"))? == "beamcraft-agent" {
-        Class::Idle
-    } else {
-        class
-    };
     let mut lease = if args.first().is_some_and(|s| s == "mac-recheck")
         && args.get(1).is_some_and(|s| s == "--scheduled")
     {
@@ -282,7 +275,8 @@ fn supervise(
     use std::os::unix::process::CommandExt;
     let mut last = Instant::now();
     if !lease.alive(&mut last) || !still_needed() {
-        return fail("the dispatcher withdrew the grant before execution");
+        eprintln!("INCOMPLETE: the dispatcher withdrew the grant before execution");
+        return Ok(INCOMPLETE);
     }
     // Interactive app runs keep the user's stdin. Ordinary build/test children
     // inherit the empty slot descriptor even if the terminal client crashes.

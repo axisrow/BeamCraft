@@ -22,6 +22,16 @@ fn healthy() -> Health {
 }
 
 #[test]
+fn even_a_terminal_request_from_the_agent_must_wait_for_idle() {
+    let active = Health::parse(sample(), "1", AC, "\"HIDIdleTime\" = 1");
+    for name in ["beamcraft-agent", "_beamcraftdispatch", ""] {
+        assert!(!active.keep(terminal_class(name)));
+        assert!(healthy().keep(terminal_class(name)));
+    }
+    assert!(active.keep(terminal_class("human")));
+}
+
+#[test]
 fn no_blind_admission_or_unattended_work_on_battery_or_during_input() {
     let can = |s: Health| s.load_ok && s.keep(Class::Idle);
     assert!(can(healthy()));
@@ -86,12 +96,14 @@ fn no_blind_admission_or_unattended_work_on_battery_or_during_input() {
     assert!(!interactive.keep(Class::Idle));
 }
 
-fn enqueue(broker: &mut Broker, class: u8) -> UnixStream {
+// Socket pairs have no pathname or client login. Exercise peer credentials
+// separately through the named listener test below.
+fn enqueue(broker: &mut Broker) -> UnixStream {
     let (mut client, server) = UnixStream::pair().unwrap();
     client
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
-    client.write_all(&[class]).unwrap();
+    client.write_all(b"I").unwrap();
     broker.accept(server).unwrap();
     client
 }
@@ -115,12 +127,43 @@ fn slots() -> (File, File) {
 }
 
 #[test]
+fn an_ineligible_agent_neither_blocks_nor_overlaps_an_owners_build() {
+    let (slot, _other) = slots();
+    let mut broker = Broker::default();
+    let mut agent = enqueue(&mut broker);
+    let (mut owner, channel) = UnixStream::pair().unwrap();
+    owner
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    channel.set_nonblocking(true).unwrap();
+    broker.wait.push_back(Client {
+        class: Class::Terminal,
+        channel,
+    });
+    let busy = Health::parse(sample(), "1", AC, "\"HIDIdleTime\" = 1");
+    broker.tick(busy, &slot).unwrap();
+    expect(&mut owner, b"QR");
+    expect(&mut agent, b"Q");
+    // The Mac goes idle while the owner's command is still running.
+    broker.tick(healthy(), &slot).unwrap();
+    expect(&mut owner, b"R");
+    expect(&mut agent, b"Q");
+    drop(owner);
+    broker.tick(healthy(), &slot).unwrap();
+    expect(&mut agent, b"QR");
+    // Withdrawal stays latched even if the AC/input reading recovers.
+    broker.tick(busy, &slot).unwrap();
+    broker.tick(healthy(), &slot).unwrap();
+    expect(&mut agent, b"XX");
+}
+
+#[test]
 fn one_slot_waits_for_exiting_children_across_clients_and_a_broker_restart() {
     let (slot, inherited) = slots();
     let mut broker = Broker::default();
-    let mut a = enqueue(&mut broker, b'I');
-    let mut b = enqueue(&mut broker, b'T');
-    let mut c = enqueue(&mut broker, b'T');
+    let mut a = enqueue(&mut broker);
+    let mut b = enqueue(&mut broker);
+    let mut c = enqueue(&mut broker);
     broker.tick(healthy(), &slot).unwrap();
     expect(&mut a, b"QR");
     expect(&mut b, b"Q");
@@ -149,7 +192,7 @@ fn one_slot_waits_for_exiting_children_across_clients_and_a_broker_restart() {
     expect(&mut b, b"X");
     drop(broker);
     let mut replacement = Broker::default();
-    let mut new_client = enqueue(&mut replacement, b'T');
+    let mut new_client = enqueue(&mut replacement);
     let (new_slot, child) = slots();
     assert!(process::try_take(&child).unwrap());
     replacement.tick(healthy(), &new_slot).unwrap();
@@ -197,6 +240,10 @@ fn a_real_failure_keeps_its_exit_status() {
     let mut failure = Command::new("sh");
     failure.args(["-c", "exit 17"]);
     assert_eq!(supervise(&mut lease, failure, false, || true).unwrap(), 17);
+    assert_eq!(
+        supervise(&mut lease, Command::new("never-start"), false, || false).unwrap(),
+        INCOMPLETE
+    );
     let mut interrupted = Command::new("sh");
     interrupted.args(["-c", "kill -TERM $$"]);
     assert_eq!(

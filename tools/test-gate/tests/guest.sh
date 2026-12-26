@@ -25,7 +25,7 @@ sed -e "s|/Volumes/\\*|$tmp/volume|g" \
 cat > gate <<'SH'
 #!/bin/bash
 set -eu
-[[ $BEAMCRAFT_GATE_MAX_JOBS == 4 && $CARGO_BUILD_JOBS == 4 ]]
+[[ $BEAMCRAFT_GATE_MAX_JOBS == 4 && $CARGO_BUILD_JOBS == 2 ]]
 [[ $CARGO_NET_OFFLINE == true && -d $BEAMCRAFT_CONFIG_DIR ]]
 [[ -z ${GH_TOKEN:-} && -z ${SSH_AUTH_SOCK:-} ]]
 [[ -z ${GITHUB_TOKEN:-} && -z ${BEAMCRAFT_THEME:-} ]]

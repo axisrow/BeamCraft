@@ -16,5 +16,9 @@ quick-xml = "=0.41.0"
 # A launchd bootout must unwind the supervised worker as well as the client.
 ctrlc = { version = "3.5", features = ["termination"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# The broker authenticates the socket peer using the OS. Already locked via ctrlc.
+nix = { version = "0.31", default-features = false, features = ["socket", "user"] }
+
 [lints]
 workspace = true

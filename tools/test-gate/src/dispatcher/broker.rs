@@ -17,6 +17,30 @@ const POLL: Duration = Duration::from_secs(1);
 const MAX_CLIENTS: usize = 64;
 const STALE: Duration = Duration::from_secs(4);
 
+// Never trust a client to decide whether it may run during keyboard use.
+// Login names come from the peer's effective uid, independent of the client's
+// environment, arguments, working directory and requested service class.
+#[cfg(any(test, target_os = "macos"))]
+fn terminal_class(name: &str) -> Class {
+    match name {
+        "beamcraft-agent" | "_beamcraftdispatch" | "" => Class::Idle,
+        _ => Class::Terminal,
+    }
+}
+
+fn peer_class(_channel: &UnixStream) -> Result<Class> {
+    #[cfg(target_os = "macos")]
+    {
+        let (uid, _) = nix::unistd::getpeereid(_channel)?;
+        let peer = nix::unistd::User::from_uid(uid)?.ok_or("unknown dispatcher client")?;
+        Ok(terminal_class(&peer.name))
+    }
+    // The service only runs on macOS. Other Unix systems exercise the
+    // protocol and process supervisor with simulated sensors in tests.
+    #[cfg(not(target_os = "macos"))]
+    Ok(Class::Terminal)
+}
+
 #[derive(Clone, Copy, Default)]
 struct Health {
     // All readings default to closed, including the first probe after boot.
@@ -108,7 +132,7 @@ impl Broker {
                 )?;
                 return Ok(());
             }
-            b"T" => Class::Terminal,
+            b"T" => peer_class(&channel)?,
             b"I" => Class::Idle,
             _ => return fail("invalid dispatcher request"),
         };

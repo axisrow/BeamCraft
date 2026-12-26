@@ -65,7 +65,8 @@ impl Job {
     }
 
     fn current(&self, pr: &Value) -> bool {
-        pr.get("state").is_some_and(|s| s == "open")
+        pr.get("number").and_then(Value::as_u64) == Some(self.pr)
+            && pr.get("state").is_some_and(|s| s == "open")
             && pr.pointer("/head/sha").and_then(Value::as_str) == Some(&self.head)
             && pr.pointer("/base/sha").and_then(Value::as_str) == Some(&self.base)
     }
@@ -81,23 +82,24 @@ impl Job {
                     .pointer("/pull_requests/0/base/sha")
                     .and_then(Value::as_str)
                     == Some(&self.base)
-                && matches!(
-                    other.get("conclusion").and_then(Value::as_str),
-                    Some("success" | "failure")
-                )
+                && (other.get("status").and_then(Value::as_str) == Some("in_progress")
+                    || matches!(
+                        other.get("conclusion").and_then(Value::as_str),
+                        Some("success" | "failure" | "timed_out")
+                    ))
         })
     }
 }
 
 // GitHub returns newest runs first. Do not look past a cancelled, failed,
 // successful or started run for another queued instance of the same PR.
-fn oldest(data: &Value, state: &Path) -> Result<Option<Job>> {
+fn candidates(data: &Value, state: &Path) -> Result<Vec<Job>> {
     let runs = data
         .get("workflow_runs")
         .and_then(Value::as_array)
         .ok_or("missing run list")?;
     let mut seen = BTreeSet::new();
-    let mut next = None;
+    let mut queue = Vec::new();
     for run in runs {
         let Some(pr) = run
             .pointer("/pull_requests/0/number")
@@ -110,10 +112,10 @@ fn oldest(data: &Value, state: &Path) -> Result<Option<Job>> {
             && !job.already_checked(runs)
             && !state.join(job.key()).try_exists()?
         {
-            next = Some(job);
+            queue.push(job);
         }
     }
-    Ok(next)
+    Ok(queue)
 }
 
 // A transient outage permits a previously observed job. A revoked credential,
@@ -181,20 +183,32 @@ fn observe(layout: &Layout, state: &Path, cached: Option<&Cached>) -> Result<Obs
     else {
         return Ok(Observation::Offline);
     };
-    let Some(job) = oldest(&data, state)? else {
-        return Ok(Observation::Live(None));
-    };
-    // The run list alone can still refer to a recently closed or stale PR.
-    // Only a live, open PR is eligible for a later disconnected handoff.
-    let Some(pr) = api(layout, &format!("pulls/{}", job.pr))? else {
-        return Ok(if cached.is_some_and(|earlier| earlier.job == job) {
-            Observation::Offline
-        } else {
-            // The run list has already superseded the old cached candidate.
-            Observation::Live(None)
-        });
-    };
-    Ok(Observation::Live(job.current(&pr).then_some(job)))
+    select(candidates(&data, state)?, cached, |number| {
+        api(layout, &format!("pulls/{number}"))
+    })
+}
+
+fn select(
+    queue: Vec<Job>,
+    cached: Option<&Cached>,
+    mut pull: impl FnMut(u64) -> Result<Option<Value>>,
+) -> Result<Observation> {
+    // A closed PR can still appear in the run list. Walk oldest first so
+    // a stale entry cannot indefinitely block a different eligible request.
+    for job in queue.into_iter().rev() {
+        let Some(pr) = pull(job.pr)? else {
+            return Ok(if cached.is_some_and(|earlier| earlier.job == job) {
+                Observation::Offline
+            } else {
+                // The run list has already superseded the old cached candidate.
+                Observation::Live(None)
+            });
+        };
+        if job.current(&pr) {
+            return Ok(Observation::Live(Some(job)));
+        }
+    }
+    Ok(Observation::Live(None))
 }
 
 #[derive(Serialize, Deserialize)]

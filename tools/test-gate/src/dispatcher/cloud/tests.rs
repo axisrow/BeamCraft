@@ -78,26 +78,52 @@ fn fallback_needs_the_exact_unstarted_run_and_a_current_open_pr() {
 }
 
 #[test]
+fn closed_and_obsolete_prs_do_not_starve_the_next_cloud_request() {
+    let root = std::env::temp_dir().join(format!("gate-live-{}", std::process::id()));
+    let data = json!({"workflow_runs":[run(12,7),run(11,6),run(10,5)]});
+    let mut visited = Vec::new();
+    let found = select(candidates(&data, &root).unwrap(), None, |number| {
+        visited.push(number);
+        let mut pr = run(0, number)["pull_requests"][0].clone();
+        pr["state"] = json!(if number == 5 { "closed" } else { "open" });
+        if number == 6 {
+            pr["head"]["sha"] = json!("c".repeat(40));
+        }
+        Ok(Some(pr))
+    })
+    .unwrap();
+    assert_eq!(visited, [5, 6, 7]);
+    assert!(matches!(found, Observation::Live(Some(job)) if job.pr == 7));
+}
+
+#[test]
 fn latest_state_supersedes_stale_queued_work_and_a_local_attempt_is_unique() {
     let root = std::env::temp_dir().join(format!("beamcraft-fallback-{}", std::process::id()));
     fs::create_dir(&root).unwrap();
     let mut failed = run(10, 4);
     failed["status"] = json!("completed");
     failed["conclusion"] = json!("failure");
-    for conclusion in ["success", "failure"] {
+    for conclusion in ["success", "failure", "timed_out"] {
         let mut old = failed.clone();
         old["conclusion"] = json!(conclusion);
         assert!(
-            oldest(&json!({"workflow_runs":[run(11,4),old]}), &root)
+            candidates(&json!({"workflow_runs":[run(11,4),old]}), &root)
                 .unwrap()
-                .is_none()
+                .is_empty()
         );
     }
+    let mut running = run(7, 4);
+    running["status"] = json!("in_progress");
+    assert!(
+        candidates(&json!({"workflow_runs":[run(11,4),running]}), &root)
+            .unwrap()
+            .is_empty()
+    );
     let runs = json!({"workflow_runs":[failed, run(9,8),run(8,3),run(7,4)]});
-    let next = oldest(&runs, &root).unwrap().unwrap();
+    let next = candidates(&runs, &root).unwrap().pop().unwrap();
     assert_eq!(next.pr, 3);
     fs::create_dir(root.join(next.key())).unwrap();
-    assert!(oldest(&runs, &root).unwrap().is_none());
+    assert!(candidates(&runs, &root).unwrap().is_empty());
     let layout = Layout::new(&root);
     assert_eq!(
         outcome(&layout, &root, &next, "", INCOMPLETE).unwrap(),
