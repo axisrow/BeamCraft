@@ -7,8 +7,10 @@ name: Recorded gate
 # dispatch it, what the gated head must contain, and how the receipt travels. In short:
 #
 # - Dispatch it with the number of an open PR: that PR's head is gated and, only after the gate
-#   passes, the receipt is published into the PR description. CI then needs one dispatch of
-#   ci.yml with the same pr_number; a receipt published after the push is not found by a rerun.
+#   passes, the receipt is published into the PR description. The CI run that the push started
+#   fails meanwhile at its two-minute wait for a receipt. Once the receipt is published, rerun
+#   that run's failed jobs (gh run rerun ID --failed): a later attempt reads the live
+#   description. A dispatched ci.yml run is not attached to the PR and does not turn it green.
 # - A pull request that changes this file gates its own head the same way, so the workflow
 #   proves itself before it lands and after any later edit. No other pull request runs it.
 # - A red run publishes nothing and keeps its logs and JUnit evidence as an artifact.
