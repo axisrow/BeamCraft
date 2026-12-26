@@ -9,6 +9,7 @@ cd "$tmp"
 mkdir -p bin repo/sub
 export RUNNER_TEMP=$tmp GITHUB_OUTPUT=$tmp/outputs GITHUB_ENV=$tmp/env GITHUB_STEP_SUMMARY=$tmp/summary
 export GITHUB_RUN_ID=99 GITHUB_RUN_ATTEMPT=1 GITHUB_REPOSITORY=test/repo RUNNER_OS=Linux RUNNER_ARCH=X64 PR=42
+export ImageVersion=20261224.1
 export PATH="$tmp/bin:$PATH"
 cat > bin/gh <<'SH'
 #!/bin/bash
@@ -74,6 +75,7 @@ miss
 supply cancelled
 miss
 supply success
+ImageVersion='' miss
 BAD_KEY=1 miss
 INVALID=1 miss
 GH_TOKEN=fake bash "$script" reuse

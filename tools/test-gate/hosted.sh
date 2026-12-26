@@ -33,6 +33,8 @@ identity() {
 
 reuse() {
     # Never look behind a failure, cancellation or partial rerun for an older PASS.
+    # An absent image version cannot certify the same host environment.
+    [[ -n ${ImageVersion:-} ]] || return 0
     local source id attempt candidate head
     head=$(git rev-parse HEAD)
     source=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=pull_request&head_sha=$head&per_page=50" |
