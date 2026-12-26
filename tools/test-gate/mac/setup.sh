@@ -51,6 +51,18 @@ load_service() {
     fi
 }
 
+wait_for_dispatch() {
+    # launchctl can return while the new broker is still replacing the old
+    # socket. Require a reply before installing the poller or returning success.
+    local attempt
+    for ((attempt=0; attempt<10; attempt++)); do
+        if "$base/beamcraft-test-gate" mac-dispatch status >/dev/null 2>&1; then return 0; fi
+        sleep 1
+    done
+    echo "The dispatcher did not answer. Check launchctl print system/$label.dispatch" >&2
+    return 1
+}
+
 provision() {
     if ! dscl . -read "/Groups/$group" >/dev/null 2>&1; then
         dseditgroup -o create "$group"
@@ -114,12 +126,14 @@ case "$action" in
         install -m 644 "$repo/.config/ci-ignored.txt" "$base/ci-ignored.txt"
         load_service dispatch
         touch "$base/enabled"
+        wait_for_dispatch
         if [[ -f /Library/LaunchDaemons/$label.fallback.plist ]]; then load_service fallback; fi
         ;;
     enable-fallback)
         # The source contains a shut-down, scrubbed macOS guest with the worker
         # installed. Keep the read-only GitHub credential outside the image.
         [[ $# == 3 && -x $base/beamcraft-test-gate && -f $base/enabled && $(uname -m) == arm64 ]]
+        wait_for_dispatch
         [[ -f $3 && ! -L $3 && -r $3 && $(stat -f %Lp "$3") == [46]00 ]]
         codesign --verify --strict "$build/boot-vm"
         for file in Disk.img AuxiliaryStorage HardwareModel MachineIdentifier; do
