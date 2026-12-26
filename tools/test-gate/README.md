@@ -314,9 +314,10 @@ A run without JUnit evidence, one that is incomplete, timed out, killed, failing
 one of another profile end the command with `comparison skipped` and a non-zero exit: an
 incomplete run is never a fast one.
 
-- **The wall is demand over busy slots.** With N jobs the tests stage takes about the summed
-  test time divided by N. A wall that moved therefore means the demand moved, in the common
-  tests or through new and removed ones, and the command separates the three.
+- **Read the stage time alongside the individual timings.** The command separates the
+  common, added and removed tests. Summed case durations divided by the slot count only
+  approximate elapsed time when each case occupies one slot. A test running multiple
+  workers can reserve several slots and still have just one duration in JUnit.
 - **One run is worth little.** Gates of one and the same tree differ by 27 % or more in their
   tests stage, once by 2.15× ([issue #888](https://github.com/axisrow/BeamCraft/issues/888)).
   A single-run wall is read against a ±30 % noise floor, and a same-tree difference is noise.
@@ -351,9 +352,8 @@ conformance fixtures; it can only add a refusal, never mask a real probe.
 
 ## Load on a shared machine
 
-A full gate saturates a desktop for a few minutes. Two runner settings keep an interactive
-session responsive while the gate keeps every core; neither changes what a gate verifies, and
-no budget moves.
+A full gate can saturate a desktop for several minutes. Scheduling controls leave room
+for foreground work while preserving all tests and execution budgets.
 
 - **Children run below interactive work.** Every command the runner starts (format, Clippy,
   nextest, doctests, docs) and everything those commands start inherits it: on macOS the child
@@ -382,6 +382,16 @@ no budget moves.
   positive integer; a mistyped ceiling stops the gate before it builds anything instead of
   silently lifting it. The report records the ceiling as `max_jobs` when it is set and omits
   the field when it is not, so the receipt of an uncapped gate is unchanged.
+- **Nextest accounts for concurrent CLI workers.** The
+  [thread overrides](../../.config/nextest.toml) reserve two to four slots for cases
+  that can run several commands together, including cases with a coordinator and two
+  clients. The concurrent writes in each case still run together. In five alternating
+  pairs on Linux at `61d3f786`, the same 64 CLI cases at `-j 6` peaked at 13–14
+  live CLI processes with one slot per case and six with the overrides. Median elapsed
+  time went from 104.9 to 108.1 seconds. These are measurements of those cases only.
+  Plain libtest does not read nextest configuration. In three pairs on the same
+  `writer_acceptance` binary, six libtest threads peaked at 13 CLI processes and two
+  threads peaked at six. The [managed Mac client](mac/README.md) caps them separately.
 
 The ceiling trades wall time for headroom, and a capped run must still meet the same fixed
 budgets. Replaying the per-test times of one full local run (3,335 tests, 225 s with ten

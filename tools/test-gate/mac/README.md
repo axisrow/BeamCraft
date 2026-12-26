@@ -7,8 +7,8 @@ cloud review. Use trusted code for every installation step.
 ## Measure first
 
 Follow [Comparing full runs](../README.md#comparing-full-runs) on the 10-core, 24 GiB
-Mac with the dispatcher off and identical limits of two compiler jobs and six test
-threads. Run the two series separately. Keep Activity Monitor open. Compare foreground
+Mac with the dispatcher off and identical limits of two compiler jobs and six nextest
+slots. Run the two series separately. Keep Activity Monitor open. Compare foreground
 responsiveness with the wake-up delays, pressure levels, swap and compressor peaks and
 active times saved for each trial. Repeat on the managed setup before rollout.
 The target is a warm median of 300 seconds, all baseline tests, zero new ignores, zero
@@ -65,9 +65,12 @@ time through a local group socket. It identifies the connecting user with the ma
 even when requesting terminal privileges. No client command or PID goes to the broker.
 A kernel file lock protects a surviving build during service restart. Each client launches
 its own work at utility QoS. Native builds get up to two compiler jobs.
-Tests get up to six threads, leaving four logical cores for other work
-on the reference Mac. A smaller requested ceiling is preserved. Even four test threads
-left little margin in the [original Mac measurements](../README.md#load-on-a-shared-machine).
+Nextest gets up to six slots. [Tests that start concurrent CLI workers](../README.md#load-on-a-shared-machine)
+reserve multiple slots. Plain `cargo test` uses libtest, which has no such weights,
+so it gets up to two test threads. These limits leave headroom on the reference Mac.
+They cannot bound the number of threads a single test or a linker creates internally.
+Smaller positive environment limits are preserved. For a full gate the dispatcher also
+applies a lower `NEXTEST_TEST_THREADS` to the gate's explicit `-j` argument.
 Interactive programs keep their standard input and settings. Managed builds and tests
 have private settings. Test artifacts default to no debug symbols and retain debug
 assertions and overflow checks. Each account keeps its own tools, caches and credentials.
@@ -152,7 +155,8 @@ sudo install -o root -g wheel -m 755 tools/test-gate/mac/guest.sh /usr/local/lib
 sudo install -o root -g wheel -m 644 tools/test-gate/mac/guest.plist /Library/LaunchDaemons/com.github.axisrow.beamcraft.guest.plist
 ```
 
-3. Ensure `~/source` and `~/evidence` are absent. Shut the scrubbed guest down fully.
+3. Ensure `~/source` and `~/evidence` are absent. Verify that the guest can boot to the
+   worker without an interactive login or unlock. Shut the scrubbed guest down fully.
    Use the bundle containing `Disk.img`, `AuxiliaryStorage`, `HardwareModel` and
    `MachineIdentifier`. On the host, prepare a private mode-600 file containing one
    `Authorization: Bearer TOKEN` header. Use a dedicated read-only GitHub credential
@@ -166,8 +170,8 @@ bash tools/test-gate/mac/setup.sh status
 ```
 
 Each job gets a 4-vCPU, 8-GiB VM, a disposable APFS clone, a read-only input directory
-and a private output directory. The guest runs at most two compiler jobs and four test
-threads. Networking is off. Checkout and execution of PR code happen inside the guest.
+and a private output directory. The guest runs at most two compiler jobs and four nextest
+slots. Networking is off. Checkout and execution of PR code happen inside the guest.
 Missing offline dependencies require a refreshed trusted template.
 Drain existing work and repeat `enable-fallback` to replace the template or credential.
 Results are stored by head and base under
