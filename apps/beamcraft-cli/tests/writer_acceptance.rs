@@ -620,6 +620,10 @@ fn seed(shared: &StoreFixture) -> Seed {
         "elements.json",
         br#"{"elements":[{"kind":"plate","id":"019a7bf0-0000-7000-8000-000000000a21","name":"Cleat","width_mm":100,"length_mm":100,"thickness_mm":10,"translation_mm":[7000,5000,0]}]}"#,
     );
+    file(
+        "hole.json",
+        br#"{"elements":[{"kind":"hole","element":"019a7bf0-0000-7000-8000-000000000103","hole":{"round":{"centre_mm":[230,230],"diameter_mm":40}}}]}"#,
+    );
     file("root.txt", b"#usda 1.0\n# root\n");
     file("derived.txt", b"#usda 1.0\n# derived\n");
 
@@ -1556,6 +1560,10 @@ const BREACHES: &[Breach] = &[
         &["TASK_MODEL_MISMATCH:103.bim:attr:paint"]),
     b("attribute-clear", Omission, "attribute-clear --element {base} --name paint",
         &["TASK_MODEL_MISMATCH:103.bim:attr:paint"]),
+    // A hole through the base plate where the ribs' corners sit, as an entry of a document:
+    // neither corner can be decided any more, and the reply of the import says so.
+    b("import-elements", WrongValue, "import-elements --file {seed}/hole.json --store {store}",
+        &["CORNER_NOT_CUT:105:unknown", "CORNER_NOT_CUT:106:unknown"]),
 ];
 
 /// The rooted writers with no breach, and why: what each writes that nothing the approved
