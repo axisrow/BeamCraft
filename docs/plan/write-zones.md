@@ -37,29 +37,38 @@ map yet (see "What reads the map").
 | platform | `crates/engine`, `crates/host`, `crates/session`, `crates/ifc` | one per crate |
 | store format | `crates/layer-engine` | one |
 | steel | `crates/steel/src/{model,kernel,engine,layer}/` | one per sub-layer |
-| commands | `crates/commands/src/<domain>` | one per domain |
+| commands | `crates/commands/src/<domain>*` | one per domain |
 | cli | `apps/beamcraft-cli/src/<domain>*`, `apps/beamcraft-cli/src/help/<domain>.rs`, `apps/beamcraft-cli/tests/<domain>*` | one per domain |
-| ui | `apps/beamcraft-ui/src/<domain>*`, `apps/beamcraft-ui/src/app/<panel>.rs`, `apps/beamcraft-ui/tests/<area>.rs` | one per module |
+| ui | `apps/beamcraft-ui/src/<domain>*`, `apps/beamcraft-ui/src/app.rs`, `apps/beamcraft-ui/src/app/<panel>.rs`, `apps/beamcraft-ui/tests/<area>.rs` | one per module |
 | environments | `environments/<region>/`, `apps/beamcraft-cli/tests/<region>_*.rs`, `docs/design/<region>-*.md` | one per region |
 | worker protocol | `crates/commands/src/worker*`; `apps/beamcraft-cli/src/{report,command_context,session_cmd,script_cmd,view,view_export,view_screenshot}.rs`; `apps/beamcraft-ui/src/command.rs` | one |
 | gate and CI | `tools/test-gate`, `tools/*.sh`, `.github/workflows/` | one |
 | contracts and notes | `docs/contracts/<id>*.md`, `docs/design/<task>.md` | one per document |
-| registries | `registry.rs`, `apps/beamcraft-cli/COMMANDS.md`, `ATTRIBUTION.md`, the `mod` lists, `Cargo.lock` | append only |
+| registries | `registry.rs`, `apps/beamcraft-cli/COMMANDS.md`, `ATTRIBUTION.md`, the module lists, `Cargo.lock` | append only |
 
 A writer is an open pull request that changes a path of the zone. A word in angle brackets
 stands for one path segment: a domain, a panel, an area of the UI tests, a region, the ID of a
-contract, the ID of a task. A star after it allows a suffix, as `drawing_cmd.rs` starts with
-`drawing`. A region is a directory of `environments/`; a test name writes its hyphens as
-underscores.
+contract, the ID of a task. A star after it names every entry of that directory, whatever its
+name and whether it is a file or a directory. A kind-named entry is a hub of rule 2: it counts
+as one and has one writer until it is split. A region is a directory of `environments/`; a test
+name writes its hyphens as underscores.
+
+The module lists of the last row are the files that only list their modules, one line per file:
+the `lib.rs` of a crate without code of its own (`crates/commands/src/lib.rs`), the `mod.rs` of
+a split module (`crates/steel/src/engine/mod.rs`) and the root file of a test binary
+(`apps/beamcraft-cli/tests/cli.rs`) with its one guard test. A file that carries code after its
+list is not one of them: `apps/beamcraft-ui/src/app.rs` lists the panels and belongs to `ui`.
 
 Where two rows name one path, the narrower row wins: the worker protocol and the registries
-over `commands`, `cli` and `ui`, and `environments` over `cli` and `contracts and notes`. A path
-that no row names belongs to no zone and is written by one pull request at a time. Among them:
-the manifests and lint settings of the workspace, the root documents, `docs/README.md`,
+over every other row, and `environments` over `cli` and `contracts and notes`. A path that no
+row names belongs to no zone and is written by one pull request at a time. Among them: the
+manifests and lint settings of the workspace, the root documents, `docs/README.md`,
 `docs/architecture.md`, `docs/development.md`, this directory, the evidence documents under
 `docs/`, the assets, the licences, the packaging, `.github/` outside its workflows, the fixture
-data and tools, `apps/boundaries`, `apps/beamcraft-usd-worker`, and what a crate or an app
-shares as a whole (its manifest, its README, its `tests/`).
+data and tools, `skills/`, `apps/boundaries`, `apps/beamcraft-usd-worker`, and what the rows of
+`steel`, `commands`, `cli` and `ui` leave out of those four trees: their manifest, licence and
+README, the examples and `tests/` of `crates/steel`, `apps/beamcraft-ui/build.rs` and
+`apps/beamcraft-ui/tests/support/`.
 
 ## What reads the map
 
