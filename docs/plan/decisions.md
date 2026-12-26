@@ -4,6 +4,39 @@ Decisions that shape the plan, newest first. Each names its date and, where one 
 document that records it in detail. A later decision overrides an earlier one where they differ.
 Open questions are at the end.
 
+## 2026-12-26
+
+- **No bound of one authored batch moves in the fork; the contract goes upstream.** Owner
+  decision on the two bounds of the layer engine that hold a document of `import-elements` under
+  the 512 elements of the footprint ([#854](https://github.com/axisrow/BeamCraft/issues/854),
+  slice 3): its observed footprint of one batch, 4,096 entries, where a plate costs 10 and a
+  plate of a body of its own 12 while `Footprint::for_create` declares 8, and its 1 MiB of
+  authored change, which holes and bolt groups spend faster than plates. The
+  [decision as the thread of #854 records
+  it](https://github.com/axisrow/BeamCraft/issues/854#issuecomment-8081119142): "No bound moves
+  in the fork; both stay as they are. The slice closes against the documented bound, and the
+  contract is handed to upstream". The measurements and the questions for the maintainer, which
+  bound should govern one batch, what a created plate should cost, and whether the byte bound
+  should follow the footprint, are in
+  [Apibim-com/BeamCraft#973](https://github.com/Apibim-com/BeamCraft/issues/973); the thread of
+  [#865](https://github.com/axisrow/BeamCraft/issues/865#issuecomment-8081119830) records the
+  same decision for wall 3. The bounds as they hold are in
+  [`issue-854-import-elements.md`](../design/issue-854-import-elements.md).
+
+## 2026-12-25
+
+- **The footprint cap of one revision stays: a document of `import-elements` creates at most 512
+  elements.** Owner decision on the question of the plan of slice 3 of
+  [#854](https://github.com/axisrow/BeamCraft/issues/854): the acceptance asked for 1,000 elements
+  in one revision, and the standing cap of F04 admits 512 plates (4,096 entries, 8 for a created
+  element), or 409 to 512 bolt groups or welds. The
+  [question](https://github.com/axisrow/BeamCraft/issues/854#issuecomment-8044098962) put two
+  roads, the cap, or a lift of the cap for bulk imports, which is a change to the F04 section 8
+  contract. The [answer](https://github.com/axisrow/BeamCraft/issues/854#issuecomment-8057946545)
+  was: "the cap stays, variant (a). One document creates at most 512 elements." A larger document
+  is refused as a whole before any work, with the bound named. See
+  [`issue-854-import-elements.md`](../design/issue-854-import-elements.md).
+
 ## 2026-12-24
 
 - **A journal intent lists only the blobs its accepted base does not already protect.** Owner
