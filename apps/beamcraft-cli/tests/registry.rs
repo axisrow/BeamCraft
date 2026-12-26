@@ -247,6 +247,39 @@ fn the_listing_carries_access_and_parameters() {
     assert_eq!(group, 3);
 }
 
+#[test]
+fn the_paging_and_layer_options_are_listed() {
+    // Issue 921: the paging of PR 815 brought `--offset` and `--limit` to the `assemblies` and
+    // `levels` adapters and D07 brought `--layer` to `edit-drafting`; the family help printed
+    // all three, but no registry row was added, so `commands` and `COMMANDS.md` were silent
+    // about options the binary takes.
+    let (code, out) = run(&["commands"]);
+    assert_eq!(code, Some(0));
+    let listed = commands_of(&out);
+    for (name, options) in [
+        ("assemblies", &["--offset", "--limit"][..]),
+        ("levels", &["--offset", "--limit"][..]),
+        ("edit-drafting", &["--layer"][..]),
+    ] {
+        let entry = listed
+            .iter()
+            .find(|c| field(c, "name").string() == Ok(name))
+            .unwrap_or_else(|| panic!("{name} is listed"));
+        let listed_options: Vec<&str> = field(entry, "parameters")
+            .array()
+            .expect("parameters")
+            .iter()
+            .map(|p| field(p, "name").string().expect("param name"))
+            .collect();
+        for option in options {
+            assert!(
+                listed_options.contains(option),
+                "{name} takes {option} but lists {listed_options:?}"
+            );
+        }
+    }
+}
+
 /// Runs `beamcraft ARGS` in an empty scratch directory with the user configuration redirected
 /// into it, so a probe can neither create files in the checkout nor touch the real settings.
 fn probe(args: &[&str]) -> String {
