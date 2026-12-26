@@ -114,7 +114,7 @@ The optional poller serves `axisrow/BeamCraft`. It never registers the Mac as a 
 runner. Only a queued first attempt of the fork's own open PR in `ci.yml` is eligible.
 The poller stores the exact head/base and stages a public Git bundle from a bare mirror.
 It waits for 15 minutes of observed cloud queue time, or a GitHub outage with a previously
-observed, staged request less than an hour old. It needs the idle slot even to fetch
+staged request last confirmed less than an hour ago. It needs the idle slot even to fetch
 source. A missing snapshot during an outage waits for connectivity. Cloud ownership is
 checked again at admission and polled during execution. When GitHub starts or supersedes
 the run the diagnostic stops. A network partition can hide a cloud start. The local
