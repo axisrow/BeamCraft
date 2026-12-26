@@ -1,6 +1,10 @@
 # Manifest of the reproducibility kit: the store sweep of issue 850 (2026-12-26)
 
-Staged and normalised, not published. The copies here carry personal paths and session identifiers replaced; nothing else was changed, shortened or removed. Proposed place in the repository: `docs/store-sweep-evidence-2026-12-26/` (the report as `README.md`), by the precedent of `docs/visual-bug-evidence-2026-11-04/`.
+**What the tree holds.** This directory tracks three files: `README.md`, the report of the sweep as it was delivered on 2026-12-26, and this manifest with `MANIFEST.json`. The other 77 files of the kit (57 logs, 19 scripts, the screenshot) are not in the tree, by the owner's decision of 2026-12-26: the logs alone are 2,138 lines and the scripts 1,644, more than a pull request reviews, and 15 scripts are Python. They are kept in one archive that belongs with [issue 850](https://github.com/axisrow/BeamCraft/issues/850); when this manifest was written, that archive was not published there yet, so the listing further down is the only public record of them. `README.md` and `MANIFEST.json` are byte-identical to the entries of the archive. This file differs from the archive's copy (SHA-256 `eec4356c0cb08e9cd7987285e0607a0e1ad03a3a646a588de4edd1edcff6311b`) in this paragraph and in Exclusions only: every table and listing below is the same.
+
+The report keeps the wording of the day it was written ("no repository file changed, no PR", and its own Files section) because its SHA-256 is pinned here and in `MANIFEST.json`. Its script list names 17 of the 19 scripts; `layerblob.py` and `usdprims.py` are listed below only.
+
+**How the kit was staged.** The copies of the kit carry personal paths and session identifiers replaced; nothing else was changed, shortened or removed. The paths in the listings are those of the kit's layout, under this directory, by the precedent of `docs/visual-bug-evidence-2026-11-04/`.
 
 | Kind | Files | Bytes | Lines |
 |---|---|---|---|
@@ -31,8 +35,10 @@ Of the scripts, 15 are Python (1,528 lines) and 4 are shell (116 lines). The rep
 
 ## Exclusions
 
+- The whole kit but the report: the 57 logs, the 19 scripts and the screenshot (77 files) are not tracked. Their names, sizes, line counts and SHA-256 are listed below; the files themselves are in the archive of issue 850.
+- The 15 Python scripts could not be tracked in any case: `.github/workflows/no-python.yml` fails any pull request that tracks a `.py` file ("New Python is an owner decision only").
 - The orchestrator's own files of the artifact directory (`.versions/`, 84 files, and three `report-*.md` notes) are not part of the kit.
-- The 15 Python scripts: `.github/workflows/no-python.yml` fails any pull request that tracks a `.py` file ("New Python is an owner decision only"). They stay out of the repository unless the owner decides otherwise; their names, line counts and SHA-256 are listed below as staged.
+- The stores, the exported views and the five IFC files were never part of the kit (see the Files section of the report).
 
 ## SHA-256 of the staged files
 
