@@ -234,9 +234,10 @@ where no two members touch or share bounds: 0.7 s of 3.2 s at 1,000 elements, 2.
 2,500, 5.5 to 7.3 s of 18 to 21 s at 5,000 to 5,100. It grows with the pairs whose bounds
 overlap, each of which runs a kernel contact verdict: on the store of 2026-12-19, where many
 did, it was 23.8 s of the 26 s at 1,000 elements. Since #877 the verdicts run on a thread pool:
-131.9 s against 558.7 s on a store where every pair overlaps. An incremental summary, a spatial
-index over the bounds or a summary the client asks for wait for the owner's decision (the
-slice-3 options of issue 865). `BEAMCRAFT_CHECKS_SUMMARY=off` omits the summary.
+on a piled store of 200 bodies, where every pair overlaps, a write with its summary took
+131.9 s against 558.7 s (#877). An incremental summary, a spatial index over the bounds or a
+summary the client asks for wait for the owner's decision (the slice-3 options of issue 865).
+`BEAMCRAFT_CHECKS_SUMMARY=off` omits the summary.
 
 **The reads stop at the reply budget, and each one loads the whole store first**: a page of 20
 elements takes 4.2 to 4.4 s at 5,000 to 5,100 elements. Measured on 2026-12-26:
@@ -283,12 +284,14 @@ grid. The last row of the table is of 2026-12-26.
 | hall | 657 members in 23 revisions | the script of the hall replica of 2026-12-17 |
 | plain members (2026-12-26) | 100 to 5,100 | five IPE200 members of S235J0, 3,000 mm long, at x = 0, 10000, 20000, 30000 and 40000, then 12 `array-linear` of the five sources: `--count` 19 to 100, `--spacing 6000`, `--direction 0,cos ψ,sin ψ` with ψ = 10° × k for k = 0 to 11, so the rays of one source stay apart and no two members touch. A copy is 3.4 KB. A snapshot was taken at 100, 500, 1,000, 2,500, 5,000 and 5,100 elements; the stores of 3,000, 3,500 and 4,000 elements for the reads were grown from the 2,500 one the same way |
 
-A cut copies the store without the revision records after a sequence. Every row is the median
-of alternating runs of the two binaries on fresh copies, after one warm-up each; in every run
-the reply bytes and the manifest of the resulting head had to agree between the binaries.
-"Checks summary off" is `BEAMCRAFT_CHECKS_SUMMARY=off`. Machine: an M5 with 24 GiB shared
-with other sessions; `dist` is the profile of the tables, `release` the one a local build and
-the issue use.
+A cut copies the store without the revision records after a sequence. The rows of 2026-12-19
+are the medians of alternating runs of the two binaries on fresh copies, after one warm-up each;
+in every run the reply bytes and the manifest of the resulting head had to agree between the
+binaries. The row of 2026-12-26 and the table of that date follow their own section: one `dist`
+build, medians of three or two, one run for the rest.
+"Checks summary off" is `BEAMCRAFT_CHECKS_SUMMARY=off`. The machine of 2026-12-19 was an M5 with
+24 GiB shared with other sessions; `dist` is the profile of the tables, `release` the one a local
+build and the issue use.
 
 ```sh
 cargo build --locked --profile dist -p beamcraft-cli
