@@ -12,7 +12,7 @@ use crate::measure::measure_with_cancel;
 use crate::spatial::Aabb;
 use crate::topology::analyze_with_tolerance;
 use crate::trimesh::TriMesh;
-use crate::verdict::ShellStatus;
+use crate::verdict::{ShellStatus, Uncertainty};
 use beamcraft_geom::tolerance::Tolerance;
 use beamcraft_model::digest::{ContentDigest, Sha256};
 
@@ -323,9 +323,17 @@ pub fn seal(
         .map_err(|e| OpFailure::from_mesh(e, OpField::Mesh))?;
     match analysis.status() {
         ShellStatus::Certified => {}
-        ShellStatus::Uncertain(_) => {
+        ShellStatus::Uncertain(reason) => {
+            // F06 §2 keeps numeric uncertainty in the kernel. Preserve the budget
+            // origin so the command can distinguish capacity from other uncertainty.
+            let field = match reason {
+                Uncertainty::PairBudget
+                | Uncertainty::IndexBudget
+                | Uncertainty::PredicateBudget => OpField::Limits,
+                Uncertainty::NumericRange | Uncertainty::Containment => OpField::Mesh,
+            };
             return Err(OpFailure::numeric(
-                OpField::Mesh,
+                field,
                 OpDefect::ResultUncertain,
                 Stage::Checks,
             ));
