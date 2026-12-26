@@ -383,11 +383,12 @@ pub fn zone(path: &str) -> Option<&'static str> {
 }
 
 /// Whether one pattern of the map names `path`, by the legend of the note. A word in angle
-/// brackets is one path segment; a word between braces stands for each of its alternatives.
-/// A pattern that ends in a slash names what lies below its directory, and one that ends in a
-/// star the entry of its directory and what lies below it; any other star stays inside its
-/// segment. A pattern with neither names a file, or a directory with what lies below it, and
-/// one without a slash is a file name at any level.
+/// brackets is one path segment, and a word between braces stands for each of its
+/// alternatives. A pattern without a slash is a file name at any level. One that ends in a
+/// slash names what lies below its directory, and one that ends in a star the entry of its
+/// directory and what lies below it. Any other pattern with a word in angle brackets or a
+/// star names one file, and its star stays inside that segment. A pattern with neither names
+/// a file, or a directory with what lies below it.
 fn names(pattern: &str, path: &str) -> bool {
     if let Some((head, rest)) = pattern.split_once('{') {
         return rest.split_once('}').is_some_and(|(words, tail)| {
@@ -450,8 +451,9 @@ fn matches(pattern: &str, text: &str) -> bool {
 
 /// Classify the complete base-to-head path set, not just the last commit.
 /// A console implementation needs a separate assertion about UI consumers.
-/// The worker protocol files come from the write-zone map (`zone`); the rest of this policy
-/// is the gate's own, and narrower than the map.
+/// The CLI worker protocol files come from the write-zone map (`zone`), which this policy
+/// asks about the CLI package only; the rest of the policy is the gate's own, and narrower
+/// than the map.
 pub fn selection<'a>(
     paths: impl IntoIterator<Item = &'a str>,
     assertion: Option<&str>,
@@ -686,6 +688,7 @@ mod zone_map {
             ("a/<word>", "a/", false),
             ("a/<word>.rs", "a/b.rs", true),
             ("a/<word>.rs", "a/b/mod.rs", false),
+            ("a/<word>.rs", "a/b.rs/c.rs", false),
             // A star that ends a pattern names the entry of the directory and what lies
             // below it.
             ("a/<word>*", "a/b", true),
