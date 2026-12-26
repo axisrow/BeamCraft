@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Command-line entry point for local checks, publication and CI execution.
 
-use beamcraft_test_gate::{Result, fail, git, github, local, process, queue, read, report::Scope};
+use beamcraft_test_gate::{
+    Result, fail, git, github, local, process, queue, read, report::Scope, timing,
+};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
@@ -12,6 +14,7 @@ beamcraft-test-gate queue [--wait|--list|--release]\n\
 beamcraft-test-gate publish --report PATH --pr NUMBER [--repo OWNER/NAME]\n\
 beamcraft-test-gate verify-pr --pr NUMBER [--repo OWNER/NAME]\n\
 beamcraft-test-gate mac-recheck [--dry-run|install|status|uninstall]\n\
+beamcraft-test-gate timing compare BASE CUR\n\
 beamcraft-test-gate ci-plan\n\
 beamcraft-test-gate ci-archive --output DIR [--scope full|cli|ui]\n\
 beamcraft-test-gate ci-test --archive PATH --partition I/N --output DIR\n\
@@ -41,6 +44,10 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             return fail("mac-recheck accepts only one action");
         }
         return beamcraft_test_gate::mac_recheck::run(&mode);
+    }
+    // The two runs are read where they are, inside a checkout or not.
+    if action == "timing" {
+        return timing::run(args);
     }
     let cwd = std::env::current_dir()?;
     let root = PathBuf::from(git(&cwd, &["rev-parse", "--show-toplevel"])?);

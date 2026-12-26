@@ -7,6 +7,7 @@ pub mod mac_recheck;
 pub mod process;
 pub mod queue;
 pub mod report;
+pub mod timing;
 
 use std::io::Read;
 use std::path::Path;
