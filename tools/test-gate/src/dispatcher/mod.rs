@@ -20,7 +20,10 @@ const INCOMPLETE: i32 = 75;
 // The 10-core reference Mac needs six test slots to leave execution-budget
 // headroom. There is still just one heavy command across the whole machine.
 const BUILDS: u32 = 2;
-const TESTS: u32 = 6;
+const NEXTEST: u32 = 6;
+// Plain cargo test has no per-case scheduling weights. Two libtest cases
+// can already run six real BeamCraft CLI processes between them.
+const LIBTEST: u32 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Class {
@@ -88,7 +91,9 @@ fn dispatch(layout: &Layout, args: &[OsString]) -> Result<i32> {
         (Some("cargo"), _) => {
             let cargo = args.get(1..).unwrap_or_default();
             if cargo.is_empty() || overrides_limit(cargo) {
-                return fail("managed Cargo accepts up to two build jobs and six test threads");
+                return fail(
+                    "managed Cargo accepts up to two build jobs, two libtest threads and six nextest slots",
+                );
             }
             let recheck = cargo.iter().any(|a| a == "mac-recheck")
                 && !cargo.iter().any(|a| {
@@ -138,8 +143,8 @@ fn overrides_limit(args: &[OsString]) -> bool {
         };
         let ceiling = match option {
             "--build-jobs" => BUILDS,
-            "--test-threads" => TESTS,
-            "-j" | "--jobs" if nextest => TESTS,
+            "--test-threads" | "-j" | "--jobs" if nextest => NEXTEST,
+            "--test-threads" => LIBTEST,
             "-j" | "--jobs" => BUILDS,
             "--config" => {
                 let config = inline
@@ -176,9 +181,12 @@ fn limited(name: &str, ceiling: u32) -> u32 {
 }
 
 fn terminal(layout: &Layout, class: Class, exe: &OsStr, args: &[OsString]) -> Result<i32> {
+    // The gate passes -j explicitly, which would otherwise override an
+    // operator's smaller NEXTEST_TEST_THREADS in an ordinary terminal.
+    let nextest = limited("NEXTEST_TEST_THREADS", NEXTEST);
     let gate = crate::local::max_jobs(std::env::var_os("BEAMCRAFT_GATE_MAX_JOBS").as_deref())?
-        .unwrap_or(TESTS)
-        .min(TESTS);
+        .unwrap_or(nextest)
+        .min(nextest);
     let mut lease = if args.first().is_some_and(|s| s == "mac-recheck")
         && args.get(1).is_some_and(|s| s == "--scheduled")
     {
@@ -230,13 +238,13 @@ fn terminal(layout: &Layout, class: Class, exe: &OsStr, args: &[OsString]) -> Re
             .env("CARGO_PROFILE_TEST_DEBUG_ASSERTIONS", "true")
             .env("CARGO_PROFILE_TEST_OVERFLOW_CHECKS", "true");
     }
-    for (name, limit) in [
-        ("CARGO_BUILD_JOBS", BUILDS),
+    for (name, count) in [
+        ("CARGO_BUILD_JOBS", limited("CARGO_BUILD_JOBS", BUILDS)),
         ("BEAMCRAFT_GATE_MAX_JOBS", gate),
-        ("RUST_TEST_THREADS", TESTS),
-        ("NEXTEST_TEST_THREADS", TESTS),
+        ("RUST_TEST_THREADS", limited("RUST_TEST_THREADS", LIBTEST)),
+        ("NEXTEST_TEST_THREADS", nextest),
     ] {
-        command.env(name, limited(name, limit).to_string());
+        command.env(name, count.to_string());
     }
     let result = supervise(&mut lease, command, interactive, || true);
     if !interactive {
@@ -326,7 +334,8 @@ mod tests {
         for good in [
             "+stable build -j 1",
             "test --jobs=2 -- --test-threads=1",
-            "test -- --test-threads 6",
+            "test -- --test-threads 2",
+            "nextest run --test-threads 6",
             "nextest run --build-jobs 2 -j6",
             "nextest run --jobs=5",
             "build --config net.offline=true",
@@ -339,7 +348,9 @@ mod tests {
             "check -qj8",
             "test -vvj 4",
             "test --jobs=-1",
+            "test -- --test-threads 3",
             "test -- --test-threads=12",
+            "nextest run --test-threads 7",
             "nextest run -j num-cpus",
             "nextest run -j7",
             "nextest run --build-jobs=3",
