@@ -248,10 +248,10 @@ Limits: the physical material carries no display appearance (a separate referenc
 later); definitions are not an F04 command, so publication is idempotent by content digest
 (`definition_exists`), and a given `--op-id` is the replay key of the definition (issue 854):
 under the same values it answers `definition_exists` again and under other values `OP_ID_REUSE`.
-Since #636 a definition's values may come from one library entry (`define-material --library FILE |
---environment FILE --designation GRADE`, as `define-profile` and `define-fastener` take theirs),
-and a grade of the project's environment is defined on first use; in-process layer engine as
-above. See the
+Since #636 a definition's values may come from one library entry
+(`define-material (--library FILE | --environment FILE) --designation GRADE`, as `define-profile`
+and `define-fastener` take theirs), and a grade of the project's environment is defined on first
+use; in-process layer engine as above. See the
 [design note](../../docs/design/p02-definitions.md).
 
 ## P03 straight member
