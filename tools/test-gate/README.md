@@ -132,6 +132,11 @@ A failed trial stops the series with its logs intact. A median over 300 seconds 
 as a missed performance target. The correctness verdict and all execution budgets remain
 independent of that target.
 
+Use [`timing compare`](#comparing-two-recorded-runs) on a pair of run directories to
+inspect individual stages and test names. For example, after checking both series,
+`"$gate" timing compare "$runs/before/1" "$runs/after/1"` explains the first pair.
+Use the five-run medians to assess the change.
+
 ## Publication and CI
 
 With the hosted pilot enabled, opening or updating a PR starts its full gate in CI.
