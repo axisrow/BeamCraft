@@ -51,6 +51,7 @@ others are authored. Nothing is written for:
   accepted revision holds, which could not tell two entries under one id apart. A hole names the
   part it goes into and creates nothing, so it does not count;
 - a document that creates more than 512 elements (below);
+- a document that exceeds the stage budget of one revision (below);
 - a document whose footprint passes the 4,096 entries of one revision while it is staged.
 
 A document whose every entry was refused answers as a rejection (`INVALID_ARGUMENT`) whose
@@ -66,6 +67,15 @@ The footprint of one revision holds 4,096 entries, and a created element costs 8
 writes), so one document creates at most 512 elements; a bigger one is refused before any work
 with the bound named. The bound is the F04 contract, kept by the owner's decision of
 2026-12-25. Holes are not counted: they write into parts the document or the head holds.
+
+A second bound holds a document before that one. The layer engine bounds one batch of authored
+change (`input_bounds`: 1 MiB, charged at 256 bytes a change plus the arrays of the shape and
+the mesh), so how many elements fit depends on their size. Measured on 2026-12-26: 409 plates of
+10 × 10 × 1 mm land in one revision, and 410 are refused whole with `LIMIT_EXCEEDED` after their
+entries were decided; nothing is written, and the refusal names the remedy. The 512 is a ceiling
+no document of plates reaches. The acceptance line of 1,000 entries in one revision stays open on
+the issue; whether one import writes several revisions, as is proposed for `import-ifc` (issue
+857), is the owner's decision.
 
 ## Document
 

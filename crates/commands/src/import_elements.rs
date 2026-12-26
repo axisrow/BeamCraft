@@ -20,6 +20,9 @@
 //! * One revision is bounded by the F04 footprint of [`MAX_FOOTPRINT_ENTRIES`] entries, 8 for a
 //!   created element: a document that creates more than [`MAX_CREATED_PER_IMPORT`] elements is
 //!   refused before any work.
+//! * The layer engine bounds one batch of authored change by bytes as well, and for most
+//!   elements that binds before the footprint does: such a document is refused whole after its
+//!   entries were decided, with the remedy named.
 //! * A plate of the document is created with the hole records later entries gave it, as a copy
 //!   of a drilled plate is.
 //! * The operation id is the retry key. The identities an import derives (one operation per
@@ -88,7 +91,9 @@ const FOOTPRINT_OF_A_CREATED_ELEMENT: usize = 8;
 /// Elements one document may create. The footprint of one revision holds at most
 /// [`MAX_FOOTPRINT_ENTRIES`] entries and a created element costs 8, so a document beyond this
 /// bound can never land; it is refused as a whole before any work, never silently truncated.
-/// Holes are not counted: they write into parts the document or the head already holds.
+/// Holes are not counted: they write into parts the document or the head already holds. A
+/// document under the bound may still be refused by the stage budget of the layer engine,
+/// which bounds one batch of authored change by bytes.
 pub const MAX_CREATED_PER_IMPORT: usize = MAX_FOOTPRINT_ENTRIES / FOOTPRINT_OF_A_CREATED_ELEMENT;
 
 /// Inputs of one `import-elements` call beyond the document bytes.
@@ -419,17 +424,19 @@ pub fn import_elements(
     let schema = schema_identity()?;
     let (mut author, opened) =
         crate::scope::open_author(store, base_request, false, schema, &control)?;
-    let prepared = author.prepare(
-        Prepare {
-            context: opened.context.clone(),
-            op_id: request.op_id.to_string(),
-            actor: request.actor.to_string(),
-            schema,
-            resources: Vec::new(),
-            changes,
-        },
-        &control,
-    )?;
+    let prepared = author
+        .prepare(
+            Prepare {
+                context: opened.context.clone(),
+                op_id: request.op_id.to_string(),
+                actor: request.actor.to_string(),
+                schema,
+                resources: Vec::new(),
+                changes,
+            },
+            &control,
+        )
+        .map_err(stage_budget)?;
     check_footprint(&prepared, &footprint)?;
     let committed = publish_revision(
         store,
@@ -822,6 +829,22 @@ fn once_per_element(entries: &[Read]) -> Result<(), Refusal> {
         }
     }
     Ok(())
+}
+
+/// The refusal of a document beyond the stage budget of one revision. The layer engine bounds
+/// one batch of authored change by bytes, and for most elements that binds before the
+/// footprint does: the document is then refused whole after its entries were decided, and the
+/// remedy is named as the bounds above name theirs. Any other refusal of `prepare` passes as
+/// it is.
+fn stage_budget(why: beamcraft_layer_engine::Diagnostic) -> Refusal {
+    if why == beamcraft_layer_engine::limit() {
+        limited(
+            "the document exceeds the stage budget of one revision; split it and import it in \
+             parts",
+        )
+    } else {
+        why.into()
+    }
 }
 
 fn shared_instance() -> Refusal {
@@ -1555,17 +1578,21 @@ mod tests {
         document(entries).replace("{FASTENER}", &fastener.to_string())
     }
 
-    /// A document of `count` tiny plates.
-    fn plates(count: u32) -> String {
-        let entries: Vec<String> = (0..count)
+    /// `count` tiny plates of the given thickness, each its own entry.
+    fn tiny_plates(count: u32, thickness_mm: u32) -> Vec<String> {
+        (0..count)
             .map(|index| {
                 format!(
-                    "{{\"kind\":\"plate\",\"id\":\"019a7bf0-0000-7000-8000-{:012x}\",\"width_mm\":10,\"length_mm\":10,\"thickness_mm\":1}}",
+                    "{{\"kind\":\"plate\",\"id\":\"019a7bf0-0000-7000-8000-{:012x}\",\"width_mm\":10,\"length_mm\":10,\"thickness_mm\":{thickness_mm}}}",
                     0x1000 + index
                 )
             })
-            .collect();
-        document(&entries.iter().map(String::as_str).collect::<Vec<_>>())
+            .collect()
+    }
+
+    /// A document of `count` tiny plates.
+    fn plates(count: u32) -> String {
+        document(&tiny_plates(count, 1).iter().map(String::as_str).collect::<Vec<_>>())
     }
 
     fn import(store: &RevisionStore, text: &str, request: &ImportRequest) -> ImportOutcome {
@@ -1835,11 +1862,22 @@ mod tests {
         assert_eq!(footprint.reads().len() + footprint.writes().len(), FOOTPRINT_OF_A_CREATED_ELEMENT);
         let (_root, store) = fresh_project();
         let head = head_sequence(&store);
+        // Well inside the bounds, plates land in one revision.
         let outcome = import(&store, &plates(64), &request());
         assert_eq!(outcome.authored, 64);
         assert_eq!(outcome.revision.unwrap().sequence, head + 1);
         assert_eq!(inspect(&store).unwrap().plates.len(), 64);
-        // One created element past the bound: refused whole before any work, the bound named.
+        // The layer engine bounds one batch of authored change by bytes, and it binds before
+        // the footprint does: even the smallest plates do not reach 512. A document at the
+        // footprint bound is refused whole after its entries were decided, the remedy named,
+        // and nothing is written.
+        let at_bound = plates(u32::try_from(MAX_CREATED_PER_IMPORT).unwrap());
+        let error = import_elements(&store, at_bound.as_bytes(), &request(), &mut NoFault).unwrap_err();
+        assert_eq!(error.code, ErrorCode::LimitExceeded);
+        assert!(error.message.contains("split it"), "{}", error.message);
+        assert_eq!(head_sequence(&store), head + 1);
+        // One created element past the footprint bound: refused whole before any work, the
+        // bound named.
         let oversized = plates(u32::try_from(MAX_CREATED_PER_IMPORT + 1).unwrap());
         let error = import_elements(&store, oversized.as_bytes(), &request(), &mut NoFault).unwrap_err();
         assert_eq!(error.code, ErrorCode::LimitExceeded);
@@ -1852,6 +1890,25 @@ mod tests {
         assert_eq!(error.code, ErrorCode::LimitExceeded);
         assert!(error.message.contains("65536"), "{}", error.message);
         assert_eq!(head_sequence(&store), head + 1);
+    }
+
+    #[test]
+    fn the_report_lists_the_first_256_entries_and_the_counts_cover_the_document() {
+        let (_root, store) = fresh_project();
+        // More refused entries than the reply lists, then one that lands: every entry is
+        // counted, the refused ones are listed up to the cap in document order, and the flag
+        // names the rest.
+        let mut entries = tiny_plates(u32::try_from(MAX_ENTRIES_LISTED).unwrap() + 1, 0);
+        entries.push(SMALL_PLATE.to_owned());
+        let entries = entries.iter().map(String::as_str).collect::<Vec<_>>();
+        let outcome = import(&store, &document(&entries), &request());
+        assert_eq!((outcome.entries, outcome.authored), (MAX_ENTRIES_LISTED + 2, 1));
+        assert!(outcome.report_truncated);
+        let listed = (0..MAX_ENTRIES_LISTED)
+            .map(|index| (index, "plate", Some(ErrorCode::InvalidArgument), false))
+            .collect::<Vec<_>>();
+        assert_eq!(report(&outcome), listed);
+        assert_eq!(inspect(&store).unwrap().plates.len(), 1);
     }
 
     #[test]
