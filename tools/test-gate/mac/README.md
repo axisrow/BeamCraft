@@ -72,7 +72,9 @@ They cannot bound the number of threads a single test or a linker creates intern
 Smaller positive environment limits are preserved. For a full gate the dispatcher also
 applies a lower `NEXTEST_TEST_THREADS` to the gate's explicit `-j` argument.
 Interactive programs keep their standard input and settings. Managed builds and tests
-have private settings. Test artifacts default to no debug symbols and retain debug
+have private settings and temporary files. The client allocates a fresh directory
+for each invocation and removes it on exit, including after a failed command.
+Test artifacts default to no debug symbols and retain debug
 assertions and overflow checks. Each account keeps its own tools, caches and credentials.
 Identical clean managed full gates can reuse the previous per-user verified report
 under the lock. A new SHA, different base, environment or tools, local Cargo config,

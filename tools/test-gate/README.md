@@ -81,6 +81,10 @@ one was set, the job ceiling (see "Load on a shared machine").
 The runner matches each binary and test name to its JUnit outcome and rejects missing,
 duplicate, skipped, retried and unexpected cases. A full run checks the exact ignored set
 against `.config/ci-ignored.txt`. Every gate supplies private settings to tests and doctests.
+Each of these stages also gets a fresh OS temporary directory, removed after its
+children exit. Long-lived hosts recycle process IDs. A leftover project from an earlier
+test must never turn a later setup into a duplicate-project error. This isolation leaves
+the evidence and the compiled dependencies in place.
 Test builds omit debug symbols and incremental state, matching CI; debug assertions and
 overflow checks remain enabled.
 Child Cargo artifacts use `test-gate/target` below the selected Cargo target directory.
