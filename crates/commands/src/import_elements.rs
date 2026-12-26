@@ -1480,11 +1480,7 @@ mod tests {
     use beamcraft_host::revision::{NoFault, Uuid7 as HostUuid7};
     use beamcraft_host::storage::BlobStore;
     use beamcraft_model::id::Uuid7 as ModelUuid7;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU32, Ordering};
     use steel::model::fastener::{FastenerKind, FastenerSpec, HeadKind, HoleMode, WasherSpec};
-
-    static NEXT: AtomicU32 = AtomicU32::new(0);
 
     /// Entries the layer engine observes for a plate of a body of its own: the 10 of a plate
     /// that shares one body, and a read and a write under the digest of its mesh.
@@ -1496,14 +1492,10 @@ mod tests {
 
     /// A project created in a fresh temporary folder, opened as a store. The steel discipline is
     /// installed first, as the binary installs it: nextest runs every test in its own process.
-    fn fresh_project() -> (PathBuf, RevisionStore) {
+    fn fresh_project() -> (tempfile::TempDir, RevisionStore) {
         steel::layer::install();
-        let root = std::env::temp_dir().join(format!(
-            "beamcraft-import-elements-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        let parent = root.join("projects");
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("projects");
         std::fs::create_dir_all(&parent).unwrap();
         let (op_id, revision_id, actor, project, workspace) = five();
         let context = crate::project::ProjectContext {

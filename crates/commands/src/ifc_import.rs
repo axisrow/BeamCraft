@@ -1029,9 +1029,6 @@ mod tests {
     use beamcraft_model::digest::Sha256;
     use beamcraft_model::id::Uuid7 as ModelUuid7;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU32, Ordering};
-
-    static NEXT: AtomicU32 = AtomicU32::new(0);
 
     /// A contributor-original synthetic IFC4 steel file: one column over an I-shape
     /// profile and one rotated beam over a circular hollow profile.
@@ -1074,13 +1071,9 @@ mod tests {
     }
 
     /// A project created in a fresh temporary folder, opened as a store.
-    fn fresh_project() -> (PathBuf, RevisionStore) {
-        let root = std::env::temp_dir().join(format!(
-            "beamcraft-ifc-import-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        let parent = root.join("projects");
+    fn fresh_project() -> (tempfile::TempDir, RevisionStore) {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("projects");
         std::fs::create_dir_all(&parent).unwrap();
         let mut ids = IdSource::system();
         let mut fresh = || ids.next_id().unwrap().to_string();
@@ -1269,7 +1262,7 @@ mod tests {
     #[test]
     fn a_catalogue_designation_publishes_the_library_profile() {
         let (root, store) = fresh_project();
-        let path = library_file(&root, "HEA200");
+        let path = library_file(root.path(), "HEA200");
         let mut request = request();
         with_library(&mut request, &path);
         let file = steel_file(200.0, 190.0);
@@ -1306,7 +1299,7 @@ mod tests {
     #[test]
     fn a_designation_dimension_disagreement_wins_the_catalogue_and_a_loss() {
         let (root, store) = fresh_project();
-        let path = library_file(&root, "HEA200");
+        let path = library_file(root.path(), "HEA200");
         let mut request = request();
         with_library(&mut request, &path);
         // The file draws a 400 by 500 section but calls it HEA200: the catalogue wins and
@@ -1433,7 +1426,7 @@ mod tests {
             env!("CARGO_MANIFEST_DIR")
         ));
         // No firm library of the machine that runs the test joins the lookup.
-        let config = root.join("config");
+        let config = root.path().join("config");
         std::fs::create_dir_all(&config).unwrap();
         request.config_dir = Some(config);
         let outcome = import_ifc(

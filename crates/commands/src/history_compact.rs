@@ -310,9 +310,6 @@ mod tests {
 
     use super::*;
     use std::ffi::OsString;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static NEXT: AtomicU64 = AtomicU64::new(0);
 
     /// The serving word is part of the lease wiring: a lease held under one command's
     /// own word must not silently return `None` because the argv names another. The
@@ -320,16 +317,11 @@ mod tests {
     /// for the session word, which never matches, so no compaction lease was taken.
     #[test]
     fn each_serving_word_holds_its_own_lease() {
-        let root = std::env::temp_dir().join(format!(
-            "beamcraft-lease-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&root).unwrap();
+        let root = tempfile::tempdir().unwrap();
         let args: Vec<OsString> = ["run-script", "--store"]
             .iter()
             .map(OsString::from)
-            .chain([root.into_os_string()])
+            .chain([root.path().as_os_str().to_owned()])
             .collect();
         assert!(
             hold_script_lease(&args).unwrap().is_some(),

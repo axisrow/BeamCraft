@@ -200,6 +200,7 @@ dependencies = [
  "serde_json",
  "session",
  "steel",
+ "tempfile",
 ]
 
 [[package]]

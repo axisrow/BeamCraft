@@ -225,12 +225,7 @@ mod tests {
     use beamcraft_layer_engine::authored::schema_identity;
     use beamcraft_model::command::Placement;
     use beamcraft_model::id::{ElementId, OpId, ProjectId, RevisionId, WorkspaceId};
-    use std::fs;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU32, Ordering};
     use steel::model::command::CreatePlate;
-
-    static NEXT: AtomicU32 = AtomicU32::new(0);
 
     fn command(op: &str, fingerprint: &str) -> DraftCommand {
         DraftCommand {
@@ -317,14 +312,9 @@ mod tests {
         );
     }
 
-    fn fresh() -> (PathBuf, Store) {
-        let root = std::env::temp_dir().join(format!(
-            "beamcraft-batch-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&root).unwrap();
-        let store = Store::new(BlobStore::new(root.clone()).unwrap());
+    fn fresh() -> (tempfile::TempDir, Store) {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::new(BlobStore::new(root.path().to_path_buf()).unwrap());
         (root, store)
     }
 
