@@ -1025,15 +1025,20 @@ line meets no surface of the body, or the classification cannot prove the crossi
 - An axis end needs one planar end face, and a surface is read on a vertical line: the corners
   of an end face, the axis of a member at a station and every other measure (a weld leg, a bolt
   distance) have no recorded form yet.
-- The uncertainty of the measurement is at least half the contact tolerance (0.25 mm), so a
-  recorded tolerance at or below it can never pass: a body that meets the value exactly stays
-  `unknown` (`indeterminate`). Amended 2026-12-26: `record-create` therefore refuses
-  `--tolerance-mm` at or below 0.25 mm and names the floor, as the calculator refuses a clearance
-  outside its set — a record that cannot pass is not a requirement. The floor belongs to the
-  creation alone. A record that is already stored, or arrives through the raw door, with such a
-  tolerance still reads and is judged as any record is, except that it can never be green: a
-  body that meets its value stays `unknown` (`indeterminate`). The other record kinds keep
-  their tolerance.
+- The uncertainty of the measurement is at least half the contact tolerance (0.25 mm), so under
+  a recorded tolerance at or below it a body that meets the value exactly stays `unknown`
+  (`indeterminate`): a model that is right is never green under it. Amended 2026-12-26:
+  `record-create` therefore refuses `--tolerance-mm` at or below 0.25 mm and names the floor, as
+  the calculator refuses a clearance outside its set — a record that cannot pass is not a
+  requirement. The floor belongs to the creation alone. A record that is already stored, or
+  arrives through the raw door, with such a tolerance still reads and is judged as any record
+  is. It is green in one corner only: a recorded size no larger than its own tolerance — under a
+  quarter of a millimetre — whose lower edge falls at or below zero, where the near-threshold
+  rule keeps the upper edge alone, so a body smaller than the value passes. The floor is judged
+  before a replay is looked for, as the derivation is: a retry under the operation id of a
+  creation that an earlier binary stored with such a tolerance is refused (`INVALID_ARGUMENT`)
+  instead of replayed, and writes nothing either way. The other record kinds keep their
+  tolerance.
 - The size measure reads the world box of the final evaluated body, so a plane cut, a hole or an
   end treatment that moves no extreme vertex of that axis changes nothing in what it measures.
 - `record-create` reads no library: the section size enters as the inputs `h` and `b`, and the

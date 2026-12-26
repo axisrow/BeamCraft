@@ -171,18 +171,23 @@ Decisions of the records the audit reads:
   calculator's, as before. The shape sits in the one validator the creator and the reader share
   (`Record::validate`), so what a creation admits, a read admits, and no stored record changes
   its meaning.
-- **A tolerance that can never pass is refused at the creation, and only there.** Half the
-  contact tolerance is the least uncertainty of any measurement the check judges, so a body that
-  meets a value exactly is `indeterminate` under a tolerance at or below 0.25 mm: the record can
-  never be green. `record-create` refuses it and names the floor, by the analogy of the
-  calculator refusing a clearance outside its set — a record that cannot pass is not a
-  requirement. The floor is in `CreateRecord::validate_arguments` and not in `Record::validate`,
-  which is also the reader's validator: a floor there would make every stored record with such a
-  tolerance unreadable, and with it the store. A record that is already stored, or arrives
-  through the raw door, keeps reading and is judged as any record is, except that it can never
-  be green. The number lives with the record, because the model crate cannot see the check's
-  constant, and an assertion that fails the build keeps it half the contact tolerance. The floor
-  is a derived requirement's alone; the other kinds of record are not touched.
+- **A tolerance that cannot pass a correct model is refused at the creation, and only there.**
+  Half the contact tolerance is the least uncertainty of any measurement the check judges, so a
+  body that meets a value exactly is `indeterminate` under a tolerance at or below 0.25 mm: a
+  model that is right is never green under it. `record-create` refuses it and names the floor,
+  by the analogy of the calculator refusing a clearance outside its set — a record that cannot
+  pass is not a requirement. The floor is in `CreateRecord::validate_arguments` and not in
+  `Record::validate`, which is also the reader's validator: a floor there would make every
+  stored record with such a tolerance unreadable, and with it the store. A record that is
+  already stored, or arrives through the raw door, keeps reading and is judged as any record
+  is. It is green in one corner only: a recorded size no larger than its own tolerance, hence
+  under a quarter of a millimetre, whose lower edge falls at or below zero. The floor is judged
+  before a replay is looked for, as the derivation is: a retry under the operation id of a
+  creation that an earlier binary stored with such a tolerance is refused instead of replayed,
+  and writes nothing either way. The number lives with the record, because the model crate
+  cannot see the check's constant, and an assertion that fails the build keeps it half the
+  contact tolerance. The floor is a derived requirement's alone; the other kinds of record are
+  not touched.
 - **The skill shows what it asks for.** The `model` skill names the four steps — compute with
   `calc`, record the value it derived, finish with `check-model` and `check-calculations`, treat
   an unreadable dimension as the start of a calculation — and its reference carries the replies

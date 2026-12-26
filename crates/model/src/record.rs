@@ -42,10 +42,10 @@ pub const MAX_DERIVED_INPUT_BYTES: usize = 128;
 /// The longest result name of one derived requirement, in bytes.
 pub const MAX_RESULT_BYTES: usize = 32;
 
-/// The least tolerance a derived requirement is created with, in millimetres: half the contact
-/// tolerance of the model check (contract sections 7.3 and 15.5). No measurement the check
-/// judges is finer, so a tolerance at or below the floor can never pass: a body that meets the
-/// value exactly stays `indeterminate`. The creation refuses it
+/// A derived requirement is created with a tolerance strictly above this value, in millimetres:
+/// half the contact tolerance of the model check (contract sections 7.3 and 15.5). No
+/// measurement the check judges is finer, so under a tolerance at or below the floor a body
+/// that meets the value exactly stays `indeterminate`. The creation refuses such a tolerance
 /// ([`CreateRecord::validate_arguments`]); a stored record that carries one still reads.
 pub const DERIVED_TOLERANCE_FLOOR_MM: f64 = 0.25;
 
