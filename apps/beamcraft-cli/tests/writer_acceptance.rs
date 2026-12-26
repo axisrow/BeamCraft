@@ -1541,6 +1541,12 @@ const BREACHES: &[Breach] = &[
     b("redo-workspace", Omission, "create-workspace --store {store} --workspace-dir {tmp}/w ;; \
         delete-element --store {tmp}/w --id {rib_b} ;; undo-workspace --workspace-dir {tmp}/w ;; redo-workspace --workspace-dir {tmp}/w",
         &["TASK_MODEL_MISMATCH:106"]),
+    // A draft that deleted a rib carries the deletion over a moved head (issue 913).
+    b("rebase-workspace", Omission, "create-workspace --store {store} --workspace-dir {tmp}/w ;; \
+        delete-element --store {tmp}/w --id {rib_b} ;; update-element --id {spare} --name Remote ;; \
+        rebase-workspace --store {store} --workspace-dir {tmp}/w --op-id 019a7bf0-0000-7000-8000-000000000901 --expected-head {3:revision.revision_id} \
+        --expected-draft {2:revision.revision_id}",
+        &["TASK_MODEL_MISMATCH:106"]),
     // The record of the first rib's cut says 20 mm where 10 mm is approved.
     b("record-create", WrongValue, "record-create --new-id 019a7bf0-0000-7000-8000-00000000060d \
         --kind corner_cut --name Cut --target {rib_a} --neighbours {base},{column} --required-mm 20 --tolerance-mm 1 --purpose clearance",
@@ -1599,7 +1605,6 @@ const NO_CASE: &[(&str, &str)] = &[
     ("array-linear", "copies, which are parts nothing requires"),
     ("array-polar", "copies, which are parts nothing requires"),
     ("create-workspace", "a fork of the store; until a write changes the draft it equals the base"),
-    ("rebase-workspace", "blocked: a rebase of a draft that deleted a part is refused with INTEGRITY_ERROR once the published head has moved (issue 913)"),
     ("attach-reference", "a reference model, which is not a part of the task"),
     ("move-reference", "a reference model, which is not a part of the task"),
     ("update-reference", "a reference model, which is not a part of the task"),

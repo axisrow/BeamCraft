@@ -486,7 +486,8 @@ fn independent_creates_merge_parent_membership_and_immutable_resources() {
 
 #[test]
 fn independent_delete_keeps_the_other_parts_edit() {
-    let base = initial();
+    // Both parts carry a derived body, so the deleted one owns an element file (U15).
+    let base = edit(initial(), vec![mesh_for(10), mesh_for(11)], Vec::new());
     let source = edit(
         base.clone(),
         vec![Change::Delete {
@@ -496,6 +497,8 @@ fn independent_delete_keeps_the_other_parts_edit() {
     );
     let accepted = edit(base.clone(), vec![rename(11, "kept")], Vec::new());
     let merged = prepare(&base, &source, &accepted, &lifecycle(10)).unwrap();
+    // The dropped element file leaves the ownership with its bytes (issue 913).
+    assert!(!merged.owned_layers.contains(&element_file(10)));
     assert_eq!(
         value(&merged, &format!("{}.bim:name", path(11)), "default"),
         sdf::Value::String("kept".into())

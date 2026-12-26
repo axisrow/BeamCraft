@@ -195,8 +195,10 @@ branch runs the default branch's workflow there and can only plan through the `p
 Publication itself fires nothing: `ci.yml` does not trigger on the `edited` event, so no
 second run follows a receipt publish and no run ends cancelled because of a publish. The
 still-waiting first run picks the receipt up through its own grace-window poll and goes green
-itself; a receipt published later than that window needs a new commit or a dispatch, like any
-missed receipt.
+itself; a receipt published later than that window is picked up by rerunning the failed jobs of
+the PR's own run, because a later attempt skips the snapshot and reads only the live description
+inside its own grace window, while a dispatched run, though it validates the receipt, is not
+attached to the PR and never turns its checks green.
 
 | Local report OS | CI quality lanes (ci.yml) | Selected tests (platform track) |
 | --- | --- | --- |
