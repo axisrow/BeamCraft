@@ -700,11 +700,9 @@ esac
 }
 
 #[cfg(unix)]
-#[test]
-fn managed_checks_reuse_one_complete_report_across_worktrees_and_never_look_behind_a_failure() {
-    use std::{fs, os::unix::fs::PermissionsExt, path::Path};
-    let repo = Repo::new();
-    let _ = hosted_fixture(&repo);
+fn simulated_cargo(repo: &Repo) -> std::ffi::OsString {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let _ = hosted_fixture(repo);
     fs::write(
         repo.root.join(".config/nextest.toml"),
         "path = \"junit.xml\"\n",
@@ -712,14 +710,6 @@ fn managed_checks_reuse_one_complete_report_across_worktrees_and_never_look_behi
     .unwrap();
     fs::write(repo.root.join(".gitignore"), "/target\n").unwrap();
     repo.commit("gate configuration");
-    let other = repo.temp.join("second worktree");
-    repo.git(&[
-        "worktree",
-        "add",
-        "--detach",
-        other.to_str().unwrap(),
-        "HEAD",
-    ]);
     let mut paths = vec![repo.temp.clone()];
     paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
     let search = std::env::join_paths(paths).unwrap();
@@ -737,13 +727,64 @@ case "$*" in
         while test "$1" != --config-file; do shift; done
         test "$BEAMCRAFT_CONFIG_DIR" = "$(dirname "$2")/test-config"
         test "$BEAMCRAFT_GATE_REQUIRE_GPU" = 1
-        cp "$FIXTURE/junit.xml" "$(dirname "$2")/junit.xml"
+        count=$(awk 'END { print NR }' "$FIXTURE/attempts")
+        sed "s/<testsuites /<testsuites uuid='trial-$count' /" "$FIXTURE/junit.xml" > "$(dirname "$2")/junit.xml"
         test ! -f "$FIXTURE/fail" ;;
 esac
 "#,
     )
     .unwrap();
     fs::set_permissions(&cargo, fs::Permissions::from_mode(0o700)).unwrap();
+    search
+}
+
+#[cfg(unix)]
+#[test]
+fn measure_writes_two_comparable_series_even_in_a_managed_terminal() {
+    let repo = Repo::new();
+    let search = simulated_cargo(&repo);
+    let series = |name| {
+        let output = repo.temp.join(name);
+        let result = Command::new(env!("CARGO_BIN_EXE_beamcraft-test-gate"))
+            .current_dir(&repo.root)
+            .args(["measure", "--output"])
+            .arg(&output)
+            .env("BEAMCRAFT_DISPATCH_ACTIVE", "1")
+            .env("CARGO_HOME", repo.temp.join("cargo-home"))
+            .env("XDG_CACHE_HOME", repo.temp.join("cache"))
+            .env("PATH", &search)
+            .env("FIXTURE", &repo.temp)
+            .env_remove("BEAMCRAFT_THEME")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        output
+    };
+    let first = series("before");
+    let second = series("after");
+    beamcraft_test_gate::benchmark::compare(&repo.root, &first, &second).unwrap();
+    let attempts = std::fs::read_to_string(repo.temp.join("attempts")).unwrap();
+    assert_eq!(attempts.lines().count(), 12);
+}
+
+#[cfg(unix)]
+#[test]
+fn managed_checks_reuse_one_complete_report_across_worktrees_and_never_look_behind_a_failure() {
+    use std::{fs, path::Path};
+    let repo = Repo::new();
+    let search = simulated_cargo(&repo);
+    let other = repo.temp.join("second worktree");
+    repo.git(&[
+        "worktree",
+        "add",
+        "--detach",
+        other.to_str().unwrap(),
+        "HEAD",
+    ]);
     let run = |dir: &Path, flags: &str, extra: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_beamcraft-test-gate"))
             .current_dir(dir)

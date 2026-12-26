@@ -62,7 +62,11 @@ pub(crate) fn environment(root: &Path) -> Result<String> {
     if !output.status.success() {
         return fail("could not fingerprint the gate environment");
     }
-    Ok(String::from_utf8(output.stdout)?)
+    let oid = String::from_utf8(output.stdout)?.trim_end().to_owned();
+    if !crate::report::oid(&oid) {
+        return fail("invalid gate environment fingerprint");
+    }
+    Ok(oid)
 }
 
 pub(super) struct Cache {
