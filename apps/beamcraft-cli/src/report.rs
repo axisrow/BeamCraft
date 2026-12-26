@@ -131,28 +131,16 @@ mod tests {
     use beamcraft_json::Limits;
     use std::collections::BTreeMap;
 
-    /// A store of this test process under the package's `target` (the pattern of the
-    /// `revision.rs` unit tests), removed when dropped.
-    struct Store(std::path::PathBuf);
+    /// One fresh store per test, also isolated when the OS recycles PIDs.
+    struct Store(tempfile::TempDir);
 
     impl Store {
-        fn new(label: &str) -> Self {
-            let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("target")
-                .join("landed-write-unit")
-                .join(format!("{}-{label}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
-            Self(dir)
+        fn new() -> Self {
+            Self(tempfile::tempdir().unwrap())
         }
 
         fn root(&self) -> String {
-            self.0.to_str().unwrap().to_owned()
-        }
-    }
-
-    impl Drop for Store {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            self.0.path().to_str().unwrap().to_owned()
         }
     }
 
@@ -438,7 +426,7 @@ mod tests {
         use std::ffi::OsString;
 
         steel::layer::install();
-        let store = Store::new("wall");
+        let store = Store::new();
         let blobs = BlobStore::new(&store.0).unwrap();
         let plate = ["--thickness", "10", "--width", "100", "--length", "50"];
         let at = |x: &str| format!("{x},0,0");
@@ -509,7 +497,7 @@ mod tests {
         use std::ffi::OsString;
 
         steel::layer::install();
-        let store = Store::new("compact");
+        let store = Store::new();
         let blobs = BlobStore::new(&store.0).unwrap();
         let plate = ["--thickness", "10", "--width", "100", "--length", "50"];
 

@@ -415,30 +415,6 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-
-    struct Store(std::path::PathBuf);
-    impl Store {
-        fn new() -> Self {
-            let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("target")
-                .join("u06-unit")
-                .join(format!(
-                    "{}-{}",
-                    std::process::id(),
-                    NEXT.fetch_add(1, Ordering::Relaxed)
-                ));
-            std::fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-    }
-    impl Drop for Store {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
 
     fn run(
         fail_at: Option<usize>,
@@ -446,10 +422,10 @@ mod tests {
         usize,
         Result<Json, HostError>,
         Option<std::path::PathBuf>,
-        Store,
+        tempfile::TempDir,
     ) {
-        let store = Store::new();
-        let blobs = BlobStore::new(&store.0).unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let blobs = BlobStore::new(store.path()).unwrap();
         let root = blobs.publish(b"#usda 1.0\n# root\n").unwrap().0;
         let derived = blobs.publish(b"#usda 1.0\n# derived\n").unwrap().0;
         let layers = format!("authored:root.usda:{root},derived:derived.usda:{derived}");
@@ -474,7 +450,7 @@ mod tests {
                 Ok(())
             }
         });
-        let log = store.0.join("revisions");
+        let log = store.path().join("revisions");
         (calls, result, log.exists().then_some(log), store)
     }
 
@@ -494,7 +470,7 @@ mod tests {
             assert_eq!(calls, at, "no check runs after the failing one");
             // Nothing was published: no head record exists (the directory may hold none).
             let head =
-                beamcraft_host::revision::RevisionStore::new(BlobStore::new(&store.0).unwrap())
+                beamcraft_host::revision::RevisionStore::new(BlobStore::new(store.path()).unwrap())
                     .head()
                     .unwrap();
             assert_eq!(head, None, "check {at}");

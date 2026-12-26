@@ -184,6 +184,7 @@ dependencies = [
  "beamcraft-model",
  "session",
  "steel",
+ "tempfile",
 ]
 
 [[package]]
@@ -228,6 +229,7 @@ dependencies = [
  "beamcraft-engine",
  "beamcraft-json",
  "beamcraft-model",
+ "tempfile",
 ]
 
 [[package]]

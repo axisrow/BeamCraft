@@ -34,9 +34,7 @@ struct Fixture(PathBuf);
 
 impl Fixture {
     fn new() -> Self {
-        let base = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join("u14-tests");
+        let base = Path::new(env!("CARGO_TARGET_TMPDIR")).join("u14-tests");
         fs::create_dir_all(&base).unwrap();
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let time = SystemTime::now()

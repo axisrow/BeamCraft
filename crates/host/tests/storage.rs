@@ -26,9 +26,7 @@ struct Fixture(PathBuf);
 
 impl Fixture {
     fn new() -> Self {
-        let base = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join("u05-tests");
+        let base = Path::new(env!("CARGO_TARGET_TMPDIR")).join("u05-tests");
         fs::create_dir_all(&base).unwrap();
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let time = SystemTime::now()
@@ -52,10 +50,8 @@ impl Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        // The absolute, original test directory must remain inside this worktree's test area.
-        let base = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join("u05-tests");
+        // The absolute, original test directory must remain inside Cargo's test area.
+        let base = Path::new(env!("CARGO_TARGET_TMPDIR")).join("u05-tests");
         assert!(self.0.is_absolute() && self.0.starts_with(&base) && self.0 != base);
         fs::remove_dir_all(&self.0).unwrap();
     }
@@ -253,7 +249,7 @@ fn symlink(source: &Path, target: &Path, directory: bool) -> std::io::Result<()>
 #[cfg(any(unix, windows))]
 fn links_at_blob_shard_blobs_root_and_ancestor_are_rejected() {
     let fixture = Fixture::new();
-    let outside = Fixture::new(); // Separate authorized test root, still inside this worktree.
+    let outside = Fixture::new(); // Separate fixture under Cargo's test directory.
     let target = outside.0.join("untouched");
     fs::write(&target, b"outside bytes").unwrap();
     let store = fixture.store();

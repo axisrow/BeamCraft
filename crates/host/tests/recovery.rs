@@ -30,9 +30,7 @@ use beamcraft_model::{
 };
 
 fn base_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("target")
-        .join("u07-tests")
+    Path::new(env!("CARGO_TARGET_TMPDIR")).join("u07-tests")
 }
 
 struct Fixture(PathBuf);

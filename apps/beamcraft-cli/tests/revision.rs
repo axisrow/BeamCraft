@@ -57,9 +57,7 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {
-        let base = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join("u06-tests");
+        let base = Path::new(env!("CARGO_TARGET_TMPDIR")).join("u06-tests");
         fs::create_dir_all(&base).unwrap();
         let root = base.join(format!(
             "e2e-{}-{}",

@@ -29,9 +29,7 @@ use beamcraft_model::{
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
 fn base_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("target")
-        .join("u06-tests")
+    Path::new(env!("CARGO_TARGET_TMPDIR")).join("u06-tests")
 }
 
 struct Fixture(PathBuf);

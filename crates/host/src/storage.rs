@@ -688,28 +688,11 @@ mod tests {
         // Synthetic collision injection at the private comparison boundary: the existing
         // file verifies under this digest, but the proposed bytes are deliberately different.
         // This exercises collision handling without claiming a real SHA-256 collision.
-        let base = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join("u05-tests");
-        fs::create_dir_all(&base).unwrap();
-        let time = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = base.join(format!("collision-{time}"));
-        fs::create_dir(&root).unwrap();
-        struct Cleanup(PathBuf);
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                let base = Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("target")
-                    .join("u05-tests");
-                assert!(self.0.is_absolute() && self.0.starts_with(&base) && self.0 != base);
-                fs::remove_dir_all(&self.0).unwrap();
-            }
-        }
-        let cleanup = Cleanup(root);
-        let store = BlobStore::new(&cleanup.0).unwrap();
+        let base = std::env::temp_dir();
+        let cleanup = tempfile::tempdir_in(&base).unwrap();
+        let root = cleanup.path();
+        assert!(root.is_absolute() && root.starts_with(&base) && root != base);
+        let store = BlobStore::new(root).unwrap();
         let (digest, _) = store.publish(b"verified existing bytes").unwrap();
         let path = store.location(&digest, false).unwrap();
         assert_eq!(
@@ -717,21 +700,15 @@ mod tests {
             Err(StorageError::IntegrityConflict)
         );
         assert_eq!(store.read(&digest).unwrap(), b"verified existing bytes");
+        cleanup.close().unwrap();
     }
 
     #[test]
     fn a_removed_temporary_name_taken_by_another_publisher_survives_the_guard() {
         // Interleaving: this publisher removes its temporary name; before the guard is dropped
         // another publisher process creates the same (now free) name. The guard must not delete it.
-        let base = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join("u05-tests");
-        fs::create_dir_all(&base).unwrap();
-        let time = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = base.join(format!("temporary-guard-{time}"));
+        let base = tempfile::tempdir().unwrap();
+        let path = base.path().join("temporary-guard");
         fs::write(&path, b"mine").unwrap();
         let mut guard = Temporary::new(path.clone());
         guard.remove().unwrap();

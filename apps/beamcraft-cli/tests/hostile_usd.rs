@@ -41,9 +41,7 @@ struct Fixture(PathBuf);
 
 impl Fixture {
     fn new() -> Self {
-        let base = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join("u17-tests");
+        let base = Path::new(env!("CARGO_TARGET_TMPDIR")).join("u17-tests");
         fs::create_dir_all(&base).unwrap();
         let root = base.join(format!(
             "hostile-{}-{}",

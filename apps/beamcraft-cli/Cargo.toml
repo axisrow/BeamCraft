@@ -36,5 +36,8 @@ beamcraft-layer-engine = { path = "../../crates/layer-engine", version = "0.0.1"
 beamcraft-ifc = { path = "../../crates/ifc", version = "0.0.1" }
 session = { path = "../../crates/session", version = "0.0.1" }
 
+[dev-dependencies]
+tempfile = "3.27"
+
 [lints]
 workspace = true
