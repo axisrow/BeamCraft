@@ -122,9 +122,12 @@ priority. The child checks enter the Mac dispatcher if installed.
   Environment values are hashed together to avoid recording credentials.
 
 `compare` verifies the context, reports, inventories, ignored set and twelve distinct nextest run IDs.
-It permits added gate tests and requires every original product case. A failed trial stops the
-series with its logs intact. A median over 300 seconds is reported as a missed performance
-target. The correctness verdict and all execution budgets remain independent of that target.
+It reports the highest observed swap, compressor use, macOS pressure level, 99th percentile
+and maximum wake-up delay across the five measured runs. A missing reading in any of them
+gives a `null` peak. It permits added gate tests and requires every original product case.
+A failed trial stops the series with its logs intact. A median over 300 seconds is reported
+as a missed performance target. The correctness verdict and all execution budgets remain
+independent of that target.
 
 ## Publication and CI
 

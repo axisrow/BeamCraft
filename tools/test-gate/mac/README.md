@@ -60,10 +60,12 @@ Direct gate commands find the installed dispatcher through the system marker. If
 unreachable, wait for the service to recover before retrying.
 
 The non-login `_beamcraftdispatch` launchd service admits one eligible request at a
-time through a local group socket. It accepts a request class and never takes a client
-command or PID. A kernel file lock also protects a surviving build during service
-restart. Each client launches its own work at utility QoS. Native builds get up to two
-compiler jobs. Tests get up to six threads, leaving four logical cores for other work
+time through a local group socket. It identifies the connecting user with the macOS
+`getpeereid` call. The dedicated agent account always waits for idle conditions,
+even when requesting terminal privileges. No client command or PID goes to the broker.
+A kernel file lock protects a surviving build during service restart. Each client launches
+its own work at utility QoS. Native builds get up to two compiler jobs.
+Tests get up to six threads, leaving four logical cores for other work
 on the reference Mac. A smaller requested ceiling is preserved. Even four test threads
 left little margin in the [original Mac measurements](../README.md#load-on-a-shared-machine).
 Interactive programs keep their standard input and settings. Managed builds and tests
@@ -141,7 +143,7 @@ rustup toolchain install 1.99.1 --component clippy,rustfmt
 cargo +1.99.1 install cargo-nextest --version 0.9.149 --locked
 cargo +1.99.1 fetch --locked
 cargo +1.99.1 build --locked -p beamcraft-test-gate
-export CARGO_TARGET_DIR="$HOME/gate-target" BEAMCRAFT_GATE_MAX_JOBS=4
+export CARGO_TARGET_DIR="$HOME/gate-target" CARGO_BUILD_JOBS=2 BEAMCRAFT_GATE_MAX_JOBS=4
 export BEAMCRAFT_CONFIG_DIR="$(mktemp -d)" RUSTUP_TOOLCHAIN=1.99.1
 target/debug/beamcraft-test-gate check --scope full --base HEAD
 sudo install -d -o root -g wheel -m 755 /usr/local/libexec
@@ -164,8 +166,9 @@ bash tools/test-gate/mac/setup.sh status
 ```
 
 Each job gets a 4-vCPU, 8-GiB VM, a disposable APFS clone, a read-only input directory
-and a private output directory. Networking is off. Neither a source checkout nor any PR
-tools run on the host. Missing offline dependencies require a refreshed trusted template.
+and a private output directory. The guest runs at most two compiler jobs and four test
+threads. Networking is off. Checkout and execution of PR code happen inside the guest.
+Missing offline dependencies require a refreshed trusted template.
 Drain existing work and repeat `enable-fallback` to replace the template or credential.
 Results are stored by head and base under
 `/Library/Application Support/BeamCraft/Dispatcher/fallback`. Inspect `result`, `job.json`
