@@ -86,6 +86,9 @@ overflow checks remain enabled.
 Child Cargo artifacts use `test-gate/target` below the selected Cargo target directory.
 This keeps workspace builds from replacing the running `cargo run` wrapper or locking its
 executable on Windows. CI extracts archives into the same directory layout.
+The runner strips its own `CARGO_PKG_*` and `CARGO_MANIFEST_*` variables before invoking
+Cargo. Each crate still gets its own metadata. Switching between a direct invocation
+and `cargo run` then leaves IFC's version fingerprint intact.
 Existing feature deferrals such as #763 are not silently re-enabled by this maintenance change.
 
 ## Comparing full runs
