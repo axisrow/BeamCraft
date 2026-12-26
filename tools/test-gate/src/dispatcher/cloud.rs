@@ -116,33 +116,85 @@ fn oldest(data: &Value, state: &Path) -> Result<Option<Job>> {
     Ok(next)
 }
 
+// A transient outage permits a previously observed job. A revoked credential,
+// a missing repository or an invalid response must never grant that permission.
+fn response(text: &str) -> Result<Option<Value>> {
+    let (body, status) = text.rsplit_once('\n').unwrap_or(("", text));
+    match status.parse::<u16>()? {
+        200 => Ok(Some(serde_json::from_str(body)?)),
+        408 | 429 | 500..=599 => Ok(None),
+        status => fail(format!("GitHub declined the fallback lookup ({status})")),
+    }
+}
+
 // Keep the service's limited read credential out of argv, the checkout and
 // the VM. Never follow an API redirect with it or read a user's curlrc.
-fn api(layout: &Layout, path: &str) -> Result<Value> {
+fn api(layout: &Layout, path: &str) -> Result<Option<Value>> {
     let header = layout.root.join("github-header");
+    if !header.symlink_metadata()?.is_file() {
+        return fail("expected a private credential file");
+    }
     let text = capture(
         Command::new("/usr/bin/curl")
             .args([
                 "--disable",
-                "--fail",
                 "--silent",
                 "--show-error",
                 "--max-time",
                 "8",
+                "--write-out",
+                "\\n%{http_code}",
                 "--header",
             ])
             .arg(format!("@{}", header.display()))
             .arg(format!("https://api.github.com/repos/{FORK}/{path}")),
-    )?;
-    Ok(serde_json::from_str(&text)?)
+    );
+    match text {
+        Ok(body) => response(&body),
+        Err(e) => {
+            eprintln!("cloud unavailable: {e}");
+            Ok(None)
+        }
+    }
 }
 
-fn pending(layout: &Layout, job: &Job) -> Result<bool> {
-    let run = api(layout, &format!("actions/runs/{}", job.id))?;
+fn pending(layout: &Layout, job: &Job) -> Result<Option<bool>> {
+    let Some(run) = api(layout, &format!("actions/runs/{}", job.id))? else {
+        return Ok(None);
+    };
     if Job::queued(&run).as_ref() != Some(job) {
-        return Ok(false);
+        return Ok(Some(false));
     }
-    Ok(job.current(&api(layout, &format!("pulls/{}", job.pr))?))
+    Ok(api(layout, &format!("pulls/{}", job.pr))?.map(|pr| job.current(&pr)))
+}
+
+enum Observation {
+    Offline,
+    Live(Option<Job>),
+}
+
+fn observe(layout: &Layout, state: &Path, cached: Option<&Cached>) -> Result<Observation> {
+    let Some(data) = api(
+        layout,
+        "actions/workflows/ci.yml/runs?event=pull_request&per_page=100",
+    )?
+    else {
+        return Ok(Observation::Offline);
+    };
+    let Some(job) = oldest(&data, state)? else {
+        return Ok(Observation::Live(None));
+    };
+    // The run list alone can still refer to a recently closed or stale PR.
+    // Only a live, open PR is eligible for a later disconnected handoff.
+    let Some(pr) = api(layout, &format!("pulls/{}", job.pr))? else {
+        return Ok(if cached.is_some_and(|earlier| earlier.job == job) {
+            Observation::Offline
+        } else {
+            // The run list has already superseded the old cached candidate.
+            Observation::Live(None)
+        });
+    };
+    Ok(Observation::Live(job.current(&pr).then_some(job)))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -191,6 +243,7 @@ fn prepare(layout: &Layout, state: &Path, job: &Job) -> Result<bool> {
         "-c",
         "pack.threads=2",
         "fetch",
+        "--no-auto-maintenance",
         "--no-tags",
         "--no-recurse-submodules",
         &format!("https://github.com/{FORK}.git"),
@@ -212,18 +265,13 @@ fn request(layout: &Layout, state: &Path, now: u64) -> Result<Option<Job>> {
     } else {
         None
     };
-    let runs = api(
-        layout,
-        "actions/workflows/ci.yml/runs?event=pull_request&per_page=100",
-    );
-    let (cached, down) = match runs {
-        Ok(data) => {
-            let Some(job) = oldest(&data, state)? else {
-                if cached.is_some() {
-                    fs::remove_file(path)?;
-                }
-                return Ok(None);
-            };
+    let observed = observe(layout, state, cached.as_ref());
+    if cached.is_some() && matches!(observed, Err(_) | Ok(Observation::Live(None))) {
+        fs::remove_file(&path)?;
+    }
+    let (cached, down) = match observed? {
+        Observation::Live(None) => return Ok(None),
+        Observation::Live(Some(job)) => {
             // Count queue residence from the first observation. Expire
             // disconnected snapshots from the last successful observation.
             let seen = match cached {
@@ -242,8 +290,7 @@ fn request(layout: &Layout, state: &Path, now: u64) -> Result<Option<Job>> {
             }
             (current, false)
         }
-        Err(e) => {
-            eprintln!("cloud unavailable: {e}");
+        Observation::Offline => {
             let Some(found) = cached else { return Ok(None) };
             (found, true)
         }
@@ -335,7 +382,7 @@ fn guest(
     std::thread::spawn(move || {
         let layout = Layout::new(&location);
         while watcher.load(Ordering::Acquire) {
-            if matches!(pending(&layout, &observed), Ok(false)) {
+            if matches!(pending(&layout, &observed), Err(_) | Ok(Some(false))) {
                 watcher.store(false, Ordering::Release);
                 break;
             }
@@ -383,8 +430,13 @@ pub(super) fn poll(layout: &Layout) -> Result<i32> {
     let Some(job) = request(layout, &state, now)? else {
         return Ok(0);
     };
-    if matches!(pending(layout, &job), Ok(false)) {
-        return Ok(0);
+    match pending(layout, &job) {
+        Ok(Some(true) | None) => {}
+        result => {
+            fs::remove_file(state.join("pending.json"))?;
+            result?;
+            return Ok(0);
+        }
     }
     let Some(mut lease) = Lease::idle(layout)? else {
         return Ok(0);

@@ -49,9 +49,10 @@ gate=/usr/local/libexec/beamcraft-test-gate
 "$gate" check --scope full --base "$base" --report "$report" &
 pid=$!
 while kill -0 "$pid" 2>/dev/null; do
-    if [[ $(/usr/sbin/sysctl -n kern.memorystatus_vm_pressure_level || :) != 1 ]]; then
-        kill -INT "$pid" 2>/dev/null || :
-        wait "$pid" || :
+    if [[ $(/usr/sbin/sysctl -n kern.memorystatus_vm_pressure_level || :) != 1 ]] && kill -0 "$pid" 2>/dev/null; then
+        # A wedged gate must not delay the VM shutdown request. The host
+        # discards the entire guest after observing the INCOMPLETE marker.
+        kill -TERM "$pid" 2>/dev/null || :
         exit 75
     fi
     sleep 1

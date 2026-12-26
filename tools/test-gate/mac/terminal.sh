@@ -14,6 +14,16 @@ login=$HOME/.profile
 for profile in "$HOME/.bash_profile" "$HOME/.bash_login"; do
     if [[ -f $profile ]]; then login=$profile; break; fi
 done
+remove_hook() {
+    local file=$1 tmp
+    if [[ -f $file ]] && grep -Fxq "$hook" "$file"; then
+        mkdir -p "$home"
+        tmp=$(mktemp "$home/shell.XXXXXXXX")
+        awk -v hook="$hook" '$0 != hook' "$file" > "$tmp"
+        cat "$tmp" > "$file"
+        rm -f "$tmp"
+    fi
+}
 case "${1:-status}" in
     install)
         "$system/beamcraft-test-gate" mac-dispatch status
@@ -26,7 +36,9 @@ case "$PATH" in
 esac
 ENV
         for file in "$zsh" "$HOME/.bashrc" "$login"; do
-            if ! grep -Fxq "$hook" "$file" 2>/dev/null; then
+            # A later Rust installation may have put cargo ahead of us.
+            if [[ ! -f $file || $(tail -n 1 "$file") != "$hook" ]]; then
+                remove_hook "$file"
                 if [[ -s $file && -n $(tail -c 1 "$file") ]]; then printf '\n' >> "$file"; fi
                 printf '%s\n' "$hook" >> "$file"
             fi
@@ -47,13 +59,7 @@ ENV
         ;;
     uninstall)
         for file in "$zsh" "$HOME/.bashrc" "$HOME/.bash_profile" "$HOME/.bash_login" "$HOME/.profile"; do
-            if [[ -f $file ]] && grep -Fxq "$hook" "$file"; then
-                mkdir -p "$home"
-                tmp=$(mktemp "$home/shell.XXXXXXXX")
-                awk -v hook="$hook" '$0 != hook' "$file" > "$tmp"
-                cat "$tmp" > "$file"
-                rm -f "$tmp"
-            fi
+            remove_hook "$file"
         done
         rm -f "$home/bin/cargo" "$home/path.sh"
         echo 'Open a new terminal to clear the shell command cache.'

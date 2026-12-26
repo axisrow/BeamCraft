@@ -30,16 +30,20 @@ set -eu
 [[ -z ${GH_TOKEN:-} && -z ${SSH_AUTH_SOCK:-} ]]
 [[ -z ${GITHUB_TOKEN:-} && -z ${BEAMCRAFT_THEME:-} ]]
 [[ $* == "check --scope full --base $(git rev-parse HEAD~1) --report $HOME/evidence/report.json" ]]
+if [[ $GATE_CODE == 75 ]]; then exec sleep 15; fi
 mkdir "$HOME/evidence"
 touch "$HOME/evidence"/{report.json,prepare.stdout.log,junit.xml}
 exit "$GATE_CODE"
 SH
-printf '%s\n' '#!/bin/bash' 'echo 1' > sensor
+cat > sensor <<'SH'
+#!/bin/bash
+echo "${PRESSURE-1}"
+SH
 chmod +x gate sensor
 
 test_run() {
-    export HOME="$tmp/guest-$1"
-    mkdir "$HOME"
+    HOME=$(mktemp -d "$tmp/guest-$1.XXXXXXXX")
+    export HOME
     local status=0
     GH_TOKEN=fake GITHUB_TOKEN=fake BEAMCRAFT_THEME=override SSH_AUTH_SOCK=never GATE_CODE=$2 bash worker.sh || status=$?
     [[ $status == "$2" && $(cat volume/output/complete) == "$1" ]]
@@ -55,6 +59,8 @@ test_run() {
 }
 test_run PASS 0
 test_run FAIL 1
+PRESSURE=4 test_run INCOMPLETE 75
+PRESSURE='' test_run INCOMPLETE 75
 cp volume/input/base volume/input/head
 test_run INCOMPLETE 1
-echo "Guest handoff, receipt and wrong-head checks passed"
+echo "Guest handoff, receipt, pressure and wrong-head checks passed"

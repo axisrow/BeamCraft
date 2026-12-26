@@ -14,6 +14,30 @@ fn run(id: u64, pr: u64) -> Value {
 }
 
 #[test]
+fn access_denied_or_malformed_responses_never_authorize_disconnected_work() {
+    let live = response("{\n\"state\":\"open\"\n}\n200").unwrap();
+    assert_eq!(live, Some(json!({"state":"open"})));
+    for outage in ["408", "429", "500", "502", "503", "504"] {
+        assert!(response(outage).unwrap().is_none());
+        assert!(
+            response(&format!("temporarily unavailable\n{outage}"))
+                .unwrap()
+                .is_none()
+        );
+    }
+    for bad in [
+        "missing",
+        "no json\n200",
+        "{}\n302",
+        "{}\n401",
+        "{}\n403",
+        "{}\n404",
+    ] {
+        assert!(response(bad).is_err());
+    }
+}
+
+#[test]
 fn fallback_needs_the_exact_unstarted_run_and_a_current_open_pr() {
     let source = run(8, 3);
     let job = Job::queued(&source).unwrap();

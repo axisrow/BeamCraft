@@ -22,18 +22,26 @@ as_agent() {
 owned() {
     [[ -f $record && $(cat "$record") == "$(id -u "$agent")" && $(id -u "$agent") -ge 501 ]]
     [[ $(dscl . -read "/Users/$agent" NFSHomeDirectory) == "NFSHomeDirectory: $home" ]]
+    [[ -d $home && ! -L $home && $(stat -f %u "$home") == "$(id -u "$agent")" ]]
     if id -Gn "$agent" | grep -qw admin; then echo 'Refusing an administrator account' >&2; exit 1; fi
 }
 audit() {
     owned
-    if as_agent test -x "$owner_home" || as_agent test -r "$owner_home"; then
-        echo 'The agent can still traverse or list the owner home' >&2
-        exit 1
-    fi
-    if as_agent test -r "$base/github-header"; then
-        echo 'The service credential is visible to an operator' >&2
-        exit 1
-    fi
+    # A failed sudo or a broken login must fail the audit. Perform the negative
+    # checks inside the target session and require its positive exit status.
+    # shellcheck disable=SC2016
+    as_agent /bin/sh -eu -c '
+        test "$(id -u)" = "$1"
+        test -z "${SSH_AUTH_SOCK:-}${GIT_CONFIG_GLOBAL:-}${GH_TOKEN:-}${GITHUB_TOKEN:-}"
+        if test -x "$2" || test -r "$2"; then
+            echo "The agent can still traverse or list the owner home" >&2
+            exit 1
+        fi
+        if test -r "$3/github-header"; then
+            echo "The service credential is visible to an operator" >&2
+            exit 1
+        fi
+    ' audit "$(id -u "$agent")" "$owner_home" "$base"
     echo 'Dedicated non-admin account, isolated owner home and service credential.'
 }
 

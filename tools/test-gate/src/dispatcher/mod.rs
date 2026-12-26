@@ -16,6 +16,11 @@ use std::time::{Duration, Instant};
 const ROOT: &str = "/Library/Application Support/BeamCraft/Dispatcher";
 const ACTIVE: &str = "BEAMCRAFT_DISPATCH_ACTIVE";
 const INCOMPLETE: i32 = 75;
+// Compilers and linkers have a much larger working set than a test case.
+// The 10-core reference Mac needs six test slots to leave execution-budget
+// headroom. There is still just one heavy command across the whole machine.
+const BUILDS: u32 = 2;
+const TESTS: u32 = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Class {
@@ -83,7 +88,7 @@ fn dispatch(layout: &Layout, args: &[OsString]) -> Result<i32> {
         (Some("cargo"), _) => {
             let cargo = args.get(1..).unwrap_or_default();
             if cargo.is_empty() || overrides_limit(cargo) {
-                return fail("managed Cargo accepts at most two jobs or test threads");
+                return fail("managed Cargo accepts up to two build jobs and six test threads");
             }
             let recheck = cargo.iter().any(|a| a == "mac-recheck")
                 && !cargo.iter().any(|a| {
@@ -112,31 +117,68 @@ fn application(args: &[OsString]) -> bool {
 }
 
 fn overrides_limit(args: &[OsString]) -> bool {
+    let nextest = args
+        .iter()
+        .take_while(|a| *a != "--")
+        .any(|a| a == "nextest");
     let mut values = args.iter();
     while let Some(value) = values.next() {
         let text = value.to_string_lossy();
         if text == "--" && application(args) {
             break;
         }
-        let count = if matches!(&*text, "-j" | "--jobs" | "--test-threads") {
-            values.next().and_then(|v| v.to_str()).unwrap_or_default()
-        } else if let Some(value) = text
-            .strip_prefix("-j")
-            .or_else(|| text.strip_prefix("--jobs="))
-            .or_else(|| text.strip_prefix("--test-threads="))
-        {
-            value.trim_start_matches('=')
+        let short = text
+            .strip_prefix('-')
+            .and_then(|s| s.trim_start_matches(['q', 'v']).strip_prefix('j'));
+        let (option, inline) = if let Some(n) = short {
+            ("-j", (!n.is_empty()).then(|| n.trim_start_matches('=')))
         } else {
-            continue;
+            text.split_once('=')
+                .map_or((&*text, None), |(k, v)| (k, Some(v)))
         };
-        if !matches!(count, "1" | "2") {
+        let ceiling = match option {
+            "--build-jobs" => BUILDS,
+            "--test-threads" => TESTS,
+            "-j" | "--jobs" if nextest => TESTS,
+            "-j" | "--jobs" => BUILDS,
+            "--config" => {
+                let config = inline
+                    .or_else(|| values.next()?.to_str())
+                    .unwrap_or_default();
+                if config
+                    .split('=')
+                    .next()
+                    .is_some_and(|s| s.trim() == "build.jobs")
+                {
+                    return true;
+                }
+                continue;
+            }
+            _ => continue,
+        };
+        if !inline
+            .or_else(|| values.next()?.to_str())
+            .and_then(|s| s.parse::<u32>().ok())
+            .is_some_and(|count| (1..=ceiling).contains(&count))
+        {
             return true;
         }
     }
     false
 }
 
+fn limited(name: &str, ceiling: u32) -> u32 {
+    std::env::var(name)
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .filter(|&n| n > 0 && n < ceiling)
+        .unwrap_or(ceiling)
+}
+
 fn terminal(layout: &Layout, class: Class, exe: &OsStr, args: &[OsString]) -> Result<i32> {
+    let gate = crate::local::max_jobs(std::env::var_os("BEAMCRAFT_GATE_MAX_JOBS").as_deref())?
+        .unwrap_or(TESTS)
+        .min(TESTS);
     // The dedicated account's ordinary commands run only while the owner is
     // away. Use the actual uid's name, never USER or LOGNAME from the shell.
     let class = if crate::capture(Command::new("/usr/bin/id").arg("-un"))? == "beamcraft-agent" {
@@ -163,7 +205,6 @@ fn terminal(layout: &Layout, class: Class, exe: &OsStr, args: &[OsString]) -> Re
             .duration_since(std::time::UNIX_EPOCH)?
             .as_nanos()
     ));
-    std::fs::create_dir(&config)?;
     let mut command = Command::new("/usr/bin/taskpolicy");
     // A standalone gate (including measure) can be started directly in a
     // shell with the shim on PATH. It already owns the slot for its Cargo calls.
@@ -181,28 +222,33 @@ fn terminal(layout: &Layout, class: Class, exe: &OsStr, args: &[OsString]) -> Re
         .args(args)
         .env(ACTIVE, "1");
     if !interactive {
+        std::fs::create_dir(&config)?;
         command
             .env("BEAMCRAFT_CONFIG_DIR", &config)
             .env("BEAMCRAFT_GATE_REQUIRE_GPU", "1")
             .env_remove("BEAMCRAFT_THEME");
+        // Match the gate's low-memory test artifacts. Retain normal debug
+        // builds and the operator's explicit test debuginfo preferences.
+        if std::env::var_os("CARGO_PROFILE_TEST_DEBUG").is_none() {
+            command.env("CARGO_PROFILE_TEST_DEBUG", "0");
+        }
+        command
+            .env("CARGO_PROFILE_TEST_INCREMENTAL", "false")
+            .env("CARGO_PROFILE_TEST_DEBUG_ASSERTIONS", "true")
+            .env("CARGO_PROFILE_TEST_OVERFLOW_CHECKS", "true");
     }
-    for name in [
-        "CARGO_BUILD_JOBS",
-        "BEAMCRAFT_GATE_MAX_JOBS",
-        "RUST_TEST_THREADS",
-        "NEXTEST_TEST_THREADS",
+    for (name, limit) in [
+        ("CARGO_BUILD_JOBS", BUILDS),
+        ("BEAMCRAFT_GATE_MAX_JOBS", gate),
+        ("RUST_TEST_THREADS", TESTS),
+        ("NEXTEST_TEST_THREADS", TESTS),
     ] {
-        command.env(
-            name,
-            if std::env::var_os(name).as_deref() == Some(OsStr::new("1")) {
-                "1"
-            } else {
-                "2"
-            },
-        );
+        command.env(name, limited(name, limit).to_string());
     }
     let result = supervise(&mut lease, command, interactive, || true);
-    let _ = std::fs::remove_dir_all(&config);
+    if !interactive {
+        let _ = std::fs::remove_dir_all(&config);
+    }
     result
 }
 
@@ -248,27 +294,30 @@ fn supervise(
     let mut child = command.spawn()?;
     let started = Instant::now();
     loop {
+        let cancelled = process::CANCELLED.load(Ordering::Relaxed);
+        let interrupted = if cancelled { 130 } else { INCOMPLETE };
         if let Some(status) = child.try_wait()? {
-            let code = status.code().unwrap_or(INCOMPLETE);
-            if code == INCOMPLETE || (code == 0 && (!lease.alive(&mut last) || !still_needed())) {
+            let code = status.code().unwrap_or(interrupted);
+            if code == INCOMPLETE
+                || (code == 0 && (cancelled || !lease.alive(&mut last) || !still_needed()))
+            {
                 eprintln!("INCOMPLETE: interrupted child or expired dispatcher grant");
-                return Ok(INCOMPLETE);
+                return Ok(interrupted);
             }
             return Ok(code);
         }
-        let cancelled = process::CANCELLED.load(Ordering::Relaxed);
         if cancelled
             || !lease.alive(&mut last)
             || !still_needed()
-            || started.elapsed() > Duration::from_secs(4 * 3600)
+            || (!interactive && started.elapsed() > Duration::from_secs(4 * 3600))
         {
             // A completed failure racing with a stop remains a failure.
             if let Some(status) = child.try_wait()? {
-                return Ok(status.code().filter(|&c| c != 0).unwrap_or(INCOMPLETE));
+                return Ok(status.code().filter(|&c| c != 0).unwrap_or(interrupted));
             }
             process::kill_tree(&mut child);
             eprintln!("INCOMPLETE: shared slot withdrawn, cancelled, or watchdog expired");
-            return Ok(if cancelled { 130 } else { INCOMPLETE });
+            return Ok(interrupted);
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -283,15 +332,26 @@ mod tests {
         for good in [
             "+stable build -j 1",
             "test --jobs=2 -- --test-threads=1",
+            "test -- --test-threads 6",
+            "nextest run --build-jobs 2 -j6",
+            "nextest run --jobs=5",
+            "build --config net.offline=true",
             "run -- --jobs 40",
         ] {
             assert!(!overrides_limit(&args(good)), "{good}");
         }
         for bad in [
             "check -j10",
+            "check -qj8",
+            "test -vvj 4",
             "test --jobs=-1",
             "test -- --test-threads=12",
             "nextest run -j num-cpus",
+            "nextest run -j7",
+            "nextest run --build-jobs=3",
+            "nextest run --build-jobs 7",
+            "build --config build.jobs=8",
+            "build --config=build.jobs=8",
         ] {
             assert!(overrides_limit(&args(bad)), "{bad}");
         }

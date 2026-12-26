@@ -10,19 +10,23 @@ export PATH=${PATH%:}
 
 # A subcommand can select another checkout from any current working directory.
 directory=$PWD
+select_directory() {
+    if [[ $1 == /* ]]; then directory=$1; else directory=$directory/$1; fi
+}
 next=""
 command_name=""
 for arg in "$@"; do
     case "$next" in
-        manifest) directory=$(dirname "$arg"); next=""; continue ;;
-        cwd) directory=$arg; next=""; continue ;;
+        manifest) select_directory "$(dirname "$arg")"; next=""; continue ;;
+        cwd) select_directory "$arg"; next=""; continue ;;
     esac
     case "$arg" in
         --) break ;;
         --manifest-path) next=manifest ;;
-        --manifest-path=*) directory=$(dirname "${arg#*=}") ;;
+        --manifest-path=*) select_directory "$(dirname "${arg#*=}")" ;;
         -C) next=cwd ;;
-        -C*) directory=${arg#-C} ;;
+        -C=*) select_directory "${arg#*=}" ;;
+        -C*) select_directory "${arg#-C}" ;;
         -*|+*) ;;
         *) if [[ -z $command_name ]]; then command_name=$arg; fi ;;
     esac
@@ -30,8 +34,14 @@ done
 case "$command_name" in
     ""|help|version|fmt|tree|metadata|locate-project|explain|search|info) exec cargo "$@" ;;
 esac
-root=$(git -C "$directory" rev-parse --show-toplevel 2>/dev/null || :)
-if [[ -n $root && -f $root/tools/test-gate/Cargo.toml && -f $root/apps/beamcraft-cli/Cargo.toml ]]; then
-    exec "/Library/Application Support/BeamCraft/Dispatcher/beamcraft-test-gate" mac-dispatch cargo "$@"
-fi
+# A missing git binary, alternate GIT_DIR or a checkout ownership warning
+# must not silently bypass admission. Also recognize an exported workspace.
+root=$(CDPATH='' cd -- "$directory" 2>/dev/null && pwd -P) || root=""
+while [[ -n $root && $root != / ]]; do
+    if [[ -f $root/tools/test-gate/Cargo.toml && -f $root/apps/beamcraft-cli/Cargo.toml ]]; then
+        exec "/Library/Application Support/BeamCraft/Dispatcher/beamcraft-test-gate" mac-dispatch cargo "$@"
+    fi
+    [[ ! -e $root/.git ]] || break
+    root=${root%/*}
+done
 exec cargo "$@"

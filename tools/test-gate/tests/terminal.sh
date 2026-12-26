@@ -27,6 +27,12 @@ cp "$HOME/.zshrc" original
 touch system/enabled
 bash terminal.sh install
 bash terminal.sh install
+# Reinstallation must repair a later toolchain hook without erasing it.
+echo "export PATH=\"$tmp/bin:\$PATH\"" >> "$HOME/.bashrc"
+cp "$HOME/.bashrc" with-hook
+bash terminal.sh install
+[[ $(grep -c 'BeamCraft dispatcher' "$HOME/.bashrc") == 1 ]]
+[[ $(tail -n 1 "$HOME/.bashrc") == *'BeamCraft dispatcher'* ]]
 [[ $(grep -c 'BeamCraft dispatcher' "$HOME/.zshrc") == 1 ]]
 # shellcheck source=/dev/null
 . "$HOME/.zshrc"
@@ -37,9 +43,11 @@ export PATH="$tmp/bin:$PATH"
 . "$HOME/.profile"
 [[ $(cargo test) == 'native test' ]]
 [[ $(cargo build --manifest-path project/Cargo.toml) == 'managed mac-dispatch cargo build --manifest-path project/Cargo.toml' ]]
+[[ $(cargo -C project build --manifest-path=apps/beamcraft-cli/Cargo.toml) == 'managed mac-dispatch cargo -C project build --manifest-path=apps/beamcraft-cli/Cargo.toml' ]]
 (
     cd project/apps
     [[ $(cargo +stable test --workspace) == 'managed mac-dispatch cargo +stable test --workspace' ]]
+    [[ $(GIT_DIR=missing cargo test) == 'managed mac-dispatch cargo test' ]]
     [[ $(cargo fmt --all) == 'native fmt --all' ]]
     [[ $(cargo --version) == 'native --version' ]]
 )
@@ -52,5 +60,6 @@ export PATH="$tmp/bin:$PATH"
 bash terminal.sh uninstall
 bash terminal.sh uninstall
 cmp original "$HOME/.zshrc"
+tail -n 1 with-hook | cmp - "$HOME/.bashrc"
 [[ ! -e $HOME/.local/share/beamcraft-dispatch/bin/cargo ]]
 echo "Terminal routing and rollback checks passed"

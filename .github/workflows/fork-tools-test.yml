@@ -16,6 +16,7 @@ on:
       - tools/test-pr-overlap.sh
       - tools/test-gate/hosted.sh
       - tools/test-gate/mac/**
+      - tools/test-gate/src/dispatcher/**
       - tools/test-gate/tests/*.sh
       - .github/actions/hosted-gate/**
       - .github/actions/publish-gate/**
@@ -42,11 +43,16 @@ jobs:
 
   mac-client:
     runs-on: macos-15
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249
+        with:
+          toolchain: 1.99.1
+      - name: Exercise Mac locks, sockets and cancellation with simulated sensors
+        run: 'cargo test --locked -p beamcraft-test-gate --lib dispatcher::'
       - name: Validate the Apple virtualization client without installing services
         run: |
           plutil -lint tools/test-gate/mac/*.plist tools/test-gate/mac/boot.entitlements

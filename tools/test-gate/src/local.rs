@@ -298,6 +298,41 @@ pub(crate) fn stage(name: &str, command: &mut Command, output: &Path, limit: Dur
     supervised(name, command, output, limit, None)
 }
 
+// A gate ceiling applies to builds and tests. The dispatcher can additionally
+// restrict just the expensive compiler jobs. Take the smaller positive bound
+// at launch, preserving nextest's independent test-thread argument.
+fn limit_build(command: &mut Command, inherited: Option<&OsStr>) {
+    let requested = command
+        .get_envs()
+        .find(|(k, _)| *k == "CARGO_BUILD_JOBS")
+        .and_then(|(_, v)| v);
+    if let (Ok(Some(build)), Ok(Some(gate))) = (max_jobs(inherited), max_jobs(requested))
+        && build < gate
+    {
+        command.env("CARGO_BUILD_JOBS", build.to_string());
+    }
+}
+
+#[test]
+fn a_build_ceiling_never_raises_the_gate_limit_or_reduces_test_threads() {
+    for (inherited, expected) in [("1", "1"), ("2", "2"), ("12", "6")] {
+        let mut run = nextest(
+            Path::new("."),
+            "run",
+            "gate-full",
+            Path::new("config"),
+            Some(6),
+        );
+        limit_build(&mut run, Some(OsStr::new(inherited)));
+        assert!(
+            run.get_envs().any(
+                |(key, value)| key == "CARGO_BUILD_JOBS" && value == Some(OsStr::new(expected))
+            )
+        );
+        assert_eq!(run.get_args().last(), Some(OsStr::new("6")));
+    }
+}
+
 fn supervised(
     name: &str,
     command: &mut Command,
@@ -305,6 +340,7 @@ fn supervised(
     limit: Duration,
     guard: Option<&process::Gate<'_>>,
 ) -> Stage {
+    limit_build(command, std::env::var_os("CARGO_BUILD_JOBS").as_deref());
     // Every run owns a new report directory. A test inheriting the caller's
     // directory could read real user settings or another worktree's fixtures.
     if matches!(name, "tests" | "doctests") {

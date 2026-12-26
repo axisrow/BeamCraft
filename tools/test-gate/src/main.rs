@@ -313,7 +313,11 @@ fn main() {
             Ok(code) => std::process::exit(code),
             Err(error) => {
                 eprintln!("INCOMPLETE: {error}");
-                std::process::exit(75);
+                std::process::exit(if process::CANCELLED.load(Ordering::Relaxed) {
+                    130
+                } else {
+                    75
+                });
             }
         }
     }
