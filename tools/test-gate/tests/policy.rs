@@ -227,6 +227,176 @@ fn selection_is_whole_package_and_runtime_cli_requires_explicit_independence() {
     assert!(!github::select(&r, "test/repo").unwrap().local_ui_tested);
 }
 
+/// The paths of one row of the zone map, read from the note itself, with the words between
+/// the braces of a pattern written out.
+fn zone_map_paths(zone: &str) -> Vec<String> {
+    let note = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/plan/write-zones.md"),
+    )
+    .unwrap();
+    let row = note
+        .lines()
+        .find(|line| line.starts_with(&format!("| {zone} |")))
+        .unwrap_or_else(|| panic!("the zone map has no row for {zone}"));
+    let cell = row.split('|').nth(2).unwrap();
+    cell.split('`')
+        .skip(1)
+        .step_by(2)
+        .flat_map(|pattern| {
+            let Some((head, rest)) = pattern.split_once('{') else {
+                return vec![pattern.to_owned()];
+            };
+            let (words, tail) = rest.split_once('}').unwrap();
+            words
+                .split(',')
+                .map(|word| format!("{head}{word}{tail}"))
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn a_zone_is_derived_from_a_path_by_the_patterns_of_the_zone_map() {
+    for (path, zone) in [
+        // Each row names its paths.
+        ("crates/geom/src/lib.rs", Some("core")),
+        ("crates/kernel/Cargo.toml", Some("core")),
+        ("crates/host/src/lib.rs", Some("platform")),
+        ("crates/layer-engine/src/lib.rs", Some("store format")),
+        ("crates/steel/src/model/command.rs", Some("steel")),
+        ("crates/steel/src/layer/README.md", Some("steel")),
+        ("crates/commands/src/drawing.rs", Some("commands")),
+        ("crates/commands/src/drawing/sheet.rs", Some("commands")),
+        ("apps/beamcraft-cli/src/help/drawing.rs", Some("cli")),
+        ("apps/beamcraft-cli/tests/pick/drawing/mod.rs", Some("cli")),
+        ("apps/beamcraft-ui/src/app.rs", Some("ui")),
+        ("apps/beamcraft-ui/src/app/dock.rs", Some("ui")),
+        ("apps/beamcraft-ui/src/viewport.wgsl", Some("ui")),
+        ("apps/beamcraft-ui/tests/ui.rs", Some("ui")),
+        ("environments/usa/environment.usda", Some("environments")),
+        (
+            "environments/middle-east/environment.usda",
+            Some("environments"),
+        ),
+        ("tools/test-gate/src/report.rs", Some("gate and CI")),
+        ("tools/fork-sync.sh", Some("gate and CI")),
+        (".github/workflows/ci.yml", Some("gate and CI")),
+        (
+            "docs/contracts/f04-model-and-commands-v0.1.md",
+            Some("contracts and notes"),
+        ),
+        (
+            "docs/design/a13-fabrications.md",
+            Some("contracts and notes"),
+        ),
+        ("crates/commands/src/registry.rs", Some("registries")),
+        ("apps/beamcraft-cli/COMMANDS.md", Some("registries")),
+        ("ATTRIBUTION.md", Some("registries")),
+        ("Cargo.lock", Some("registries")),
+        // Where two rows name one path, the narrower row wins.
+        ("crates/commands/src/worker.rs", Some("worker protocol")),
+        (
+            "crates/commands/src/worker/drawing.rs",
+            Some("worker protocol"),
+        ),
+        ("apps/beamcraft-cli/src/report.rs", Some("worker protocol")),
+        (
+            "apps/beamcraft-cli/src/view_screenshot.rs",
+            Some("worker protocol"),
+        ),
+        ("apps/beamcraft-ui/src/command.rs", Some("worker protocol")),
+        ("apps/beamcraft-cli/tests/registry.rs", Some("registries")),
+        // A star that does not end its pattern stays inside one segment.
+        ("tools/fixtures/run.sh", None),
+        ("tools/pr-overlap.md", None),
+        ("apps/beamcraft-ui/tests/support/mod.rs", None),
+        ("docs/design/notes/a13.md", None),
+        ("environments/README.md", None),
+        // No row names these.
+        ("Cargo.toml", None),
+        ("crates/steel/Cargo.toml", None),
+        ("crates/steel/tests/rebase.rs", None),
+        ("skills/beamcraft-model/SKILL.md", None),
+        ("apps/beamcraft-cli/Cargo.toml", None),
+        ("apps/beamcraft-cli/build.rs", None),
+        ("apps/beamcraft-ui/build.rs", None),
+        ("apps/beamcraft-ui/Cargo.toml", None),
+        ("tools/test-gate.md", None),
+        ("docs/plan/write-zones.md", None),
+        ("apps/beamcraft-cli/src", None),
+        ("", None),
+        // What a path alone cannot decide keeps the wider row ....
+        ("apps/beamcraft-cli/tests/europe_materials.rs", Some("cli")),
+        (
+            "docs/design/usa-rcsc-fasteners.md",
+            Some("contracts and notes"),
+        ),
+        ("crates/commands/src/lib.rs", Some("commands")),
+        // ... and has no zone when no row names it by path.
+        ("crates/steel/src/lib.rs", None),
+        ("crates/steel/tests/steel.rs", None),
+    ] {
+        assert_eq!(report::zone(path), zone, "{path}");
+    }
+}
+
+#[test]
+fn the_gate_takes_the_worker_protocol_from_the_map_and_a_zone_is_not_a_scope() {
+    let reason = Some("Console-only command; no UI options or JSON changed");
+    let literal: Vec<String> = zone_map_paths("worker protocol")
+        .into_iter()
+        .filter(|path| !path.contains(['<', '*']))
+        .collect();
+    assert_eq!(
+        literal.len(),
+        8,
+        "seven CLI files and the command bridge of the window"
+    );
+    for path in &literal {
+        assert_eq!(report::zone(path), Some("worker protocol"), "{path}");
+        if path.starts_with("apps/beamcraft-cli/") {
+            assert_eq!(
+                report::selection([path.as_str(), "apps/beamcraft-cli/tests/new.rs"], reason),
+                (Scope::Full, "CLI entry point or shared protocol"),
+                "{path}"
+            );
+        } else {
+            assert_eq!(
+                report::selection([path.as_str(), "apps/beamcraft-ui/src/app.rs"], reason),
+                (Scope::Full, "UI entry point, protocol or unknown input"),
+                "{path}"
+            );
+        }
+    }
+    for path in [
+        "crates/commands/src/worker.rs",
+        "crates/commands/src/worker/drawing.rs",
+    ] {
+        assert_eq!(report::zone(path), Some("worker protocol"), "{path}");
+    }
+    // Ten entries of the `ui` row of the map, each `full` for the gate.
+    for file in [
+        "capture.rs",
+        "dialog/folder.rs",
+        "exit.rs",
+        "lib.rs",
+        "main.rs",
+        "metrics.rs",
+        "perf.rs",
+        "screenshot.rs",
+        "selftest.rs",
+        "source.rs",
+    ] {
+        let path = format!("apps/beamcraft-ui/src/{file}");
+        assert_eq!(report::zone(&path), Some("ui"), "{path}");
+        assert_eq!(
+            report::selection([path.as_str()], reason),
+            (Scope::Full, "UI entry point, protocol or unknown input"),
+            "{path}"
+        );
+    }
+}
+
 #[test]
 fn ui_scope_requires_companions_but_does_not_claim_cli_test_coverage() {
     let mut r = success();

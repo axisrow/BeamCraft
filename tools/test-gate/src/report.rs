@@ -281,8 +281,177 @@ pub(crate) fn valid_reason(s: &str) -> bool {
 /// This evidence applies only to tests and help, never to command implementations.
 pub(crate) const CLI_LOCAL: &str = "Only CLI tests or help text changed; UI protocol unchanged";
 
+/// The zone of the worker protocol in the write-zone map.
+const WORKER_PROTOCOL: &str = "worker protocol";
+
+/// The write-zone map of `docs/plan/write-zones.md`: each zone with the patterns of its row,
+/// spelled as the note spells them. Where two rows name one path the narrower row wins, so
+/// the rows stand narrowest first: the worker protocol and the registries over every other
+/// row, then the environments over `cli` and `contracts and notes`. A test pins this table
+/// to the note, minus the items a path alone cannot decide.
+const ZONES: [(&str, &[&str]); 12] = [
+    (
+        WORKER_PROTOCOL,
+        &[
+            "crates/commands/src/worker*",
+            "apps/beamcraft-cli/src/{report,command_context,session_cmd,script_cmd,view,view_export,view_screenshot}.rs",
+            "apps/beamcraft-ui/src/command.rs",
+        ],
+    ),
+    (
+        "registries",
+        &[
+            "registry.rs",
+            "apps/beamcraft-cli/COMMANDS.md",
+            "ATTRIBUTION.md",
+            "Cargo.lock",
+        ],
+    ),
+    ("environments", &["environments/<region>/"]),
+    (
+        "core",
+        &[
+            "crates/geom",
+            "crates/model",
+            "crates/json",
+            "crates/kernel",
+        ],
+    ),
+    (
+        "platform",
+        &[
+            "crates/engine",
+            "crates/host",
+            "crates/session",
+            "crates/ifc",
+        ],
+    ),
+    ("store format", &["crates/layer-engine"]),
+    ("steel", &["crates/steel/src/{model,kernel,engine,layer}/"]),
+    ("commands", &["crates/commands/src/<domain>*"]),
+    (
+        "cli",
+        &[
+            "apps/beamcraft-cli/src/<domain>*",
+            "apps/beamcraft-cli/src/help/<domain>.rs",
+            "apps/beamcraft-cli/tests/<domain>*",
+        ],
+    ),
+    (
+        "ui",
+        &[
+            "apps/beamcraft-ui/src/<domain>*",
+            "apps/beamcraft-ui/src/app.rs",
+            "apps/beamcraft-ui/src/app/<panel>.rs",
+            "apps/beamcraft-ui/tests/<area>.rs",
+        ],
+    ),
+    (
+        "gate and CI",
+        &["tools/test-gate", "tools/*.sh", ".github/workflows/"],
+    ),
+    (
+        "contracts and notes",
+        &["docs/contracts/<id>*.md", "docs/design/<task>.md"],
+    ),
+];
+
+/// The zone of the write-zone map that owns `path`, named as the note names it: the first row
+/// that names the path, which is the narrowest where two do. `None` when no row names it;
+/// such a path is written by one pull request at a time.
+///
+/// The answer comes from the path alone. Three items of the map need the tree and are not
+/// derived: a module list is found by its content, and the region of
+/// `apps/beamcraft-cli/tests/<region>_*.rs` and `docs/design/<region>-*.md` is a directory of
+/// `environments/`. Such a path keeps the zone of the row that names it by path, and has
+/// none when no row does.
+///
+/// # Examples
+///
+/// ```
+/// use beamcraft_test_gate::report::zone;
+///
+/// assert_eq!(zone("crates/geom/src/lib.rs"), Some("core"));
+/// assert_eq!(zone("apps/beamcraft-cli/src/report.rs"), Some("worker protocol"));
+/// assert_eq!(zone("Cargo.toml"), None);
+/// ```
+pub fn zone(path: &str) -> Option<&'static str> {
+    ZONES
+        .iter()
+        .find(|(_, patterns)| patterns.iter().any(|pattern| names(pattern, path)))
+        .map(|(zone, _)| *zone)
+}
+
+/// Whether one pattern of the map names `path`, by the legend of the note. A word in angle
+/// brackets is one path segment; a word between braces stands for each of its alternatives.
+/// A pattern that ends in a slash names what lies below its directory, and one that ends in a
+/// star the entry of its directory and what lies below it; any other star stays inside its
+/// segment. A pattern with neither names a file, or a directory with what lies below it, and
+/// one without a slash is a file name at any level.
+fn names(pattern: &str, path: &str) -> bool {
+    if let Some((head, rest)) = pattern.split_once('{') {
+        return rest.split_once('}').is_some_and(|(words, tail)| {
+            words
+                .split(',')
+                .any(|word| names(&format!("{head}{word}{tail}"), path))
+        });
+    }
+    if !pattern.contains('/') {
+        return path.rsplit('/').next() == Some(pattern);
+    }
+    let below = pattern.ends_with('/');
+    let mut parts = pattern.trim_end_matches('/').split('/');
+    let mut rest = path;
+    let mut part = parts.next().unwrap_or_default();
+    for next in parts {
+        let Some((segment, tail)) = rest.split_once('/') else {
+            return false;
+        };
+        if !matches(part, segment) {
+            return false;
+        }
+        part = next;
+        rest = tail;
+    }
+    if below {
+        rest.split_once('/')
+            .is_some_and(|(entry, tail)| !tail.is_empty() && matches(part, entry))
+    } else if pattern.ends_with('*') {
+        matches(part, rest)
+    } else if pattern.contains(['<', '*']) {
+        !rest.contains('/') && matches(part, rest)
+    } else {
+        rest.split('/')
+            .next()
+            .is_some_and(|entry| matches(part, entry))
+    }
+}
+
+/// Whether `text` matches one segment of a pattern: text matches itself, `<word>` one
+/// non-empty run and `*` any run.
+fn matches(pattern: &str, text: &str) -> bool {
+    match pattern.chars().next() {
+        None => text.is_empty(),
+        Some('<') => pattern.split_once('>').is_some_and(|(_, rest)| {
+            (1..=text.len()).any(|at| text.get(at..).is_some_and(|tail| matches(rest, tail)))
+        }),
+        Some('*') => (0..=text.len()).any(|at| {
+            text.get(at..)
+                .is_some_and(|tail| matches(pattern.get(1..).unwrap_or_default(), tail))
+        }),
+        _ => {
+            let end = pattern.find(['<', '*']).unwrap_or(pattern.len());
+            let (literal, rest) = pattern.split_at(end);
+            text.strip_prefix(literal)
+                .is_some_and(|tail| matches(rest, tail))
+        }
+    }
+}
+
 /// Classify the complete base-to-head path set, not just the last commit.
 /// A console implementation needs a separate assertion about UI consumers.
+/// The worker protocol files come from the write-zone map (`zone`); the rest of this policy
+/// is the gate's own, and narrower than the map.
 pub fn selection<'a>(
     paths: impl IntoIterator<Item = &'a str>,
     assertion: Option<&str>,
@@ -301,22 +470,13 @@ pub fn selection<'a>(
             if !file.ends_with(".rs") {
                 return (Scope::Full, "CLI build settings or unknown input");
             }
+            // Dispatch, reply encoding and the screenshot bridge are shared even though they
+            // live in the CLI package: the worker protocol row of the write-zone map.
+            if zone(path) == Some(WORKER_PROTOCOL) {
+                return (Scope::Full, "CLI entry point or shared protocol");
+            }
             if !file.starts_with("tests/") && !file.starts_with("src/help/") {
-                // Dispatch, reply encoding and the screenshot bridge are shared even
-                // though they live in the CLI package.
-                if !file.starts_with("src/")
-                    || matches!(
-                        file,
-                        "src/main.rs"
-                            | "src/report.rs"
-                            | "src/command_context.rs"
-                            | "src/session_cmd.rs"
-                            | "src/script_cmd.rs"
-                            | "src/view.rs"
-                            | "src/view_export.rs"
-                            | "src/view_screenshot.rs"
-                    )
-                {
+                if !file.starts_with("src/") || file == "src/main.rs" {
                     return (Scope::Full, "CLI entry point or shared protocol");
                 }
                 runtime = true;
@@ -424,4 +584,148 @@ pub fn with_report(body: &str, report: &Report) -> Result<String> {
         return fail("PR description plus report exceeds 64 KiB");
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod zone_map {
+    #![allow(
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::panic,
+        clippy::unwrap_used
+    )]
+
+    use super::{ZONES, names};
+    use std::path::Path;
+
+    /// The items of the map that a path alone cannot decide, so the table leaves them out.
+    const LEFT_OUT: [&str; 3] = [
+        "apps/beamcraft-cli/tests/<region>_*.rs",
+        "docs/design/<region>-*.md",
+        "the module lists",
+    ];
+
+    /// The table of the note as the note writes it: the zone of each row and the items of its
+    /// cell of private paths in their order, backticked patterns and plain words alike.
+    fn note() -> Vec<(String, Vec<String>)> {
+        let text = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/plan/write-zones.md"),
+        )
+        .unwrap();
+        let mut lines = text
+            .lines()
+            .skip_while(|line| !line.starts_with("| Zone | Private paths | Writers at once |"));
+        lines.next();
+        let mut rows = Vec::new();
+        for line in lines {
+            if !line.starts_with('|') {
+                break;
+            }
+            if line.contains("---") {
+                continue;
+            }
+            let cells: Vec<&str> = line.split('|').map(str::trim).collect();
+            let mut items = Vec::new();
+            for (at, token) in cells[2].split('`').enumerate() {
+                if at % 2 == 1 {
+                    items.push(token.to_owned());
+                } else {
+                    items.extend(
+                        token
+                            .split([',', ';'])
+                            .map(str::trim)
+                            .filter(|word| !word.is_empty())
+                            .map(str::to_owned),
+                    );
+                }
+            }
+            rows.push((cells[1].to_owned(), items));
+        }
+        rows
+    }
+
+    #[test]
+    fn the_table_is_the_note() {
+        let rows = note();
+        assert_eq!(rows.len(), ZONES.len(), "one row of the note for each zone");
+        let mut left_out = Vec::new();
+        for (zone, items) in &rows {
+            let (_, held) = ZONES
+                .iter()
+                .copied()
+                .find(|(name, _)| *name == zone.as_str())
+                .unwrap_or_else(|| panic!("the map has no row for {zone}"));
+            let derived: Vec<&str> = items
+                .iter()
+                .filter(|item| !LEFT_OUT.contains(&item.as_str()))
+                .map(String::as_str)
+                .collect();
+            assert_eq!(held, derived, "{zone}");
+            left_out.extend(
+                items
+                    .iter()
+                    .filter(|item| LEFT_OUT.contains(&item.as_str()))
+                    .cloned(),
+            );
+        }
+        left_out.sort();
+        let mut named = LEFT_OUT.map(str::to_owned);
+        named.sort();
+        assert_eq!(
+            left_out, named,
+            "each item a path alone cannot decide is in the note"
+        );
+    }
+
+    #[test]
+    fn the_matcher_is_the_legend_of_the_note() {
+        for (pattern, path, named) in [
+            // A word in angle brackets is one path segment.
+            ("a/<word>", "a/b", true),
+            ("a/<word>", "a/b/c", false),
+            ("a/<word>", "a/", false),
+            ("a/<word>.rs", "a/b.rs", true),
+            ("a/<word>.rs", "a/b/mod.rs", false),
+            // A star that ends a pattern names the entry of the directory and what lies
+            // below it.
+            ("a/<word>*", "a/b", true),
+            ("a/<word>*", "a/b/c.rs", true),
+            ("a/<word>*", "a", false),
+            ("a/w*", "a/worker.rs", true),
+            ("a/w*", "a/worker/pipe.rs", true),
+            ("a/w*", "a/other.rs", false),
+            // Any other star stays inside its segment.
+            ("a/*.sh", "a/run.sh", true),
+            ("a/*.sh", "a/.sh", true),
+            ("a/*.sh", "a/run.rs", false),
+            ("a/*.sh", "a/inner/run.sh", false),
+            ("a/<word>*.md", "a/f04-x.md", true),
+            ("a/<word>*.md", "a/f04/x.md", false),
+            ("a/<word>-*.md", "a/eu-pack.md", true),
+            ("a/<word>-*.md", "a/eupack.md", false),
+            // A trailing slash names what lies below the directory.
+            ("a/b/", "a/b/c.rs", true),
+            ("a/b/", "a/b", false),
+            ("a/<word>/", "a/eu/environment.usda", true),
+            // A pattern with neither names a file, or a directory with what lies below it.
+            ("a/b.rs", "a/b.rs", true),
+            ("a/b", "a/b/c.rs", true),
+            ("a/b", "a/bc.rs", false),
+            // A file name without a directory is the same name at any level.
+            ("registry.rs", "registry.rs", true),
+            ("registry.rs", "crates/commands/src/registry.rs", true),
+            ("registry.rs", "crates/commands/src/registry/mod.rs", false),
+            // A word between braces stands for each of its alternatives.
+            ("a/{b,c}/", "a/c/d.rs", true),
+            ("a/{b,c}/", "a/d.rs", false),
+            ("a/b.{rs,md}", "a/b.md", true),
+            ("a/b.{rs,md}", "a/b.txt", false),
+            // Nothing is a name, and no path is matched in part.
+            ("a/b", "", false),
+            ("", "a", false),
+            ("a/b/c", "a/b", false),
+        ] {
+            assert_eq!(names(pattern, path), named, "{pattern} names {path}");
+        }
+    }
 }
