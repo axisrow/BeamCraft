@@ -412,6 +412,24 @@ missing. `cargo test -p beamcraft-cli --test macos_icon` checks the committed IC
 without a Rust build of the UI or macOS. On macOS, also confirm the icon in Finder, the Dock and
 the app switcher. The brand terms in `docs/brand/LICENSE-brand.txt` apply to the icon.
 
+## Merge conflicts
+
+**A generated file is regenerated, never merged.**
+[`apps/beamcraft-cli/COMMANDS.md`](../apps/beamcraft-cli/COMMANDS.md) is written by the command
+registry, and its first lines name the command that writes it. When a merge of `master` or of
+upstream conflicts there, take either side and run that command:
+
+```sh
+BEAMCRAFT_BLESS=1 cargo test -p beamcraft-cli --test cli registry::the_reference_is_current
+```
+
+`registry::the_reference_is_current` compares the committed file with what the registry produces
+and fails the full recorded gate on any difference. A conflict resolved by hand inside the file
+is therefore work that the gate redoes or refuses: since 2026-11-17 the file was edited by hand
+in eight merges on the fork's branches, six merges of upstream on sync and ancestry branches and
+two merges of `master` into working branches. `tools/fork-sync.sh` stops on such a conflict as on
+any other, and the rule is the same there.
+
 ## Fork and mirror maintenance
 
 These steps are for maintainers of a fork or mirror, not for a contributor sending a change.
