@@ -885,8 +885,9 @@ section 1 keeps its meaning — the product invents nothing — and gains a seco
 recorded requirement: **a derivation by a pinned rule from stated inputs**. `calc` is read-only:
 it changes no model and records nothing. The derived requirement as a `record-create` kind and
 `check-model` against it are section 15.5 (added 2026-12-19); the audit `check-calculations` is
-section 15.6 (added 2026-12-25); the rest of the `model` skill remains open. The design note is
-[`docs/design/calc.md`](../design/calc.md).
+section 15.6 (added 2026-12-25); the `model` skill (`skills/beamcraft-model`) tells the agent to
+compute with `calc`, record what it derives and finish with both checks (added 2026-12-26). The
+design note is [`docs/design/calc.md`](../design/calc.md).
 
 ### 15.1 Rules
 
@@ -979,6 +980,11 @@ stored value is then the recorded requirement (rule 2 of section 1): `check-mode
 model with it and never recomputes or replaces it, and `check-calculations` recomputes it,
 reports a value that is no longer the rule's own and replaces nothing (section 15.6).
 
+**The shape of an input.** A recorded input is `NAME=VALUE`, its name a word of letters, digits
+and underscores, as the rule names it: `plate-outline` names `edge_along` and `edge_across`. The
+calculator judges whether the rule takes the name. Amended 2026-12-26: the shape admitted no
+underscore, so the results of that rule could be computed but not recorded.
+
 **The check.** A size: `DERIVED_MISMATCH` measures the extent of the target's final evaluated
 body along the recorded world axis — the difference between its largest and smallest coordinates
 on that axis, the body's world box — and judges it against the recorded size through the
@@ -1021,7 +1027,13 @@ line meets no surface of the body, or the classification cannot prove the crossi
   distance) have no recorded form yet.
 - The uncertainty of the measurement is at least half the contact tolerance (0.25 mm), so a
   recorded tolerance at or below it can never pass: a body that meets the value exactly stays
-  `unknown` (`indeterminate`).
+  `unknown` (`indeterminate`). Amended 2026-12-26: `record-create` therefore refuses
+  `--tolerance-mm` at or below 0.25 mm and names the floor, as the calculator refuses a clearance
+  outside its set — a record that cannot pass is not a requirement. The floor belongs to the
+  creation alone. A record that is already stored, or arrives through the raw door, with such a
+  tolerance still reads and is judged as any record is, except that it can never be green: a
+  body that meets its value stays `unknown` (`indeterminate`). The other record kinds keep
+  their tolerance.
 - The size measure reads the world box of the final evaluated body, so a plane cut, a hole or an
   end treatment that moves no extreme vertex of that axis changes nothing in what it measures.
 - `record-create` reads no library: the section size enters as the inputs `h` and `b`, and the
@@ -1030,7 +1042,11 @@ line meets no surface of the body, or the classification cannot prove the crossi
   attribute, and reads as it did. A point is stored with `bim:record:measure` and
   `bim:record:requiredPointMm`, and no axis.
 - Not delivered: the list of a dimension without a basis — the audit of section 15.6 covers
-  records, and a dimension with no record is not listed; the `model` skill; every other measure.
+  records, and a dimension with no record is not listed; every other measure.
+- The `model` skill (added 2026-12-26) tells the agent to compute with `calc`, to record each
+  value it derived, to finish with `check-model` and `check-calculations`, and to treat an
+  unreadable dimension as the start of a calculation; its reference
+  `skills/beamcraft-model/reference/calc.md` carries captured replies.
 
 ### 15.6 The audit of the recorded calculations
 

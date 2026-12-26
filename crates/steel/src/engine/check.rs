@@ -51,6 +51,11 @@ use std::collections::BTreeMap;
 /// result.
 pub const CONTACT_TOLERANCE_MM: f64 = 0.5;
 
+// The floor a derived requirement is created above is half the contact tolerance (contract
+// section 15.5): the two numbers cannot drift apart.
+const _: () =
+    assert!(beamcraft_model::record::DERIVED_TOLERANCE_FLOOR_MM == CONTACT_TOLERANCE_MM / 2.0);
+
 /// The kernel work caps of one contact decision.
 pub const CONTACT_LIMITS: Limits = Limits::DEFAULT;
 
