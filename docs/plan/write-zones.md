@@ -1,0 +1,76 @@
+# Write zones
+
+A zone is a directory and a domain name. The private paths of two zones never overlap, so pull
+requests that stay in two different zones bring no textual conflict into a merge of `master`.
+This note is the zone map of the tree. It comes from the structure plan for parallel work
+([axisrow/BeamCraft#737](https://github.com/axisrow/BeamCraft/issues/737), measure B2) and records
+no owner decision: the decisions stay in [decisions.md](decisions.md), and nothing enforces the
+map yet (see "What reads the map").
+
+## Two rules
+
+1. **A new module goes into its domain's directory or takes its domain's name.** Drawing is the
+   pattern: `crates/commands/src/drawing.rs` with `drawing/`,
+   `crates/commands/src/worker/drawing.rs`, `crates/engine/src/drawing/`,
+   `apps/beamcraft-cli/src/drawing_cmd.rs`, `apps/beamcraft-cli/src/help/drawing.rs`,
+   `apps/beamcraft-cli/tests/drawing_*.rs`, `apps/beamcraft-cli/tests/pick/drawing/` and
+   `apps/beamcraft-ui/src/drawing.rs` are the drawing files, each named after its domain or
+   inside its domain's directory. A module of a new domain takes the domain's name in every
+   place it needs. A module of an existing domain joins the domain's directory. Neither is
+   added to a file named by kind.
+2. **A file named by kind rather than by domain is a hub.** `app.rs`, `library.rs` and `check.rs`
+   say what a file is, not what it is about, so every domain appends to it, and two pull requests
+   meet where the file ends. A hub is split by domain once it passes about 2,500 lines of code,
+   counted outside its `#[cfg(test)]` modules. A registry (the last row of the map) is not a
+   hub: it is appended to by construction.
+
+   On 2026-12-26 three kind-named files were over the mark: `crates/steel/src/model/command.rs`
+   (5,409 lines of code), `apps/beamcraft-ui/src/app.rs` (5,026) and
+   `crates/steel/src/engine/check.rs` (2,843). `crates/commands/src/library.rs` was under it, at
+   2,095 lines of code beside 9,385 lines of inline tests.
+
+## The zone map
+
+| Zone | Private paths | Writers at once |
+|---|---|---|
+| core | `crates/geom`, `crates/model`, `crates/json`, `crates/kernel` | one per crate |
+| platform | `crates/engine`, `crates/host`, `crates/session`, `crates/ifc` | one per crate |
+| store format | `crates/layer-engine` | one |
+| steel | `crates/steel/src/{model,kernel,engine,layer}/` | one per sub-layer |
+| commands | `crates/commands/src/<domain>` | one per domain |
+| cli | `apps/beamcraft-cli/src/<domain>*`, `apps/beamcraft-cli/src/help/<domain>.rs`, `apps/beamcraft-cli/tests/<domain>*` | one per domain |
+| ui | `apps/beamcraft-ui/src/<domain>*`, `apps/beamcraft-ui/src/app/<panel>.rs`, `apps/beamcraft-ui/tests/<area>.rs` | one per module |
+| environments | `environments/<region>/`, `apps/beamcraft-cli/tests/<region>_*.rs`, `docs/design/<region>-*.md` | one per region |
+| worker protocol | `crates/commands/src/worker*`; `apps/beamcraft-cli/src/{report,command_context,session_cmd,script_cmd,view,view_export,view_screenshot}.rs`; `apps/beamcraft-ui/src/command.rs` | one |
+| gate and CI | `tools/test-gate`, `tools/*.sh`, `.github/workflows/` | one |
+| contracts and notes | `docs/contracts/<id>*.md`, `docs/design/<task>.md` | one per document |
+| registries | `registry.rs`, `apps/beamcraft-cli/COMMANDS.md`, `ATTRIBUTION.md`, the `mod` lists, `Cargo.lock` | append only |
+
+A writer is an open pull request that changes a path of the zone. A word in angle brackets
+stands for one path segment: a domain, a panel, an area of the UI tests, a region, the ID of a
+contract, the ID of a task. A star after it allows a suffix, as `drawing_cmd.rs` starts with
+`drawing`. A region is a directory of `environments/`; a test name writes its hyphens as
+underscores.
+
+Where two rows name one path, the narrower row wins: the worker protocol and the registries
+over `commands`, `cli` and `ui`, and `environments` over `cli` and `contracts and notes`. A path
+that no row names belongs to no zone and is written by one pull request at a time. Among them:
+the manifests and lint settings of the workspace, the root documents, `docs/README.md`,
+`docs/architecture.md`, `docs/development.md`, this directory, the evidence documents under
+`docs/`, the assets, the licences, the packaging, `.github/` outside its workflows, the fixture
+data and tools, `apps/boundaries`, `apps/beamcraft-usd-worker`, and what a crate or an app
+shares as a whole (its manifest, its README, its `tests/`).
+
+## What reads the map
+
+Nothing does yet. The last column is a scheduling input: at most that many open pull requests
+write in a zone at once. Before a worker starts,
+[`tools/pr-overlap.sh`](../../tools/pr-overlap.sh) names the open pull requests that write in
+the planned write set.
+
+The first place the map becomes code is the recorded gate's path classifier, `selection` in
+[`tools/test-gate/src/report.rs`](../../tools/test-gate/src/report.rs). It derives the scope of a
+receipt from the paths of a diff: it knows two application zones, lists 33 UI-local files by
+hand and sends every path outside them to `full`, reading ordinary Markdown as no change. Until
+it derives a zone from a path by prefix, its lists are the gate's and not this table's; they
+change only in the `gate and CI` zone.
