@@ -14,16 +14,24 @@ pub(crate) type Cases = BTreeSet<(String, String)>;
 fn listed(text: &str, ignored: bool, full: bool) -> Result<Cases> {
     let data: Value = serde_json::from_str(text)?;
     let mut cases = Cases::new();
+    let mut total = 0_u64;
     for (binary, suite) in data
         .get("rust-suites")
         .and_then(Value::as_object)
         .ok_or("missing nextest suite inventory")?
     {
+        if full
+            && (suite.get("status").and_then(Value::as_str) != Some("listed")
+                || suite.get("binary-id").and_then(Value::as_str) != Some(binary))
+        {
+            return fail(format!("unlisted or misidentified binary: {binary}"));
+        }
         for (name, case) in suite
             .get("testcases")
             .and_then(Value::as_object)
             .ok_or("unlisted test suite")?
         {
+            total += 1;
             let skip = case
                 .get("ignored")
                 .and_then(Value::as_bool)
@@ -42,6 +50,9 @@ fn listed(text: &str, ignored: bool, full: bool) -> Result<Cases> {
                 cases.insert((binary.clone(), name.clone()));
             }
         }
+    }
+    if full && data.get("test-count").and_then(Value::as_u64) != Some(total) {
+        return fail("full inventory disagrees with nextest's total");
     }
     Ok(cases)
 }
@@ -62,26 +73,44 @@ pub(crate) fn junit_cases(xml: &str) -> Result<(Cases, Cases)> {
     let mut cases = Cases::new();
     let mut failed = Cases::new();
     let mut current = None;
+    let mut suite = None;
+    let mut root = false;
+    let mut closed = false;
     loop {
         let event = reader.read_event()?;
+        let attribute = |e: &quick_xml::events::BytesStart<'_>, key: &[u8]| -> Result<String> {
+            Ok(e.try_get_attribute(key)?
+                .ok_or("missing JUnit identity")?
+                .decoded_and_normalized_value(quick_xml::XmlVersion::Implicit1_0, reader.decoder())?
+                .into_owned())
+        };
         match &event {
+            Event::Start(e) if e.name().as_ref() == b"testsuites" => {
+                if root || closed {
+                    return fail("repeated JUnit root");
+                }
+                root = true;
+            }
+            Event::End(e) if e.name().as_ref() == b"testsuites" => {
+                root = false;
+                closed = true;
+            }
+            Event::Start(e) if e.name().as_ref() == b"testsuite" => {
+                if !root || suite.is_some() {
+                    return fail("misplaced JUnit suite");
+                }
+                suite = Some(attribute(e, b"name")?);
+            }
+            Event::End(e) if e.name().as_ref() == b"testsuite" => suite = None,
             Event::Start(e) | Event::Empty(e) if e.name().as_ref() == b"testcase" => {
-                let attribute = |key| -> Result<String> {
-                    Ok(e.try_get_attribute(key)?
-                        .ok_or("missing JUnit identity")?
-                        .decoded_and_normalized_value(
-                            quick_xml::XmlVersion::Implicit1_0,
-                            reader.decoder(),
-                        )?
-                        .into_owned())
-                };
-                let pair = (attribute("classname")?, attribute("name")?);
+                let pair = (attribute(e, b"classname")?, attribute(e, b"name")?);
                 if current.is_some()
+                    || suite.as_ref() != Some(&pair.0)
                     || pair.0.is_empty()
                     || pair.1.is_empty()
                     || !cases.insert(pair.clone())
                 {
-                    return fail("duplicate or nested JUnit case");
+                    return fail("duplicate or misplaced JUnit case");
                 }
                 if matches!(event, Event::Start(_)) {
                     current = Some(pair);
@@ -104,6 +133,9 @@ pub(crate) fn junit_cases(xml: &str) -> Result<(Cases, Cases)> {
             Event::Eof => break,
             _ => {}
         }
+    }
+    if !closed {
+        return fail("incomplete JUnit evidence");
     }
     Ok((cases, failed))
 }
@@ -195,7 +227,7 @@ fn a_partial_junit_keeps_its_real_count_and_time_but_never_passes() -> Result<()
         }}
     }});
     std::fs::write(dir.join("prepare.stdout.log"), list.to_string())?;
-    let xml = r#"<testsuites tests="1" errors="0" failures="0" skipped="0" time="599.123"><testsuite><testcase classname="one" name="test"/></testsuite></testsuites>"#;
+    let xml = r#"<testsuites tests="1" errors="0" failures="0" skipped="0" time="599.123"><testsuite name="one"><testcase classname="one" name="test"/></testsuite></testsuites>"#;
     std::fs::write(dir.join("junit.xml"), xml)?;
     let mut stage = crate::report::Stage {
         name: "tests".into(),

@@ -171,6 +171,21 @@ pub(crate) fn run_with(
     limit: Duration,
     gate: Option<&Gate<'_>>,
 ) -> Result<Stage> {
+    observe(name, command, output, limit, gate, |_| {})
+}
+
+pub(crate) const POLL: Duration = Duration::from_millis(20);
+
+/// Let the benchmark measure the scheduler delay of its existing supervisor
+/// without adding a background process or increasing the wake-up rate.
+pub(crate) fn observe(
+    name: &str,
+    command: &mut Command,
+    output: &Path,
+    limit: Duration,
+    gate: Option<&Gate<'_>>,
+    mut woke: impl FnMut(Duration),
+) -> Result<Stage> {
     if CANCELLED.load(Ordering::Relaxed) {
         return Ok(Stage {
             name: name.into(),
@@ -232,7 +247,9 @@ pub(crate) fn run_with(
                 timed_out: false,
             });
         }
-        std::thread::sleep(Duration::from_millis(20));
+        let before = Instant::now();
+        std::thread::sleep(POLL);
+        woke(before.elapsed().saturating_sub(POLL));
     }
 }
 

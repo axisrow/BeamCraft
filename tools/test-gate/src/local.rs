@@ -2,6 +2,7 @@
 //! Real Cargo/nextest stages, fresh inventories and exact-source verification.
 
 mod reuse;
+pub(crate) use reuse::environment;
 
 use crate::{
     Result, capture, fail, git, process, queue, read,

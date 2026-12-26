@@ -18,13 +18,23 @@ struct Pointer {
 // Include build flags and feature variables without writing their contents
 // (potentially credentials) to disk. The Git tree binds the entire resolved
 // workspace, lockfile, manifests, gate and nextest configuration.
-fn environment(root: &Path) -> Result<String> {
+pub(crate) fn environment(root: &Path) -> Result<String> {
     let mut vars: Vec<_> = std::env::vars_os()
         .filter(|(k, _)| {
             let name = k.to_string_lossy();
             matches!(
                 &*name,
-                "PATH" | "CI" | "DISPLAY" | "SDKROOT" | "MACOSX_DEPLOYMENT_TARGET"
+                "PATH"
+                    | "CI"
+                    | "DISPLAY"
+                    | "SDKROOT"
+                    | "MACOSX_DEPLOYMENT_TARGET"
+                    | "CC"
+                    | "CXX"
+                    | "CFLAGS"
+                    | "CXXFLAGS"
+                    | "LDFLAGS"
+                    | "DEVELOPER_DIR"
             ) || name.starts_with("CARGO") && !name.starts_with("CARGO_MANIFEST_")
                 || name.starts_with("RUST")
                 || name.starts_with("NEXTEST_")

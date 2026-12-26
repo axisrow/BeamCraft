@@ -418,6 +418,7 @@ pub fn refuse_loaded(admission: Admission) -> Result<()> {
 pub struct Peak {
     compressor: Cell<Option<u64>>,
     swap: Cell<Option<u64>>,
+    pressure_level: Cell<Option<u8>>,
     load: Cell<Option<(f64, f64)>>,
     last: Cell<Option<Instant>>,
 }
@@ -432,6 +433,14 @@ impl Peak {
         {
             self.last.set(Some(Instant::now()));
             let sample = pressure();
+            #[cfg(target_os = "macos")]
+            if let Ok(reading) = crate::capture_quiet(
+                std::process::Command::new("/usr/sbin/sysctl")
+                    .args(["-n", "kern.memorystatus_vm_pressure_level"]),
+            ) {
+                self.pressure_level
+                    .set(self.pressure_level.get().max(reading.parse().ok()));
+            }
             self.compressor
                 .set(self.compressor.get().max(sample.compressor));
             self.swap
@@ -463,6 +472,7 @@ impl Peak {
         serde_json::json!({
             "peak_compressor_bytes": self.compressor.get(),
             "peak_swap_bytes": self.swap.get(),
+            "peak_macos_pressure_level": self.pressure_level.get(),
             "peak_load_1m": self.load.get().map(|(one, _)| one),
             "peak_load_5m": self.load.get().map(|(_, five)| five)
         })

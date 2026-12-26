@@ -153,6 +153,9 @@ pub fn publish(root: &Path, repo: &str, number: u64, report_path: &Path) -> Resu
 }
 
 fn store_report(repo: &str, number: u64, pr: &Value, report: &Report) -> Result<()> {
+    if field(pr, "/state")? != "open" {
+        return fail("receipt publication requires an open PR");
+    }
     check_live_base(repo, pr)?;
     let body = pr.get("body").and_then(Value::as_str).unwrap_or("");
     let patched = with_report(body, report)?;
@@ -185,6 +188,13 @@ fn store_report(repo: &str, number: u64, pr: &Value, report: &Report) -> Result<
     // machine block (truncated input, API quirk) must fail loudly, because
     // CI planning reads that block and a silent no-op looks broken from CI.
     let stored = api(repo, &format!("pulls/{number}"))?;
+    // A concurrent push, close or base advance can race the PATCH. A receipt
+    // in the body alone cannot confirm publication for the live PR.
+    current_pr_matches(pr, &stored)?;
+    if field(&stored, "/state")? != "open" {
+        return fail("PR closed during receipt publication");
+    }
+    check_live_base(repo, &stored)?;
     confirm_stored(
         stored.get("body").and_then(Value::as_str).unwrap_or(""),
         report,

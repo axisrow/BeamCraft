@@ -263,7 +263,7 @@ fn plan_with_grace(
 }
 
 fn opened_payload(body: &str, head: &str, base: &str) -> serde_json::Value {
-    serde_json::json!({"pull_request":{"number":7,"head":{"sha":head},"base":{"sha":base},"body":body}})
+    serde_json::json!({"pull_request":{"number":7,"state":"open","head":{"sha":head},"base":{"sha":base},"body":body}})
 }
 
 #[test]
@@ -421,13 +421,13 @@ fn hosted_fixture(r: &Repo) -> Report {
         serde_json::to_vec(&report).unwrap(),
     )
     .unwrap();
-    let list = serde_json::json!({"rust-suites":{
-        "one":{"testcases":{"test":{"ignored":false,"filter-match":{"status":"matches"}}}},
-        "two":{"testcases":{"test":{"ignored":false,"filter-match":{"status":"matches"}}}},
-        "helper":{"testcases":{"fixture":{"ignored":true,"filter-match":{"status":"mismatch"}}}}
+    let list = serde_json::json!({"test-count":3,"rust-suites":{
+        "one":{"binary-id":"one","status":"listed","testcases":{"test":{"ignored":false,"filter-match":{"status":"matches"}}}},
+        "two":{"binary-id":"two","status":"listed","testcases":{"test":{"ignored":false,"filter-match":{"status":"matches"}}}},
+        "helper":{"binary-id":"helper","status":"listed","testcases":{"fixture":{"ignored":true,"filter-match":{"status":"mismatch"}}}}
     }});
     std::fs::write(r.temp.join("prepare.stdout.log"), list.to_string()).unwrap();
-    std::fs::write(r.temp.join("junit.xml"), r#"<testsuites tests="2" errors="0" failures="0" skipped="0" time="0.010"><testsuite><testcase classname="one" name="test"/><testcase classname="two" name="test"/></testsuite></testsuites>"#).unwrap();
+    std::fs::write(r.temp.join("junit.xml"), r#"<testsuites tests="2" errors="0" failures="0" skipped="0" time="0.010"><testsuite name="one"><testcase classname="one" name="test"/></testsuite><testsuite name="two"><testcase classname="two" name="test"/></testsuite></testsuites>"#).unwrap();
     report
 }
 
@@ -455,6 +455,7 @@ fn hosted_reuse_requires_exact_names_outcomes_toolchain_and_source() {
     for invalid in [
         xml.replace("two", "one"),
         xml.replace("two", "other"),
+        xml.replace(r#"testsuite name="one""#, r#"testsuite name="wrong""#),
         xml.replace("0.010", "0.011"),
         xml.replace(
             r#"classname="one" name="test"/>"#,
@@ -475,8 +476,15 @@ fn hosted_reuse_requires_exact_names_outcomes_toolchain_and_source() {
     std::fs::write(&path, xml).unwrap();
     let inventory = repo.temp.join("prepare.stdout.log");
     let list = std::fs::read_to_string(&inventory).unwrap();
-    std::fs::write(&inventory, list.replace("fixture", "unapproved")).unwrap();
-    assert!(!check(&report.base));
+    for bad in [
+        list.replace("fixture", "unapproved"),
+        list.replace("listed", "skipped"),
+        list.replace(r#""binary-id":"one""#, r#""binary-id":"other""#),
+        list.replace(r#""test-count":3"#, r#""test-count":4"#),
+    ] {
+        std::fs::write(&inventory, bad).unwrap();
+        assert!(!check(&report.base));
+    }
     std::fs::write(&inventory, list).unwrap();
     let mut wrong = report.clone();
     wrong.rustc = "rustc 1.99.2".into();
@@ -548,6 +556,8 @@ fn the_default_branch_publisher_accepts_only_the_associated_pr_and_never_checks_
     let base = &report.base;
     let pr = json!({"number":42,"state":"open","body":"Human description","head":{"sha":head},"base":{"sha":base,"ref":"master"}});
     fs::write(r.temp.join("live"), pr.to_string()).unwrap();
+    let after = json!({"state":"open","head":{"sha":head},"base":{"sha":base,"ref":"master"}});
+    fs::write(r.temp.join("after"), after.to_string()).unwrap();
     let target = json!({"ref":"refs/heads/master","object":{"sha":base}});
     fs::write(r.temp.join("tip"), target.to_string()).unwrap();
     let fake = r.temp.join("gh");
@@ -558,7 +568,12 @@ set -eu
 test ! -e untrusted
 case "$*" in
     "api repos/test/repo/pulls/42")
-        if test -f "$FAKE/patched"; then cat "$FAKE/patched"; else cat "$FAKE/live"; fi ;;
+        if test -f "$FAKE/patched"; then
+            sed 's/}$/,/' "$FAKE/after"
+            sed 's/^{//' "$FAKE/patched"
+        else
+            cat "$FAKE/live"
+        fi ;;
     "api repos/test/repo/git/ref/heads/master") cat "$FAKE/tip" ;;
     "api --method PATCH repos/test/repo/pulls/42 --input -") cat > "$FAKE/patched" ;;
     *) exit 99 ;;
@@ -571,6 +586,50 @@ esac
     paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
     let search = std::env::join_paths(paths).unwrap();
     let event = r.temp.join("publish-event");
+    // Verdict runs before publication. It verifies the same artifact against
+    // the live refs, independent of the PR description and eventual writer.
+    let payload = json!({"pull_request":pr});
+    fs::write(&event, payload.to_string()).unwrap();
+    let needs = json!({
+        "plan":{"result":"success","outputs":{"local_os":"linux"}},
+        "quality":{"result":"success"},"wasm":{"result":"success"},
+        "deny":{"result":"success"},"build-timings":{"result":"skipped"}
+    });
+    let verdict = || {
+        Command::new(env!("CARGO_BIN_EXE_beamcraft-test-gate"))
+            .current_dir(&r.root)
+            .arg("ci-verdict")
+            .env("BEAMCRAFT_HOSTED_EVIDENCE", &r.temp)
+            .env("GATE_NEEDS", needs.to_string())
+            .env("GATE_OSES", r#"["macos-15","windows-latest"]"#)
+            .env("GATE_SCOPE", "full")
+            .env("GITHUB_EVENT_NAME", "pull_request")
+            .env("GITHUB_EVENT_PATH", &event)
+            .env("GITHUB_REPOSITORY", "test/repo")
+            .env("PATH", &search)
+            .env("FAKE", &r.temp)
+            .env_remove("GH_TOKEN")
+            .env_remove("GITHUB_TOKEN")
+            .output()
+            .unwrap()
+    };
+    let accepted = verdict();
+    assert!(
+        accepted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&accepted.stderr)
+    );
+    for changed in [
+        pr.to_string().replace("open", "closed"),
+        pr.to_string().replace(head, base),
+    ] {
+        fs::write(r.temp.join("live"), changed).unwrap();
+        assert!(!verdict().status.success());
+    }
+    fs::write(r.temp.join("live"), pr.to_string()).unwrap();
+    fs::write(r.temp.join("tip"), target.to_string().replace(base, head)).unwrap();
+    assert!(!verdict().status.success());
+    fs::write(r.temp.join("tip"), target.to_string()).unwrap();
     let send = |name: &str, payload: serde_json::Value| {
         fs::write(&event, payload.to_string()).unwrap();
         Command::new(env!("CARGO_BIN_EXE_beamcraft-test-gate"))
@@ -624,6 +683,15 @@ esac
     fs::remove_file(r.temp.join("patched")).unwrap();
     assert!(
         send("workflow_dispatch", dispatch("refs/heads/master"))
+            .status
+            .success()
+    );
+    // The human description and receipt survive, but the ref moved while
+    // GitHub was storing them. The publisher must signal the failed handoff.
+    fs::remove_file(r.temp.join("patched")).unwrap();
+    fs::write(r.temp.join("after"), after.to_string().replace(head, base)).unwrap();
+    assert!(
+        !send("workflow_dispatch", dispatch("refs/heads/master"))
             .status
             .success()
     );
@@ -752,12 +820,25 @@ fn comparing_warm_series_requires_six_distinct_runs_and_the_same_product_cases()
             }
             std::fs::write(item.join("active-ms"), (100 + index).to_string()).unwrap();
         }
+        let context = serde_json::json!({"runner":"a".repeat(40),"environment":"b".repeat(40),"logical_cpus":4});
+        std::fs::write(dest.join("context.json"), context.to_string()).unwrap();
         dest
     };
     let before = series("before", "two");
     let after = series("after", "two");
     let compare = || beamcraft_test_gate::benchmark::compare(&r.root, &before, &after);
     compare().unwrap();
+    let context = after.join("context.json");
+    let original = std::fs::read_to_string(&context).unwrap();
+    for changed in [
+        original.replace(&"a".repeat(40), &"c".repeat(40)),
+        original.replace(&"b".repeat(40), &"d".repeat(40)),
+        original.replace('4', "6"),
+    ] {
+        std::fs::write(&context, changed).unwrap();
+        assert!(compare().is_err());
+    }
+    std::fs::write(&context, original).unwrap();
     std::fs::copy(after.join("1/junit.xml"), after.join("4/junit.xml")).unwrap();
     assert!(compare().is_err());
     series("after", "different");

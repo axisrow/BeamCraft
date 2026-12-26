@@ -9,20 +9,67 @@ use crate::{
     report::Report,
 };
 use quick_xml::{Reader, events::Event};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+struct Context {
+    runner: String,
+    environment: String,
+    logical_cpus: usize,
+}
+
+impl Context {
+    fn current(root: &Path) -> Result<Self> {
+        Ok(Self {
+            runner: crate::capture(
+                Command::new("git")
+                    .current_dir(root)
+                    .args(["hash-object", "--no-filters", "--"])
+                    .arg(std::env::current_exe()?),
+            )?,
+            environment: local::environment(root)?,
+            logical_cpus: std::thread::available_parallelism()?.get(),
+        })
+    }
+}
+
+// Report the normal-priority supervisor's excess wake-up time separately from
+// the gate's elapsed time. This is a scheduling proxy, not a GUI latency test.
+fn responsiveness(mut micros: Vec<u128>) -> serde_json::Value {
+    micros.sort_unstable();
+    let percentile = |p| {
+        let rank = micros.len().saturating_mul(p).div_ceil(100);
+        micros.get(rank.saturating_sub(1)).copied()
+    };
+    serde_json::json!({
+        "interval_ms": process::POLL.as_millis(),
+        "supervisor_under_dispatch": std::env::var_os("BEAMCRAFT_DISPATCH_ACTIVE").is_some(),
+        "samples": micros.len(),
+        "p50_late_us": percentile(50),
+        "p95_late_us": percentile(95),
+        "p99_late_us": percentile(99),
+        "max_late_us": micros.last(),
+    })
+}
+
 /// Measure one pinned clean tree. Every trial has its own report, config, and
 /// nextest run ID. A failed trial ends the experiment and retains diagnostics.
 pub fn measure(root: &Path, output: &Path) -> Result<()> {
     let source = local::snapshot(root, false)?;
     fs::create_dir(output)?;
+    let context = Context::current(root)?;
+    fs::write(
+        output.join("context.json"),
+        serde_json::to_vec_pretty(&context)?,
+    )?;
     for trial in ["warmup", "1", "2", "3", "4", "5"] {
-        if local::snapshot(root, false)? != source {
-            return fail("source changed between trials");
+        if local::snapshot(root, false)? != source || Context::current(root)? != context {
+            return fail("source, runner or environment changed between trials");
         }
         let config = output.join(format!("config-{trial}"));
         fs::create_dir(&config)?;
@@ -38,17 +85,37 @@ pub fn measure(root: &Path, output: &Path) -> Result<()> {
                 "--report",
             ])
             .arg(output.join(trial).join("report.json"));
-        let stage = process::run(trial, &mut gate, output, Duration::from_secs(4 * 3600))?;
+        let dir = output.join(trial);
+        let mut active = false;
+        let mut latency = Vec::new();
+        let stage = process::observe(
+            trial,
+            &mut gate,
+            output,
+            Duration::from_secs(4 * 3600),
+            None,
+            |delay| {
+                // The child creates its fresh output directory under the slot.
+                if active {
+                    latency.push(delay.as_micros());
+                } else {
+                    active = dir.is_dir();
+                }
+            },
+        )?;
+        let response = responsiveness(latency);
+        if dir.is_dir() {
+            fs::write(dir.join("responsiveness.json"), response.to_string())?;
+        }
         if stage.timed_out || stage.exit_code != 0 {
             return fail(format!(
                 "trial {trial} failed or incomplete, see {}",
                 output.display()
             ));
         }
-        let dir = output.join(trial);
         let active = read(&dir.join("active-ms"))?.trim().parse::<u64>()?;
         println!(
-            "{trial}: active {active} ms, waiting and startup {} ms, {}",
+            "{trial}: active {active} ms, waiting and startup {} ms, {}, {response}",
             stage.elapsed_ms.saturating_sub(active),
             read(&dir.join("resources.json"))?
         );
@@ -56,6 +123,22 @@ pub fn measure(root: &Path, output: &Path) -> Result<()> {
     let series = load(root, output)?;
     series.print("measured");
     Ok(())
+}
+
+#[test]
+fn wake_delay_uses_the_nearest_rank_and_distinguishes_unsampled_from_idle() {
+    let missing = responsiveness(Vec::new());
+    assert_eq!(missing.get("samples"), Some(&serde_json::json!(0)));
+    assert_eq!(missing.get("p99_late_us"), Some(&serde_json::Value::Null));
+    let measured = responsiveness((0..100).rev().collect());
+    for (field, expected) in [
+        ("p50_late_us", 49),
+        ("p95_late_us", 94),
+        ("p99_late_us", 98),
+        ("max_late_us", 99),
+    ] {
+        assert_eq!(measured.get(field), Some(&serde_json::json!(expected)));
+    }
 }
 
 fn run_id(path: &Path) -> Result<String> {
@@ -80,6 +163,7 @@ fn run_id(path: &Path) -> Result<String> {
 }
 
 struct Series {
+    context: Context,
     first: Report,
     cases: Cases,
     runs: BTreeSet<String>,
@@ -119,6 +203,13 @@ fn compatible(a: &Report, b: &Report) -> bool {
 }
 
 fn load(root: &Path, base: &Path) -> Result<Series> {
+    let context: Context = serde_json::from_str(&read(&base.join("context.json"))?)?;
+    if context.logical_cpus == 0
+        || !crate::report::oid(&context.runner)
+        || !crate::report::oid(&context.environment)
+    {
+        return fail("invalid benchmark context");
+    }
     let allowed = read(&root.join(".config/ci-ignored.txt"))?;
     let warmup = base.join("warmup");
     let first = evidence::full(&warmup, &allowed)?;
@@ -148,6 +239,7 @@ fn load(root: &Path, base: &Path) -> Result<Series> {
         }
     }
     Ok(Series {
+        context,
         first,
         cases,
         runs,
@@ -162,9 +254,12 @@ pub fn compare(root: &Path, before: &Path, after: &Path) -> Result<()> {
     let new = load(root, after)?;
     old.print("before");
     new.print("after");
-    if !compatible(&old.first, &new.first) || !old.runs.is_disjoint(&new.runs) {
+    if old.context != new.context
+        || !compatible(&old.first, &new.first)
+        || !old.runs.is_disjoint(&new.runs)
+    {
         return fail(
-            "comparison requires independent runs and matching tools, platform and job limit",
+            "comparison requires independent runs and matching runner, tools, environment, CPU count and job limit",
         );
     }
     if let Some(case) = old.cases.difference(&new.cases).next() {

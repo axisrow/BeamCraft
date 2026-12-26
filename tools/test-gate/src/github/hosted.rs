@@ -42,6 +42,9 @@ pub fn verify_checkout(root: &Path, dir: &Path) -> Result<()> {
 // description update. refresh_pr still re-reads both live refs before CI can pass.
 pub(super) fn plan(root: &Path, payload: &Value, repo: &str, dir: &Path) -> Result<Plan> {
     let pr = payload.get("pull_request").ok_or("missing pull request")?;
+    if field(pr, "/state")? != "open" {
+        return fail("hosted planning requires an open PR");
+    }
     let head = field(pr, "/head/sha")?;
     let result = report(root, dir)?;
     result.validate_pr(head, field(pr, "/base/sha")?, &tree(root, head)?)?;
