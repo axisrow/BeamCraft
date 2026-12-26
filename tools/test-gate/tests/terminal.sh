@@ -22,11 +22,19 @@ git -C project add .
 git -C project -c user.email=test@example.invalid -c user.name=Gate -c commit.gpgsign=false commit -qm base
 git -C project worktree add -q --detach "$tmp/another worktree" HEAD
 echo '# Existing terminal settings' > "$HOME/.zshrc"
+cp "$HOME/.zshrc" original
+[[ $(bash terminal.sh status) == *'System dispatcher off'* ]]
+touch system/enabled
 bash terminal.sh install
 bash terminal.sh install
 [[ $(grep -c 'BeamCraft dispatcher' "$HOME/.zshrc") == 1 ]]
 # shellcheck source=/dev/null
 . "$HOME/.zshrc"
+# A later rustup hook can still reorder PATH. Sourcing the login hook again
+# must restore dispatch even if another occurrence is further down PATH.
+export PATH="$tmp/bin:$PATH"
+# shellcheck source=/dev/null
+. "$HOME/.profile"
 [[ $(cargo test) == 'native test' ]]
 [[ $(cargo build --manifest-path project/Cargo.toml) == 'managed mac-dispatch cargo build --manifest-path project/Cargo.toml' ]]
 (
@@ -43,6 +51,6 @@ bash terminal.sh install
 )
 bash terminal.sh uninstall
 bash terminal.sh uninstall
-[[ $(cat "$HOME/.zshrc") == '# Existing terminal settings' ]]
+cmp original "$HOME/.zshrc"
 [[ ! -e $HOME/.local/share/beamcraft-dispatch/bin/cargo ]]
 echo "Terminal routing and rollback checks passed"

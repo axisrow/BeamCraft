@@ -20,14 +20,15 @@ case "${1:-status}" in
         mkdir -p "$home/bin" "$(dirname "$zsh")"
         install -m 700 "$(dirname "$0")/cargo" "$home/bin/cargo"
         cat > "$home/path.sh" <<'ENV'
-case ":$PATH:" in
-    *":$HOME/.local/share/beamcraft-dispatch/bin:"*) ;;
+case "$PATH" in
+    "$HOME/.local/share/beamcraft-dispatch/bin:"*) ;;
     *) export PATH="$HOME/.local/share/beamcraft-dispatch/bin:$PATH" ;;
 esac
 ENV
         for file in "$zsh" "$HOME/.bashrc" "$login"; do
             if ! grep -Fxq "$hook" "$file" 2>/dev/null; then
-                printf '\n%s\n' "$hook" >> "$file"
+                if [[ -s $file && -n $(tail -c 1 "$file") ]]; then printf '\n' >> "$file"; fi
+                printf '%s\n' "$hook" >> "$file"
             fi
         done
         echo "Open a new terminal or source \"$home/path.sh\"."
@@ -38,11 +39,16 @@ ENV
         else
             echo "Terminal hook absent"
         fi
-        "$system/beamcraft-test-gate" mac-dispatch status
+        if [[ -f $system/enabled ]]; then
+            "$system/beamcraft-test-gate" mac-dispatch status
+        else
+            echo 'System dispatcher off'
+        fi
         ;;
     uninstall)
         for file in "$zsh" "$HOME/.bashrc" "$HOME/.bash_profile" "$HOME/.bash_login" "$HOME/.profile"; do
             if [[ -f $file ]] && grep -Fxq "$hook" "$file"; then
+                mkdir -p "$home"
                 tmp=$(mktemp "$home/shell.XXXXXXXX")
                 awk -v hook="$hook" '$0 != hook' "$file" > "$tmp"
                 cat "$tmp" > "$file"

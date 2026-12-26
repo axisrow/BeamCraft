@@ -149,14 +149,19 @@ fn pending(layout: &Layout, job: &Job) -> Result<bool> {
 struct Cached {
     job: Job,
     seen: u64,
+    confirmed: u64,
 }
 
 impl Cached {
     fn eligible(&self, now: u64, down: bool) -> bool {
-        let Some(age) = now.checked_sub(self.seen) else {
+        if self.seen > self.confirmed || self.confirmed > now {
             return false;
-        };
-        if down { age < 3600 } else { age >= WAIT }
+        }
+        if down {
+            now - self.confirmed < 3600
+        } else {
+            now - self.seen >= WAIT
+        }
     }
 }
 
@@ -219,15 +224,19 @@ fn request(layout: &Layout, state: &Path, now: u64) -> Result<Option<Job>> {
                 }
                 return Ok(None);
             };
-            let current = match cached {
-                Some(found) if found.job == job => found,
-                _ => {
-                    let new = Cached { job, seen: now };
-                    fs::write(state.join("next"), serde_json::to_vec(&new)?)?;
-                    fs::rename(state.join("next"), &path)?;
-                    new
-                }
+            // Count queue residence from the first observation. Expire
+            // disconnected snapshots from the last successful observation.
+            let seen = match cached {
+                Some(found) if found.job == job && found.confirmed <= now => found.seen,
+                _ => now,
             };
+            let current = Cached {
+                job,
+                seen,
+                confirmed: now,
+            };
+            fs::write(state.join("next"), serde_json::to_vec(&current)?)?;
+            fs::rename(state.join("next"), &path)?;
             if !prepare(layout, state, &current.job)? {
                 return Ok(None);
             }

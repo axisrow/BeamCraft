@@ -18,7 +18,7 @@ if [[ $action == build ]]; then
     [[ $EUID -ne 0 && $(uname -m) == arm64 ]]
     cd "$repo"
     mkdir -p "$build"
-    cargo build --locked -p beamcraft-test-gate --target-dir "$build"
+    cargo build --locked --jobs 2 -p beamcraft-test-gate --target-dir "$build"
     xcrun swiftc -swift-version 5 -parse-as-library -target arm64-apple-macos13.0 \
         -framework Virtualization "$here/boot.swift" -o "$build/boot-vm"
     codesign --force --sign - --entitlements "$here/boot.entitlements" "$build/boot-vm"
@@ -27,6 +27,7 @@ if [[ $action == build ]]; then
 fi
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 if [[ $action == status ]]; then
+    if [[ ! -e $base/enabled ]]; then echo 'System dispatcher off'; exit 0; fi
     "$base/beamcraft-test-gate" mac-dispatch status
     if launchctl print "system/$label.fallback" >/dev/null 2>&1; then echo 'Fallback enabled'; else echo 'Fallback off'; fi
     if [[ -r $base/run/last-result ]]; then cat "$base/run/last-result"; fi
@@ -43,6 +44,7 @@ stop() {
 load_service() {
     local target="/Library/LaunchDaemons/$label.$1.plist"
     plutil -lint "$here/$1.plist"
+    if ! cmp -s "$here/$1.plist" "$target"; then stop "$1"; fi
     install -o root -g wheel -m 644 "$here/$1.plist" "$target"
     if ! launchctl print "system/$label.$1" >/dev/null 2>&1; then
         launchctl bootstrap system "$target"
@@ -89,7 +91,11 @@ case "$action" in
             [[ $(stat -f %u "$path") == 0 ]]
             [[ -z $(find "$path" -prune \( -perm -002 -o -perm -020 \) -print) ]]
         done
-        for operator in "$@"; do dseditgroup -o edit -a "$operator" -t user "$group"; done
+        for operator in "$@"; do
+            if ! id -Gn "$operator" | grep -qw "$group"; then
+                dseditgroup -o edit -a "$operator" -t user "$group"
+            fi
+        done
         install -d -o "$account" -g "$group" -m 750 "$base/run"
         install -d -o "$account" -g "$group" -m 700 "$base/fallback"
         install -d -o root -g wheel -m 755 "$base/client"

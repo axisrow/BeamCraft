@@ -144,7 +144,18 @@ fn terminal(layout: &Layout, class: Class, exe: &OsStr, args: &[OsString]) -> Re
     } else {
         class
     };
-    let mut lease = Lease::wait(layout, class)?;
+    let mut lease = if args.first().is_some_and(|s| s == "mac-recheck")
+        && args.get(1).is_some_and(|s| s == "--scheduled")
+    {
+        // LaunchAgents have a fixed nightly window. A busy slot defers this
+        // probe to the next tick instead of queuing an obsolete invocation.
+        let Some(available) = Lease::idle(layout)? else {
+            return Ok(0);
+        };
+        available
+    } else {
+        Lease::wait(layout, class)?
+    };
     let config = std::env::temp_dir().join(format!(
         "beamcraft-dispatch-{}-{}",
         std::process::id(),

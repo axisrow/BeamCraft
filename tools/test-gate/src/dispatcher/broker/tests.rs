@@ -204,3 +204,38 @@ fn a_real_failure_keeps_its_exit_status() {
         INCOMPLETE
     );
 }
+
+#[test]
+fn an_idle_probe_leaves_a_busy_queue_and_a_grant_pins_the_shared_slot() {
+    let dir = std::env::temp_dir().join(format!("bcq-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let mut layout = Layout::new(&dir);
+    // Keep the address short even when the OS temp directory is nested.
+    layout.socket = dir.join("s");
+    File::create_new(&layout.slot).unwrap();
+    let slot = File::open(&layout.slot).unwrap();
+    let listener = UnixListener::bind(&layout.socket).unwrap();
+    let mut broker = Broker::default();
+
+    std::thread::scope(|scope| {
+        let probe = scope.spawn(|| Lease::idle(&layout).unwrap());
+        broker.accept(listener.accept().unwrap().0).unwrap();
+        broker.tick(Health::default(), &slot).unwrap();
+        broker.tick(Health::default(), &slot).unwrap();
+        assert!(probe.join().unwrap().is_none());
+
+        let owner = scope.spawn(|| Lease::wait(&layout, Class::Terminal).unwrap());
+        broker.accept(listener.accept().unwrap().0).unwrap();
+        broker.tick(healthy(), &slot).unwrap();
+        let mut lease = owner.join().unwrap();
+        assert!(broker.wait.is_empty());
+        assert!(!process::try_take(&slot).unwrap());
+        broker.tick(Health::default(), &slot).unwrap();
+        assert!(!lease.alive(&mut Instant::now()));
+        drop(lease);
+        assert!(process::try_take(&slot).unwrap());
+    });
+
+    drop(listener);
+    fs::remove_dir_all(dir).unwrap();
+}

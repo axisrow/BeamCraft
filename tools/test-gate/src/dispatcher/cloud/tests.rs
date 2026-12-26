@@ -36,12 +36,21 @@ fn fallback_needs_the_exact_unstarted_run_and_a_current_open_pr() {
         changed[field] = bad;
         assert!(Job::queued(&changed).is_none());
     }
-    let cached = Cached { job, seen: 100 };
+    let mut cached = Cached {
+        job,
+        seen: 100,
+        confirmed: 100,
+    };
     assert!(!cached.eligible(999, false));
     assert!(cached.eligible(1000, false));
     assert!(cached.eligible(110, true));
     assert!(!cached.eligible(3700, true));
     assert!(!cached.eligible(80, true));
+    cached.confirmed = 3700;
+    assert!(cached.eligible(3701, false));
+    assert!(cached.eligible(3701, true));
+    assert!(!cached.eligible(3699, true));
+    assert!(!cached.eligible(7300, true));
 }
 
 #[test]
