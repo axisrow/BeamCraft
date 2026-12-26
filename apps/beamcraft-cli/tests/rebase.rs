@@ -717,6 +717,43 @@ fn reported_kinds_cover_lifecycle_and_read_write_dependencies() {
     assert_eq!(text(&diagnostics[0], "group"), "label");
 }
 
+/// Issue 913: a draft that deleted a part carries the deletion over an unrelated accepted
+/// edit. The deleted part's own derived layer (U15) leaves the candidate together with its
+/// ownership: a candidate that still owned the dropped layer failed its own validation, and
+/// the rebase answered `INTEGRITY_ERROR: invalid layer bytes or manifest`.
+#[test]
+fn a_draft_that_deleted_a_part_rebases_over_a_moved_head() {
+    let f = Fixture::new(false);
+    let gone = ElementId::parse(&id(11)).unwrap();
+    f.ok(&["delete-element", "--store", f.s("b"), "--id", &id(11)]);
+    f.update("a", 10, &["--name", "remote name"]);
+    f.publish("a");
+    let accepted = f.head("published");
+    let draft = f.head("b");
+    let (code, result) = f.rebase(500, &accepted, &draft);
+    assert_eq!(code, 0, "{result:?}");
+    assert_eq!(text(&result, "outcome"), "workspace_rebased");
+    assert_eq!(text(&result, "retained_operations"), "1");
+    assert_eq!(f.head("b").sequence(), draft.sequence() + 1);
+    assert_eq!(
+        f.head("published").manifest_digest(),
+        accepted.manifest_digest()
+    );
+    // The rebased draft holds the accepted edit and no longer holds the deleted part.
+    let report = plate::inspect(&store(&f.path("b"))).unwrap();
+    assert_eq!(name_of(&report, 10), "remote name");
+    assert!(report.plates.iter().all(|p| p.authored.id != gone));
+    // The same request replays its recorded result, and the rebased draft publishes without
+    // another rebase: the published store holds both changes.
+    let (code, replay) = f.rebase(500, &accepted, &draft);
+    assert_eq!(code, 0, "{replay:?}");
+    assert_eq!(text(&replay, "outcome"), "workspace_rebase_replayed");
+    f.publish("b");
+    let final_report = plate::inspect(&store(&f.path("published"))).unwrap();
+    assert_eq!(name_of(&final_report, 10), "remote name");
+    assert!(final_report.plates.iter().all(|p| p.authored.id != gone));
+}
+
 fn thickness_of(report: &beamcraft_commands::plate::Inspection, n: usize) -> f64 {
     report
         .plates
