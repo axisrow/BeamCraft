@@ -53,7 +53,7 @@ impl Fixture {
     /// (#738 P7; the measured per-spawn cost is ~0.8 s on a store carrying the Russia
     /// libraries, the commands' own work unchanged).
     fn script(&self, store: &str, lines: &[Scripted]) -> Vec<Json> {
-        support::script_lines(&self.shared.root, store, lines)
+        support::isolated_script_lines(&self.shared.root, store, lines)
     }
 }
 

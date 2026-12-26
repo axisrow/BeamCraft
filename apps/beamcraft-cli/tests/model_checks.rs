@@ -48,7 +48,7 @@ impl Fixture {
     /// used to spawn one process each, amortized into a single process (#738 P7;
     /// each command's own work is unchanged). Replies come back in the lines' order.
     fn script(&self, lines: &[Scripted]) -> Vec<Json> {
-        support::script_lines(&self.shared.root, &self.store(), lines)
+        support::isolated_script_lines(&self.shared.root, &self.store(), lines)
     }
     /// Commits a head-based revision with changed layer text and no content
     /// verification, the way a layer edited outside BeamCraft would arrive.

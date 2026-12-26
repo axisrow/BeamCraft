@@ -132,7 +132,7 @@ impl Story {
     /// summary's outcome and each line's exit; returns each command's reply in order
     /// (`#738`: one process for a whole authoring segment instead of one per command).
     fn script(&self, store: &str, lines: &[Scripted]) -> Vec<Json> {
-        crate::support::script_lines(&self.0, &self.path(store), lines)
+        crate::support::isolated_script_lines(&self.0, &self.path(store), lines)
     }
 
     fn head(&self, store: &str) -> String {

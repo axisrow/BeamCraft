@@ -142,7 +142,7 @@ impl Fixture {
         text(at(&body, &["project"]), "path")
     }
     fn script(&self, store: &str, lines: &[Scripted]) -> Vec<Json> {
-        support::script_lines(&self.shared.root, store, lines)
+        support::isolated_script_lines(&self.shared.root, store, lines)
     }
     /// The `check-model` verdict of the head: red exits 2, which is a completed check.
     fn check(&self, store: &str) -> Json {

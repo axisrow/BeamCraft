@@ -68,7 +68,7 @@ impl Fixture {
     /// the store commands amortize the environment copy's library parse into one process
     /// (#738 P7), the commands' own work unchanged.
     fn script(&self, store: &str, lines: &[Scripted]) -> Vec<Json> {
-        support::script_lines(&self.shared.root, store, lines)
+        support::isolated_script_lines(&self.shared.root, store, lines)
     }
 }
 

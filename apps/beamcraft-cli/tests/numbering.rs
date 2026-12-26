@@ -54,7 +54,7 @@ impl Fixture {
     /// work is unchanged). Replies come back in the lines' order.
     fn script(&self, lines: &[Scripted]) -> Vec<Json> {
         let store = self.store();
-        support::script_lines(&self.shared.root, &store, lines)
+        support::isolated_script_lines(&self.shared.root, &store, lines)
     }
     fn preview(&self, extra: &[&str]) -> Json {
         self.ok("preview-numbering", extra)

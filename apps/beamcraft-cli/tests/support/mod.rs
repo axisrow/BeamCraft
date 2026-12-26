@@ -190,7 +190,7 @@ impl StoreFixture {
     /// order. A script must not end with an open batch, so the summary carries exactly
     /// one reply entry per line.
     pub(crate) fn script(&self, dir: &Path, lines: &[Scripted]) -> Vec<Json> {
-        script_lines(&self.root, dir.to_str().unwrap(), lines)
+        isolated_script_lines(&self.root, dir.to_str().unwrap(), lines)
     }
 }
 
@@ -203,10 +203,28 @@ pub(crate) fn cli(root: &Path) -> Command {
     command
 }
 
+// Keep both previous entry points through the next upstream sync. Callers
+// landing in a clean merge get an actionable deprecation diagnostic.
+#[deprecated(note = "use isolated_script_lines for fixture-private settings")]
+#[allow(dead_code)]
+pub(crate) fn script_lines(root: &Path, store: &str, lines: &[Scripted]) -> Vec<Json> {
+    isolated_script_lines(root, store, lines)
+}
+
+#[deprecated(note = "use isolated_script_lines to avoid falling back to the user's settings")]
+#[allow(dead_code)]
+pub(crate) fn script_lines_without_config(
+    root: &Path,
+    store: &str,
+    lines: &[Scripted],
+) -> Vec<Json> {
+    isolated_script_lines(root, store, lines)
+}
+
 /// The shared `run-script` driver: encodes the lines as one script file under `root`,
 /// runs one real invocation over the store `store`, asserts the summary's outcome and
 /// every line's exit code, and returns each command's reply in order.
-pub(crate) fn script_lines(root: &Path, store: &str, lines: &[Scripted]) -> Vec<Json> {
+pub(crate) fn isolated_script_lines(root: &Path, store: &str, lines: &[Scripted]) -> Vec<Json> {
     let file = root.join(format!("script-{}", NEXT.fetch_add(1, Ordering::Relaxed)));
     let entries = lines
         .iter()

@@ -172,7 +172,7 @@ impl Fixture {
     /// summary's outcome and each line's exit; returns each command's reply in order
     /// (`#738`: one process for a whole authoring loop instead of one per command).
     fn script(&self, store: &str, lines: &[crate::support::Scripted]) -> Vec<Json> {
-        crate::support::script_lines(&self.0, store, lines)
+        crate::support::isolated_script_lines(&self.0, store, lines)
     }
 
     fn head(&self, name: &str) -> RevisionInfo {

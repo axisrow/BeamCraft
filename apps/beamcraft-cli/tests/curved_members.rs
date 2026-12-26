@@ -63,7 +63,7 @@ impl Fixture {
     /// work is unchanged). Replies come back in the lines' order.
     fn script(&self, lines: &[Scripted]) -> Vec<Json> {
         let store = self.store();
-        support::script_lines(&self.root, &store, lines)
+        support::isolated_script_lines(&self.root, &store, lines)
     }
     fn profile(&self, width: &str, height: &str) -> String {
         let reply = self.ok("define-profile", &["--width", width, "--height", height]);
