@@ -17,7 +17,7 @@ new complete snapshot; recovery is idempotent.
 | Piece | Behaviour |
 |---|---|
 | Ledger file | `ledger/outcomes.log`, append-only. One closed canonical text line per record, ending in a SHA-256 of the line's other bytes. Records: `genesis` (head sequence that existed before the ledger), `intent` (op, project, revision, sequence, base, content fingerprint, creation second, a per-attempt identity, additional blob-protection digests), `committed` (op, revision, sequence, manifest digest), `aborted` (op, identity of the intent it closes, reason `cancelled` / `rejected` / `lost-race` / `recovered`). A parsed record is re-encoded and must equal the input. |
-| Strict reading | The whole file is read under a cap (a new attempt is admitted below 16 MiB, 131,072 lines and 4,096 open intents, reserving room to close every open one; the reader accepts 1 MiB, 8,192 lines and 1,024 intents more for racing appenders and closing records; lines under 8 KiB). An unterminated final fragment is a torn append and is ignored. A complete line that is not a valid record is counted and ignored. Two different accepted records for one op are `Inconsistent`. Nothing ignored is ever acted on. |
+| Strict reading | The whole file is read under a cap (a new attempt is admitted below 16 MiB, 131,072 lines and 4,096 open intents, reserving room to close every open one; the reader accepts 1 MiB, 8,192 lines and 1,024 intents more for racing appenders and closing records; lines under 8 MiB, 8 KiB until the per-element derived layers of U15 made an intent list one digest per layer). An unterminated final fragment is a torn append and is ignored. A complete line that is not a valid record is counted and ignored. Two different accepted records for one op are `Inconsistent`. Nothing ignored is ever acted on. |
 | Commit order | validate, replay, base -> **intent appended and synced** -> blobs verified, manifest blob stored, record staged -> **root switch** (the U06 non-replacing link) -> **committed appended and synced**. A failure before the switch closes the attempt as `aborted`. If the intent cannot be written the commit fails with the root untouched. If the committed record cannot be written after the switch the result is `OUTCOME_UNKNOWN`, never success and never rollback. |
 | `CommitHook` | Two points were added: `IntentRecorded` (after the intent) and `Recorded` (after the committed record, observational). A hook that unwinds simulates a crash: no error handling of the commit runs afterwards. |
 | QueryOutcome | `RevisionStore::query_outcome(op)` is read-only and answers from the ledger **cross-checked against the root**: `Committed` (with source `Ledger` or `Root`), `Aborted`, `NotFound`, `Unknown` (`OUTCOME_UNKNOWN`). A ledger `Committed` that the root does not hold is `INTEGRITY_ERROR`, not an acceptance. |
@@ -119,9 +119,12 @@ switch, so the answer is `NotFound`; the whole intent is `Unknown` until recover
 
 Original code and fixtures; formats derived from F04 section 8 and the plan, and
 the head-log design of U06. No asset, no third-party dependency, no Tekla/Trimble material.
-Caps: record line 8 KiB; a new attempt is admitted only below 16 MiB, 131,072 lines and 4,096 open
-intents, with room reserved to close every open intent; the reader and closing records accept
-1 MiB, 8,192 lines and 1,024 open intents more (headroom for racing appenders). 64 layer digests
-per intent, unreferenced-blob scan 4,096 revisions and 262,144 blobs (otherwise "not computed"),
+Caps: record line 8 MiB (8 KiB until U15); a new attempt is admitted only below 16 MiB, 131,072
+lines and 4,096 open intents, with room reserved to close every open intent; the reader and
+closing records accept 1 MiB, 8,192 lines and 1,024 open intents more (headroom for racing
+appenders). At most `MAX_ENTRIES + 1` blob digests per intent (64 layer digests until U15,
+70,001 since: the manifest entry cap plus the operation evidence; since the delta intents of
+issue 865 a new writer lists only the digests its accepted base does not already protect),
+unreferenced-blob scan 4,096 revisions and 262,144 blobs (otherwise "not computed"),
 1,024 digests per report (the CLI prints 256; the total is exact). Linux/macOS, wasm32 and
 `cargo deny` were not run (not installed here).
