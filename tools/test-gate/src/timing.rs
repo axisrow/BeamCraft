@@ -180,14 +180,14 @@ fn status(report: &Report, cases: Option<&Evidence>) -> Status {
     }
 }
 
-/// Reads the run in a directory, or in the directory of a `report.json`.
-fn load(path: &Path) -> Result<Run> {
-    let dir = if path.is_file() {
-        path.parent()
-            .filter(|dir| !dir.as_os_str().is_empty())
-            .unwrap_or(path)
-    } else {
-        path
+/// Reads the run in a directory, or in the directory of a `report.json`, each taken relative to
+/// `root`: a bare `report.json` names the run in that directory, not a file below itself.
+fn load(root: &Path, path: &Path) -> Result<Run> {
+    let located = root.join(path);
+    let path = located.as_path();
+    let dir = match path.parent() {
+        Some(dir) if path.is_file() => dir,
+        _ => path,
     };
     let path = dir.join("report.json");
     let report: Report =
@@ -509,7 +509,11 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     let Ok([base, cur]) = <[String; 2]>::try_from(args.take(3).collect::<Vec<_>>()) else {
         return fail(USAGE);
     };
-    let (base, cur) = (load(Path::new(&base))?, load(Path::new(&cur))?);
+    let root = std::env::current_dir()?;
+    let (base, cur) = (
+        load(&root, Path::new(&base))?,
+        load(&root, Path::new(&cur))?,
+    );
     print!("{}", stages(&base, &cur));
     print!("{}", analysis(&base, &cur)?);
     Ok(())
@@ -548,6 +552,11 @@ mod tests {
             std::fs::write(dir.join("junit.xml"), junit(cases, closed))?;
         }
         Ok(dir)
+    }
+
+    /// A run at its absolute path, as the tests write them.
+    fn open(path: &Path) -> Result<Run> {
+        load(Path::new(""), path)
     }
 
     /// A nextest-style JUnit document of one suite. With `closed` false it ends inside its last
@@ -723,7 +732,7 @@ mod tests {
             ),
         ];
         for (name, report, cases, closed, expected) in cases {
-            let run = load(&put(&root, name, &report, cases, closed)?)?;
+            let run = open(&put(&root, name, &report, cases, closed)?)?;
             assert_eq!(run.status, expected, "{name}");
         }
         Ok(())
@@ -740,14 +749,14 @@ mod tests {
             ("t11_new", 2500, ""),
             ("t12_new", 10, ""),
         ];
-        let base = load(&put(
+        let base = open(&put(
             &root,
             "base",
             &report("a", 4000, 3, 3, 0, false),
             Some(&before),
             true,
         )?)?;
-        let cur = load(&put(
+        let cur = open(&put(
             &root,
             "cur",
             &report("b", 4500, 4, 4, 0, false),
@@ -790,14 +799,14 @@ mod tests {
             ("s5", 6000, ""),
             ("s6", 6000, ""),
         ];
-        let base = load(&put(
+        let base = open(&put(
             &root,
             "base",
             &report("a", 6100, 6, 6, 0, false),
             Some(&cases),
             true,
         )?)?;
-        let cur = load(&put(
+        let cur = open(&put(
             &root,
             "cur",
             &report("a", 6100, 6, 6, 0, false),
@@ -826,7 +835,7 @@ mod tests {
         let root = temp("skip");
         let _fixture = Fixture(root.clone());
         let cases = [("t01", 1000, "")];
-        let base = load(&put(
+        let base = open(&put(
             &root,
             "base",
             &report("a", 4000, 1, 1, 0, false),
@@ -867,7 +876,7 @@ mod tests {
             ),
         ];
         for (position, (report, cases, expected)) in skipped.into_iter().enumerate() {
-            let cur = load(&put(
+            let cur = open(&put(
                 &root,
                 &format!("cur-{position}"),
                 &report,
@@ -896,7 +905,7 @@ mod tests {
         let root = temp("noise");
         let _fixture = Fixture(root.clone());
         let cases = [("t01", 1000, "")];
-        let base = load(&put(
+        let base = open(&put(
             &root,
             "base",
             &report("a", 400_000, 1, 1, 0, false),
@@ -915,7 +924,7 @@ mod tests {
                 "different trees: inside the ±30 % single-run noise floor",
             ),
         ] {
-            let cur = load(&put(
+            let cur = open(&put(
                 &root,
                 name,
                 &report("b", wall, 1, 1, 0, false),
@@ -947,7 +956,9 @@ mod tests {
             true,
         )?;
         // A directory and the report file of the other run name the same directories.
-        assert_eq!(load(&cur.join("report.json"))?.label, "cur");
+        assert_eq!(open(&cur.join("report.json"))?.label, "cur");
+        // A bare report.json names the run in the working directory, not a file below itself.
+        assert_eq!(load(&cur, Path::new("report.json"))?.label, "cur");
         let say = |words: &[&str]| {
             words
                 .iter()
