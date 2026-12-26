@@ -114,14 +114,18 @@ tests and can be fixed in a follow-up PR. They do not hold up the main CI verdic
 Release checks remain unchanged. A local CLI-only receipt deliberately omits UI on that
 native OS; the report and CI plan say so explicitly. Missing/stale/incomplete reports fail
 the plan and the aggregate `CI verdict`, instead of silently choosing a default matrix.
-Manual CI can name a source PR with the `pr_number` workflow input.
+Manual CI can name a source PR with the `pr_number` workflow input. GitHub does not attach a
+dispatched run to that PR: its checks stay off the PR's check card, so they replace no failed
+check of the PR's own run and never satisfy the required `CI verdict`.
 
 A `pull_request` run starts before its receipt exists, because publication follows the push that
 triggered the run. `ci-plan` keeps the event snapshot as the fast path and, when it holds no
 receipt current for the run's head and base, polls the live description for at most two minutes
 before failing; every attempt keeps the head/base/tree binding, and a window without a receipt is
 a failure. A rerun (`run_attempt > 1`) replays the payload stored at the original trigger, so it
-skips that snapshot and reads only the live description inside its own grace window. Master pushes
+skips that snapshot and reads only the live description inside its own grace window. A run that
+failed for want of a receipt is cured by publishing the receipt and then rerunning the failed jobs
+of the PR's own run (`gh run rerun ID --failed`). Master pushes
 and manual dispatches read the live description directly. Publication
 fires nothing: `ci.yml` does not trigger on the `edited` event, so no receipt-bearing run follows
 the first one and no run ends cancelled because of a publish; the first run finds the receipt
@@ -209,16 +213,28 @@ pull request runs it.
 
 ```sh
 gh workflow run recorded-gate.yml --ref master -f pr_number=NUMBER
-gh workflow run ci.yml --ref BRANCH -f pr_number=NUMBER
+# Only after the receipt is in the pull request description:
+gh run list --workflow ci.yml --branch BRANCH --event pull_request
+gh run rerun RUN_ID --failed
 ```
 
-`BRANCH` is the gated pull request's own branch: the `ci.yml` run checks out the head of the ref
-it is dispatched on. The gated head must already contain the tip of `master`, because the gate
-refuses a head that does not include its base; merge `master` first. The second command is
-needed because the CI run triggered by the push stops after its two-minute wait for a receipt,
-and a cold gate takes longer; the dispatch reads the published receipt. The receipt lands in the
-PR description as the `beamcraft-test-gate:v1` block. Publication edits that description, so a
-later edit of the description removes the receipt unless the block is carried over verbatim.
+`BRANCH` is the gated pull request's own branch. The gated head must already contain the tip of
+`master`, because the gate refuses a head that does not include its base; merge `master` first.
+The receipt lands in the PR description as the `beamcraft-test-gate:v1` block. Publication edits
+that description, so a later edit of the description removes the receipt unless the block is
+carried over verbatim.
+
+The `CI` run that the push starts for the PR fails by design at `validate local test report`:
+that job polls the live description for a receipt for two minutes and no longer, while a cold
+gate takes longer. Publication starts no new run, so rerun the failed jobs of that run. `RUN_ID`
+is its id, the newest in the list, and its head is the gated head. The rerun is a second attempt:
+it replays the payload stored at the trigger, so it skips the snapshot and reads only the live
+description, inside the same two-minute window. It is the rerun that puts green checks on the PR.
+
+Dispatching `ci.yml` with `--ref BRANCH -f pr_number=NUMBER` is no substitute. That run reads the
+published receipt and can pass, but GitHub does not attach it to the PR: its checks never reach
+the PR's check card. The card keeps what the push run left, `validate local test report` failed
+and the jobs behind it skipped, and the PR stays red or UNSTABLE until its own run is rerun.
 
 Measured cold, without a cache, on 2026-12-24: the whole gate took 13 and a half minutes, and
 its tests stage 410 of the 600-second budget.
