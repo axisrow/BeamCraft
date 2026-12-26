@@ -347,6 +347,24 @@ fn a_build_ceiling_never_raises_the_gate_limit_or_reduces_test_threads() {
     }
 }
 
+// Keep OS scratch space separate from settings, the Cargo target and evidence.
+// PIDs repeat. Some subprocesses leave data behind even on a normal exit.
+// A TempDir owns only the path atomically allocated for this invocation.
+pub(crate) fn test_scratch(command: &mut Command) -> Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("bc-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let scratch = builder.tempdir()?;
+    for name in ["TMPDIR", "TMP", "TEMP"] {
+        command.env(name, scratch.path());
+    }
+    Ok(scratch)
+}
+
 fn supervised(
     name: &str,
     command: &mut Command,
@@ -357,13 +375,16 @@ fn supervised(
     limit_build(command, std::env::var_os("CARGO_BUILD_JOBS").as_deref());
     // Every run owns a new report directory. A test inheriting the caller's
     // directory could read real user settings or another worktree's fixtures.
-    if matches!(name, "tests" | "doctests") {
+    let scratch = if matches!(name, "tests" | "doctests") {
         command
             .env("BEAMCRAFT_CONFIG_DIR", output.join("test-config"))
             .env("BEAMCRAFT_GATE_REQUIRE_GPU", "1")
             .env_remove("BEAMCRAFT_THEME");
-    }
-    match process::run_with(name, command, output, limit, guard) {
+        test_scratch(command).map(Some)
+    } else {
+        Ok(None)
+    };
+    match scratch.and_then(|_dir| process::run_with(name, command, output, limit, guard)) {
         Ok(result) => result,
         Err(error) => {
             eprintln!("gate: {name}: {error}");

@@ -199,13 +199,6 @@ fn terminal(layout: &Layout, class: Class, exe: &OsStr, args: &[OsString]) -> Re
     } else {
         Lease::wait(layout, class)?
     };
-    let config = std::env::temp_dir().join(format!(
-        "beamcraft-dispatch-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos()
-    ));
     let mut command = Command::new("/usr/bin/taskpolicy");
     // A standalone gate (including measure) can be started directly in a
     // shell with the shim on PATH. It already owns the slot for its Cargo calls.
@@ -222,7 +215,11 @@ fn terminal(layout: &Layout, class: Class, exe: &OsStr, args: &[OsString]) -> Re
         .arg(exe)
         .args(args)
         .env(ACTIVE, "1");
-    if !interactive {
+    let _scratch = if interactive {
+        None
+    } else {
+        let scratch = crate::local::test_scratch(&mut command)?;
+        let config = scratch.path().join("config");
         std::fs::create_dir(&config)?;
         command
             .env("BEAMCRAFT_CONFIG_DIR", &config)
@@ -237,7 +234,8 @@ fn terminal(layout: &Layout, class: Class, exe: &OsStr, args: &[OsString]) -> Re
             .env("CARGO_PROFILE_TEST_INCREMENTAL", "false")
             .env("CARGO_PROFILE_TEST_DEBUG_ASSERTIONS", "true")
             .env("CARGO_PROFILE_TEST_OVERFLOW_CHECKS", "true");
-    }
+        Some(scratch)
+    };
     for (name, count) in [
         ("CARGO_BUILD_JOBS", limited("CARGO_BUILD_JOBS", BUILDS)),
         ("BEAMCRAFT_GATE_MAX_JOBS", gate),
@@ -246,11 +244,7 @@ fn terminal(layout: &Layout, class: Class, exe: &OsStr, args: &[OsString]) -> Re
     ] {
         command.env(name, count.to_string());
     }
-    let result = supervise(&mut lease, command, interactive, || true);
-    if !interactive {
-        let _ = std::fs::remove_dir_all(&config);
-    }
-    result
+    supervise(&mut lease, command, interactive, || true)
 }
 
 // Keep the machine slot pinned during a stage even if both the supervising

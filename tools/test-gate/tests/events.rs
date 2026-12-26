@@ -703,6 +703,7 @@ esac
 fn simulated_cargo(repo: &Repo) -> std::ffi::OsString {
     use std::{fs, os::unix::fs::PermissionsExt};
     let _ = hosted_fixture(repo);
+    fs::create_dir(repo.temp.join("system tmp")).unwrap();
     fs::write(
         repo.root.join(".config/nextest.toml"),
         "path = \"junit.xml\"\n",
@@ -720,6 +721,17 @@ fn simulated_cargo(repo: &Repo) -> std::ffi::OsString {
 set -eu
 test -z "${CARGO_PKG_VERSION+x}"
 test -z "${CARGO_MANIFEST_DIR+x}"
+case "$*" in
+    "nextest run "*|"test "*--doc*)
+        test "$(dirname "$TMPDIR")" = "$FIXTURE/system tmp"
+        test "$TEMP" = "$TMPDIR"
+        test "$TMP" = "$TMPDIR"
+        # Leave a fixture behind, including on failure. The next stage and
+        # the next gate must never see it, even when the OS recycles PIDs.
+        mkdir "$TMPDIR/stale-project"
+        printf '%s\n' "$TMPDIR" >> "$FIXTURE/scratch"
+        ;;
+esac
 case "$*" in
     --version) echo "cargo 1.99.1 (test)" ;;
     "nextest --version") echo "cargo-nextest 0.9.149" ;;
@@ -751,6 +763,7 @@ fn measure_writes_two_comparable_series_even_in_a_managed_terminal() {
             .current_dir(&repo.root)
             .args(["measure", "--output"])
             .arg(&output)
+            .env("TMPDIR", repo.temp.join("system tmp"))
             .env("BEAMCRAFT_DISPATCH_ACTIVE", "1")
             .env("CARGO_HOME", repo.temp.join("cargo-home"))
             .env("XDG_CACHE_HOME", repo.temp.join("cache"))
@@ -771,6 +784,15 @@ fn measure_writes_two_comparable_series_even_in_a_managed_terminal() {
     beamcraft_test_gate::benchmark::compare(&repo.root, &first, &second).unwrap();
     let attempts = std::fs::read_to_string(repo.temp.join("attempts")).unwrap();
     assert_eq!(attempts.lines().count(), 12);
+    let roots = std::fs::read_to_string(repo.temp.join("scratch")).unwrap();
+    assert_eq!(
+        roots
+            .lines()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        24
+    );
+    assert!(roots.lines().all(|dir| !std::path::Path::new(dir).exists()));
 }
 
 #[cfg(unix)]
@@ -794,6 +816,7 @@ fn managed_checks_reuse_one_complete_report_across_worktrees_and_never_look_behi
             .args(extra)
             .env("BEAMCRAFT_DISPATCH_ACTIVE", "1")
             .env("BEAMCRAFT_CONFIG_DIR", repo.temp.join("private"))
+            .env("TMPDIR", repo.temp.join("system tmp"))
             .env("CARGO_HOME", repo.temp.join("cargo-home"))
             .env("XDG_CACHE_HOME", repo.temp.join("cache"))
             .env("CARGO_MANIFEST_DIR", dir)
@@ -836,6 +859,12 @@ fn managed_checks_reuse_one_complete_report_across_worktrees_and_never_look_behi
     fs::write(repo.temp.join("fail"), "").unwrap();
     assert!(!run(&other, "-C opt-level=1", &[]).status.success());
     assert!(!run(&other, "", &[]).status.success());
+    assert!(
+        fs::read_dir(repo.temp.join("system tmp"))
+            .unwrap()
+            .next()
+            .is_none()
+    );
     assert_eq!(
         fs::read_to_string(repo.temp.join("attempts"))
             .unwrap()
