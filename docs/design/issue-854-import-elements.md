@@ -68,14 +68,23 @@ writes), so one document creates at most 512 elements; a bigger one is refused b
 with the bound named. The bound is the F04 contract, kept by the owner's decision of
 2026-12-25. Holes are not counted: they write into parts the document or the head holds.
 
-A second bound holds a document before that one. The layer engine bounds one batch of authored
-change (`input_bounds`: 1 MiB, charged at 256 bytes a change plus the arrays of the shape and
-the mesh), so how many elements fit depends on their size. Measured on 2026-12-26: 409 plates of
-10 × 10 × 1 mm land in one revision, and 410 are refused whole with `LIMIT_EXCEEDED` after their
-entries were decided; nothing is written, and the refusal names the remedy. The 512 is a ceiling
-no document of plates reaches. The acceptance line of 1,000 entries in one revision stays open on
-the issue; whether one import writes several revisions, as is proposed for `import-ifc` (issue
-857), is the owner's decision.
+Two bounds of the layer engine hold a document before that one. Each refuses it whole after its
+entries were decided; nothing is written, and the refusal names the remedy. Measured on this
+tree, 2026-12-26, with the accounting of the layer engine itself:
+
+- **Its observed footprint.** The layer engine keeps its own read and write set of one batch and
+  refuses it past 4,096 entries, the number of the F04 cap. A plate costs it 10 entries, where
+  the import declares 8. So 409 plates land in one revision and 410 are refused; the 512 is a
+  ceiling no document of plates reaches.
+- **Its bytes.** One batch of authored change holds at most 1 MiB (`validate::input_bounds`: 256
+  bytes a change plus the arrays of the shape and the mesh). A plate costs 1,152 bytes, a weld
+  256, a hole into a plate of the document 2,464 more, a two-bolt group 12,320. A document of
+  409 plates with 590 holes into them charges 1,872,800 bytes, and this bound refuses it.
+
+So a document of 1,000 entries does not land in one revision today: as 1,000 created elements
+the footprint refuses it, and as 409 plates with 590 holes its bytes do. The acceptance line
+stays open on the issue; whether one import writes several revisions, as is proposed for
+`import-ifc` (issue 857), or the bounds move, is the owner's decision.
 
 ## Document
 

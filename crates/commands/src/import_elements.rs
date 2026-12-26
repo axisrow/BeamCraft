@@ -20,9 +20,11 @@
 //! * One revision is bounded by the F04 footprint of [`MAX_FOOTPRINT_ENTRIES`] entries, 8 for a
 //!   created element: a document that creates more than [`MAX_CREATED_PER_IMPORT`] elements is
 //!   refused before any work.
-//! * The layer engine bounds one batch of authored change by bytes as well, and for most
-//!   elements that binds before the footprint does: such a document is refused whole after its
-//!   entries were decided, with the remedy named.
+//! * Two bounds of the layer engine hold a document under that one, and each refuses it whole
+//!   after its entries were decided, with the remedy named: its own observed footprint of one
+//!   batch, 4,096 entries, of which a plate costs 10 where the import declares 8, so 409 plates
+//!   land; and the 1 MiB of one batch of authored change, which holes and bolt groups spend
+//!   much faster than plates.
 //! * A plate of the document is created with the hole records later entries gave it, as a copy
 //!   of a drilled plate is.
 //! * The operation id is the retry key. The identities an import derives (one operation per
@@ -91,9 +93,10 @@ const FOOTPRINT_OF_A_CREATED_ELEMENT: usize = 8;
 /// Elements one document may create. The footprint of one revision holds at most
 /// [`MAX_FOOTPRINT_ENTRIES`] entries and a created element costs 8, so a document beyond this
 /// bound can never land; it is refused as a whole before any work, never silently truncated.
-/// Holes are not counted: they write into parts the document or the head already holds. A
-/// document under the bound may still be refused by the stage budget of the layer engine,
-/// which bounds one batch of authored change by bytes.
+/// Holes are not counted: they write into parts the document or the head already holds. The
+/// layer engine holds a document under this bound as well: it observes 10 footprint entries for
+/// a plate where this bound counts 8, so 409 plates land, and it bounds one batch of authored
+/// change by bytes too.
 pub const MAX_CREATED_PER_IMPORT: usize = MAX_FOOTPRINT_ENTRIES / FOOTPRINT_OF_A_CREATED_ELEMENT;
 
 /// Inputs of one `import-elements` call beyond the document bytes.
@@ -831,11 +834,11 @@ fn once_per_element(entries: &[Read]) -> Result<(), Refusal> {
     Ok(())
 }
 
-/// The refusal of a document beyond the stage budget of one revision. The layer engine bounds
-/// one batch of authored change by bytes, and for most elements that binds before the
-/// footprint does: the document is then refused whole after its entries were decided, and the
-/// remedy is named as the bounds above name theirs. Any other refusal of `prepare` passes as
-/// it is.
+/// The refusal of a document beyond the stage budget of one revision: a bound the layer engine
+/// keeps on one batch, its observed footprint of 4,096 entries or its 1 MiB of authored change.
+/// Either binds before the footprint bound above does: the document is then refused whole after
+/// its entries were decided, and the remedy is named as the bounds above name theirs. Any other
+/// refusal of `prepare` passes as it is.
 fn stage_budget(why: beamcraft_layer_engine::Diagnostic) -> Refusal {
     if why == beamcraft_layer_engine::limit() {
         limited(
@@ -1867,10 +1870,10 @@ mod tests {
         assert_eq!(outcome.authored, 64);
         assert_eq!(outcome.revision.unwrap().sequence, head + 1);
         assert_eq!(inspect(&store).unwrap().plates.len(), 64);
-        // The layer engine bounds one batch of authored change by bytes, and it binds before
-        // the footprint does: even the smallest plates do not reach 512. A document at the
-        // footprint bound is refused whole after its entries were decided, the remedy named,
-        // and nothing is written.
+        // The layer engine observes 10 footprint entries for a plate where the import declares
+        // 8, so its 4,096 stop a document at 409 plates: plates never reach the footprint
+        // bound. A document at that bound is refused whole after its entries were decided, the
+        // remedy named, and nothing is written.
         let at_bound = plates(u32::try_from(MAX_CREATED_PER_IMPORT).unwrap());
         let error = import_elements(&store, at_bound.as_bytes(), &request(), &mut NoFault).unwrap_err();
         assert_eq!(error.code, ErrorCode::LimitExceeded);
