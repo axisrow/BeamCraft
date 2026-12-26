@@ -68,7 +68,8 @@ cargo build --offline -p beamcraft-cli --bins
 - `reference/store.md` - `create-project`, `open-revision`, `inspect-elements`: create a store,
   verify its integrity, list what it holds.
 - `reference/model.md` - `define-profile`, `define-material`, `create-member`, `create-plate`,
-  `update-element`: publish definitions and model or edit elements.
+  `update-element`, `import-elements`: publish definitions, model or edit elements, author
+  many elements from one document.
 - `reference/calc.md` - `calc`, `record-create --kind derived_requirement`, `record-list`,
   `check-model`, `check-calculations`: derive a dimension, record it, and check the model and
   its calculations.

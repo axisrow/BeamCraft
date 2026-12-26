@@ -15,11 +15,16 @@
 //!   so their rules, caps and refusals hold unchanged.
 //! * A refused entry is skipped and reported with its index, kind, identity, code and message.
 //!   The others are authored. Nothing is written only for an unreadable or empty document, a
-//!   document beyond the bound of one revision, or one whose every entry was refused (that one
-//!   answers with the report and no revision).
+//!   document that names one element id twice, a document beyond the bound of one revision, or
+//!   one whose every entry was refused (that one answers with the report and no revision).
 //! * One revision is bounded by the F04 footprint of [`MAX_FOOTPRINT_ENTRIES`] entries, 8 for a
 //!   created element: a document that creates more than [`MAX_CREATED_PER_IMPORT`] elements is
 //!   refused before any work.
+//! * Two bounds of the layer engine hold a document under that one, and each refuses it whole
+//!   after its entries were decided, with the remedy named. Its observed footprint of one batch
+//!   holds 4,096 entries, and a plate costs 12 of them where the import declares 8, so 341 plates
+//!   land; plates that share one body cost 10 each, so 409 such plates land. And one batch of
+//!   authored change holds 1 MiB, which holes and bolt groups spend much faster than plates.
 //! * A plate of the document is created with the hole records later entries gave it, as a copy
 //!   of a drilled plate is.
 //! * The operation id is the retry key. The identities an import derives (one operation per
@@ -88,7 +93,10 @@ const FOOTPRINT_OF_A_CREATED_ELEMENT: usize = 8;
 /// Elements one document may create. The footprint of one revision holds at most
 /// [`MAX_FOOTPRINT_ENTRIES`] entries and a created element costs 8, so a document beyond this
 /// bound can never land; it is refused as a whole before any work, never silently truncated.
-/// Holes are not counted: they write into parts the document or the head already holds.
+/// Holes are not counted: they write into parts the document or the head already holds. The
+/// layer engine holds a document under this bound as well: it observes 12 footprint entries for
+/// a plate where this bound counts 8, 10 for plates that share one body, so 341 plates land and
+/// 409 only when they are all alike; and it bounds one batch of authored change by bytes too.
 pub const MAX_CREATED_PER_IMPORT: usize = MAX_FOOTPRINT_ENTRIES / FOOTPRINT_OF_A_CREATED_ELEMENT;
 
 /// Inputs of one `import-elements` call beyond the document bytes.
@@ -321,6 +329,7 @@ pub fn import_elements(
              import it in parts",
         ));
     }
+    once_per_element(&entries)?;
     let digest = digest_of(bytes)?;
     let size = u64::try_from(bytes.len()).map_err(|_| limited("the document is too large"))?;
     let op_host = host_uuid(&request.op_id.to_string())?;
@@ -418,17 +427,19 @@ pub fn import_elements(
     let schema = schema_identity()?;
     let (mut author, opened) =
         crate::scope::open_author(store, base_request, false, schema, &control)?;
-    let prepared = author.prepare(
-        Prepare {
-            context: opened.context.clone(),
-            op_id: request.op_id.to_string(),
-            actor: request.actor.to_string(),
-            schema,
-            resources: Vec::new(),
-            changes,
-        },
-        &control,
-    )?;
+    let prepared = author
+        .prepare(
+            Prepare {
+                context: opened.context.clone(),
+                op_id: request.op_id.to_string(),
+                actor: request.actor.to_string(),
+                schema,
+                resources: Vec::new(),
+                changes,
+            },
+            &control,
+        )
+        .map_err(stage_budget)?;
     check_footprint(&prepared, &footprint)?;
     let committed = publish_revision(
         store,
@@ -798,6 +809,45 @@ fn read(bytes: &[u8]) -> Result<Vec<Read>, Refusal> {
             }
         })
         .collect())
+}
+
+/// A document names each element it creates once. The report of a retry goes by the elements
+/// the accepted revision holds, which cannot tell two entries under one id apart, so a second
+/// entry under an id refuses the document before any work. A hole names the part it goes into
+/// and an entry that is not readable creates nothing: neither counts. The bound of created
+/// elements was checked first, so the set holds at most that many identities.
+fn once_per_element(entries: &[Read]) -> Result<(), Refusal> {
+    let mut created = BTreeSet::new();
+    for read in entries {
+        if let Some(entry) = read
+            .entry
+            .as_ref()
+            .filter(|entry| !matches!(entry, Entry::Hole(_)))
+            && !created.insert(entry.id())
+        {
+            return Err(invalid(
+                "the document names one element id twice; every element it creates needs its \
+                 own id",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The refusal of a document beyond the stage budget of one revision: a bound the layer engine
+/// keeps on one batch, its observed footprint of 4,096 entries or its 1 MiB of authored change.
+/// Either binds before the footprint bound above does: the document is then refused whole after
+/// its entries were decided, and the remedy is named as the bounds above name theirs. Any other
+/// refusal of `prepare` passes as it is.
+fn stage_budget(why: beamcraft_layer_engine::Diagnostic) -> Refusal {
+    if why == beamcraft_layer_engine::limit() {
+        limited(
+            "the document exceeds the stage budget of one revision; split it and import it in \
+             parts",
+        )
+    } else {
+        why.into()
+    }
 }
 
 fn shared_instance() -> Refusal {
@@ -1436,6 +1486,10 @@ mod tests {
 
     static NEXT: AtomicU32 = AtomicU32::new(0);
 
+    /// Entries the layer engine observes for a plate of a body of its own: the 10 of a plate
+    /// that shares one body, and a read and a write under the digest of its mesh.
+    const OWN_BODY_ENTRIES: usize = 12;
+
     const LOW: &str = "019a7bf0-0000-7000-8000-00000000a001";
     const HIGH: &str = "019a7bf0-0000-7000-8000-00000000a002";
     const GROUP: &str = "019a7bf0-0000-7000-8000-00000000a003";
@@ -1531,13 +1585,31 @@ mod tests {
         document(entries).replace("{FASTENER}", &fastener.to_string())
     }
 
+    /// `count` tiny plates of the given thickness, each its own entry.
+    fn tiny_plates(count: u32, thickness_mm: u32) -> Vec<String> {
+        (0..count)
+            .map(|index| {
+                format!(
+                    "{{\"kind\":\"plate\",\"id\":\"019a7bf0-0000-7000-8000-{:012x}\",\"width_mm\":10,\"length_mm\":10,\"thickness_mm\":{thickness_mm}}}",
+                    0x1000 + index
+                )
+            })
+            .collect()
+    }
+
     /// A document of `count` tiny plates.
     fn plates(count: u32) -> String {
+        document(&tiny_plates(count, 1).iter().map(String::as_str).collect::<Vec<_>>())
+    }
+
+    /// A document of `count` tiny plates of distinct bodies: each has a width of its own.
+    fn distinct_plates(count: u32) -> String {
         let entries: Vec<String> = (0..count)
             .map(|index| {
                 format!(
-                    "{{\"kind\":\"plate\",\"id\":\"019a7bf0-0000-7000-8000-{:012x}\",\"width_mm\":10,\"length_mm\":10,\"thickness_mm\":1}}",
-                    0x1000 + index
+                    r#"{{"kind":"plate","id":"019a7bf0-0000-7000-8000-{:012x}","width_mm":{},"length_mm":10,"thickness_mm":1}}"#,
+                    0x3000 + index,
+                    10 + index
                 )
             })
             .collect();
@@ -1574,6 +1646,7 @@ mod tests {
     const BAD_PLATE: &str = r#"{"kind":"plate","id":"019a7bf0-0000-7000-8000-00000000a001","width_mm":100,"length_mm":100,"thickness_mm":0}"#;
     const SMALL_PLATE: &str = r#"{"kind":"plate","id":"019a7bf0-0000-7000-8000-00000000a005","width_mm":100,"length_mm":100,"thickness_mm":10}"#;
     const LOW_SMALL: &str = r#"{"kind":"plate","id":"019a7bf0-0000-7000-8000-00000000a001","width_mm":100,"length_mm":100,"thickness_mm":10}"#;
+    const SMALL_HOLE: &str = r#"{"kind":"hole","element":"019a7bf0-0000-7000-8000-00000000a001","hole":{"round":{"centre_mm":[50,50],"diameter_mm":10}}}"#;
     const LOST_GROUP: &str = r#"{"kind":"bolt_group","id":"019a7bf0-0000-7000-8000-00000000a003","name":"G1","parts":["019a7bf0-0000-7000-8000-00000000a001"],"fastener":"{FASTENER}","point1_mm":[0,0,0],"point2_mm":[0,0,100],"plane_normal_mm":[1,0,0],"spacing":{"spacings":{"spacings_mm":[]}}}"#;
     const LOST_WELD: &str = r#"{"kind":"weld","id":"019a7bf0-0000-7000-8000-00000000a004","main":"019a7bf0-0000-7000-8000-00000000a001","secondary":"019a7bf0-0000-7000-8000-00000000a005","size_mm":6,"location":"site","side":"both"}"#;
 
@@ -1786,17 +1859,47 @@ mod tests {
     }
 
     #[test]
+    fn a_document_that_names_one_element_id_twice_is_refused_whole() {
+        let (_root, store) = fresh_project();
+        let head = head_sequence(&store);
+        // The report of a retry goes by the elements the accepted revision holds, which could
+        // not tell the second plate under one id from the first: refused before any work.
+        let twice = document(&[SMALL_PLATE, SMALL_PLATE]);
+        let error = import_elements(&store, twice.as_bytes(), &request(), &mut NoFault).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidArgument);
+        assert!(error.message.contains("names one element id twice"), "{}", error.message);
+        assert_eq!(head_sequence(&store), head);
+        // A hole names the part it goes into, which an earlier entry created: it creates
+        // nothing, so the document lands.
+        let outcome = import(&store, &document(&[LOW_SMALL, SMALL_HOLE]), &request());
+        assert_eq!(report(&outcome), [(0, "plate", None, true), (1, "hole", None, true)]);
+        assert_eq!(hole_count(&store, LOW), 1);
+    }
+
+    #[test]
     fn the_bound_of_one_revision_is_the_footprint_of_512_created_elements() {
         // A created element costs its lifecycle read and the seven groups a create writes.
         let footprint = Footprint::for_create(ElementId::parse(HIGH).unwrap(), None).unwrap();
         assert_eq!(footprint.reads().len() + footprint.writes().len(), FOOTPRINT_OF_A_CREATED_ELEMENT);
         let (_root, store) = fresh_project();
         let head = head_sequence(&store);
+        // Well inside the bounds, plates land in one revision.
         let outcome = import(&store, &plates(64), &request());
         assert_eq!(outcome.authored, 64);
         assert_eq!(outcome.revision.unwrap().sequence, head + 1);
         assert_eq!(inspect(&store).unwrap().plates.len(), 64);
-        // One created element past the bound: refused whole before any work, the bound named.
+        // The layer engine observes 10 footprint entries for a plate of one shared body where
+        // the import declares 8, and 12 for a plate of a body of its own, so its 4,096 stop a
+        // document at 409 such plates and at 341 distinct ones: plates never reach the
+        // footprint bound. A document at that bound is refused whole after its entries were
+        // decided, the remedy named, and nothing is written.
+        let at_bound = plates(u32::try_from(MAX_CREATED_PER_IMPORT).unwrap());
+        let error = import_elements(&store, at_bound.as_bytes(), &request(), &mut NoFault).unwrap_err();
+        assert_eq!(error.code, ErrorCode::LimitExceeded);
+        assert!(error.message.contains("split it"), "{}", error.message);
+        assert_eq!(head_sequence(&store), head + 1);
+        // One created element past the footprint bound: refused whole before any work, the
+        // bound named.
         let oversized = plates(u32::try_from(MAX_CREATED_PER_IMPORT + 1).unwrap());
         let error = import_elements(&store, oversized.as_bytes(), &request(), &mut NoFault).unwrap_err();
         assert_eq!(error.code, ErrorCode::LimitExceeded);
@@ -1809,6 +1912,37 @@ mod tests {
         assert_eq!(error.code, ErrorCode::LimitExceeded);
         assert!(error.message.contains("65536"), "{}", error.message);
         assert_eq!(head_sequence(&store), head + 1);
+        // A plate of a body of its own costs the layer engine 12 entries, not 10: 341 land in
+        // one revision, and the 342nd is refused the same way, with nothing written.
+        let (_root, store) = fresh_project();
+        let head = head_sequence(&store);
+        let distinct = u32::try_from(MAX_FOOTPRINT_ENTRIES / OWN_BODY_ENTRIES).unwrap();
+        let error = import_elements(&store, distinct_plates(distinct + 1).as_bytes(), &request(), &mut NoFault).unwrap_err();
+        assert_eq!(error.code, ErrorCode::LimitExceeded);
+        assert!(error.message.contains("split it"), "{}", error.message);
+        assert_eq!(head_sequence(&store), head);
+        let outcome = import(&store, &distinct_plates(distinct), &request());
+        assert_eq!(outcome.authored, usize::try_from(distinct).unwrap());
+        assert_eq!(outcome.revision.unwrap().sequence, head + 1);
+    }
+
+    #[test]
+    fn the_report_lists_the_first_256_entries_and_the_counts_cover_the_document() {
+        let (_root, store) = fresh_project();
+        // More refused entries than the reply lists, then one that lands: every entry is
+        // counted, the refused ones are listed up to the cap in document order, and the flag
+        // names the rest.
+        let mut entries = tiny_plates(u32::try_from(MAX_ENTRIES_LISTED).unwrap() + 1, 0);
+        entries.push(SMALL_PLATE.to_owned());
+        let entries = entries.iter().map(String::as_str).collect::<Vec<_>>();
+        let outcome = import(&store, &document(&entries), &request());
+        assert_eq!((outcome.entries, outcome.authored), (MAX_ENTRIES_LISTED + 2, 1));
+        assert!(outcome.report_truncated);
+        let listed = (0..MAX_ENTRIES_LISTED)
+            .map(|index| (index, "plate", Some(ErrorCode::InvalidArgument), false))
+            .collect::<Vec<_>>();
+        assert_eq!(report(&outcome), listed);
+        assert_eq!(inspect(&store).unwrap().plates.len(), 1);
     }
 
     #[test]

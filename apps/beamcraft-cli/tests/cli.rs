@@ -85,6 +85,7 @@ mod ifc_import;
 mod ifc_inspect;
 mod ifc_round_trip;
 mod ifc_shapes;
+mod import_elements;
 mod independent_reader;
 mod india_environment;
 mod india_fasteners;

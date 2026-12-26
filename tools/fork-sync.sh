@@ -28,6 +28,9 @@ Modes:
            A conflict on a fork-only path keeps the entire fork version; any
            other conflict stops the run with exit 2 for manual integration:
            auto-keeping the fork side would silently drop upstream work.
+           A conflict in a generated file is settled by regenerating the
+           file, never by merging it by hand (docs/development.md,
+           "Merge conflicts").
   status   read-only: divergence counts, pending upstream commits, tree
            cleanliness, best-effort conflict prediction.
 
