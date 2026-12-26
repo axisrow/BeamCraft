@@ -131,6 +131,22 @@ real-binary grid integration tests, which also fail when that executable is miss
   kind needs a new vocabulary version ([F10 vocabulary
   contract](contracts/f10-domain-vocabulary-v0.1.md), section 2.1).
 
+**A shared test helper changes additively.** A helper of a crate's `tests/support`, and any other
+test item that code beyond its own file calls (upstream writes new callers into the same files),
+keeps its old name and signature when its arguments or behaviour change. The change gets a new
+name; the old one stays beside it as a wrapper marked `#[deprecated(note = "…")]` until a sync
+wave has delivered the new name upstream, and the pull request moves its callers to the new name
+at once, because the gate's Clippy runs with warnings denied. Git merges text, so a caller
+written against the old form arrives in a clean merge. With the old name kept, that caller still
+compiles and runs, and the gate refuses it with a lint that names the replacement; with the
+signature changed in place it is a compile error in the merged tree, and where the old call still
+compiles it is a silent change of meaning. In the sync of 2026-12-24
+([#891](https://github.com/axisrow/BeamCraft/pull/891)) upstream's new test in
+`apps/beamcraft-cli/tests/a13.rs` called `authored_text` with the reply that
+[#889](https://github.com/axisrow/BeamCraft/pull/889) had removed from the helper the same
+day: the merge was clean, the merged tree did not compile, and the call was adapted by hand in a
+file upstream owns.
+
 ### Acceptance first
 
 The acceptance criteria of a feature or a fix are formulated before the implementation: the
