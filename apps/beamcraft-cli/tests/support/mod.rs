@@ -28,17 +28,29 @@ pub(crate) fn boot_nonce() -> u64 {
     *NONCE.get_or_init(|| RandomState::new().hash_one(0u64))
 }
 
-/// One fresh empty configuration directory per test process, for spawns that hold no
-/// fixture to name one: no test spawn ever reads the user's real application data, whose
-/// settings would make font-dependent exports machine-dependent (issue 954 review).
+/// Spawns without a fixture need an empty directory too. Nextest runs one case
+/// per process, while libtest can run multiple cases on separate threads.
+/// A process-wide static leaks one directory per invocation and shares mutable
+/// settings between libtest threads.
 pub(crate) fn process_config_dir() -> PathBuf {
-    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    DIR.get_or_init(|| {
-        let dir = std::env::temp_dir().join(format!("beamcraft-test-config-{}", boot_nonce()));
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    })
-    .clone()
+    struct Config(PathBuf);
+    impl Drop for Config {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    thread_local! {
+        static DIR: Config = {
+            let dir = std::env::temp_dir().join(format!(
+                "beamcraft-test-config-{}-{}",
+                boot_nonce(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&dir).unwrap();
+            Config(dir)
+        };
+    }
+    DIR.with(|dir| dir.0.clone())
 }
 
 pub(crate) struct StoreFixture {
