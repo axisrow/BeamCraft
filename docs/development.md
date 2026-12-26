@@ -432,6 +432,13 @@ the app switcher. The brand terms in `docs/brand/LICENSE-brand.txt` apply to the
 
 ## Merge conflicts
 
+**A pushed branch takes a moved `master` by a merge, never by a rebase.** When `master` moves
+while a pull request is open, run `git merge origin/master` on the branch and push. A rebase
+rewrites commits that are already published: it needs a force-push, and a branch stacked on this
+one loses the base it was cut from. A conflict in a file that several commits touch is met again
+at each of them, where a merge settles it once. The merged head is a new head: it needs a new run
+of the recorded gate and a new receipt, as after any other push.
+
 **A generated file is regenerated, never merged.**
 [`apps/beamcraft-cli/COMMANDS.md`](../apps/beamcraft-cli/COMMANDS.md) is written by the command
 registry, and its first lines name the command that writes it. When a merge of `master` or of
