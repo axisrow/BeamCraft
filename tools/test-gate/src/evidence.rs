@@ -110,10 +110,10 @@ pub(crate) fn junit_cases(xml: &str) -> Result<(Cases, Cases)> {
 
 pub(crate) fn verify(dir: &Path) -> Result<local::TestResult> {
     let xml = read(&dir.join("junit.xml"))?;
-    let result = local::junit(&xml)?;
+    let mut result = local::junit(&xml)?;
     let expected = inventory(&read(&dir.join("prepare.stdout.log"))?)?;
     let (actual, failed) = junit_cases(&xml)?;
-    if actual != expected || actual.is_empty() {
+    if !actual.is_subset(&expected) || actual.is_empty() {
         return fail(format!(
             "test inventory mismatch (first missing {:?}, unexpected {:?})",
             expected.difference(&actual).next(),
@@ -122,6 +122,16 @@ pub(crate) fn verify(dir: &Path) -> Result<local::TestResult> {
     }
     if result.executed != actual.len() as u64 || result.failed != failed.len() as u64 {
         return fail("inconsistent JUnit outcomes");
+    }
+    // At a global timeout nextest can still produce a valid report for the
+    // cases that started. Keep its actual count and time in the failed
+    // receipt. An unexpected, duplicated or skipped case is still an error.
+    if let Some(first) = expected.difference(&actual).next() {
+        eprintln!(
+            "gate: incomplete test inventory, {} missing, first {first:?}",
+            expected.len().saturating_sub(actual.len())
+        );
+        result.passed = false;
     }
     Ok(result)
 }
@@ -172,4 +182,30 @@ pub(crate) fn full(dir: &Path, allowlist: &str) -> Result<Report> {
         return fail("gate receipt disagrees with its inventory or JUnit evidence");
     }
     Ok(report)
+}
+
+#[test]
+fn a_partial_junit_keeps_its_real_count_and_time_but_never_passes() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("gate-partial-{}", std::process::id()));
+    std::fs::create_dir(&dir)?;
+    let list = serde_json::json!({"rust-suites":{
+        "one":{"testcases":{
+            "test":{"ignored":false,"filter-match":{"status":"matches"}},
+            "remaining":{"ignored":false,"filter-match":{"status":"matches"}}
+        }}
+    }});
+    std::fs::write(dir.join("prepare.stdout.log"), list.to_string())?;
+    let xml = r#"<testsuites tests="1" errors="0" failures="0" skipped="0" time="599.123"><testsuite><testcase classname="one" name="test"/></testsuite></testsuites>"#;
+    std::fs::write(dir.join("junit.xml"), xml)?;
+    let mut stage = crate::report::Stage {
+        name: "tests".into(),
+        elapsed_ms: 0,
+        exit_code: 0,
+        timed_out: false,
+    };
+    let observed = local::finish_tests(&mut stage, &dir, 2, Scope::Full.budget_ms());
+    assert_eq!(observed, 1);
+    assert_eq!(stage.elapsed_ms, 599_123);
+    assert_ne!(stage.exit_code, 0);
+    Ok(std::fs::remove_dir_all(dir)?)
 }
