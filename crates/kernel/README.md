@@ -541,9 +541,13 @@ the polygon the cavity really is; for an approximated curve it is the polygon's,
 `CurveApproximation` carries the bound to the true curve. A plane cut has no closed form
 independent of its own section, so `analytic_volume_mm3` is `None`; the closed forms live in the
 tests. The result keeps the body's `Tolerance`, and cap admission uses the larger of that floor and the one derived from the (possibly smaller) cap outline, so a hole after a cut cannot be finer than the original body allowed. Work is bounded by the budgets above and the F06
-mesh caps (4096 vertices, 8192 triangles); no recursion, no `unsafe`, no panicking path, and every
-allocation is sized by a validated count. Certification of large bodies is bounded by the G06
-pair budget: a 16-hole body of 7,756 triangles is refused at admission as not certified (tested).
+mesh caps (262,144 vertices, 524,288 triangles). A segment and triangle test uses the exact zero
+sign when four points share a coordinate plane, since the translated determinant has a zero
+column. For vertex-disjoint triangles on a coordinate face, the existing `orient2d` filter
+can prove separation when every projected corner of the other triangle lies strictly beyond
+one edge. Without that proof the closed segment tests still decide contact. The 16-hole plate with
+120 edges per hole (7,756 triangles) now certifies. At 176 edges per hole (11,340 triangles)
+the same layout exhausts the G06 pair budget and admission refuses it.
 
 ### Verification and case coverage
 

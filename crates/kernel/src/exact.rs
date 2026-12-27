@@ -184,6 +184,16 @@ pub(crate) struct Predicates {
     orient3d_sides: HashMap<[u64; 12], i8>,
 }
 
+/// A strict turn certified by the orient2d error bound. An inconclusive filter
+/// can never prove separation and leaves the full predicate to decide contact.
+pub(crate) fn filtered_orient2d(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> Option<i8> {
+    let left = (a[0] - c[0]) * (b[1] - c[1]);
+    let right = (a[1] - c[1]) * (b[0] - c[0]);
+    let det = left - right;
+    let permanent = left.abs() + right.abs();
+    (permanent > FILTER_FLOOR && det.abs() > 8.0 * U * permanent).then(|| sign_of(det))
+}
+
 impl Predicates {
     /// Allows at most `exact_limit` exact fallbacks.
     pub(crate) fn new(exact_limit: u64) -> Self {
@@ -257,12 +267,8 @@ impl Predicates {
         b: [f64; 2],
         c: [f64; 2],
     ) -> Result<i8, PredError> {
-        let left = (a[0] - c[0]) * (b[1] - c[1]);
-        let right = (a[1] - c[1]) * (b[0] - c[0]);
-        let det = left - right;
-        let permanent = left.abs() + right.abs();
-        if permanent > FILTER_FLOOR && det.abs() > 8.0 * U * permanent {
-            return Ok(sign_of(det));
+        if let Some(sign) = filtered_orient2d(a, b, c) {
+            return Ok(sign);
         }
         self.charge()?;
         let e = min_exponent([a, b, c].into_iter().flatten());

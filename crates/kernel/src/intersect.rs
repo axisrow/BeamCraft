@@ -9,7 +9,7 @@
 //! its endpoints against the triangle plane and of three tetrahedra against its
 //! edges (coplanar segments reduce to 2D tests in an exactly valid projection).
 
-use crate::exact::{PredError, Predicates, project};
+use crate::exact::{PredError, Predicates, filtered_orient2d, project};
 use crate::spatial::Aabb;
 
 pub(crate) type Tri = [[f64; 3]; 3];
@@ -64,8 +64,22 @@ pub(crate) fn segment_meets_triangle(
     tri: &Tri,
 ) -> Result<bool, PredError> {
     let [a, b, c] = *tri;
-    let d0 = p.orient3d(a, b, c, s0)?;
-    let d1 = p.orient3d(a, b, c, s1)?;
+    // On a flat face many distinct segment endpoints and triangle edges
+    // share a coordinate plane. A constant coordinate makes a whole column
+    // of the translated orient3d determinant exactly zero. Use that sign
+    // for both plane and edge tests, with no change to projected contacts.
+    let mut orient = |a: [f64; 3], b: [f64; 3], c: [f64; 3], d: [f64; 3]| {
+        if (a[0] == b[0] && a[0] == c[0] && a[0] == d[0])
+            || (a[1] == b[1] && a[1] == c[1] && a[1] == d[1])
+            || (a[2] == b[2] && a[2] == c[2] && a[2] == d[2])
+        {
+            Ok(0)
+        } else {
+            p.orient3d(a, b, c, d)
+        }
+    };
+    let d0 = orient(a, b, c, s0)?;
+    let d1 = orient(a, b, c, s1)?;
     if d0 != 0 && d0 == d1 {
         return Ok(false);
     }
@@ -84,15 +98,44 @@ pub(crate) fn segment_meets_triangle(
             || segments_meet_2d(p, (q0, q1), (c2, a2))?);
     }
     let signs = [
-        p.orient3d(s0, s1, a, b)?,
-        p.orient3d(s0, s1, b, c)?,
-        p.orient3d(s0, s1, c, a)?,
+        orient(s0, s1, a, b)?,
+        orient(s0, s1, b, c)?,
+        orient(s0, s1, c, a)?,
     ];
     Ok(!(signs.contains(&1) && signs.contains(&-1)))
 }
 
+/// On a coordinate face many long, thin triangles share a box. If the projection of
+/// all three other vertices lies strictly outside one edge, convexity separates the
+/// triangles even when the other one is not coplanar. A touch or uncertain turn
+/// cannot prove this, so the closed segment tests below still decide those pairs.
+fn projected_gap(face: &Tri, other: &Tri) -> bool {
+    let [a, b, c] = *face;
+    let axis = if a[0] == b[0] && b[0] == c[0] {
+        0
+    } else if a[1] == b[1] && b[1] == c[1] {
+        1
+    } else if a[2] == b[2] && b[2] == c[2] {
+        2
+    } else {
+        return false;
+    };
+    let [u, v, w] = face.map(|p| project(p, axis));
+    let Some(inside) = filtered_orient2d(u, v, w) else {
+        return false;
+    };
+    let q = other.map(|p| project(p, axis));
+    [(u, v), (v, w), (w, u)].into_iter().any(|(s, t)| {
+        q.iter()
+            .all(|&p| filtered_orient2d(s, t, p) == Some(-inside))
+    })
+}
+
 /// Closed triangle-triangle intersection of vertex-disjoint triangles.
 pub(crate) fn triangles_meet(p: &mut Predicates, ta: &Tri, tb: &Tri) -> Result<bool, PredError> {
+    if projected_gap(ta, tb) || projected_gap(tb, ta) {
+        return Ok(false);
+    }
     let [a0, a1, a2] = *ta;
     let [b0, b1, b2] = *tb;
     for (s0, s1) in [(a0, a1), (a1, a2), (a2, a0)] {
@@ -440,6 +483,72 @@ mod tests {
     }
 
     const A: Tri = [[0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [0.0, 4.0, 0.0]];
+
+    #[test]
+    fn axis_aligned_face_contacts_need_no_integer_plane_tests() {
+        // An edge crossing, a coplanar hit, an endpoint hit and a coplanar miss.
+        // None of the projected turns is collinear.
+        for k in 0..3 {
+            let rotate = |mut point: [f64; 3]| {
+                point.rotate_left(k);
+                point
+            };
+            let tri = A.map(rotate);
+            let mut pr = Predicates::new(0);
+            for (s, t, hit) in [
+                ([2.0, 0.0, -1.0], [2.0, 0.0, 1.0], true),
+                ([1.0, 1.0, -0.0], [1.5, 1.5, 0.0], true),
+                ([1.0, 1.0, 0.0], [1.0, 1.0, 1.0], true),
+                ([3.0, 3.0, 0.0], [3.5, 3.25, 0.0], false),
+            ] {
+                assert_eq!(
+                    segment_meets_triangle(&mut pr, rotate(s), rotate(t), &tri),
+                    Ok(hit)
+                );
+            }
+            // Even the smallest positive offset must not be rounded onto the plane.
+            let above = rotate([1.0, 1.0, f64::from_bits(1)]);
+            let end = rotate([1.0, 1.0, 1.0]);
+            assert_eq!(
+                segment_meets_triangle(&mut pr, above, end, &tri),
+                Err(PredError::Budget)
+            );
+            assert!(!segment_meets_triangle(&mut p(), above, end, &tri).unwrap());
+        }
+    }
+
+    #[test]
+    fn a_strict_projected_gap_avoids_unrelated_collinear_tests() {
+        // The boxes overlap, but all three vertices lie strictly beyond x + y = 4.
+        // The other triangle's x = 4 edge is collinear with a vertex of A.
+        let outside: Tri = [[2.0, 3.0, 0.0], [4.0, 3.0, 0.0], [4.0, 4.0, 0.0]];
+        for k in 0..3 {
+            let rotate = |mut point: [f64; 3]| {
+                point.rotate_left(k);
+                point
+            };
+            let mut a = A.map(rotate);
+            let b = outside.map(rotate);
+            assert_eq!(triangles_meet(&mut Predicates::new(0), &a, &b), Ok(false));
+            a.reverse();
+            assert_eq!(triangles_meet(&mut Predicates::new(0), &b, &a), Ok(false));
+        }
+    }
+
+    #[test]
+    fn projected_separation_preserves_closed_and_near_boundary_contacts() {
+        for (x, hit) in [
+            (2.0_f64.next_down(), true),
+            (2.0, true),
+            (2.0_f64.next_up(), false),
+        ] {
+            for z in [0.0, 1.0] {
+                let b = [[x, 2.0, 0.0], [4.0, 3.0, -z], [4.0, 4.0, z]];
+                assert_eq!(triangles_meet(&mut p(), &A, &b), Ok(hit));
+                assert_eq!(triangles_meet(&mut p(), &b, &A), Ok(hit));
+            }
+        }
+    }
 
     #[test]
     fn segment_triangle_cases() {

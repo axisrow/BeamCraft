@@ -25,7 +25,8 @@
 //! the typed hole diagnostic, and the replay runs in ordinal order, so the member keeps its
 //! last valid state as F04 section 4 says.
 
-use crate::engine::member::AuthoredMember;
+use crate::engine::committed::member_replay_key;
+use crate::engine::member::{AuthoredMember, MemberBody, ProfileInfo, evaluate_member_with_replay};
 use crate::kernel::convex_cut::{PrismFrame, subtract_prism};
 use crate::kernel::member_hole::{MemberHoleCutter, member_through_hole};
 use crate::model::command::{
@@ -547,11 +548,42 @@ fn permuted_body(body: &Body, axes: &Axes) -> Result<Body, CommandError> {
     .map_err(|_| pending_member_holes("the permuted body could not be admitted"))
 }
 
-/// Replays the member's hole records over `body` (the base shape with its plane cuts), in
+/// A single transaction's member evaluations as it appends generated holes.
+#[derive(Default)]
+pub struct MemberReplay {
+    prefix: Option<HolePrefix>,
+    #[cfg(test)]
+    applied: usize,
+}
+
+// Only the pre-plane-cut body can feed another hole. Keep one certified result, including
+// the fallback mode, and compare the actual stock and cutters, never a stored mesh or an id.
+struct HolePrefix {
+    key: Vec<u8>,
+    count: usize,
+    result: Body,
+    general: bool,
+}
+
+impl MemberReplay {
+    /// Evaluates with the same admission and quantities as [`crate::engine::member::evaluate_member`].
+    pub fn evaluate(
+        &mut self,
+        authored: &AuthoredMember,
+        profile: ProfileInfo,
+    ) -> Result<MemberBody, CommandError> {
+        let result = evaluate_member_with_replay(authored, profile, Some(self));
+        if result.is_err() {
+            self.prefix = None;
+        }
+        result
+    }
+}
+
+/// Replays the member's hole records over `body` (the base shape before plane cuts), in
 /// ordinal order, with the kernel's certified section-aware member-hole operation. The records
-/// come from the member frame; `frame` is the member frame's axes in element coordinates and
-/// `origin_mm` is the frame origin in element coordinates (the member's first axis point). The
-/// returned mesh is in element coordinates.
+/// come from the member frame, whose axes are `frame` and whose origin is the first axis
+/// point. The returned mesh is in element coordinates.
 ///
 /// A straight member whose frame axes are exact coordinate axes is served with any
 /// section-plane hole direction and a `through` or a `range` extent; a roll or a
@@ -561,10 +593,13 @@ fn permuted_body(body: &Body, axes: &Axes) -> Result<Body, CommandError> {
 /// valid state.
 pub(crate) fn replay_member_holes(
     frame: &Frame3,
-    origin_mm: [f64; 3],
     body: &Body,
-    records: &[MemberHoleRecord],
+    authored: &AuthoredMember,
+    profile: &ProfileInfo,
+    mut replay: Option<&mut MemberReplay>,
 ) -> Result<(SolidMesh, Body), CommandError> {
+    let origin_mm = authored.axis_points_mm.first().copied().unwrap_or([0.0; 3]);
+    let records = authored.hole_records.as_slice();
     let (bx, by, bz) = basis_of(frame);
     let Some(axes_frame) = Axes::of_rows(bx, by, bz) else {
         return Err(pending_member_holes(
@@ -580,12 +615,25 @@ pub(crate) fn replay_member_holes(
         z: axes_frame.y,
     };
     let back = axes_kernel.inverse();
-    // Each record cuts the body in the kernel frame; between records the result comes back
-    // to element coordinates, so the next record maps it afresh.
-    let mut solid: Option<SolidMesh> = None;
-    let mut element_body = body.clone();
-    let mut general = false;
-    for record in records {
+    // A signed permutation round trip is exact. Keep each G09-sealed result in the
+    // kernel frame until the caller needs an element mesh, as for a chain of plate holes.
+    let prefix = replay
+        .as_deref_mut()
+        .and_then(|r| r.prefix.take())
+        .and_then(|p| {
+            let (before, remaining) = records.split_at_checked(p.count)?;
+            (!remaining.is_empty() && p.key == member_replay_key(authored, profile, before))
+                .then_some((p.result, p.general, remaining))
+        });
+    let (mut hole_body, mut general, remaining) = match prefix {
+        Some(state) => state,
+        None => (permuted_body(body, &axes_kernel)?, false, records),
+    };
+    for record in remaining {
+        #[cfg(test)]
+        if let Some(replay) = replay.as_deref_mut() {
+            replay.applied += 1;
+        }
         // The hole axis. A hole or a polygon cut keeps the certified section-plane form
         // and its exact arithmetic; a part cut may lean along the member (its replay
         // normalizes the general direction), a purely axial one staying refused.
@@ -596,7 +644,6 @@ pub(crate) fn replay_member_holes(
                 "a member hole axis must stay in the member's section plane",
             ));
         }
-        let hole_body = permuted_body(&element_body, &axes_kernel)?;
         let fallback: Option<(Vec<[f64; 2]>, PrismFrame)>;
         // The cutter's axis, range and footprint frame, per kind. The kernel frame is the
         // exact cyclic rotation of the member frame (X = the member axis `Z_m`), so a
@@ -759,24 +806,33 @@ pub(crate) fn replay_member_holes(
             }
             Err(failure) => return Err(record_refusal(&failure)),
         };
-        let result = permuted_body(applied.body(), &back)?;
-        let volume = applied.volume_mm3().midpoint();
-        solid = Some(
-            SolidMesh::from_admitted(result.mesh(), result.face_table().to_vec(), volume)
-                .ok_or_else(|| pending_member_holes("the holed mesh could not be admitted"))?,
-        );
-        element_body = result;
+        hole_body = applied.into_body();
     }
-    let Some(solid) = solid else {
+    if records.is_empty() {
         return Err(pending_member_holes("the member has no hole records"));
-    };
+    }
+    let element_body = permuted_body(&hole_body, &back)?;
+    let solid = SolidMesh::from_admitted(
+        element_body.mesh(),
+        element_body.face_table().to_vec(),
+        hole_body.volume_mm3().midpoint(),
+    )
+    .ok_or_else(|| pending_member_holes("the holed mesh could not be admitted"))?;
+    if let Some(replay) = replay {
+        replay.prefix = Some(HolePrefix {
+            key: member_replay_key(authored, profile, records),
+            count: records.len(),
+            result: hole_body,
+            general,
+        });
+    }
     Ok((solid, element_body))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::member::{MemberBody, ProfileInfo, evaluate_member};
+    use crate::engine::member::evaluate_member;
     use crate::model::command::{MemberHoleKind, MemberKind, RemoveHole};
     use crate::model::section::{ParametricSection, SectionFamily, SectionShape};
     use beamcraft_model::command::Placement;
@@ -1755,6 +1811,60 @@ mod tests {
     }
 
     #[test]
+    fn staged_appends_reuse_only_the_same_certified_prefix() {
+        let mut replay = MemberReplay::default();
+        let mut next = member();
+        let profile = rectangle(200.0, 300.0);
+        for i in 0..3 {
+            let hole = AddHole {
+                operation_id: op(1 + i),
+                ..member_hole(30.0, [0.0, 0.0, 200.0 * f64::from(1 + i)], [0.0, 1.0, 0.0])
+            };
+            next = add_member_hole_after(&hole, &next, &|_| false, usize::from(i))
+                .unwrap()
+                .authored;
+            assert_eq!(
+                replay.evaluate(&next, profile.clone()).unwrap(),
+                evaluate_member(&next, profile.clone()).unwrap()
+            );
+        }
+        assert_eq!(replay.applied, 3);
+
+        // Shape edits and the source of a wall id both invalidate the earlier cuts.
+        let mut earlier = next.clone();
+        earlier.hole_records.pop();
+        let mut moved = next.clone();
+        moved.hole_records[0].axis_point_mm[2] += 25.0;
+        let mut renumbered = next.clone();
+        renumbered.hole_records[1].ordinal = 2;
+        renumbered.hole_records[2].ordinal = 3;
+        let mut polygon = next.clone();
+        polygon.hole_records[0].kind = MemberHoleKind::PolygonCut;
+        let mut shifted = next.clone();
+        for point in &mut shifted.axis_points_mm {
+            point[1] += 20.0;
+        }
+        let mut signed = next.clone();
+        signed.hole_records[0].axis_direction[0] = -0.0;
+        for (changed, resolved) in [
+            (moved, profile.clone()),
+            (renumbered, profile.clone()),
+            (polygon, profile.clone()),
+            (shifted, profile.clone()),
+            (signed, profile.clone()),
+            (next, rectangle(250.0, 300.0)),
+        ] {
+            let mut replay = MemberReplay::default();
+            replay.evaluate(&earlier, profile.clone()).unwrap();
+            assert_eq!(
+                replay.evaluate(&changed, resolved.clone()).unwrap(),
+                evaluate_member(&changed, resolved).unwrap()
+            );
+            assert_eq!(replay.applied, 5);
+        }
+    }
+
+    #[test]
     fn a_record_meeting_another_hole_refuses_the_evaluation() {
         let head = member();
         // Two concentric through holes along the same direction: the second footprint
@@ -1833,7 +1943,18 @@ mod tests {
         )
         .unwrap()
         .authored;
-        assert!(evaluate(&again, 200.0, 300.0).volume_mm3 < both.volume_mm3);
+        let after = evaluate(&again, 200.0, 300.0);
+        assert!(after.volume_mm3 < both.volume_mm3);
+        let mut replay = MemberReplay::default();
+        assert_eq!(
+            replay.evaluate(&cut, rectangle(200.0, 300.0)).unwrap(),
+            both
+        );
+        assert_eq!(
+            replay.evaluate(&again, rectangle(200.0, 300.0)).unwrap(),
+            after
+        );
+        assert_eq!(replay.applied, 2);
     }
 
     #[test]
@@ -1858,6 +1979,11 @@ mod tests {
             .unwrap()
             .authored;
         let error = evaluate_member(&authored, rectangle(200.0, 300.0)).unwrap_err();
+        let mut replay = MemberReplay::default();
+        let profile = rectangle(200.0, 300.0);
+        replay.evaluate(&first.authored, profile.clone()).unwrap();
+        assert_eq!(replay.evaluate(&authored, profile).unwrap_err(), error);
+        assert!(replay.prefix.is_none());
         assert_eq!(error.code, ErrorCode::UnsupportedGeometry);
         assert!(
             error

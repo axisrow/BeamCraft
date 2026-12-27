@@ -62,7 +62,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use steel::engine::bolt::{generate_holes, generate_member_holes};
 use steel::engine::command::{add_hole_after, evaluate_plate, origin_rectangle_contour};
 use steel::engine::committed::{MemberRecord, PlateRecord};
-use steel::engine::member::{evaluate_member, member_quantities};
+use steel::engine::member::member_quantities;
+use steel::engine::member_hole::MemberReplay;
 use steel::engine::part::PartRecord;
 use steel::engine::transaction::{Admission, PriorOp, admit_create_plate};
 use steel::engine::weld::{AssemblyWork, PartKind, Parts, WeldPlan};
@@ -876,6 +877,8 @@ struct Staged<'a> {
     /// The world geometry a bolt group is decided against: built at the first group, then
     /// extended by every later plate.
     geometry: Option<bolt::Geometry>,
+    /// Consecutive member holes may extend the same certified prefix within this import.
+    member_replay: MemberReplay,
     /// The creates of the bolt groups and of the welds.
     changes: Vec<Change>,
     footprint: Footprint,
@@ -919,6 +922,7 @@ impl<'a> Staged<'a> {
             added: BTreeMap::new(),
             record_ids,
             geometry: None,
+            member_replay: MemberReplay::default(),
             changes: Vec::new(),
             footprint: Footprint::default(),
         }
@@ -1380,7 +1384,7 @@ impl<'a> Staged<'a> {
 
     /// The member `part` as it stands, with one more group-owned record.
     fn member_with_record(
-        &self,
+        &mut self,
         pending: &[(ElementId, Part)],
         part: &ElementId,
         owner: ElementId,
@@ -1414,7 +1418,7 @@ impl<'a> Staged<'a> {
             owner: Some(owner),
         });
         next.hole_records.sort_by_key(|record| record.ordinal);
-        let body = evaluate_member(
+        let body = self.member_replay.evaluate(
             &next,
             profile_lookup(&self.decoded.definitions)(&next.profile)?,
         )?;

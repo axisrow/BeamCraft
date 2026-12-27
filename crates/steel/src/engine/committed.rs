@@ -16,7 +16,8 @@ use crate::engine::member::{
     AuthoredMember, MemberBody, ProfileInfo, ProfileLookup, evaluate_member, member_quantities,
 };
 use crate::model::command::{
-    BendSpec, CornerTreatment, CutRecord, HoleExtent, KeepSide, MemberKind, PlateSide,
+    BendSpec, CornerTreatment, CutRecord, HoleExtent, KeepSide, MemberHoleRecord, MemberKind,
+    PlateSide,
 };
 use crate::model::section::{CustomSection, SectionShape};
 use beamcraft_engine::element::ElementKind;
@@ -134,7 +135,7 @@ impl BodyCache {
         if self.budget == 0 {
             return evaluate_member(member, profile);
         }
-        let key = member_key(member, &profile);
+        let key = member_key(member, &profile, &member.hole_records);
         if let Some(body) = self.members.get(&key) {
             self.hits = self.hits.saturating_add(1);
             return Ok(body.clone());
@@ -313,11 +314,30 @@ fn plate_key(plate: &AuthoredPlate) -> Vec<u8> {
     key
 }
 
+/// The same bit-exact inputs as the whole member cache, up to a given hole.
+/// A continuation also needs the kind (cutter rules) and ordinal (wall face ids).
+pub(super) fn member_replay_key(
+    member: &AuthoredMember,
+    profile: &ProfileInfo,
+    records: &[MemberHoleRecord],
+) -> Vec<u8> {
+    let mut key = member_key(member, profile, records);
+    for record in records {
+        push_len(&mut key, record.ordinal);
+        key.extend_from_slice(record.kind.as_str().as_bytes());
+    }
+    key
+}
+
 /// The key of a member body with its resolved profile. Every field of [`AuthoredMember`] and of
 /// the profile is named, as for [`plate_key`]; the pinned profile digest is not an input, its
 /// resolved values are. Placement is excluded: both translation and rotation belong to the
 /// instance and never change the element-local body.
-fn member_key(member: &AuthoredMember, profile: &ProfileInfo) -> Vec<u8> {
+fn member_key(
+    member: &AuthoredMember,
+    profile: &ProfileInfo,
+    hole_records: &[MemberHoleRecord],
+) -> Vec<u8> {
     let AuthoredMember {
         id: _,
         kind: _,
@@ -334,7 +354,7 @@ fn member_key(member: &AuthoredMember, profile: &ProfileInfo) -> Vec<u8> {
         placement: _,
         material: _,
         cuts,
-        hole_records,
+        hole_records: _,
     } = member;
     let mut key = Vec::with_capacity(224);
     key.extend_from_slice(b"BeamCraft/BodyCache/Member/v5\0");

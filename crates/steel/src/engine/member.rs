@@ -827,6 +827,14 @@ pub fn evaluate_member(
     authored: &AuthoredMember,
     profile: ProfileInfo,
 ) -> Result<MemberBody, CommandError> {
+    evaluate_member_with_replay(authored, profile, None)
+}
+
+pub(super) fn evaluate_member_with_replay(
+    authored: &AuthoredMember,
+    profile: ProfileInfo,
+    replay: Option<&mut crate::engine::member_hole::MemberReplay>,
+) -> Result<MemberBody, CommandError> {
     authored.placement.validate()?;
     // A hole record replays through the kernel's section-aware member-hole operation, which
     // serves straight members of every profile family (the rectangle and the A07.1 sections,
@@ -922,9 +930,10 @@ pub fn evaluate_member(
                         } else {
                             crate::engine::member_hole::replay_member_holes(
                                 &frame.frame(),
-                                authored.axis_points_mm.first().copied().unwrap_or([0.0; 3]),
                                 &body,
-                                &authored.hole_records,
+                                authored,
+                                &profile,
+                                replay,
                             )?
                         };
                         let (solid, _) = replay_cuts_with_body(&body, base, &authored.cuts)?;
@@ -987,9 +996,10 @@ pub fn evaluate_member(
                     } else {
                         crate::engine::member_hole::replay_member_holes(
                             &frame.frame(),
-                            authored.axis_points_mm.first().copied().unwrap_or([0.0; 3]),
                             result.body(),
-                            &authored.hole_records,
+                            authored,
+                            &profile,
+                            replay,
                         )?
                     };
                     let (solid, _) = replay_cuts_with_body(&body, base, &authored.cuts)?;
