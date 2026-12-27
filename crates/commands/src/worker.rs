@@ -34,6 +34,7 @@ mod numbering;
 mod pass;
 mod property_batch;
 mod reference;
+pub mod review;
 mod update;
 mod weld;
 pub use annotation::{annotations_at, create_annotation_at};
@@ -110,6 +111,8 @@ enum Request {
         store: String,
     },
     CreateAnnotation(crate::annotation::CreatePlacement),
+    Reviews(PathBuf),
+    EditReview(PathBuf, Box<review::Edit>),
     DeleteElement(DeleteElement),
     DeleteSelection(DeleteSelection),
     CopyPart(CopyPart),
@@ -204,6 +207,8 @@ enum Reply {
     PartFabricated(ChangedElement),
     Annotations(crate::annotation::View),
     CreatedAnnotation,
+    Reviews(Vec<review::Row>),
+    ReviewSaved,
     DeletedElement(ChangedElement),
     SelectionDeleted(ChangedElement),
     CopiedPart(ChangedElement),
@@ -423,6 +428,7 @@ fn exchange(
             | Request::CreateProject(_)
             | Request::CreatePart(_)
             | Request::CreateAnnotation(_)
+            | Request::EditReview(..)
             | Request::DeleteElement(_)
             | Request::DeleteSelection(_)
             | Request::CopyPart(_)
@@ -935,6 +941,8 @@ pub fn serve(input: impl Read, mut output: impl Write) -> io::Result<()> {
         Request::CreatePart(request) => create_part(&request),
         Request::ListAnnotations { store } => annotation::read(&store),
         Request::CreateAnnotation(request) => annotation::create(request),
+        Request::Reviews(path) => review::list(&path),
+        Request::EditReview(path, edit) => review::save(&path, *edit),
         Request::DeleteElement(request) => element::delete(&request),
         Request::DeleteSelection(request) => element::delete_selection(&request),
         Request::CopyPart(request) => element::copy_part(&request),
