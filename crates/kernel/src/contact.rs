@@ -214,7 +214,15 @@ fn sampled_contains(
 ) -> Result<SampleScan, ContactError> {
     let mut seen: Option<bool> = None;
     for vertex in samples_of(other)?.into_iter().take(4096) {
-        if let Some(inside) = shell_contains(preds, shell, vertex)? {
+        // A sample strictly outside the closed shell box is outside the solid.
+        // Count that vote for mixed containment, and keep the exact test on
+        // the boundary. Distant aligned vertices need no ray predicates.
+        let sample = if shell.bounds.contains_point(vertex) {
+            shell_contains(preds, shell, vertex)?
+        } else {
+            Some(false)
+        };
+        if let Some(inside) = sample {
             if seen.is_some() && seen != Some(inside) {
                 return Ok(SampleScan::Mixed);
             }
@@ -1871,6 +1879,33 @@ mod tests {
             Relation::Overlapping {
                 surface_crossing: true
             }
+        );
+    }
+
+    #[test]
+    fn containment_samples_outside_the_closed_box_are_strictly_outside() {
+        let shell = Shell::of(&cube([0.0; 3], 1.0)).unwrap();
+        let beyond = cube([1.0_f64.next_up(), 0.0, 0.0], 1.0);
+        let mut pr = Predicates::new(0);
+        assert_eq!(
+            sampled_contains(&mut pr, &shell, &beyond),
+            Ok(SampleScan::Consistent(Some(false)))
+        );
+        // A sample on the box still needs the exact surface test.
+        let touching = cube([1.0, 0.0, 0.0], 1.0);
+        assert_eq!(
+            sampled_contains(&mut pr, &shell, &touching),
+            Err(ContactError::Budget)
+        );
+        // Strict outside votes still count when other samples are inside.
+        let crossing = cube([0.5, 0.25, 0.25], 0.75);
+        assert_eq!(
+            sampled_contains(
+                &mut Predicates::new(limits().max_exact_predicates),
+                &shell,
+                &crossing
+            ),
+            Ok(SampleScan::Mixed)
         );
     }
 
