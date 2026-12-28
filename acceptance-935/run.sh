@@ -31,6 +31,7 @@ BUDGET_S="${BUDGET_S:-4800}"
 TSV="$OUT/writes.tsv"
 SUMMARY="$OUT/summary.txt"
 : > "$SUMMARY"
+LAST_STATUS=0
 
 PREFIX="019a7bf0-0000-7000-8000-000935"
 ACTOR="${PREFIX}000001"
@@ -70,6 +71,7 @@ run() {
     "$(kv "$counters" cert_max)" "$(kv "$counters" ops_exact)" "${peak:-}" "$message" >> "$TSV"
   note "WRITE $TREE $scenario $label wall=${wall}s exit=$status outcome=${outcome:-NOJSON} code=${code:-none} ${counters:-no-counters} peak_kib=${peak:-none}"
   if [ -n "$message" ]; then note "  message: $message"; fi
+  LAST_STATUS="$status"
   return 0
 }
 
@@ -88,21 +90,22 @@ add_member() {
   note "MEMBER $TREE $SC digest=$(jq -r '.member.mesh_digest // "none"' "$LAST_OUT" 2>/dev/null)"
 }
 
-# Adds `count` plates of the given width, one per row, each in its own revision of one process.
+# Adds `count` plates of the given width from row `first`, each in its own revision of one process.
 add_plates() {
-  local count="$1" width="${2:-152}" file="$OUT/raw/$SC.plates.json" i z half line
+  local count="$1" width="${2:-152}" first="${3:-0}" i z half line
+  local file="$OUT/raw/$SC.plates.$first.$((first + count - 1)).json"
   half=$(awk -v w="$width" 'BEGIN { printf "%.1f", -w / 2 }')
   echo '[' > "$file"
-  for ((i = 0; i < count; i++)); do
+  for ((i = first; i < first + count; i++)); do
     z=$(awk -v i="$i" 'BEGIN { printf "%.1f", 262.5 + 600 * i }')
     line=$(printf \
       '["create-plate","--store","%s","--name","P%d","--new-id","%s","--width","%s","--length","100","--thickness","10","--thickness-side","middle","--material","Steel","--plane","%s,102.5,%s,1,0,0,0,0,1"]' \
       "$STORE" "$i" "$(plate_id "$i")" "$width" "$half" "$z")
-    if [ "$i" -eq 0 ]; then echo "$line" >> "$file"; else echo ",$line" >> "$file"; fi
+    if [ "$i" -eq "$first" ]; then echo "$line" >> "$file"; else echo ",$line" >> "$file"; fi
   done
   echo ']' >> "$file"
-  run "$SC" "plates$count" run-script --store "$STORE" --file "$file"
-  note "PLATES $TREE $SC count=$count width=$width"
+  run "$SC" "plates$count.$first" run-script --store "$STORE" --file "$file"
+  note "PLATES $TREE $SC count=$count width=$width rows=$first..$((first + count - 1))"
 }
 
 # One row: a pair of M16 at x = -half and +half through the plate and the top flange.
@@ -259,13 +262,17 @@ refusals() {
   rolled
 }
 
-# Twenty-five pair writes, each its own process and revision.
+# Twenty-five pair writes or `count` of them, each its own process and revision. The series
+# stops at the first write that does not land, as a user's would.
 writes() {
-  local count="$1" i sum
+  local count="$1" i
   new_store "writes$count"
   add_member
   add_plates "$count"
-  for ((i = 0; i < count; i++)); do pair "$i" 40 "$(group_id "$i")" ""; done
+  for ((i = 0; i < count; i++)); do
+    pair "$i" 40 "$(group_id "$i")" ""
+    if [ "$LAST_STATUS" -ne 0 ]; then note "SERIES $TREE writes$count stopped at write $((i + 1)) (row $i)"; break; fi
+  done
   inspect final
   check_model final
 }
@@ -304,27 +311,46 @@ smoke_base() {
   refusals
   point 12
 }
+# A copy of an earlier store of this run, as a user's copy of a project.
+clone_of() {
+  cp -a "$WORK/projects/$1" "$WORK/projects/$2"
+  SC="$2"
+  STORE="$WORK/projects/$2"
+}
+
+# The 38th and 39th holes after a base-authored 36-hole store: the sentence of the issue.
+after_36() {
+  local before
+  before=$(head_id base36)
+  clone_of p36 p38clone
+  add_plates 7 152 18
+  pair 18 40 "$(group_id 18)" ""
+  same_head "$before" pair19
+  inspect final
+  clone_of p36 p50clone
+  add_plates 7 152 18
+  rows 7 18
+  same_head "$before" rows19to25
+  inspect final
+}
+
 rest_base() {
-  # Most valuable first: the budget bounds the tail. BASE_LONG=0 keeps the short writes only.
+  # Most valuable first: the budget bounds the tail. BASE_LONG selects the set:
+  # 0 the short writes only, 1 the first set, 2 the pair after 36 holes and the full series.
   local before
   if [ "${BASE_LONG:-1}" = 0 ]; then
     point 24
     return 0
   fi
+  if [ "${BASE_LONG:-1}" = 2 ]; then
+    point 36
+    after_36
+    point 38
+    writes 25
+    return 0
+  fi
   point 36
-  before=$(head_id base36)
-  cp -a "$WORK/projects/p36" "$WORK/projects/p38clone"
-  SC=p38clone
-  STORE="$WORK/projects/p38clone"
-  pair 18 40 "$(group_id 18)" ""
-  same_head "$before" pair19
-  inspect final
-  cp -a "$WORK/projects/p36" "$WORK/projects/p50clone"
-  SC=p50clone
-  STORE="$WORK/projects/p50clone"
-  rows 7 18
-  same_head "$before" rows19to25
-  inspect final
+  after_36
   point 24
   if optional 1200 "writes12"; then writes 12; fi
   if optional 2400 "p50 (one 25-row batch)"; then point 50; fi
