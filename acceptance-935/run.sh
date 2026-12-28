@@ -65,7 +65,7 @@ run() {
   message=$(jq -r '(.message // "") | gsub("[\\t\\n]"; " ")' "$stem.out" 2>/dev/null | head -n 1)
   counters=$(grep -m 1 '^BC935 total ' "$stem.err" | cut -d ' ' -f 3-)
   peak=$(grep -m 1 '^BC935 peak_rss_kib ' "$stem.err" | cut -d ' ' -f 3)
-  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
     "$TREE" "$scenario" "$label" "$wall" "$status" "${outcome:-NOJSON}" "$code" \
     "$(kv "$counters" evals)" "$(kv "$counters" analyses)" "$(kv "$counters" cert_exact)" \
     "$(kv "$counters" cert_max)" "$(kv "$counters" ops_exact)" "${peak:-}" "$message" >> "$TSV"
@@ -234,6 +234,30 @@ rolled() {
   inspect final
 }
 
+# A document of three pair entries whose middle one repeats row 5 under another id: the two
+# valid entries land and the refused one leaves no record.
+mixed() {
+  local file fastener
+  entry() {
+    printf '{"kind":"bolt_group","id":"%s","name":"M%s","parts":["%s","%s"],"fastener":"%s","point1_mm":[-40,107.5,%s],"point2_mm":[40,107.5,%s],"plane_normal_mm":[0,-1,0],"offset_start_mm":0,"spacing":{"spacings":{"spacings_mm":[80]}}}' \
+      "$1" "$2" "$MEMBER" "$(plate_id "$2")" "$fastener" "$(z_of "$2")" "$(z_of "$2")"
+  }
+  new_store mixed
+  add_member
+  add_plates 7
+  run "$SC" fastener define-fastener --store "$STORE" \
+    --fastener-library "$SRC/environments/russia/gost-fasteners.usda" --designation M16
+  fastener=$(jq -r '.definition.digest // ""' "$LAST_OUT" 2>/dev/null)
+  file="$OUT/raw/$SC.import.mixed.json"
+  printf '{"elements":[%s,%s,%s]}' "$(entry "$(group_id 5)" 5)" "$(entry "$(group_id 80)" 5)" \
+    "$(entry "$(group_id 6)" 6)" > "$file"
+  run "$SC" import.mixed import-elements --file "$file" --store "$STORE"
+  note "IMPORT $TREE $SC mixed counts=$(jq -c '.counts // "none"' "$LAST_OUT" 2>/dev/null) entries=$(jq -c '[.entries[]? | {index, authored, code}]' "$LAST_OUT" 2>/dev/null)"
+  inspect final
+  note "MIXED $TREE $SC holes per plate=$(jq -c '[.plates[]? | {name, holes: ((.hole_records // []) | length), owners: ([.hole_records[]?.generated_by] | unique | length)}]' "$LAST_OUT" 2>/dev/null)"
+  check_model final
+}
+
 # Intersecting, out-of-range and unsupported geometry, and capacity exhaustion, must refuse
 # without publishing a revision.
 refusals() {
@@ -306,6 +330,7 @@ rest_head() {
   inspect final
   check_model final
   writes 25
+  mixed
 }
 smoke_base() {
   refusals
@@ -340,6 +365,7 @@ rest_base() {
   local before
   if [ "${BASE_LONG:-1}" = 0 ]; then
     point 24
+    mixed
     return 0
   fi
   if [ "${BASE_LONG:-1}" = 2 ]; then
