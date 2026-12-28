@@ -229,7 +229,7 @@ pub fn read(bytes: &[u8]) -> Result<Members, ReadError> {
     read_members(bytes, false)
 }
 
-/// Reads the same candidates as [`read`], also accounting for products and features
+/// Reads the same candidates as [`read()`], also accounting for products and features
 /// omitted by the editable import. Skipped plates do not change member ordinals.
 pub fn read_for_import(bytes: &[u8]) -> Result<Members, ReadError> {
     read_members(bytes, true)
