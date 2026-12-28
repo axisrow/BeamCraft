@@ -37,6 +37,27 @@ Decisions pinned here:
 - Everything is in millimetres (the declared project unit), Z up, placements composed from
   the product's `IfcLocalPlacement` chain and the solid's `IfcAxis2Placement3D`.
 
+Two entry points read the same candidates and refuse the same members. `members::read`
+returns the members and their losses; `members::read_for_import`, the one the import calls,
+also accounts for what the editable import omits.
+
+- **A plate is a skipped product** (`PLATE_NOT_IMPORTED`). Every `IfcPlate` counts in
+  `product_count` like a beam or a column, whether or not the loss list has room for it; the
+  plate and any holes in it are not imported. Plates never change member ordinals.
+- **A material assignment is a loss, not a skip** (`MATERIAL_NOT_IMPORTED`). Every
+  `IfcRelAssociatesMaterial` is listed; the member it names still imports, without a material
+  binding.
+- **Holes and cuts on a member are a loss, not a skip**
+  (`MEMBER_FABRICATION_NOT_IMPORTED`). The member is listed once, however many it has, and it
+  still imports with its uncut section. Two facts trigger the loss: the member hosts an
+  `IfcRelVoidsElement` whose opening is an `IfcOpeningElement`, an `IfcOpeningStandardCase`
+  or an `IfcVoidingFeature`; or it relates to a `BeamCraft_Element` property set whose
+  `VolumeStatus` is current and whose `QuantityAlgorithm` carries the writer's v2 cut marker.
+  BeamCraft's own files name holes and cuts this way, without distinguishing the two, and
+  write no `IfcRelVoidsElement`. Only a member read as a candidate is listed: a dangling or
+  non-opening reference is no loss, and a record whose status is not current is not reported,
+  so a stale quantity record stays silent.
+
 ## Mapping side (`beamcraft-commands::ifc_import`)
 
 - **Catalogue first.** A designation that answers in the catalogue named on the command
@@ -71,9 +92,14 @@ Decisions pinned here:
   revision; different content under that id is `OP_ID_REUSE`. A replay re-derives its reply
   with the catalogue as it answers now; the fingerprint pins the request, not the catalogue
   files.
-- **Materials are not mapped in this slice**: members import without a material binding,
-  which shows up as unknown mass like any material-less member. This is a documented limit,
-  revisited in slice 3.
+- **Materials are not mapped, and no assignment is silent**: members import without a
+  material binding, which shows up as unknown mass like any material-less member, and every
+  material assignment is a listed loss (`MATERIAL_NOT_IMPORTED`). Mapping materials is
+  slice 3.
+- **`skipped` counts products, not omissions.** `products` counts every beam, column and
+  plate seen; `skipped` counts the products not imported. A plate is a skipped product. An
+  omitted feature — holes or cuts on a member, a material assignment — is a loss that leaves
+  the member imported and does not add to `skipped`.
 
 ## CLI surface
 
@@ -115,5 +141,8 @@ the first solid, so a file of BeamCraft's own reads back with no loss for the bo
 
 ## Out of these slices
 
-Plates and their holes; materials; members carried only as tessellations; skewed
-extrusions; profile-level placement offsets; one delivery imported as several revisions.
+Plates and their holes; materials; member holes and cuts; members carried only as
+tessellations; skewed extrusions; profile-level placement offsets; one delivery imported as
+several revisions. The first three are reported all the same: the import lists each skipped
+plate, each material assignment and each member with holes or cuts as a loss (the reading
+side above).
