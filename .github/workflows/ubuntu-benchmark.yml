@@ -66,8 +66,8 @@ jobs:
       - name: Kernel tests of the clean head tree
         if: matrix.tree == 'head'
         run: |
-          git worktree add --detach ../clean "$USED_HEAD"
-          cd ../clean
+          git worktree add --detach "$GITHUB_WORKSPACE/clean" "$USED_HEAD"
+          cd "$GITHUB_WORKSPACE/clean"
           log="$GITHUB_WORKSPACE/kernel-tests-head.txt"
           cargo test --locked -p beamcraft-kernel > "$log" 2>&1
           status=$?
@@ -78,21 +78,21 @@ jobs:
         run: |
           sha="$USED_HEAD"
           if [ "${{ matrix.tree }}" = base ]; then sha="$BASE_SHA"; fi
-          git worktree add --detach ../tree "$sha"
-          cp -R acceptance-935/overlay/common/. ../tree
-          cp -R "acceptance-935/overlay/${{ matrix.tree }}/." ../tree
+          git worktree add --detach "$GITHUB_WORKSPACE/tree" "$sha"
+          cp -R acceptance-935/overlay/common/. "$GITHUB_WORKSPACE/tree"
+          cp -R "acceptance-935/overlay/${{ matrix.tree }}/." "$GITHUB_WORKSPACE/tree"
           {
-            echo "commit $(git -C ../tree rev-parse HEAD)"
-            echo "tree $(git -C ../tree rev-parse 'HEAD^{tree}')"
-            git -C ../tree status --short
+            echo "commit $(git -C "$GITHUB_WORKSPACE/tree" rev-parse HEAD)"
+            echo "tree $(git -C "$GITHUB_WORKSPACE/tree" rev-parse 'HEAD^{tree}')"
+            git -C "$GITHUB_WORKSPACE/tree" status --short
           } | tee "overlay-${{ matrix.tree }}.txt"
 
       - name: Build the release CLI
-        working-directory: tree
+        working-directory: ${{ github.workspace }}/tree
         run: |
-          cargo build --release --locked -p beamcraft-cli --bin beamcraft > "../build-${{ matrix.tree }}.log" 2>&1
+          cargo build --release --locked -p beamcraft-cli --bin beamcraft > "$GITHUB_WORKSPACE/build-${{ matrix.tree }}.log" 2>&1
           status=$?
-          tail -n 60 "../build-${{ matrix.tree }}.log"
+          tail -n 60 "$GITHUB_WORKSPACE/build-${{ matrix.tree }}.log"
           exit "$status"
 
       - name: Start the clock
@@ -105,7 +105,7 @@ jobs:
           PHASE: smoke
           BUDGET_S: ${{ matrix.tree == 'base' && '4800' || '3000' }}
         run: |
-          bash acceptance-935/run.sh "${{ matrix.tree }}" ../tree/target/release "out/${{ matrix.tree }}/smoke" "$GITHUB_WORKSPACE/tree"
+          bash acceptance-935/run.sh "${{ matrix.tree }}" "$GITHUB_WORKSPACE/tree/target/release" "out/${{ matrix.tree }}/smoke" "$GITHUB_WORKSPACE/tree"
           echo "--- smoke writes.tsv ---"
           cut -f 1-7,9-14 "out/${{ matrix.tree }}/smoke/writes.tsv"
 
@@ -122,7 +122,7 @@ jobs:
           PHASE: rest
           BUDGET_S: ${{ matrix.tree == 'base' && '4800' || '3000' }}
         run: |
-          bash acceptance-935/run.sh "${{ matrix.tree }}" ../tree/target/release "out/${{ matrix.tree }}/rest" "$GITHUB_WORKSPACE/tree"
+          bash acceptance-935/run.sh "${{ matrix.tree }}" "$GITHUB_WORKSPACE/tree/target/release" "out/${{ matrix.tree }}/rest" "$GITHUB_WORKSPACE/tree"
           echo "--- main writes.tsv ---"
           cut -f 1-7,9-14 "out/${{ matrix.tree }}/rest/writes.tsv"
 
