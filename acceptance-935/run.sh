@@ -24,7 +24,9 @@ export BEAMCRAFT_CONFIG_DIR="$OUT/config"
 mkdir -p "$OUT/raw" "$OUT/config"
 WORK="$(mktemp -d /tmp/bc935.XXXXXX)"
 mkdir -p "$WORK/projects"
-START=$(date +%s)
+# JOB_T0 (seconds) is the job's start when the phases run as separate processes.
+PHASE="${PHASE:-all}"
+if [ -n "${JOB_T0:-}" ]; then START="$JOB_T0"; else START=$(date +%s); fi
 BUDGET_S="${BUDGET_S:-4800}"
 TSV="$OUT/writes.tsv"
 SUMMARY="$OUT/summary.txt"
@@ -255,10 +257,17 @@ optional() {
   return 0
 }
 
-note "START tree=$TREE bin=$BIN budget_s=$BUDGET_S"
+note "START tree=$TREE phase=$PHASE bin=$BIN budget_s=$BUDGET_S"
 
-if [ "$TREE" = head ]; then
-  for n in 0 12 24 36 38 50; do point "$n"; done
+# The smoke phase holds the cheap writes, so a wrong recipe shows in its own artifact.
+smoke_head() {
+  point 0
+  point 12
+  refusals
+}
+rest_head() {
+  local n
+  for n in 24 36 38 50; do point "$n"; done
   new_store import12;  add_member; add_plates 12; import_pairs 0 11; inspect final; check_model final
   new_store import25;  add_member; add_plates 25; import_pairs 0 24; inspect final; check_model final
   new_store group18pair; add_member; add_plates 25
@@ -267,9 +276,14 @@ if [ "$TREE" = head ]; then
   inspect final
   check_model final
   writes 25
+}
+smoke_base() {
   refusals
-else
+  point 12
+}
+rest_base() {
   # Most valuable first: the budget bounds the tail.
+  local before
   point 36
   before=$(head_id base36)
   cp -a "$WORK/projects/p36" "$WORK/projects/p38clone"
@@ -284,12 +298,20 @@ else
   rows 7 18
   same_head "$before" rows19to25
   inspect final
-  point 12
   point 24
-  refusals
   if optional 1200 "writes12"; then writes 12; fi
   if optional 2400 "p50 (one 25-row batch)"; then point 50; fi
-fi
+}
+
+case "$TREE/$PHASE" in
+  head/all)   smoke_head; rest_head ;;
+  head/smoke) smoke_head ;;
+  head/rest)  rest_head ;;
+  base/all)   smoke_base; rest_base ;;
+  base/smoke) smoke_base ;;
+  base/rest)  rest_base ;;
+  *) note "unknown tree/phase $TREE/$PHASE" ;;
+esac
 
 # Every member evaluation of every process, one table.
 {

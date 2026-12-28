@@ -95,13 +95,36 @@ jobs:
           tail -n 60 "../build-${{ matrix.tree }}.log"
           exit "$status"
 
-      - name: Run the acceptance driver
+      - name: Start the clock
+        run: echo "JOB_T0=$(date +%s)" >> "$GITHUB_ENV"
+
+      # Two phases: the cheap writes first, with their own artifact, so a wrong recipe is
+      # readable while the long writes still run.
+      - name: Smoke phase (cheap writes first)
         env:
+          PHASE: smoke
           BUDGET_S: ${{ matrix.tree == 'base' && '4800' || '3000' }}
         run: |
-          bash acceptance-935/run.sh "${{ matrix.tree }}" ../tree/target/release "out/${{ matrix.tree }}" "$GITHUB_WORKSPACE/tree"
-          echo "--- writes.tsv ---"
-          cut -f 1-7,9-14 "out/${{ matrix.tree }}/writes.tsv"
+          bash acceptance-935/run.sh "${{ matrix.tree }}" ../tree/target/release "out/${{ matrix.tree }}/smoke" "$GITHUB_WORKSPACE/tree"
+          echo "--- smoke writes.tsv ---"
+          cut -f 1-7,9-14 "out/${{ matrix.tree }}/smoke/writes.tsv"
+
+      - name: Upload the smoke results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: acceptance-935-${{ matrix.tree }}-smoke
+          path: out/
+          if-no-files-found: warn
+
+      - name: Main phase
+        env:
+          PHASE: rest
+          BUDGET_S: ${{ matrix.tree == 'base' && '4800' || '3000' }}
+        run: |
+          bash acceptance-935/run.sh "${{ matrix.tree }}" ../tree/target/release "out/${{ matrix.tree }}/rest" "$GITHUB_WORKSPACE/tree"
+          echo "--- main writes.tsv ---"
+          cut -f 1-7,9-14 "out/${{ matrix.tree }}/rest/writes.tsv"
 
       - name: Upload the results
         if: always()
