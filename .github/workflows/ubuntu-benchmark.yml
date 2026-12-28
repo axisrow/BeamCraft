@@ -19,8 +19,9 @@ on:
         description: 'Per variant: cold once, warmup once (excluded), then three warm runs with exact cache hits'
 
 concurrency:
-  group: acceptance-935-${{ github.ref }}
-  cancel-in-progress: true
+  # One group per run: a later dispatch never cancels a measurement still in progress.
+  group: acceptance-935-${{ github.ref }}-${{ github.run_number }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -38,6 +39,8 @@ jobs:
       HEAD_SHA: da5bb640181428f4f43cbd4cc98ca6ed6986b0d1
       HEAD_TREE_ON_MASTER: 9a94c3731e71f5cf80e67a81eb004cc4661c9d6a
       BASE_SHA: bb7b27a30e7df182562eb2a1088d470ff6723b10
+      # 0: the base tree repeats only the short writes (the long ones ran in run 52319496941).
+      BASE_LONG: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable

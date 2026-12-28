@@ -96,7 +96,7 @@ add_plates() {
   for ((i = 0; i < count; i++)); do
     z=$(awk -v i="$i" 'BEGIN { printf "%.1f", 262.5 + 600 * i }')
     line=$(printf \
-      '["create-plate","--store","%s","--name","P%d","--new-id","%s","--width","%s","--length","100","--thickness","10","--thickness-side","middle","--plane","%s,102.5,%s,1,0,0,0,0,1"]' \
+      '["create-plate","--store","%s","--name","P%d","--new-id","%s","--width","%s","--length","100","--thickness","10","--thickness-side","middle","--material","Steel","--plane","%s,102.5,%s,1,0,0,0,0,1"]' \
       "$STORE" "$i" "$(plate_id "$i")" "$width" "$half" "$z")
     if [ "$i" -eq 0 ]; then echo "$line" >> "$file"; else echo ",$line" >> "$file"; fi
   done
@@ -200,7 +200,8 @@ point() {
   check_model final
 }
 
-# The 16-hole plate of the kernel budget test: `segments` edges per 20 mm hole.
+# The 16-hole plate of the kernel budget test: `segments` edges per 20 mm hole. It stands
+# clear of the column (the first run placed it inside, which turned the clash check unknown).
 capacity_plate() {
   local segments="$1" holes="" row col
   for row in 0 1 2 3; do
@@ -210,8 +211,24 @@ capacity_plate() {
     done
   done
   run refusals "capacity$segments" create-plate --store "$STORE" --name "CAP$segments" \
-    --new-id "$(uuid 04 "$segments")" --width 200 --length 200 --thickness 5 \
-    --hole-round "$holes" --hole-segments "$segments"
+    --new-id "$(uuid 04 "$segments")" --width 200 --length 200 --thickness 5 --material Steel \
+    --translation 1000,1000,0 --hole-round "$holes" --hole-segments "$segments"
+}
+
+# A bolt through the flange of a rolled column: the member frame is no longer the frame the
+# member-hole operation serves, so the hole must refuse whichever tree is measured.
+rolled() {
+  local before
+  new_store rolled
+  run rolled member create-member --store "$STORE" --kind column --start 0,0,0 --end 0,0,15025 \
+    --profile 20K1 --material Steel --name C --new-id "$MEMBER" --roll 1.5707963267948966
+  before=$(head_id before)
+  # A quarter turn about +Z moves the top flange to x = -92.5; the pair runs along Y.
+  run rolled "pair" create-bolt-group --store "$STORE" --name GR --new-id "$(uuid 05 1)" \
+    --parts "$MEMBER" --designation M16 --point1 -97.5,-40,312.5 --point2 -97.5,40,312.5 \
+    --plane-normal 1,0,0 --offset-start 0 --spacings 80
+  same_head "$before" rolled
+  inspect final
 }
 
 # Intersecting, out-of-range and unsupported geometry, and capacity exhaustion, must refuse
@@ -228,12 +245,18 @@ refusals() {
   same_head "$before" overlap
   pair 1 93 "$(group_id 91)" edge
   same_head "$before" edge
-  pair 2 8 "$(group_id 92)" fillet
+  pair 2 8 "$(group_id 92)" web
+  same_head "$before" web
+  pair 2 14 "$(group_id 93)" fillet
   same_head "$before" fillet
   capacity_plate 120
+  capacity_plate 128
+  capacity_plate 144
+  capacity_plate 160
   capacity_plate 176
   inspect final
   check_model final
+  rolled
 }
 
 # Twenty-five pair writes, each its own process and revision.
@@ -282,8 +305,12 @@ smoke_base() {
   point 12
 }
 rest_base() {
-  # Most valuable first: the budget bounds the tail.
+  # Most valuable first: the budget bounds the tail. BASE_LONG=0 keeps the short writes only.
   local before
+  if [ "${BASE_LONG:-1}" = 0 ]; then
+    point 24
+    return 0
+  fi
   point 36
   before=$(head_id base36)
   cp -a "$WORK/projects/p36" "$WORK/projects/p38clone"
