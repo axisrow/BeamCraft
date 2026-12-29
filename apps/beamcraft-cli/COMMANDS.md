@@ -1588,7 +1588,7 @@ record-create --store ROOT --name TEXT
     [--upper-bound-tolerance-mm MM] [--purpose clearance|access] [--axis x|y|z]
     [--measure axis-start|axis-end|top|underside] [--rule ID] [--input NAME=VALUE] [--result NAME]
     [--read-from TEXT] [--point X,Y,Z] [--views-file PATH] [--view NAME_OR_ID] [--missing TEXT]
-    [--source TEXT] [--reason TEXT] [--thread UUID] [--previous UUID]
+    [--source TEXT] [--reason TEXT] [--elements UUID,UUID,...] [--thread UUID] [--previous UUID]
     [--status open|approved|rejected|resolved] [--evidence TEXT] [--op-id UUID]
     [--revision-id UUID] [--actor-id UUID] [--project-id UUID] [--workspace-id UUID]
     [--timeout-ms MS] [--cancel-after-ms MS]
@@ -1599,7 +1599,8 @@ record-create --store ROOT --name TEXT
 read.
 
 ```text
-record-list --store ROOT [--scope TEXT] [--timeout-ms MS] [--cancel-after-ms MS]
+record-list --store ROOT [--scope TEXT] [--elements UUID,UUID,...] [--timeout-ms MS]
+    [--cancel-after-ms MS]
 ```
 
 ## history

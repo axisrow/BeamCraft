@@ -80,10 +80,38 @@ pub struct Thread {
     pub history: Vec<ElementId>,
     /// Current decision.
     pub status: Status,
-    /// Whether a note still addresses the pinned body. Absent for blockers.
-    pub resolved_target: Option<bool>,
-    /// Exact blocked scope, only while open.
+    /// Where the note's target stands. Absent for blockers and where no snapshot was supplied.
+    pub target: Option<Target>,
+    /// Exact blocked stage, only while a blocker with a stage is open.
     pub blocked_scope: Option<String>,
+    /// Elements an open blocker names; empty once it is resolved and for notes.
+    pub blocked_elements: Vec<ElementId>,
+}
+
+/// A note's target against the resolved snapshot. The target is never re-bound: the note
+/// keeps its pin and reports why it no longer matches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    /// The body and its placement still match the pin.
+    Resolved,
+    /// The element exists, but its body or placement is no longer the pinned one.
+    Changed,
+    /// The element is not in the snapshot.
+    Deleted,
+}
+impl Target {
+    /// Stable token for queries.
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::Resolved => "resolved",
+            Self::Changed => "changed",
+            Self::Deleted => "deleted",
+        }
+    }
+    /// Whether the note still addresses the pinned body.
+    pub const fn resolved(self) -> bool {
+        matches!(self, Self::Resolved)
+    }
 }
 
 /// Resolve reviews against a single committed snapshot. Reject forks and orphan updates.
@@ -133,23 +161,32 @@ pub fn reviews<'a>(
             last = event;
             status = decision;
         }
-        let resolved_target = match root {
-            Review::Note { target, mesh, .. } => {
-                Some(view.and_then(|v| body_pin(v, target)) == Some(*mesh))
-            }
+        let target = match root {
+            Review::Note { target, mesh, .. } => view.map(|v| match body_pin(v, target) {
+                Some(pin) if pin == *mesh => Target::Resolved,
+                Some(_) => Target::Changed,
+                None => Target::Deleted,
+            }),
             _ => None,
         };
-        let blocked_scope = match root {
-            Review::MissingInput { scope, .. } if status == Status::Open => Some(scope.clone()),
-            _ => None,
+        // What an open blocker blocks. Its ids are stored verbatim and are not required to
+        // exist: a stage has no element yet, and an element may stop existing.
+        let (blocked_scope, blocked_elements) = match root {
+            Review::MissingInput {
+                scope, elements, ..
+            } if status == Status::Open => {
+                ((!scope.is_empty()).then(|| scope.clone()), elements.clone())
+            }
+            _ => (None, Vec::new()),
         };
         result.insert(
             id,
             Thread {
                 history,
                 status,
-                resolved_target,
+                target,
                 blocked_scope,
+                blocked_elements,
             },
         );
     }
@@ -178,6 +215,7 @@ mod tests {
                 missing: "pitch".into(),
                 source: "A".into(),
                 reason: "missing".into(),
+                elements: Vec::new(),
             },
         );
         let resolve = event(
@@ -213,5 +251,90 @@ mod tests {
             },
         );
         assert!(reviews([&root, &resolve, &fork], None).is_err());
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_blocker_blocks_its_elements_only_while_it_is_open() {
+        let id = |n| ElementId::parse(&format!("0199e7a0-0000-7000-8000-{n:012}")).unwrap();
+        let event = |n, r| Record {
+            id: id(n),
+            name: "Test".into(),
+            payload: RecordPayload::Review(r),
+        };
+        // Elements alone: the stage is empty, so no stage is blocked.
+        let root = event(
+            3,
+            Review::MissingInput {
+                scope: String::new(),
+                missing: "paint".into(),
+                source: "A".into(),
+                reason: "missing".into(),
+                elements: vec![id(9)],
+            },
+        );
+        let blocked = reviews([&root], None).unwrap().remove(&root.id).unwrap();
+        assert_eq!(blocked.blocked_scope, None);
+        assert_eq!(blocked.blocked_elements, [id(9)]);
+        let resolve = event(
+            2,
+            Review::Decision {
+                thread: id(3),
+                previous: id(3),
+                status: Status::Resolved,
+                evidence: "B".into(),
+            },
+        );
+        let resolved = reviews([&root, &resolve], None)
+            .unwrap()
+            .remove(&root.id)
+            .unwrap();
+        assert!(resolved.blocked_elements.is_empty());
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_note_target_is_resolved_changed_or_deleted_and_never_rebound() {
+        use crate::synthetic::{SyntheticEdit, apply_edit, plate_scene};
+        let snapshot = |scene: Vec<crate::scene::SceneElement>| {
+            ViewSnapshot::build(
+                crate::query::snapshot::ViewPin::new(Sha256::digest(b"w02").unwrap(), 1),
+                scene,
+                &crate::Limits::default(),
+            )
+            .unwrap()
+        };
+        let mut scene = plate_scene(1, false).unwrap();
+        let view = snapshot(scene.clone());
+        let target = view.element_at(0).unwrap().id;
+        let note = Record {
+            id: ElementId::parse("0199e7a0-0000-7000-8000-0000000000aa").unwrap(),
+            name: "Note".into(),
+            payload: RecordPayload::Review(Review::Note {
+                target,
+                revision: beamcraft_model::id::RevisionId::parse(
+                    "0199e7a0-0000-7000-8000-0000000000bb",
+                )
+                .unwrap(),
+                mesh: body_pin(&view, &target).unwrap(),
+                point: [0.0; 3],
+                camera: "{}".into(),
+            }),
+        };
+        let state = |view: Option<&ViewSnapshot>| {
+            reviews([&note], view)
+                .unwrap()
+                .get(&note.id)
+                .unwrap()
+                .target
+        };
+        assert_eq!(state(Some(&view)), Some(Target::Resolved));
+        // The same body at another placement: the note keeps its pin and says why it no
+        // longer matches.
+        apply_edit(&mut scene, SyntheticEdit::MoveFirst, false).unwrap();
+        assert_eq!(state(Some(&snapshot(scene))), Some(Target::Changed));
+        assert_eq!(state(Some(&snapshot(Vec::new()))), Some(Target::Deleted));
+        // Without a snapshot nothing is judged.
+        assert_eq!(state(None), None);
     }
 }

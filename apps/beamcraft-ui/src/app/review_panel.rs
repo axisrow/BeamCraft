@@ -36,6 +36,7 @@ pub(super) struct Panel {
     text: String,
     hit: Option<Hit>,
     scope: String,
+    elements: String,
     missing: String,
     source: String,
     reason: String,
@@ -67,6 +68,7 @@ impl Panel {
                         self.text.clear();
                     }
                     Tab::Inputs => {
+                        self.elements.clear();
                         self.missing.clear();
                         self.source.clear();
                         self.reason.clear();
@@ -181,15 +183,46 @@ impl Panel {
                         "No missing input recorded for this stage"
                     });
                 }
+                // The elements the missing input affects, as comma-separated ids: a blocker
+                // may name them instead of a stage, or beside it.
+                field(ui, "Elements", &mut self.elements);
+                let elements: Vec<String> = self
+                    .elements
+                    .split(',')
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                // What is blocked now, each stage and element once as the listing reports
+                // it; everything not named here can proceed.
+                if self.listed && !self.saving {
+                    let stages: std::collections::BTreeSet<&str> = self
+                        .rows
+                        .iter()
+                        .filter_map(|r| r.blocked_scope.as_deref())
+                        .collect();
+                    let blocked: std::collections::BTreeSet<&str> = self
+                        .rows
+                        .iter()
+                        .flat_map(|r| r.blocked_elements.iter().map(String::as_str))
+                        .collect();
+                    let stages = if stages.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        stages.into_iter().collect::<Vec<_>>().join(", ")
+                    };
+                    ui.label(format!("Blocked stages: {stages}"));
+                    ui.label(format!("Blocked elements: {}", blocked.len()));
+                }
                 field(ui, "Missing", &mut self.missing);
                 field(ui, "Source", &mut self.source);
                 field(ui, "Reason", &mut self.reason);
-                let ready = [&self.scope, &self.missing, &self.source, &self.reason]
-                    .iter()
-                    .all(|s| !s.trim().is_empty())
+                let ready = (!self.scope.is_empty() || !elements.is_empty())
+                    && [&self.missing, &self.source, &self.reason]
+                        .iter()
+                        .all(|s| !s.trim().is_empty())
                     && self.scope.trim() == self.scope;
                 if ui
-                    .add_enabled(ready, egui::Button::new("Block stage"))
+                    .add_enabled(ready, egui::Button::new("Record missing input"))
                     .clicked()
                 {
                     edit = Some(Edit::Block {
@@ -197,6 +230,7 @@ impl Panel {
                         missing: self.missing.clone(),
                         source: self.source.clone(),
                         reason: self.reason.clone(),
+                        elements,
                     });
                 }
             }
@@ -224,11 +258,16 @@ impl Panel {
                         point: [x, y, z],
                         camera,
                         resolved,
+                        reason,
                     } => {
                         ui.strong(&row.name);
                         ui.label(&row.status);
                         if !resolved {
-                            ui.colored_label(Palette::current(ui).error, "Unresolved target");
+                            // The note keeps its pin; the target is never re-bound.
+                            ui.colored_label(
+                                Palette::current(ui).error,
+                                format!("Unresolved target: {}", reason.as_deref().unwrap_or("")),
+                            );
                         }
                         ui.label(format!("{camera} · ({x:.2}, {y:.2}, {z:.2}) mm"));
                         ui.collapsing("Placement", |ui| {
@@ -252,11 +291,21 @@ impl Panel {
                         missing,
                         source,
                         reason,
+                        elements,
                     } => {
-                        ui.strong(format!("{scope} · {}", row.status));
+                        // A blocker on elements alone has no stage to title it.
+                        let title = if scope.is_empty() {
+                            "Elements"
+                        } else {
+                            scope.as_str()
+                        };
+                        ui.strong(format!("{title} · {}", row.status));
                         ui.label(format!("Missing {missing}"));
                         ui.label(format!("Source {source}"));
                         ui.label(format!("Reason {reason}"));
+                        if !elements.is_empty() {
+                            ui.label(format!("Elements {}", elements.join(", ")));
+                        }
                         if row.status == "open" {
                             let evidence = self.evidence.entry(row.id.clone()).or_default();
                             field(ui, "Evidence", evidence);
@@ -549,7 +598,7 @@ mod tests {
         win.enter("Missing", "Pitch");
         win.enter("Source", "Schedule A");
         win.enter("Reason", "Not issued");
-        win.press("Block stage");
+        win.press("Record missing input");
         win.label("Blocked by missing input");
         let blocked = query("Roof");
         assert!(
@@ -615,7 +664,7 @@ mod tests {
         assert_eq!(crate::source::load_store(store).unwrap().len(), 0);
         let mut win = Window::open(store);
         win.press("Review notes");
-        win.label("Unresolved target");
+        win.label("Unresolved target: deleted");
         win.label("rejected");
         win.press("Missing inputs");
         win.label("Roof · resolved");
@@ -632,5 +681,143 @@ mod tests {
                     .contains(root)
             );
         }
+    }
+
+    /// A store of the test process with one plate: the store path and the plate's identity.
+    fn project(tag: &str) -> (std::path::PathBuf, String) {
+        let root = std::env::temp_dir().join(format!(
+            "bc-review-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let plate = cli(
+            root.as_path(),
+            &[
+                "create-plate",
+                "--width",
+                "1000",
+                "--length",
+                "500",
+                "--thickness",
+                "10",
+                "--name",
+                "Base",
+            ],
+        );
+        let target = plate
+            .get("plate")
+            .unwrap()
+            .get("element_id")
+            .unwrap()
+            .string()
+            .unwrap()
+            .to_owned();
+        (root, target)
+    }
+
+    #[test]
+    fn an_element_blocker_is_recorded_listed_and_resolved() {
+        let (root, target) = project("elements");
+        let store = root.as_path();
+        let mut win = Window::open(store);
+        win.press("Missing inputs");
+        // No stage: the blocker names the plate the missing input affects.
+        win.enter("Elements", &target);
+        win.enter("Missing", "Paint");
+        win.enter("Source", "Schedule A");
+        win.enter("Reason", "Not ordered");
+        win.press("Record missing input");
+        win.label("Elements · open");
+        win.label(&format!("Elements {target}"));
+        // The listing names what is blocked; everything it does not name can proceed.
+        win.label("Blocked stages: none");
+        win.label("Blocked elements: 1");
+        drop(win);
+        let listed = cli(store, &["record-list", "--elements", &target]);
+        assert_eq!(
+            listed
+                .get("elements")
+                .unwrap()
+                .get("blocked")
+                .unwrap()
+                .array()
+                .unwrap()
+                .len(),
+            1
+        );
+        // A second open blocker names the same element: the listing and the inspector
+        // count the element once.
+        let primer = cli(
+            store,
+            &[
+                "record-create",
+                "--kind",
+                "missing_input",
+                "--name",
+                "Primer",
+                "--elements",
+                &target,
+                "--missing",
+                "primer",
+                "--source",
+                "Schedule A",
+                "--reason",
+                "not delivered",
+            ],
+        );
+        let primer = primer
+            .get("element_id")
+            .unwrap()
+            .string()
+            .unwrap()
+            .to_owned();
+        let twice = cli(store, &["record-list", "--elements", &target]);
+        assert_eq!(
+            twice
+                .get("elements")
+                .unwrap()
+                .get("blocked")
+                .unwrap()
+                .array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let mut win = Window::open(store);
+        win.press("Missing inputs");
+        win.label("Blocked elements: 1");
+        win.enter("Evidence", "Schedule B");
+        win.press("Resolve");
+        // One of the two is resolved; the other still blocks the element. The resolved
+        // blocker still names the element it affected.
+        win.label("Elements · resolved");
+        win.label(&format!("Elements {target}"));
+        win.label("Blocked elements: 1");
+        drop(win);
+        cli(
+            store,
+            &[
+                "record-create",
+                "--kind",
+                "review_status",
+                "--name",
+                "Decision",
+                "--thread",
+                &primer,
+                "--previous",
+                &primer,
+                "--status",
+                "resolved",
+                "--evidence",
+                "Schedule C",
+            ],
+        );
+        let mut win = Window::open(store);
+        win.press("Missing inputs");
+        win.label("Blocked elements: 0");
     }
 }

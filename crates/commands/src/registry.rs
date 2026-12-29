@@ -2633,6 +2633,7 @@ pub const COMMANDS: &[Command] = &[
             opt("--missing", "TEXT"),
             opt("--source", "TEXT"),
             opt("--reason", "TEXT"),
+            opt("--elements", "UUID,UUID,..."),
             opt("--thread", "UUID"),
             opt("--previous", "UUID"),
             opt("--status", "open|approved|rejected|resolved"),
@@ -2645,7 +2646,11 @@ pub const COMMANDS: &[Command] = &[
         "record-list",
         Access::Read,
         Ids::None,
-        &[req("--store", "ROOT"), opt("--scope", "TEXT")],
+        &[
+            req("--store", "ROOT"),
+            opt("--scope", "TEXT"),
+            opt("--elements", "UUID,UUID,..."),
+        ],
     ),
     entry(
         Route::History,

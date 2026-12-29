@@ -98,6 +98,30 @@ impl ReviewReport {
             .values()
             .any(|t| t.blocked_scope.as_deref() == Some(scope))
     }
+    /// Stage keys with an open missing input, each once, in order.
+    pub fn blocked_scopes(&self) -> Vec<&str> {
+        let mut scopes: Vec<&str> = self
+            .threads
+            .values()
+            .filter_map(|t| t.blocked_scope.as_deref())
+            .collect();
+        scopes.sort_unstable();
+        scopes.dedup();
+        scopes
+    }
+    /// Elements with an open missing input, each once.
+    pub fn blocked_elements(&self) -> BTreeSet<ElementId> {
+        self.threads
+            .values()
+            .flat_map(|t| t.blocked_elements.iter().copied())
+            .collect()
+    }
+    /// Only an open missing input that names this element prevents proceeding.
+    pub fn blocks_element(&self, element: &ElementId) -> bool {
+        self.threads
+            .values()
+            .any(|t| t.blocked_elements.contains(element))
+    }
 }
 
 /// Read the same review query for native and command-line clients.
