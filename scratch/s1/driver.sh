@@ -50,7 +50,7 @@ timed() {
     grep -m1 -o '"outcome"[^,}]*' "$OUT/$label-$run.json" >> "$LOG" || true
     grep -m1 -o '"code"[^,}]*' "$OUT/$label-$run.json" >> "$LOG" || true
   done
-  median=$(grep "^$label " "$WALLS" | awk '{ print $3 }' | sort -g | sed -n 2p)
+  median=$(grep "^$label " "$WALLS" | grep -v warmup | awk '{ print $3 }' | sort -g | sed -n 2p)
   log "MEDIAN label=$label profile=$profile elements=$elements ms=$median"
 }
 
@@ -71,7 +71,7 @@ timed_session() {
     echo "$label $run manifest=$hash" >> "$LOG"
     grep -m1 -c '"outcome"' "$OUT/$label-$run.json" >> "$LOG" || true
   done
-  median=$(grep "^$label " "$WALLS" | awk '{ print $3 }' | sort -g | sed -n 2p)
+  median=$(grep "^$label " "$WALLS" | grep -v warmup | awk '{ print $3 }' | sort -g | sed -n 2p)
   log "MEDIAN label=$label profile=$profile elements=$elements ms=$median"
 }
 
@@ -113,15 +113,17 @@ build_store() {
     done
   fi
   local counts=()
-  local rest=$((total - 5))
-  counts+=(19)
-  rest=$((rest - 5 * 19))
-  counts+=(80)
-  rest=$((rest - 5 * 80))
-  while [ "$rest" -gt 0 ]; do
-    counts+=(100)
-    rest=$((rest - 500))
-  done
+  if [ "$total" -gt 0 ]; then
+    local rest=$((total - 5))
+    counts+=(19)
+    rest=$((rest - 5 * 19))
+    counts+=(80)
+    rest=$((rest - 5 * 80))
+    while [ "$rest" -gt 0 ]; do
+      counts+=(100)
+      rest=$((rest - 500))
+    done
+  fi
   for count in "${counts[@]}"; do
     cli "$T/a$j.json" array-linear --store "$dest" --id "$sources" \
       --count "$count" --direction "${DIRS[$j]}" --spacing 6000 \
