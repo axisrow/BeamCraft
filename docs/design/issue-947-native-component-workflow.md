@@ -50,8 +50,8 @@ The merged [hand-built joints](https://github.com/Apibim-com/BeamCraft/pull/885)
 [weld editing](https://github.com/Apibim-com/BeamCraft/pull/972) cover the manual paths.
 The [levels tool](https://github.com/Apibim-com/BeamCraft/pull/873) matches positions
 when a level moves. It supplies no persistent component binding.
-[Assembly picking](https://github.com/Apibim-com/BeamCraft/pull/977) was still under
-review. An assembly's main part does not determine a component's input roles.
+[Assembly picking](https://github.com/Apibim-com/BeamCraft/pull/977) was merged.
+An assembly's main part does not determine a component's input roles.
 
 ## Proposed first interaction, conditional on the trace
 
