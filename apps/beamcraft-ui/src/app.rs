@@ -11,6 +11,7 @@
 pub mod annotation_panel;
 mod array_panel;
 mod assembly_panel;
+mod axes_mark;
 mod bolt_catalog;
 mod bolt_panel;
 mod contour_grips;
@@ -29,6 +30,7 @@ mod profile_catalog;
 mod reference_panel;
 mod review_panel;
 mod switches;
+mod turn_panel;
 mod view_panel;
 mod weld_panel;
 mod work_area;
@@ -47,7 +49,7 @@ enum PropertyOutcome {
 use crate::camera::{Camera, View};
 use crate::command::Selected;
 use crate::dialog::{FileChoice, Picker};
-use crate::edit::{Edit, EditKind, Edited, Editor, Epoch, Target, ground_point, ray_through};
+use crate::edit::{EditKind, Edited, Editor, Epoch, Target, ground_point, ray_through};
 use crate::perf::{Observed, PerfRun, Phase as PerfPhase, RefreshTiming, Request};
 use crate::props::{Properties, RevisionStamp, State};
 use crate::publish::{Phase, Published, Publisher, Status};
@@ -146,6 +148,8 @@ pub(crate) struct TwoPoint {
     pub(crate) from: Option<[f64; 3]>,
     endpoint: Option<(String, crate::edit::AxisEnd)>,
     points: Option<point_selection::SelectedPoints>,
+    /// What the points define: a displacement, or a rotation or mirror of the bench.
+    turn: turn_panel::Mode,
 }
 
 #[derive(Clone, Copy)]
@@ -190,6 +194,8 @@ pub struct App {
     foreign: Arc<BTreeMap<ElementId, crate::source::ForeignBody>>,
     /// Why the body facts of a source file are missing, when a refresh could not read them.
     foreign_note: Option<String>,
+    /// What the panel drawn last found wrong, for the status bar: no panel shows it itself.
+    panel_problem: Option<String>,
     /// The result of the last Preview, Cancel or Commit.
     tool_note: Option<Result<String, String>>,
     /// The two-click 3D placement of the member tool (issue #134).
@@ -263,6 +269,9 @@ pub struct App {
     point_selection: point_selection::State,
     /// The elements a multi-selection took; the primary one is `editor.selected`.
     selected_many: Vec<String>,
+    /// The head the shown properties were last read again for, so a reading that stays behind is
+    /// asked for once.
+    stale_head: Option<crate::props::RevisionStamp>,
     pending_selection_clicks: std::collections::VecDeque<crate::edit::Ray>,
     part_properties: Option<part_properties::Read>,
     /// The outline of the area selection, keyed by its ids and the snapshot token.
@@ -330,6 +339,7 @@ pub struct App {
     reference: reference_panel::Panel,
     /// The Linear and Polar Array bench (#845).
     array: array_panel::Panel,
+    turn: turn_panel::Panel,
     /// Interactive Profile Catalogue and parametric section creator (#840).
     pub(crate) profile_catalog: profile_catalog::State,
     /// The bottom bar's selection switches and snap panel (V11): picking-only state.
@@ -439,6 +449,9 @@ struct SelectJob {
     /// answer keeps the edit's outcome in the status line and shows no "Looking up…".
     refresh: bool,
     toggle: bool,
+    /// Properties typed and not applied yet stay in the form: the window reads a moved model again
+    /// by itself.
+    keep_edits: bool,
 }
 
 struct EditJob {
@@ -599,8 +612,6 @@ fn navigation(
     let keys = KEY_STEP * (i32::from(zoom_in) - i32::from(zoom_out)) as f32;
     (orbit, pan, scroll + pinch + keys)
 }
-
-const RED: egui::Color32 = egui::Color32::from_rgb(230, 80, 60);
 
 fn definition_label(label: &str) -> &str {
     label
@@ -916,6 +927,28 @@ fn display_round(value: f64) -> String {
 }
 
 /// A property field with the modelling tool's text limit.
+/// The Apply and Reset buttons under the properties of a selection; says which was clicked.
+fn apply_reset(ui: &mut egui::Ui, can_apply: bool, can_reset: bool) -> (bool, bool) {
+    let mut clicked = [false; 2];
+    ui.columns(2, |columns| {
+        for ((column, clicked), (kind, label, enabled)) in
+            columns.iter_mut().zip(&mut clicked).zip([
+                (crate::theme::Kind::Primary, "Apply", can_apply),
+                (crate::theme::Kind::Secondary, "Reset", can_reset),
+            ])
+        {
+            *clicked = column
+                .with_layout(
+                    egui::Layout::top_down_justified(egui::Align::Center),
+                    |ui| crate::theme::button(ui, kind, label, enabled).clicked(),
+                )
+                .inner;
+        }
+    });
+    let [apply, reset] = clicked;
+    (apply, reset)
+}
+
 fn field(ui: &mut egui::Ui, label: &str, text: &mut String) {
     crate::kit::prop_text_edit(
         ui,
@@ -1395,6 +1428,7 @@ impl App {
             reference: reference_panel::Panel::empty(),
             profile_catalog: profile_catalog::State::default(),
             array: array_panel::Panel::empty(),
+            turn: turn_panel::Panel::default(),
             menu_section: workbench::MenuSection::default(),
             menu_note: None,
             menu_new: crate::library::NewModelForm::new(),
@@ -1450,6 +1484,7 @@ impl App {
             store_watch_shutdown,
             foreign: Arc::new(BTreeMap::new()),
             foreign_note: None,
+            panel_problem: None,
             tool_note: None,
             refresh_error: None,
             editor: Editor::default(),
@@ -1465,6 +1500,7 @@ impl App {
             area_start: None,
             point_selection: point_selection::State::default(),
             selected_many: Vec::new(),
+            stale_head: None,
             pending_selection_clicks: Default::default(),
             part_properties: None,
             many_edges: Default::default(),
@@ -1981,6 +2017,7 @@ impl App {
             cancel: cancel.clone(),
             refresh: false,
             toggle: false,
+            keep_edits: false,
         });
         cancel
     }
@@ -2137,6 +2174,7 @@ impl App {
             rx,
             refresh,
             toggle,
+            keep_edits,
             ..
         }) = &self.select_job
         else {
@@ -2148,6 +2186,7 @@ impl App {
         // recheck). A user's own pick still clears it.
         let keep_note = *refresh;
         let toggle = *toggle;
+        let keep_edits = *keep_edits;
         let result = match rx.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return,
@@ -2232,6 +2271,7 @@ impl App {
                         self.editor.select(info);
                         if !keep_note {
                             self.edit_note = None;
+                            self.views.drop_refusal();
                         }
                     }
                     Err(e) => match self.unreadable_kind(&id) {
@@ -2245,6 +2285,7 @@ impl App {
                             self.editor.select_kind(id.clone(), kind, name);
                             if !keep_note {
                                 self.edit_note = None;
+                                self.views.drop_refusal();
                             }
                             if unnamed {
                                 self.bolt_load();
@@ -2260,11 +2301,18 @@ impl App {
                 if self.props.selected() != Some(id.as_str()) {
                     self.props_note = None;
                 }
-                self.props.load(&id, details);
+                if keep_edits {
+                    self.props.load_keeping_edits(&id, details);
+                } else {
+                    self.props.load(&id, details);
+                }
                 self.refresh_contour_corner();
+                // Only a pick takes the whole assembly: a part chosen from a list stays alone.
                 if !toggle
+                    && !keep_note
                     && self.selection.assembly_select_mode()
-                    && let Some(row) = self.assembly_for_part(&id).cloned()
+                    && let Some(row) =
+                        assembly_panel::top_assembly_of(&self.assembly.list, &id).cloned()
                 {
                     self.apply_assembly_highlight(&row);
                 }
@@ -2372,16 +2420,6 @@ impl App {
         });
     }
 
-    /// Runs the commands of a selection of several elements in order.
-    fn spawn_batch(&mut self, edits: Vec<crate::edit::Edit>) {
-        if !self.editor.begin_batch() {
-            return;
-        }
-        self.spawn_edit_task(true, move || {
-            command::commit_many(&command::model_worker()?, edits)
-        });
-    }
-
     fn spawn_edit_task(
         &mut self,
         may_commit_partially: bool,
@@ -2484,6 +2522,7 @@ impl App {
                 from: Some(axis.world(end)),
                 endpoint: Some((selected.id.clone(), end)),
                 points: None,
+                turn: turn_panel::Mode::Points,
             });
             self.edit_note = Some(Ok(format!(
                 "Move {} point: pick its destination or enter an offset (e.g. X-800).",
@@ -2496,6 +2535,7 @@ impl App {
             from: None,
             endpoint: None,
             points: None,
+            turn: turn_panel::Mode::Points,
         });
         self.edit_note = Some(Ok(format!(
             "{}: pick the origin point (Esc cancels).",
@@ -2528,6 +2568,10 @@ impl App {
         let Some(armed) = self.two_point.take() else {
             return;
         };
+        if armed.turn != turn_panel::Mode::Points {
+            self.accept_turn_point(armed, point);
+            return;
+        }
         let Some(from) = armed.from else {
             self.two_point = Some(TwoPoint {
                 from: Some(point),
@@ -2596,7 +2640,9 @@ impl App {
                 store: self.source.store.clone(),
                 actor: self.source.actor.clone(),
                 sources,
-                offset_mm: beamcraft_commands::edit::translation_between(from, point),
+                transform: beamcraft_commands::transform::SelectionTransform::Move(
+                    beamcraft_commands::edit::translation_between(from, point),
+                ),
             };
             self.spawn_edit_task(false, move || {
                 command::commit_copy_selection(&command::model_worker()?, request)
@@ -2607,46 +2653,13 @@ impl App {
             if armed.kind == EditKind::Move && from == point {
                 return;
             }
-            let part_ids: Vec<String> = ids
-                .into_iter()
-                .filter(|id| self.unreadable_kind(id).is_none())
-                .collect();
-            if part_ids.is_empty() {
-                return;
-            }
-            let count = part_ids.len();
-            let edits: Result<Vec<_>, _> = part_ids
-                .into_iter()
-                .map(|id| {
-                    self.editor
-                        .two_point_edit(armed.kind, &id, from, point, target)
-                })
-                .collect();
-            match edits {
-                Ok(edits) if armed.kind == EditKind::Move => {
-                    let changes = edits
-                        .into_iter()
-                        .filter_map(|edit| match edit {
-                            Edit::Move(change) => {
-                                Some(beamcraft_commands::worker::PropertyChange::Part(change))
-                            }
-                            _ => None,
-                        })
-                        .collect();
-                    if let Some(head) = self.props.head_stamp() {
-                        self.spawn_selection_move(
-                            head.manifest_digest.clone(),
-                            changes,
-                            format!("Moved {count} elements."),
-                        );
-                    } else {
-                        self.edit_note =
-                            Some(Err("Wait for the current model revision to load.".into()));
-                    }
-                }
-                Ok(edits) => self.spawn_batch(edits),
-                Err(error) => self.edit_note = Some(Err(error.to_string())),
-            }
+            // The selection moves whole, so bolts between its parts go along.
+            self.spawn_turn(
+                armed.kind,
+                beamcraft_commands::transform::SelectionTransform::Move(
+                    beamcraft_commands::edit::translation_between(from, point),
+                ),
+            );
             return;
         }
         match self.editor.begin_two_point(armed.kind, from, point, target) {
@@ -3077,6 +3090,26 @@ impl App {
         }
     }
 
+    /// Reads the shown properties again when the model moved under them, once for each head: the
+    /// user is told only when that reading does not bring them up to date. What was typed and not
+    /// applied stays in the form.
+    fn refresh_stale_properties(&mut self) {
+        if self.select_job.is_some() || self.reload_job.is_some() || self.other_command_running() {
+            return;
+        }
+        let Some(State::Stale { head, .. }) = self.props.state() else {
+            return;
+        };
+        if self.stale_head.as_ref() == Some(&head) {
+            return;
+        }
+        self.stale_head = Some(head);
+        self.refresh_selection();
+        if let Some(job) = &mut self.select_job {
+            job.keep_edits = true;
+        }
+    }
+
     /// The display kind and name of a selected element the properties editor has no details
     /// for, when the loaded snapshot knows it as such a kind: a weld or a bolt group is a
     /// connection element, named from its listing when that is loaded. `None` for anything else, whose
@@ -3173,8 +3206,7 @@ impl App {
         };
         crate::kit::type_box(ui, crate::theme::Icon::Block, "IFC body");
         if let Some(why) = &self.foreign_note {
-            ui.add_space(crate::kit::SPACE_S);
-            ui.label(egui::RichText::new(why).size(12.0).color(palette.muted));
+            self.panel_problem = Some(why.clone());
         }
         let facts = ElementId::parse(&selected.0)
             .ok()
@@ -3246,17 +3278,13 @@ impl App {
     /// Highlights every part belonging to `row` in the 3D viewport without changing the active
     /// primary selection if it already belongs to the assembly.
     fn apply_assembly_highlight(&mut self, row: &assembly_panel::AssemblyRow) {
-        let mut members = row.parts.clone();
-        if let Some(main) = &row.main
-            && !members.contains(main)
-        {
-            members.insert(0, main.clone());
-        }
+        // A sub-assembly has no body: its own parts are what the view shows.
+        let members = assembly_panel::leaf_parts(&self.assembly.list, row);
         if self.selected_many != members {
             self.reset_part_properties();
             self.selected_many = members;
         }
-        self.assembly.selected_assembly = Some(row.id.clone());
+        self.assembly.shown = Some(row.id.clone());
     }
 
     /// Selects an assembly from the list or properties panel and highlights all its parts in 3D.
@@ -3288,6 +3316,10 @@ impl App {
         }
         if self.has_selected_corner_properties() {
             self.draw_selected_corner_properties(ui);
+            return;
+        }
+        if let Some(row) = self.shown_assembly().cloned() {
+            self.assembly_properties(ui, &row);
             return;
         }
         let ids = self.selection_ids();
@@ -3356,26 +3388,28 @@ impl App {
         match &state {
             Some(State::Current) if self.props.head_known() => {}
             Some(State::Current) => {
-                ui.label("Could not check for model changes. Reload before applying edits.");
+                self.panel_problem =
+                    Some("Could not check for model changes. Reload before applying edits.".into());
             }
-            Some(other) => {
-                ui.colored_label(
-                    RED,
-                    match other {
-                        State::Stale { .. } => {
-                            "The model changed. Reload properties before editing."
-                        }
-                        // No promise of a reload: a kind the editor reads nothing from
-                        // stays unreadable, and the reason is shown below.
-                        _ => "Properties could not be loaded.",
-                    },
-                );
+            // The new reading is on its way (`refresh_stale_properties`).
+            Some(State::Stale { head, .. })
+                if self.select_job.is_some() || self.stale_head.as_ref() != Some(head) => {}
+            Some(State::Stale { .. }) => {
+                self.panel_problem =
+                    Some("The model changed. Reload properties before editing.".into());
+            }
+            // No promise of a reload: a kind the editor reads nothing from stays unreadable.
+            Some(State::Unknown { reason }) => {
+                self.panel_problem = Some(format!("Properties could not be loaded: {reason}"));
             }
             None => {}
         }
         let editable = self.props.head_known() && matches!(state, Some(State::Current));
         let busy = self.props.busy() || self.other_command_running();
+        let reading = matches!(&state, Some(State::Stale { head, .. })
+            if self.select_job.is_some() || self.stale_head.as_ref() != Some(head));
         if !editable
+            && !reading
             && state.is_some()
             && crate::theme::button(
                 ui,
@@ -3517,14 +3551,13 @@ impl App {
                     crate::kit::prop_info(ui, "Role", Some(role), "—");
                     let count = format!("{} part(s)", asm.parts.len());
                     crate::kit::prop_info(ui, "Members", Some(&count), "—");
-                    open = crate::kit::prop_button(ui, "Edit", "Open Assemblies");
+                    open = crate::kit::prop_button(ui, "", "Edit");
                 });
                 if select {
                     self.select_assembly_row(&asm);
                 }
                 if open {
-                    self.assembly.selected_assembly = Some(asm.id.clone());
-                    self.set_bench(workbench::Bench::Assembly);
+                    self.edit_assembly(&asm);
                 }
             }
             if let Ok(part_id) = ElementId::parse(&details.id) {
@@ -3581,22 +3614,12 @@ impl App {
             if !editable {
                 ui.label("Editing is off until the properties are current.");
             }
-        } else if let Some(State::Unknown { reason }) = state {
-            ui.label("No property value is shown: none could be read.");
-            // The honest why, in the panel and not only in the status bar.
-            ui.label(
-                egui::RichText::new(reason)
-                    .size(12.0)
-                    .color(crate::theme::Palette::current(ui).muted),
-            );
-        }
-        if self.props.busy() {
-            ui.label("Running…");
         }
         // The outcome of an edit is told in the status bar (`App::status_note`).
     }
 
     fn reset_part_properties(&mut self) {
+        self.assembly.shown = None;
         self.point_selection = point_selection::State::default();
         self.part_properties = None;
         self.finish_bulk_bolt_edit();
@@ -3613,6 +3636,12 @@ impl App {
     }
 
     fn property_actions(&mut self, ui: &mut egui::Ui) {
+        if !self.has_selected_corner_properties()
+            && let Some(row) = self.shown_assembly().cloned()
+        {
+            self.assembly_property_actions(ui, &row);
+            return;
+        }
         let ids = self.selection_ids();
         let bulk = ids.len() > 1;
         let group_corners = self.has_selected_corner_properties();
@@ -3640,24 +3669,8 @@ impl App {
         let busy = self.props.busy()
             || self.other_command_running()
             || (bulk && self.select_job.is_some());
-        let mut apply = false;
-        let mut reset = false;
-        ui.columns(2, |columns| {
-            for (column, (kind, label, pressed, enabled)) in columns.iter_mut().zip([
-                (crate::theme::Kind::Primary, "Apply", &mut apply, can_apply),
-                (crate::theme::Kind::Secondary, "Reset", &mut reset, true),
-            ]) {
-                *pressed = column
-                    .with_layout(
-                        egui::Layout::top_down_justified(egui::Align::Center),
-                        |ui| {
-                            crate::theme::button(ui, kind, label, editable && !busy && enabled)
-                                .clicked()
-                        },
-                    )
-                    .inner;
-            }
-        });
+        let ready = editable && !busy;
+        let (apply, reset) = apply_reset(ui, ready && can_apply, ready);
         if group_corners {
             if apply {
                 self.apply_selected_corner_properties();
@@ -3781,15 +3794,6 @@ impl App {
             )),
             None => ui.label("No cut: the whole model is visible."),
         };
-        match self.cut_note.as_ref() {
-            Some(Ok(message)) => {
-                ui.label(message);
-            }
-            Some(Err(message)) => {
-                ui.colored_label(crate::theme::Palette::current(ui).error, message);
-            }
-            None => {}
-        }
     }
 
     /// Bottom action bar for `Bench::Colour`.
@@ -3853,9 +3857,7 @@ impl App {
              your colour-sets file, never in the model.",
         );
         let palette = crate::theme::Palette::current(ui);
-        if let Some(note) = &self.colour_sets_note {
-            ui.colored_label(palette.muted, note);
-        }
+        self.panel_problem = self.colour_sets_note.clone();
         let busy = self.colour_job.is_some();
         let applied = self.colour.as_ref().map(|(name, overlay)| {
             // The legend counts what this scene shows coloured. The evaluation matches the
@@ -3939,26 +3941,6 @@ impl App {
                         "{name}: {coloured} element(s) coloured (the set is no longer in the \
                          colour-sets file)"
                     ));
-                }
-            }
-        }
-        if let Some(note) = &self.colour_note {
-            match note {
-                Ok(message) => {
-                    // One counting rule (issue 584 item 10): the note reports the overlay
-                    // actually applied, re-counted here like the header above — a delivery
-                    // that re-derives the catalogue overlay updates the colours without
-                    // rewriting the note, and the two counts cannot drift apart.
-                    let message = match self.colour.as_ref() {
-                        Some((name, overlay)) => {
-                            format!("`{name}` colours {} element(s).", overlay.len())
-                        }
-                        None => message.clone(),
-                    };
-                    ui.label(message);
-                }
-                Err(message) => {
-                    ui.colored_label(palette.error, message);
                 }
             }
         }
@@ -4235,6 +4217,11 @@ impl App {
                 self.delete_selection();
                 return;
             }
+            if self.turning() {
+                self.start_turn();
+                return;
+            }
+            self.editor.work_plane = self.work_axes();
             let target = Target {
                 store: &self.source.store,
                 workspace: self.source.workspace.as_deref(),
@@ -4255,6 +4242,9 @@ impl App {
 
     /// What Move, Copy and Delete wait for next, for the status bar.
     pub(crate) fn edit_prompt(&self) -> Option<&'static str> {
+        if self.turning() && self.editor.selected().is_some() {
+            return self.turn_prompt();
+        }
         match &self.two_point {
             Some(two) if two.from.is_some() => Some(
                 "Pick the destination point, or aim, type a length and press Enter. Esc cancels.",
@@ -4279,7 +4269,11 @@ impl App {
         crate::kit::prop_info(ui, "Element", chosen.as_deref(), "—");
         let selected = self.editor.selected().is_some();
         let action = self.editor.action();
+        if matches!(action, EditKind::Move | EditKind::Copy) {
+            ui.add_enabled_ui(selected, |ui| self.turn_mode_row(ui));
+        }
         ui.add_enabled_ui(selected, |ui| match action {
+            EditKind::Move | EditKind::Copy if self.turning() => self.turn_fields(ui),
             EditKind::Move => {
                 let pick = egui::Button::new("Pick two points in view");
                 if ui.add_enabled(self.two_point.is_none(), pick).clicked() {
@@ -4289,7 +4283,7 @@ impl App {
                     Some((_, end)) => {
                         ui.label(format!("New {} point in mm (absolute):", end.label()))
                     }
-                    None => ui.label("New position in mm (absolute):"),
+                    None => ui.label("New position in mm (model axes):"),
                 };
                 point_fields(ui, &mut self.editor.move_to);
             }
@@ -4302,18 +4296,11 @@ impl App {
                     &mut self.editor.copy_instance,
                     "Instance: share shape and material edits",
                 );
-                ui.label("Offset of the copy in mm:");
+                ui.label("Offset of the copy along the work plane axes, mm:");
                 point_fields(ui, &mut self.editor.copy_offset);
             }
             _ => {}
         });
-        let busy = self.editor.busy() || self.other_command_running();
-        if busy {
-            ui.label("Running…");
-        }
-        if self.select_job.is_some() {
-            ui.label("Looking up the element…");
-        }
         // The outcome of an edit is told in the status bar (`App::status_note`).
     }
 
@@ -4857,9 +4844,6 @@ impl App {
             &mut self.invert_zoom,
             "Invert zoom (trackpad natural scrolling)",
         );
-        if let Some(error) = &self.error {
-            ui.colored_label(egui::Color32::from_rgb(230, 80, 60), error);
-        }
     }
 
     /// Chooses a navigation preset in the side panel and remembers it in the settings file, so
@@ -4884,6 +4868,8 @@ impl App {
             self.distance_input.clear();
             self.distance_aim = None;
             self.tool_note = Some(Ok("Reference point cleared.".into()));
+        } else if self.finish_assembly_edit() {
+            // The assembly stays selected: Esc again clears it.
         } else if !self.clear_point_selection() && !self.dismiss_contour_corner() {
             self.invalidate_select();
             self.editor.deselect();
@@ -5016,6 +5002,7 @@ impl eframe::App for App {
             self.start_select_with_modifier(ray, true);
         }
         self.poll_reload();
+        self.refresh_stale_properties();
         self.poll_part_properties();
         self.poll_colour();
         if !picking {
@@ -5821,11 +5808,14 @@ pub(crate) mod tests {
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
-                        egui::vec2(500.0, 600.0),
+                        egui::vec2(1400.0, 600.0),
                     )),
                     ..Default::default()
                 },
-                |ui| app.colour_panel(ui),
+                |ui| {
+                    app.status_bar(ui);
+                    app.colour_panel(ui);
+                },
             );
             let labels = output
                 .shapes
@@ -5850,11 +5840,12 @@ pub(crate) mod tests {
         deliver(&mut app, refreshed(4));
         let overlay_len = app.colour.as_ref().map(|(_, o)| o.len());
         assert_eq!(overlay_len, Some(4), "the refresh re-derived the overlay");
+        app.set_bench(super::workbench::Bench::Colour);
         let labels = texts(&mut app);
         let note = labels
             .iter()
             .find(|t| t.contains("colours") && t.contains("element(s)"))
-            .unwrap_or_else(|| panic!("the panel shows the note: {labels:?}"));
+            .unwrap_or_else(|| panic!("the status bar shows the note: {labels:?}"));
         assert!(
             note.contains("4 element(s)"),
             "the note counts the applied overlay: {labels:?}"
@@ -9092,10 +9083,12 @@ pub(crate) mod tests {
             while app.bolt.commit_job.is_some()
                 || app.bolt.groups_job.is_some()
                 || app.bolt.catalogue_job.is_some()
+                || app.weld.reading()
                 || app.reload_job.is_some()
             {
                 assert!(std::time::Instant::now() < deadline, "bolt edit timed out");
                 app.poll_bolt();
+                app.poll_weld();
                 app.poll_reload();
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
@@ -9304,7 +9297,7 @@ pub(crate) mod tests {
         };
         let before = app.props.head_stamp().cloned().unwrap();
         // Closely spaced rows cause overlapping holes. Keep the previous revision, show the
-        // reason beside Apply and keep the typed value so it can be corrected.
+        // reason in the status bar and keep the typed value so it can be corrected.
         app.bolt.row_spacings = "5".into();
         apply(&mut app);
         wait_for_model(&mut app);
@@ -9323,7 +9316,7 @@ pub(crate) mod tests {
         assert!(
             frame(&mut app, vec![])
                 .iter()
-                .any(|(text, _)| text == "Updated bolt group.")
+                .any(|(text, _)| text.starts_with("Updated bolt group."))
         );
         assert_eq!(
             app.props.head_stamp().unwrap().sequence,
@@ -10284,9 +10277,9 @@ pub(crate) mod tests {
         app.set_grids_shown(false);
         assert!(app.creation_hit(ray, true).unwrap().1.is_none());
         app.set_grids_shown(true);
-        app.selection.snapping_enabled = false;
+        app.selection.set_snap(SnapKind::GridIntersection, false);
         assert!(app.creation_hit(ray, true).unwrap().1.is_none());
-        app.selection.snapping_enabled = true;
+        app.selection.set_snap(SnapKind::GridIntersection, true);
         // Source switches do not enable a point kind. In particular, grid ON cannot
         // resurrect nearest points when the hourglass switch is OFF.
         let previous_camera = app.views.active_pane().unwrap().camera;
@@ -10550,9 +10543,12 @@ pub(crate) mod tests {
         // A level look over the top of the model meets neither it nor any plane.
         let mut level = crate::camera::Camera::new([0.0; 3], 100_000.0, 1.0).unwrap();
         level.navigate([0.0, -0.85], [0.0; 2], 0.0).unwrap();
-        app.selection.snapping_enabled = false;
+        let snaps = app.selection.clone();
+        for kind in beamcraft_engine::query::pick::SnapKind::ALL {
+            app.selection.set_snap(kind, false);
+        }
         app.update_ghost(&level.view(1.0).unwrap(), [0.0, 0.9]);
-        app.selection.snapping_enabled = true;
+        app.selection = snaps;
         assert!(app.beam_hover.is_none() && app.ghost_end.is_none());
         for button in [egui::PointerButton::Secondary, egui::PointerButton::Middle] {
             app.set_bench(super::workbench::Bench::Beam);
@@ -10918,13 +10914,13 @@ pub(crate) mod tests {
                     _ => None,
                 })
                 .collect();
-            let snap = output.shapes.iter().find_map(|shape| match &shape.shape {
-                egui::Shape::Text(text) if text.galley.text() == "Snap" => {
-                    Some(text.pos + text.galley.size() / 2.0)
-                }
-                _ => None,
-            });
-            let scopes: Vec<_> = output
+            // Snapping is set by its switches alone, and the window opens Details elsewhere.
+            for gone in ["Snap", "Details"] {
+                assert!(!output.shapes.iter().any(|shape| {
+                    matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == gone)
+                }));
+            }
+            let mut scopes: Vec<_> = output
                 .shapes
                 .iter()
                 .filter_map(|shape| match &shape.shape {
@@ -10934,8 +10930,9 @@ pub(crate) mod tests {
                     _ => None,
                 })
                 .collect();
+            scopes.sort_by(|a, b| a.x.total_cmp(&b.x));
             output.drop_without_applying_deltas();
-            (rects, snap, scopes)
+            (rects, scopes)
         };
         let click = |pos| {
             vec![
@@ -10954,7 +10951,7 @@ pub(crate) mod tests {
                 },
             ]
         };
-        let (rects, snap, scopes) = draw(&mut app, vec![]);
+        let (rects, scopes) = draw(&mut app, vec![]);
         assert_eq!(rects.len(), 35);
         assert_eq!(scopes.len(), 2);
         draw(&mut app, click(scopes[1]));
@@ -10968,9 +10965,6 @@ pub(crate) mod tests {
             app.selection.filter().off_classes(),
             vec![SelectionClass::Parts, SelectionClass::Grids]
         );
-        assert!(app.selection.snapping_enabled);
-        draw(&mut app, click(snap.unwrap()));
-        assert!(!app.selection.snapping_enabled);
         draw(&mut app, click(rects[20].center()));
         assert!(!app.selection.snap_on(SnapKind::GridIntersection));
         assert!(app.selection.snap_on(SnapKind::Intersection));
@@ -10996,7 +10990,6 @@ pub(crate) mod tests {
         draw(&mut app, click(rects[33].center())); // reference master
         draw(&mut app, click(rects[34].center())); // physical master
         assert!(!app.selection.snap_reference && !app.selection.snap_geometry);
-        draw(&mut app, click(snap.unwrap())); // global snap back on
         // Only the waiting construction kinds remain, and no construction object reaches the
         // window's snap context.
         assert!(app.selection.snap_kinds().iter().all(|kind| matches!(
@@ -11277,7 +11270,12 @@ pub(crate) mod tests {
         app.grid_scene.grids[0].form.name = "External change".into();
         app.sync_grid_selection();
         let stale = draw(&mut app, Vec::new());
-        assert!(stale.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.job.text.contains("changed while you were editing"))));
+        // The status bar takes it from here: the panel itself shows no message.
+        assert!(
+            app.panel_problem
+                .as_deref()
+                .is_some_and(|text| text.contains("changed while you were editing"))
+        );
         draw(&mut app, click(position(&stale, "Apply changes")));
         assert!(app.grid_job.is_none());
         assert_eq!(app.grid_form.name, "My draft");
@@ -14539,12 +14537,10 @@ mod navigation_tests {
 
     /// What the status strips drew in one frame, composed like `strip_buttons_at_size` but
     /// with input: the square switch buttons in paint order (the 20 entity filters, then the
-    /// snap switches the strip shows), every other rect of the band, and the frame of the Snap
-    /// toggle (the smallest band rect around its text; the toggle is on by default).
+    /// snap switches the strip shows) and every other rect of the band.
     struct Strips {
         buttons: Vec<egui::Rect>,
         others: Vec<egui::Rect>,
-        snap_toggle: Option<egui::Rect>,
     }
 
     fn strips_at(
@@ -14576,7 +14572,6 @@ mod navigation_tests {
         let band_top = size[1] - 60.0;
         let mut buttons = Vec::new();
         let mut others = Vec::new();
-        let mut snap_text = None;
         for clipped in &output.shapes {
             match &clipped.shape {
                 egui::Shape::Rect(rect) if rect.rect.top() >= band_top => {
@@ -14587,34 +14582,18 @@ mod navigation_tests {
                         others.push(r);
                     }
                 }
-                egui::Shape::Text(text)
-                    if text.pos.y >= band_top && text.galley.text() == "Snap" =>
-                {
-                    snap_text = Some(egui::Rect::from_min_size(text.pos, text.galley.size()));
-                }
                 _ => {}
             }
         }
         output.drop_without_applying_deltas();
-        let snap_toggle = snap_text.and_then(|text| {
-            others
-                .iter()
-                .copied()
-                .filter(|r| r.contains_rect(text))
-                .min_by(|a, b| a.area().total_cmp(&b.area()))
-        });
-        Strips {
-            buttons,
-            others,
-            snap_toggle,
-        }
+        Strips { buttons, others }
     }
 
     #[test]
     fn the_status_row_stays_below_the_switch_row_at_every_width() {
         // The 584 recheck: the scrolling snap strip reserved the space above its switches
-        // rather than where they hang, so the status row (selection, Details, Snap) climbed
-        // 4 px at every width and the Snap toggle painted over the snap switches. The rows
+        // rather than where they hang, so the status row climbed 4 px at every width and
+        // painted over the snap switches. The rows
         // keep their item spacing apart, at a wide window exactly as before the scroll.
         let Some(mut app) = headless() else { return };
         let ctx = egui::Context::default();
@@ -14637,9 +14616,6 @@ mod navigation_tests {
                 .iter()
                 .map(|rect| rect.bottom())
                 .fold(f32::NEG_INFINITY, f32::max);
-            let toggle = strips
-                .snap_toggle
-                .unwrap_or_else(|| panic!("the Snap toggle at {size:?}: {:?}", strips.others));
             let scopes: Vec<_> = strips
                 .others
                 .iter()
@@ -14649,12 +14625,8 @@ mod navigation_tests {
             assert!(
                 scopes
                     .iter()
-                    .all(|r| r.top() >= switches_bottom && r.bottom() <= size[1])
-            );
-            assert!(
-                toggle.top() - switches_bottom >= 2.0,
-                "at {size:?} the Snap toggle starts at {} but the switches reach {switches_bottom}",
-                toggle.top()
+                    .all(|r| r.top() - switches_bottom >= 2.0 && r.bottom() <= size[1]),
+                "at {size:?} the status row {scopes:?} is under switches that reach {switches_bottom}"
             );
         }
     }

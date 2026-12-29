@@ -90,7 +90,7 @@ impl Panel {
 }
 
 impl Panel {
-    fn busy(&self) -> bool {
+    pub(super) fn busy(&self) -> bool {
         self.list_job.is_some() || self.commit_job.is_some()
     }
 
@@ -357,9 +357,6 @@ impl App {
             if ui.button("Refresh").clicked() && !self.other_command_running() {
                 self.annotation_load();
             }
-            if self.annotation.busy() {
-                ui.spinner();
-            }
         });
         // The rows are copied so a delete can borrow the window mutably inside the loop.
         match self.annotation.rows.clone() {
@@ -394,7 +391,7 @@ impl App {
                 }
             }
             Err(error) => {
-                ui.colored_label(palette.error, error.clone());
+                self.panel_problem = Some(error.clone());
             }
         }
     }

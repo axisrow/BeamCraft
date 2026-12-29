@@ -100,7 +100,7 @@ impl Detail {
                 "Chamfer an edge of a plate, beam or column between two points on it"
             }
             Self::ChamferEnd => {
-                "Chamfer the corner of a beam or column end: click a side face near the end"
+                "Chamfer an edge of a plate or of a member's end: click a face near the edge"
             }
             Self::CutPolygon => {
                 "Cut a polygon out of one or more parts, seen along the view; it may cross a \
@@ -247,8 +247,10 @@ pub(crate) struct Panel {
     pub(crate) keep: String,
     /// `--new-name` for `split-part`.
     pub(crate) split_name: String,
-    /// The end chamfer's two legs in mm: along the part, and into the end face.
+    /// The end chamfer: its length on the clicked face in mm, and its angle to it in degrees.
     pub(crate) chamfer: [String; 2],
+    /// The part just chamfered and how many cuts it had: the new cut is selected once it shows.
+    pub(crate) chamfered: Option<(ElementId, usize)>,
     /// The next edge chamfer.
     pub(crate) edge: EdgeForm,
     /// Points picked so far for a line cut, world millimetres.
@@ -287,7 +289,8 @@ impl Panel {
             normal: ["0".into(), "0".into(), "1".into()],
             keep: "positive".into(),
             split_name: "Split part".into(),
-            chamfer: ["20".into(), "20".into()],
+            chamfer: ["20".into(), "45".into()],
+            chamfered: None,
             edge: EdgeForm::default(),
             line: Vec::new(),
             line_axis: [0.0, 0.0, 1.0],
@@ -596,26 +599,21 @@ impl LineTool {
     }
 }
 
-/// The plane of an end chamfer: a part whose vertices are `vertices` (world), clicked at
-/// `point` on a side face with outward unit `normal`. The part's axis is its longest extent
-/// across the normal; the end is the one nearer the click. The chamfer plane runs along the
-/// edge where that side face meets the end, through the points `along` back from the end on
-/// the side face and `into` in from the side face on the end, and keeps the part's body.
-pub(crate) fn end_chamfer_plane(
-    vertices: &[[f64; 3]],
-    point: [f64; 3],
-    normal: [f64; 3],
-    along: f64,
-    into: f64,
-) -> Result<CuttingPlane, &'static str> {
-    let unit = |v: [f64; 3]| {
-        let length = dot(v, v).sqrt();
-        (length.is_finite() && length > 1e-12).then(|| v.map(|x| x / length))
-    };
-    let n = unit(normal).ok_or("Click a side face of the part near its end.")?;
-    if vertices.len() < 4 {
-        return Err("The part's geometry is not loaded yet.");
-    }
+/// An end chamfer about to be made: its plane, and the face it cuts, for the preview.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct EndChamfer {
+    pub(crate) plane: CuttingPlane,
+    pub(crate) face: [[f64; 3]; 4],
+}
+
+fn unit(v: [f64; 3]) -> Option<[f64; 3]> {
+    let length = dot(v, v).sqrt();
+    (length.is_finite() && length > 1e-12).then(|| v.map(|x| x / length))
+}
+
+/// The direction of the longest extent of a member, by power iteration on the spread of its
+/// vertices.
+fn longest_axis(vertices: &[[f64; 3]]) -> Option<[f64; 3]> {
     let count = vertices.len() as f64;
     let centre: [f64; 3] = std::array::from_fn(|k| {
         vertices
@@ -624,9 +622,8 @@ pub(crate) fn end_chamfer_plane(
             .sum::<f64>()
             / count
     });
-    // The longest extent of the part, by power iteration on the spread of its vertices,
-    // started from the box diagonal so no axis is favoured.
-    let mut axis = unit([0.577, 0.578, 0.579]).ok_or("The chamfer is degenerate.")?;
+    // Started from the box diagonal so no axis is favoured.
+    let mut axis = unit([0.577, 0.578, 0.579])?;
     for _ in 0..64 {
         let mut next = [0.0; 3];
         for v in vertices {
@@ -636,37 +633,58 @@ pub(crate) fn end_chamfer_plane(
                 *slot += r * weight;
             }
         }
-        match unit(next) {
-            Some(better) => axis = better,
-            None => break,
-        }
+        axis = unit(next)?;
     }
-    if dot(sub(point, centre), axis) < 0.0 {
-        axis = axis.map(|x| -x);
-    }
-    if dot(n, axis).abs() > 0.3 {
-        return Err("Click a side face near the end, not the end face itself.");
-    }
-    let reach = vertices
-        .iter()
-        .map(|v| dot(*v, axis))
-        .fold(f64::NEG_INFINITY, f64::max);
-    // The edge point level with the click, on the end plane.
-    let back = reach - dot(point, axis);
+    Some(axis)
+}
+
+/// The chamfer of the edge nearest to `point` among the `edges` of the clicked face, whose
+/// outward normal is `normal`. The plane runs along that edge, `length` back from it on the
+/// clicked face and at `angle` radians to that face. Of a member with this `axis` only the edges
+/// of its ends count; a plate has none, and any of its edges is taken.
+pub(crate) fn end_chamfer(
+    edges: &[[[f64; 3]; 2]],
+    point: [f64; 3],
+    normal: [f64; 3],
+    axis: Option<[f64; 3]>,
+    length: f64,
+    angle: f64,
+) -> Result<EndChamfer, &'static str> {
+    const NO_EDGE: &str = "Point at a flat face near the edge to chamfer.";
     let step =
         |p: [f64; 3], d: [f64; 3], t: f64| [p[0] + d[0] * t, p[1] + d[1] * t, p[2] + d[2] * t];
-    let edge = step(point, axis, back);
-    let on_side = step(edge, axis, -along);
-    let on_end = step(edge, n, -into);
-    let run = cross(n, axis);
-    let mut chamfer = unit(cross(sub(on_end, on_side), run)).ok_or("The chamfer is degenerate.")?;
-    if dot(chamfer, sub(edge, on_side)) < 0.0 {
-        chamfer = chamfer.map(|x| -x);
+    let n = unit(normal).ok_or(NO_EDGE)?;
+    let mut nearest: Option<(f64, [f64; 3], [[f64; 3]; 2])> = None;
+    for &[a, b] in edges {
+        let run = sub(b, a);
+        let Some(along) = unit(run) else { continue };
+        let on_face = [a, b].iter().all(|p| dot(sub(*p, point), n).abs() < 0.5);
+        if !on_face || axis.is_some_and(|axis| dot(axis, along).abs() > 0.8) {
+            continue;
+        }
+        let from_a = dot(sub(point, a), along).clamp(0.0, dot(run, run).sqrt());
+        let gap = sub(step(a, along, from_a), point);
+        let distance = dot(gap, gap).sqrt();
+        if nearest.is_none_or(|(best, ..)| distance < best) {
+            nearest = Some((distance, along, [a, b]));
+        }
     }
-    Ok(CuttingPlane {
-        point_mm: on_side,
-        normal: chamfer,
-        keep: KeepSide::Negative,
+    let (_, along, [start, end]) = nearest.ok_or(NO_EDGE)?;
+    // Across the face to the edge.
+    let to_edge = sub(start, point);
+    let outward = unit(step(to_edge, along, -dot(to_edge, along))).ok_or(NO_EDGE)?;
+    let depth = length * angle.tan();
+    let plane_normal =
+        unit(step(outward.map(|x| x * angle.sin()), n, angle.cos())).ok_or(NO_EDGE)?;
+    let on_face = |p| step(p, outward, -length);
+    let below = |p| step(p, n, -depth);
+    Ok(EndChamfer {
+        plane: CuttingPlane {
+            point_mm: on_face(start),
+            normal: plane_normal,
+            keep: KeepSide::Negative,
+        },
+        face: [on_face(start), on_face(end), below(end), below(start)],
     })
 }
 
@@ -985,16 +1003,12 @@ impl App {
         });
     }
 
-    /// The first click picks the part to trim, the second the plate. Only what the active view
-    /// shows can be picked, and the selection switches apply, as they do to selection.
-    pub(crate) fn fit_click(&mut self, ray: Ray) {
-        if self.other_command_running() || self.fit.busy() {
-            return;
-        }
+    /// The part a click along `ray` takes for the armed tool and where it meets it.
+    pub(crate) fn part_under(&self, ray: Ray) -> Result<Option<(String, [f64; 3])>, ToolError> {
         let Some(loaded) = &self.loaded else {
-            return;
+            return Ok(None);
         };
-        let picked = match self.views.active_view() {
+        match self.views.active_view() {
             _ if let Some(offered) = self.offered_part(ray) => Ok(Some(offered)),
             Some(view) => beamcraft_engine::views::pick_visible(
                 &loaded.snapshot,
@@ -1007,7 +1021,16 @@ impl App {
             .map(|hit| hit.map(|part| (part.element_id.to_string(), part.point_world_mm)))
             .map_err(|e| ToolError::local("PICK_REFUSED", e.to_string())),
             None => pick_point_in(&loaded.snapshot, &ray).map(|opt| opt.map(|(pt, id)| (id, pt))),
-        };
+        }
+    }
+
+    /// The first click picks the part to trim, the second the plate. Only what the active view
+    /// shows can be picked, and the selection switches apply, as they do to selection.
+    pub(crate) fn fit_click(&mut self, ray: Ray) {
+        if self.other_command_running() || self.fit.busy() {
+            return;
+        }
+        let picked = self.part_under(ray);
         if self.line_tool().is_some() {
             if self.fit.parts_done {
                 self.line_click(ray);
@@ -1075,46 +1098,43 @@ impl App {
         }
     }
 
-    /// Chamfers the end of part `id` at the edge nearest the side-face point under `ray`.
+    /// The end chamfer a click along `ray` makes, on the part it meets.
+    pub(crate) fn chamfer_at(&self, id: &str, ray: Ray) -> Result<EndChamfer, String> {
+        let [length, angle] = &self.fit.chamfer;
+        let length = positive_num("Length", length)?;
+        let angle = positive_num("Angle", angle)?;
+        if angle >= 90.0 {
+            return Err("Angle: enter less than 90 degrees.".into());
+        }
+        let (point, normal) = self
+            .face_plane(ray)
+            .ok_or("Point at a flat face near the edge to chamfer.")?;
+        let not_loaded = "The part's geometry is not loaded yet.";
+        let snapshot = &self.loaded.as_ref().ok_or(not_loaded)?.snapshot;
+        let element = ElementId::parse(id)
+            .ok()
+            .and_then(|id| snapshot.element(&id))
+            .ok_or(not_loaded)?;
+        let axis = match element.kind {
+            beamcraft_engine::ElementKind::Plate => None,
+            _ => longest_axis(&self.world_vertices(id).ok_or(not_loaded)?),
+        };
+        let edges = super::work_area::selection_edges(snapshot, id);
+        end_chamfer(&edges, point, normal, axis, length, angle.to_radians()).map_err(str::to_owned)
+    }
+
+    /// Chamfers part `id` at the edge nearest the face point under `ray`.
     fn chamfer_click(&mut self, id: &str, ray: Ray) {
-        let legs: Option<Vec<f64>> = self
-            .fit
-            .chamfer
-            .iter()
-            .map(|text| {
-                text.trim()
-                    .parse::<f64>()
-                    .ok()
-                    .filter(|v| v.is_finite() && *v > 0.0)
-            })
-            .collect();
-        let Some([along, into]) = legs
-            .as_deref()
-            .map(|l| [l.first().copied(), l.get(1).copied()])
-        else {
-            self.fit.note = Some(Err("Chamfer: enter two lengths above zero.".into()));
-            return;
-        };
-        let (Some(along), Some(into)) = (along, into) else {
-            self.fit.note = Some(Err("Chamfer: enter two lengths above zero.".into()));
-            return;
-        };
-        let Some((point, normal)) = self.face_plane(ray) else {
-            self.fit.note = Some(Err("Click a side face of the part near its end.".into()));
-            return;
-        };
-        let Some(vertices) = self.world_vertices(id) else {
-            self.fit.note = Some(Err("The part's geometry is not loaded yet.".into()));
-            return;
-        };
-        let prepared = end_chamfer_plane(&vertices, point, normal, along, into)
-            .map_err(str::to_owned)
-            .and_then(|plane| {
-                ElementId::parse(id)
-                    .map(|target| (target, FabricationEdit::CutPlane(plane)))
-                    .map_err(|error| error.to_string())
-            });
+        let prepared = self.chamfer_at(id, ray).and_then(|chamfer| {
+            ElementId::parse(id)
+                .map(|target| (target, FabricationEdit::CutPlane(chamfer.plane)))
+                .map_err(|error| error.to_string())
+        });
         self.fit.part = Some(id.to_owned());
+        self.fit.chamfered = prepared
+            .as_ref()
+            .ok()
+            .map(|(part, _)| (*part, self.cuts_of(*part)));
         self.run_fit_job(prepared, "End chamfered.");
     }
 
@@ -1540,6 +1560,10 @@ impl App {
                 }
                 self.fit.note = Some(Ok(msg));
                 self.reload();
+                // The next change of a cut starts from what this one stored.
+                if self.bench == super::workbench::Bench::Select {
+                    self.refresh_selection();
+                }
                 // A many-part batch is one undo step while nothing else changes the model.
                 let made = self
                     .fit
@@ -1552,8 +1576,12 @@ impl App {
                 });
             }
             Err(error) => {
+                self.fit.chamfered = None;
                 if error.code == "OUTCOME_UNKNOWN" {
                     self.reload();
+                }
+                if self.bench == super::workbench::Bench::Select {
+                    self.props_note = Some(Err(error.to_string()));
                 }
                 self.fit.note = Some(Err(error.to_string()));
             }
@@ -1653,8 +1681,7 @@ impl App {
                 "Click the part the end fits to; the nearer end is trimmed flush with its face."
             }
             (Bench::Cut, CutMode::Chamfer) => {
-                "Click a side face of a beam or column near its end: the corner at that edge is \
-                 chamfered."
+                "Point at a face near an edge: the red face shows the cut. Click to make it."
             }
             (Bench::Cut, CutMode::Combine) if first => "Click the main part.",
             (Bench::Cut, CutMode::Combine) => "Click the part to merge into it.",
@@ -1814,9 +1841,9 @@ impl App {
             }
             Detail::ChamferEnd => {
                 kit::section(ui, "chamfer-end", "Chamfer", true, |ui| {
-                    let [along, into] = &mut self.fit.chamfer;
-                    super::field(ui, "Along the part, mm", along);
-                    super::field(ui, "Into the end, mm", into);
+                    let [length, angle] = &mut self.fit.chamfer;
+                    super::field(ui, "Length, mm", length);
+                    super::field(ui, "Angle, °", angle);
                 });
                 return;
             }
@@ -2095,36 +2122,45 @@ mod tests {
     }
 
     #[test]
-    fn an_end_chamfer_cuts_the_clicked_edge_by_its_two_legs() {
-        // A box beam along X, 0..1000, 100 wide (Y) and 200 high (Z).
-        let mut vertices = Vec::new();
-        for x in [0.0, 1000.0] {
-            for y in [-50.0, 50.0] {
-                for z in [-100.0, 100.0] {
-                    vertices.push([x, y, z]);
-                }
-            }
+    fn an_end_chamfer_cuts_the_edge_nearest_the_click() {
+        // The top face of a square plate, 0..500, whose longest extent names no direction, and
+        // an edge below it.
+        let corners = [
+            [0.0, 0.0, 10.0],
+            [500.0, 0.0, 10.0],
+            [500.0, 500.0, 10.0],
+            [0.0, 500.0, 10.0],
+        ];
+        let mut edges: Vec<[[f64; 3]; 2]> =
+            (0..4).map(|i| [corners[i], corners[(i + 1) % 4]]).collect();
+        edges.push([[490.0, 0.0, 0.0], [490.0, 500.0, 0.0]]);
+        let up = [0.0, 0.0, 1.0];
+        let angle = 30f64.to_radians();
+        let made = end_chamfer(&edges, [480.0, 200.0, 10.0], up, None, 20.0, angle).unwrap();
+        let side = |p: [f64; 3]| dot(sub(p, made.plane.point_mm), made.plane.normal);
+        let depth = 20.0 * angle.tan();
+        for y in [0.0, 500.0] {
+            assert!(side([480.0, y, 10.0]).abs() < 1e-9);
+            assert!(side([500.0, y, 10.0 - depth]).abs() < 1e-9);
         }
-        let plane = end_chamfer_plane(&vertices, [990.0, 10.0, 100.0], [0.0, 0.0, 1.0], 20.0, 30.0)
-            .unwrap();
-        let side = |p: [f64; 3]| dot(sub(p, plane.point_mm), plane.normal);
-        assert!(side([980.0, 0.0, 100.0]).abs() < 1e-9);
-        assert!(side([1000.0, 0.0, 70.0]).abs() < 1e-9);
-        // The corner goes, the body stays.
-        assert!(side([1000.0, 0.0, 100.0]) > 0.0);
-        assert!(side([500.0, 0.0, 0.0]) < 0.0);
-        assert_eq!(plane.keep, KeepSide::Negative);
-        // The start end, clicked on the -Y side face.
-        let start =
-            end_chamfer_plane(&vertices, [5.0, -50.0, 0.0], [0.0, -1.0, 0.0], 20.0, 30.0).unwrap();
-        let side = |p: [f64; 3]| dot(sub(p, start.point_mm), start.normal);
-        assert!(side([0.0, -50.0, 0.0]) > 0.0);
-        assert!(side([20.0, -50.0, 0.0]).abs() < 1e-9);
-        assert!(side([0.0, -20.0, 0.0]).abs() < 1e-9);
-        // The end face itself names no edge.
-        assert!(
-            end_chamfer_plane(&vertices, [1000.0, 0.0, 0.0], [1.0, 0.0, 0.0], 20.0, 30.0).is_err()
-        );
+        assert!(made.face.iter().all(|p| side(*p).abs() < 1e-9));
+        // The edge goes, the body stays.
+        assert!(side([500.0, 250.0, 10.0]) > 0.0);
+        assert!(side([250.0, 250.0, 5.0]) < 0.0);
+        assert_eq!(made.plane.keep, KeepSide::Negative);
+        // Of a member along X only the edges of the ends count.
+        let end = end_chamfer(
+            &edges,
+            [450.0, 499.0, 10.0],
+            up,
+            Some([1.0, 0.0, 0.0]),
+            20.0,
+            angle,
+        )
+        .unwrap();
+        assert!(end.plane.normal[0] > 0.0 && end.plane.normal[1].abs() < 1e-9);
+        assert!(end_chamfer(&[], [0.0; 3], up, None, 20.0, angle).is_err());
+        assert!(longest_axis(&corners).is_some());
     }
 
     #[test]

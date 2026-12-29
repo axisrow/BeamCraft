@@ -121,7 +121,7 @@ cargo run --locked -p beamcraft-ui -- --workspace "$ROOTX/draft" --published "$R
 ```
 
 Record the environment first: OS and version, the GPU/backend line of the `Details` window
-(bottom bar → `Details`), the commit and the date. Keep `Details` open — its `Revision …` and
+(ribbon → Workspace → `Details`), the commit and the date. Keep `Details` open — its `Revision …` and
 `Elements:` lines are the "model unchanged" evidence of every cell. The draft the cells open
 holds ten parts: the seven of the numbered frame (two members named `column`, the beam
 trimmed to 950 mm, `Split column`, two `Base plate` plates, one copied part) plus the three

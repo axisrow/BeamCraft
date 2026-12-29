@@ -6,7 +6,9 @@
 //! commands; exit 0 success, 2 rejection, 3 backend unavailable, 4 outcome unknown).
 
 use crate::report::report_with;
-use beamcraft_commands::array::{ArraySelectionRequest, array_ids, array_selection};
+use beamcraft_commands::array::{
+    ArraySelectionRequest, array_distances, array_ids, array_selection,
+};
 use beamcraft_commands::bend::{
     BendRequest, CutByPassRequest, bend_plate_record, cut_by_pass_record,
 };
@@ -40,6 +42,7 @@ use beamcraft_commands::plate::{
     AcceptedBinding, CreateRequest, Created, Inspection, QuantityReport, accepted_binding, inspect,
 };
 use beamcraft_commands::plate_draft::{CreatedDraft, create_plate_draft};
+use beamcraft_commands::transform::{SelectionTransform, TransformSelection, transform_selection};
 use beamcraft_commands::workspace::{
     CreateWorkspace, WorkspaceStatus, create_workspace, publish_workspace,
     status as workspace_status,
@@ -500,6 +503,11 @@ const COPY_OPTIONS: &[&str] = &[
     "--offset",
     "--copy-from",
     "--copy-to",
+    "--rotate-about",
+    "--rotate-axis",
+    "--rotate-angle",
+    "--mirror-point",
+    "--mirror-normal",
     "--new-id",
     "--op-id",
     "--revision-id",
@@ -508,13 +516,41 @@ const COPY_OPTIONS: &[&str] = &[
     "--workspace-id",
 ];
 
-const ARRAY_OPTIONS: &[&str] = &[
+const TRANSFORM_OPTIONS: &[&str] = &[
+    "--store",
+    "--id",
+    "--move-from",
+    "--move-to",
+    "--rotate-about",
+    "--rotate-axis",
+    "--rotate-angle",
+    "--mirror-point",
+    "--mirror-normal",
+    "--op-id",
+    "--revision-id",
+    "--actor-id",
+    "--project-id",
+    "--workspace-id",
+];
+
+const ARRAY_LINEAR_OPTIONS: &[&str] = &[
+    "--store",
+    "--id",
+    "--name",
+    "--direction",
+    "--distances",
+    "--op-id",
+    "--revision-id",
+    "--actor-id",
+    "--project-id",
+    "--workspace-id",
+];
+
+const ARRAY_POLAR_OPTIONS: &[&str] = &[
     "--store",
     "--id",
     "--name",
     "--count",
-    "--direction",
-    "--spacing",
     "--point",
     "--axis",
     "--angle",
@@ -579,7 +615,9 @@ fn run(args: &[OsString], candidates: &mut Vec<Json>) -> Run<Json> {
         "set-plate-corner" => SET_CORNER_OPTIONS,
         "delete-element" => DELETE_OPTIONS,
         "copy-element" | "copy-instance" => COPY_OPTIONS,
-        "array-linear" | "array-polar" => ARRAY_OPTIONS,
+        "transform-elements" => TRANSFORM_OPTIONS,
+        "array-linear" => ARRAY_LINEAR_OPTIONS,
+        "array-polar" => ARRAY_POLAR_OPTIONS,
         "cut-by-plane" | "update-cut" => CUT_OPTIONS,
         "cut-by-line" => A13_LINE_OPTIONS_ALL,
         "cut-by-polygon" => A13_POLYGON_OPTIONS_ALL,
@@ -668,6 +706,7 @@ fn run(args: &[OsString], candidates: &mut Vec<Json>) -> Run<Json> {
         "delete-element" => delete_command(&store, &options),
         "copy-element" => copy_command(&store, &options, false),
         "copy-instance" => copy_command(&store, &options, true),
+        "transform-elements" => transform_command(&store, &options),
         "array-linear" => array_command(&store, &options, false),
         "array-polar" => array_command(&store, &options, true),
         "cut-by-plane" => cut_command(&store, &options, false, false),
@@ -1524,34 +1563,7 @@ fn update_command(
     let move_mm = move_from
         .zip(move_to)
         .map(|(from, to)| translation_between(from, to));
-    let rotate = match (
-        given("--rotate-about"),
-        given("--rotate-axis"),
-        given("--rotate-angle"),
-    ) {
-        (None, None, None) => None,
-        (about, axis, angle) => {
-            let (about, axis, angle) = (
-                about.ok_or_else(|| invalid("--rotate-about is required"))?,
-                axis.ok_or_else(|| invalid("--rotate-axis is required"))?,
-                angle.ok_or_else(|| invalid("--rotate-angle is required"))?,
-            );
-            Some(ElementRotate {
-                pivot_mm: translation(about)?,
-                axis: translation(axis)?,
-                angle_rad: angle
-                    .parse::<f64>()
-                    .map_err(|_| invalid("a number is malformed"))?,
-            })
-        }
-    };
-    let mirror = match (given("--mirror-point"), given("--mirror-normal")) {
-        (None, None) => None,
-        (point, normal) => Some(ElementMirror {
-            point_mm: translation(point.ok_or_else(|| invalid("--mirror-point is required"))?)?,
-            normal: translation(normal.ok_or_else(|| invalid("--mirror-normal is required"))?)?,
-        }),
-    };
+    let (rotate, mirror) = turns(options)?;
     if rotate.is_some() || mirror.is_some() || move_mm.is_some() {
         if given("--orientation-xyzw").is_some() {
             return Err(invalid(
@@ -2930,6 +2942,18 @@ fn copy_command(
     } else {
         given("--offset").map_or(Ok([0.0; 3]), translation)?
     };
+    let displaced = copy_from.is_some() || given("--offset").is_some();
+    let transform = match turns(options)? {
+        (None, None) => SelectionTransform::Move(offset_mm),
+        _ if instance => {
+            return Err(invalid(
+                "an instance copy is displaced, not turned or mirrored",
+            ));
+        }
+        (Some(rotate), None) if !displaced => SelectionTransform::Rotate(rotate),
+        (None, Some(mirror)) if !displaced => SelectionTransform::Mirror(mirror),
+        _ => return Err(invalid("give one of an offset, a rotation or a mirror")),
+    };
     if instance {
         let source_id = *source_ids
             .first()
@@ -3011,7 +3035,7 @@ fn copy_command(
             source_ids: source_ids.clone(),
             new_ids,
             name: given("--name").map(str::to_owned),
-            offset_mm,
+            transform,
         },
         &mut NoFault,
     )?;
@@ -3267,8 +3291,103 @@ fn lofted_inspect(store: &RevisionStore) -> Run<Json> {
     ]))
 }
 
-/// The engine's `ArrayElements` (T03) through the real adapter: `--count` independent copies at
-/// the stepped placements, all authored in one revision so one undo step takes them back.
+/// The relative rotation and mirror a command line names, for one part or a selection.
+fn turns(options: &BTreeMap<&str, &str>) -> Run<(Option<ElementRotate>, Option<ElementMirror>)> {
+    let given = |key: &str| options.get(key).copied();
+    let rotate = match (
+        given("--rotate-about"),
+        given("--rotate-axis"),
+        given("--rotate-angle"),
+    ) {
+        (None, None, None) => None,
+        (about, axis, angle) => {
+            let (about, axis, angle) = (
+                about.ok_or_else(|| invalid("--rotate-about is required"))?,
+                axis.ok_or_else(|| invalid("--rotate-axis is required"))?,
+                angle.ok_or_else(|| invalid("--rotate-angle is required"))?,
+            );
+            Some(ElementRotate {
+                pivot_mm: translation(about)?,
+                axis: translation(axis)?,
+                angle_rad: angle
+                    .parse::<f64>()
+                    .map_err(|_| invalid("a number is malformed"))?,
+            })
+        }
+    };
+    let mirror = match (given("--mirror-point"), given("--mirror-normal")) {
+        (None, None) => None,
+        (point, normal) => Some(ElementMirror {
+            point_mm: translation(point.ok_or_else(|| invalid("--mirror-point is required"))?)?,
+            normal: translation(normal.ok_or_else(|| invalid("--mirror-normal is required"))?)?,
+        }),
+    };
+    Ok((rotate, mirror))
+}
+
+/// `transform-elements` (T03): several parts moved, turned or mirrored together, with the bolt
+/// groups between them, as one revision.
+fn transform_command(store: &RevisionStore, options: &BTreeMap<&str, &str>) -> Run<Json> {
+    let mut source = IdSource::system();
+    let mut fresh = || {
+        source.next_id().map_err(|_| Refusal {
+            rule_id: None,
+            code: ErrorCode::BackendUnavailable,
+            message: "no identity could be generated",
+        })
+    };
+    let given = |key: &str| options.get(key).copied();
+    let ids = given("--id")
+        .ok_or_else(|| invalid("--id is required"))?
+        .split(',')
+        .map(|item| ElementId::parse(item.trim()).map_err(id_error))
+        .collect::<Run<Vec<_>>>()?;
+    let context = crate::command_context::parse(options, &mut fresh)?;
+    let step = match (given("--move-from"), given("--move-to")) {
+        (None, None) => None,
+        (Some(from), Some(to)) => Some(translation_between(translation(from)?, translation(to)?)),
+        _ => return Err(invalid("--move-from and --move-to are given together")),
+    };
+    let transform = match (step, turns(options)?) {
+        (Some(offset), (None, None)) => SelectionTransform::Move(offset),
+        (None, (Some(rotate), None)) => SelectionTransform::Rotate(rotate),
+        (None, (None, Some(mirror))) => SelectionTransform::Mirror(mirror),
+        _ => {
+            return Err(invalid(
+                "give exactly one of a move, a rotation or a mirror",
+            ));
+        }
+    };
+    let op_id = context.op_id;
+    let done = transform_selection(
+        store,
+        &TransformSelection {
+            context,
+            ids,
+            transform,
+        },
+        &mut NoFault,
+    )?;
+    let list =
+        |ids: &[ElementId]| Json::Array(ids.iter().map(|id| Json::text(id.to_string())).collect());
+    Ok(Json::object([
+        (
+            "outcome",
+            Json::text(if done.replayed {
+                "elements_transform_replayed"
+            } else {
+                "elements_transformed"
+            }),
+        ),
+        ("op_id", Json::text(op_id.to_string())),
+        ("parts", list(&done.parts)),
+        ("bolt_groups", list(&done.bolt_groups)),
+        ("revision", revision_json(&done.revision)),
+    ]))
+}
+
+/// The engine's `ArrayElements` (T03) through the real adapter: independent copies at the
+/// stepped placements, one per distance (linear) or `--count` of them (polar), all authored in one revision so one undo step takes them back.
 /// `array-linear` takes several sources (`--id UUID,UUID`, #854): every source is arrayed by the
 /// same step and the whole group is one revision; `array-polar` keeps one source.
 fn array_command(store: &RevisionStore, options: &BTreeMap<&str, &str>, polar: bool) -> Run<Json> {
@@ -3293,13 +3412,23 @@ fn array_command(store: &RevisionStore, options: &BTreeMap<&str, &str>, polar: b
     // A source named twice is arrayed once, as a selection copy copies it once.
     let mut named = BTreeSet::new();
     source_ids.retain(|id| named.insert(*id));
-    let count: usize = given("--count")
-        .ok_or_else(|| invalid("--count is required"))?
-        .parse()
-        .map_err(|_| invalid("count is not a whole number"))?;
-    if count == 0 {
-        return Err(invalid("count must be at least one"));
-    }
+    let distances_mm = if polar {
+        Vec::new()
+    } else {
+        array_distances(given("--distances").ok_or_else(|| invalid("--distances is required"))?)?
+    };
+    let count = if polar {
+        let count: usize = given("--count")
+            .ok_or_else(|| invalid("--count is required"))?
+            .parse()
+            .map_err(|_| invalid("count is not a whole number"))?;
+        if count == 0 {
+            return Err(invalid("count must be at least one"));
+        }
+        count
+    } else {
+        distances_mm.len()
+    };
     // One array per source. A single source keeps its identity slots, so a retry of an array
     // committed before a group could be named rebuilds the same copies; a group numbers its
     // copies by source and index.
@@ -3328,7 +3457,7 @@ fn array_command(store: &RevisionStore, options: &BTreeMap<&str, &str>, polar: b
             direction: translation(
                 given("--direction").ok_or_else(|| invalid("--direction is required"))?,
             )?,
-            spacing_mm: float(options, "--spacing")?,
+            distances_mm,
         }
     };
     let arrayed = array_selection(

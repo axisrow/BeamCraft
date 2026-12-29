@@ -496,6 +496,8 @@ pub struct Editor {
     pub move_to: [String; 3],
     /// `--offset` of a copy.
     pub copy_offset: [String; 3],
+    /// The work plane whose axes the copy offset follows.
+    pub work_plane: beamcraft_engine::work_plane::WorkPlane,
     /// Copy as a linked instance of the shared definition.
     pub copy_instance: bool,
     /// The author recorded as `--actor-id` of a move, copy or delete, when the window has one.
@@ -513,6 +515,7 @@ impl Default for Editor {
             action: EditKind::Move,
             move_to: Default::default(),
             copy_offset: Default::default(),
+            work_plane: Default::default(),
             copy_instance: false,
             actor: None,
             staged: None,
@@ -884,7 +887,8 @@ impl Editor {
             EditKind::Copy => self.copy(
                 self.selected_id()?,
                 target,
-                point("Offset", &self.copy_offset)?,
+                self.work_plane
+                    .vector_to_world(point("Offset", &self.copy_offset)?),
             ),
             EditKind::Delete => Edit::Delete(DeleteElement {
                 store: target.store.to_owned(),

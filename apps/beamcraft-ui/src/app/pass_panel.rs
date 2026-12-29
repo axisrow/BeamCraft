@@ -343,7 +343,6 @@ impl App {
     /// The inspector panel of the directional pass bench (`Bench::Pass`).
     pub(crate) fn pass_panel(&mut self, ui: &mut egui::Ui) {
         use crate::kit;
-        let palette = crate::theme::Palette::current(ui);
         ui.set_max_width(ui.available_width());
         kit::type_box(ui, crate::theme::Icon::Hole, "Directional pass");
         kit::section(ui, "pass", "Part", true, |ui| {
@@ -370,47 +369,35 @@ impl App {
                 }
             });
         });
-        kit::section(ui, "pass", "Result", true, |ui| {
-            match (&self.pass.result, &self.pass.note) {
-                (Some(result), _) => {
-                    if result.replayed {
-                        kit::prop_info(ui, "Outcome", Some("Replayed"), "");
-                    }
-                    if result.portions.is_empty() {
-                        kit::prop_info(ui, "Portions", Some("None cut"), "");
-                    }
-                    for portion in &result.portions {
-                        kit::prop_info(
-                            ui,
-                            &format!("Portion {}", portion.portion),
-                            Some(&portion.operation_id),
-                            "",
-                        );
-                        kit::prop_value(
-                            ui,
-                            "Centre, mm",
-                            &format!(
-                                "{}, {}",
-                                mm_text(portion.centre_mm[0]),
-                                mm_text(portion.centre_mm[1])
-                            ),
-                            Some("developed blank"),
-                        );
-                    }
+        kit::section(ui, "pass", "Result", true, |ui| match &self.pass.result {
+            Some(result) => {
+                if result.replayed {
+                    kit::prop_info(ui, "Outcome", Some("Replayed"), "");
                 }
-                (None, Some(Ok(note))) | (None, Some(Err(note))) => {
-                    kit::prop_row(ui, "", |ui| {
-                        ui.label(egui::RichText::new(note).size(11.0).color(
-                            match self.pass.note {
-                                Some(Ok(_)) => palette.muted,
-                                _ => palette.error,
-                            },
-                        ));
-                    });
+                if result.portions.is_empty() {
+                    kit::prop_info(ui, "Portions", Some("None cut"), "");
                 }
-                (None, None) => {
-                    kit::prop_info(ui, "Portions", None, "Cut a pass to see its portions");
+                for portion in &result.portions {
+                    kit::prop_info(
+                        ui,
+                        &format!("Portion {}", portion.portion),
+                        Some(&portion.operation_id),
+                        "",
+                    );
+                    kit::prop_value(
+                        ui,
+                        "Centre, mm",
+                        &format!(
+                            "{}, {}",
+                            mm_text(portion.centre_mm[0]),
+                            mm_text(portion.centre_mm[1])
+                        ),
+                        Some("developed blank"),
+                    );
                 }
+            }
+            None => {
+                kit::prop_info(ui, "Portions", None, "Cut a pass to see its portions");
             }
         });
     }

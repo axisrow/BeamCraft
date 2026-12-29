@@ -15,8 +15,8 @@
 //!
 //! Under the amendment a workshop weld (`assemble = auto`, the default) also joins its two parts
 //! into one assembly in the same revision: one transaction and one undo unit for the weld and
-//! the assembly work. Deleting the weld later keeps the assembly, and so does an edit of its
-//! location.
+//! the assembly work. Deleting the weld takes the parts it alone joined out of the assembly again
+//! (`without_weld`); an edit of its location changes no assembly.
 //!
 //! Replay of an `op_id` is decided from the revision the host ledger recorded for it: a creation
 //! is a replay only when that revision created exactly this weld (present there, absent from the
@@ -53,7 +53,7 @@ use steel::engine::edge_cut::{groove_cuts, is_owned};
 use steel::engine::part::PartRecord;
 use steel::engine::quantity::QuantityRecord;
 use steel::engine::transaction::PriorOp;
-use steel::engine::weld::{AssemblyWork, PartKind, Parts, WeldPlan};
+use steel::engine::weld::{AssemblyWork, PartKind, Parts, Unweld, WeldPlan};
 use steel::engine::weld_joint::{JointLine, PartBody, joint_line, welds_overlap};
 use steel::layer as steel_layer;
 use steel::layer::{GrooveRecord, Weld, WeldPath};
@@ -401,13 +401,74 @@ pub(crate) fn staged_view(command: &CreateWeld, runs: Vec<WeldRun>) -> Result<We
     })
 }
 
+/// The identity of the assembly a weld command would create, derived from its operation id: a
+/// verbatim retry names the same assembly. The derivation from a present operation id never asks
+/// the source, so the refusal is unreachable.
+fn derived_assembly_id(op_id: OpId) -> Result<ElementId, Refusal> {
+    let mut no_fresh = || -> Result<beamcraft_model::id::Uuid7, Refusal> {
+        Err(Refusal {
+            rule_id: None,
+            code: ErrorCode::BackendUnavailable,
+            message: "no identity could be generated",
+        })
+    };
+    Ok(ElementId::from_uuid(default_command_id(
+        Some(op_id),
+        "assembly_id/0",
+        &mut no_fresh,
+    )?))
+}
+
+/// The create of an assembly of this identity and label, still without parts.
+fn new_assembly(id: &ElementId, name: &str) -> Change {
+    Change::Create(Element {
+        id: id.to_string(),
+        name: name.to_owned(),
+        shape: Shape::Assembly,
+        placement: LayerPlacement {
+            translation_mm: [0.0; 3],
+            orientation_xyzw: [0.0, 0.0, 0.0, 1.0],
+        },
+        material: None,
+    })
+}
+
+/// The authored changes that take parts out of their assembly after a deleted weld.
+fn unweld_changes(gone: &Unweld) -> Vec<Change> {
+    let mut changes = Vec::new();
+    let mut target = None;
+    if let Some((AssemblyWork::Create { assembly_id, name }, _)) = &gone.regroup {
+        changes.push(new_assembly(assembly_id, name));
+        target = Some(assembly_id.to_string());
+    }
+    changes.extend(gone.leaving.iter().map(|part| Change::PartOf {
+        id: part.to_string(),
+        assembly: target.clone(),
+    }));
+    if let (Some(id), Some((_, main))) = (target, &gone.regroup) {
+        changes.push(Change::MainPart {
+            id,
+            part: main.to_string(),
+        });
+    }
+    if let Some(released) = &gone.dissolved {
+        changes.extend(released.iter().map(|part| Change::PartOf {
+            id: part.to_string(),
+            assembly: None,
+        }));
+        changes.push(Change::Delete {
+            id: gone.assembly.to_string(),
+        });
+    }
+    changes
+}
+
 /// The authored changes one weld needs: its create, the mesh of its solid when it has one, and
 /// the assembly step of the amendment. Shared by `create_weld` and the elements import, which
 /// collects them into one revision.
 ///
 /// The assembly step of the amendment lands in the same revision as the weld: one transaction,
-/// one undo unit. Deleting the weld later keeps the assembly; only an explicit detach or
-/// explode removes it.
+/// one undo unit.
 pub(crate) fn created_weld(
     command: &CreateWeld,
     assembly: &Option<AssemblyWork>,
@@ -431,16 +492,7 @@ pub(crate) fn created_weld(
     changes.extend(solid_change(&command.new_id, &command.weld, runs)?);
     match assembly {
         Some(AssemblyWork::Create { assembly_id, name }) => {
-            changes.push(Change::Create(Element {
-                id: assembly_id.to_string(),
-                name: name.clone(),
-                shape: Shape::Assembly,
-                placement: LayerPlacement {
-                    translation_mm: [0.0; 3],
-                    orientation_xyzw: [0.0, 0.0, 0.0, 1.0],
-                },
-                material: None,
-            }));
+            changes.push(new_assembly(assembly_id, name));
             for part in [command.main_id, command.secondary_id] {
                 changes.push(Change::PartOf {
                     id: part.to_string(),
@@ -531,13 +583,18 @@ fn weld_record(solid: &steel::engine::weld::WeldSolid) -> Result<QuantityRecord,
     })
 }
 
-/// The welds of the verified head (empty for a store without a revision).
+/// The welds of the verified head, with what an open batch has drafted over it (empty for a store
+/// without a revision).
 pub fn welds(store: &RevisionStore) -> Result<Vec<WeldView>, Refusal> {
     let revision = match store.open() {
         Ok(revision) => revision,
         Err(RevisionError::NoRevision) => return Ok(Vec::new()),
         Err(error) => return Err(error.into()),
     };
+    if session::draft::is_open() {
+        let base = crate::assembly::drafted_base(store, &revision)?;
+        return Ok(model_of(&open_base(&base)?, &control())?.welds);
+    }
     welds_revision(&revision)
 }
 
@@ -1041,7 +1098,57 @@ pub(crate) fn without_weld(
             runs: &[],
         })
         .collect();
-    regroove(base_request, control, op_id, &gone, &[], None)
+    let mut grooved = regroove(base_request, control, op_id, &gone, &[], None)?;
+    let workshop = |weld: &&WeldView| weld.spec.location == WeldLocation::Workshop;
+    if let Some(weld) = model.welds.iter().filter(workshop).find(|w| w.id == id) {
+        let others: Vec<_> = model
+            .welds
+            .iter()
+            .filter(workshop)
+            .filter(|w| w.id != id)
+            .map(|w| (w.main, w.secondary))
+            .collect();
+        let new_assembly = derived_assembly_id(op_id)?;
+        if let Some(left) = model
+            .parts
+            .unweld(weld.main, weld.secondary, &others, new_assembly)?
+        {
+            grooved.changes.extend(unweld_changes(&left));
+            grooved.footprint = grooved.footprint.union(left.footprint)?;
+        }
+    }
+    Ok(grooved)
+}
+
+/// The deletion of every workshop weld between two parts that come `apart`, with the edges those
+/// welds had cut whole again.
+pub(crate) fn without_welds_between(
+    base_request: &OpenRequest,
+    control: &Control,
+    op_id: OpId,
+    apart: &dyn Fn(ElementId, ElementId) -> bool,
+) -> Result<Grooved, Refusal> {
+    let model = model_of(base_request, control)?;
+    let gone: Vec<Regroove<'_>> = model
+        .welds
+        .iter()
+        .filter(|weld| weld.spec.location == WeldLocation::Workshop)
+        .filter(|weld| apart(weld.main, weld.secondary))
+        .map(|weld| Regroove {
+            id: weld.id,
+            parts: [weld.main, weld.secondary],
+            spec: &weld.spec,
+            runs: &[],
+        })
+        .collect();
+    let mut out = regroove(base_request, control, op_id, &gone, &[], None)?;
+    for weld in &gone {
+        out.changes.push(Change::Delete {
+            id: weld.id.to_string(),
+        });
+        out.footprint = out.footprint.union(Footprint::for_delete(weld.id)?)?;
+    }
+    Ok(out)
 }
 
 /// Adds the solids of the committed welds to the scene of a decoded head.
@@ -1156,21 +1263,7 @@ pub fn create_weld(
         }
         PriorOp::Unseen => {}
     }
-    // The identity of the assembly a workshop weld would create is derived from the operation
-    // id, so a verbatim retry names the same assembly; the engine decides whether it is created.
-    // The derivation from a present op id never asks the source, so the refusal is unreachable.
-    let mut no_fresh = || -> Result<beamcraft_model::id::Uuid7, Refusal> {
-        Err(Refusal {
-            rule_id: None,
-            code: ErrorCode::BackendUnavailable,
-            message: "no identity could be generated",
-        })
-    };
-    let assembly_id = ElementId::from_uuid(default_command_id(
-        Some(context.op_id),
-        "assembly_id/0",
-        &mut no_fresh,
-    )?);
+    let assembly_id = derived_assembly_id(context.op_id)?;
     let WeldPlan {
         footprint,
         assembly,

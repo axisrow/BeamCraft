@@ -544,9 +544,10 @@ write.
 
 ```text
 copy-element --store ROOT --id UUID[,UUID...] [--name TEXT] [--offset X,Y,Z] [--copy-from X,Y,Z]
-    [--copy-to X,Y,Z] [--new-id UUID[,UUID...]] [--new-axis-ids UUID,UUID,...] [--op-id UUID]
-    [--revision-id UUID] [--actor-id UUID] [--project-id UUID] [--workspace-id UUID]
-    [--timeout-ms MS] [--cancel-after-ms MS]
+    [--copy-to X,Y,Z] [--rotate-about X,Y,Z] [--rotate-axis X,Y,Z] [--rotate-angle RAD]
+    [--mirror-point X,Y,Z] [--mirror-normal X,Y,Z] [--new-id UUID[,UUID...]]
+    [--new-axis-ids UUID,UUID,...] [--op-id UUID] [--revision-id UUID] [--actor-id UUID]
+    [--project-id UUID] [--workspace-id UUID] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### copy-instance
@@ -559,12 +560,23 @@ copy-instance --store ROOT --id UUID [--name TEXT] [--offset X,Y,Z] [--new-id UU
     [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
+### transform-elements
+
+write.
+
+```text
+transform-elements --store ROOT --id UUID[,UUID...] [--move-from X,Y,Z] [--move-to X,Y,Z]
+    [--rotate-about X,Y,Z] [--rotate-axis X,Y,Z] [--rotate-angle RAD] [--mirror-point X,Y,Z]
+    [--mirror-normal X,Y,Z] [--op-id UUID] [--revision-id UUID] [--actor-id UUID]
+    [--project-id UUID] [--workspace-id UUID] [--timeout-ms MS] [--cancel-after-ms MS]
+```
+
 ### array-linear
 
 write.
 
 ```text
-array-linear --store ROOT --id UUID[,UUID...] --count N --direction X,Y,Z --spacing MM
+array-linear --store ROOT --id UUID[,UUID...] --direction X,Y,Z --distances MM|N*MM,...
     [--name TEXT] [--op-id UUID] [--revision-id UUID] [--actor-id UUID] [--project-id UUID]
     [--workspace-id UUID] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
@@ -786,6 +798,26 @@ write.
 set-main-part --store ROOT --id UUID --assembly-id UUID [--op-id UUID] [--revision-id UUID]
     [--actor-id UUID] [--project-id UUID] [--workspace-id UUID] [--timeout-ms MS]
     [--cancel-after-ms MS]
+```
+
+### rename-assembly
+
+write.
+
+```text
+rename-assembly --store ROOT --id UUID --name TEXT [--op-id UUID] [--revision-id UUID]
+    [--actor-id UUID] [--project-id UUID] [--workspace-id UUID] [--timeout-ms MS]
+    [--cancel-after-ms MS]
+```
+
+### set-assembly-series
+
+write.
+
+```text
+set-assembly-series --store ROOT --id UUID --series PREFIX:START [--op-id UUID]
+    [--revision-id UUID] [--actor-id UUID] [--project-id UUID] [--workspace-id UUID]
+    [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### explode-assembly

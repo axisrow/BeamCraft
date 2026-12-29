@@ -341,8 +341,13 @@ impl CornerForm {
                 }
             });
         });
-        if let Err(CornerInputError::Invalid(message)) = self.treatment() {
-            ui.colored_label(egui::Color32::RED, message);
+    }
+
+    /// What is wrong with the typed dimensions, for the status bar.
+    pub(super) fn problem(&self) -> Option<String> {
+        match self.treatment() {
+            Err(CornerInputError::Invalid(message)) => Some(message),
+            _ => None,
         }
     }
 }
@@ -692,8 +697,7 @@ impl App {
                 },
             )
             .unwrap_or((raw, None));
-        if self.selection.snapping_enabled
-            && self.selection.snap_geometry
+        if self.selection.snap_geometry
             && self.selection.snap_on(SnapKind::Perpendicular)
             && snap != Some(SnapKind::Perpendicular)
             && let Some((grip, _)) = drag
