@@ -6,6 +6,7 @@
 use super::App;
 use crate::command;
 use crate::tools::{MAX_TEXT, ToolError};
+use beamcraft_commands::array::array_distances;
 use beamcraft_commands::worker::{ArrayParts, array_parts_at};
 use beamcraft_host::control::Cancellation;
 use beamcraft_model::id::ElementId;
@@ -16,7 +17,7 @@ use steel::model::command::ArrayStep;
 /// Which array pattern the form builds.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum ArrayKind {
-    /// Copies along a direction vector at equal spacing.
+    /// Copies along a direction vector at listed distances.
     #[default]
     Linear,
     /// Copies rotated around an axis at equal angular step.
@@ -36,20 +37,22 @@ impl ArrayKind {
 pub(crate) struct Panel {
     /// Linear or Polar array.
     pub(crate) kind: ArrayKind,
-    /// Number of copies.
+    /// Number of copies of a polar array.
     pub(crate) count: String,
     /// Optional base label.
     pub(crate) name: String,
-    /// Linear direction vector `[X, Y, Z]`.
+    /// Linear direction vector `[X, Y, Z]` on the work plane.
     pub(crate) direction: [String; 3],
-    /// Linear spacing in mm.
-    pub(crate) spacing: String,
-    /// Polar centre point `[X, Y, Z]` in mm.
+    /// Distances between the linear copies in mm, as on a grid: `2*5000 3000`.
+    pub(crate) distances: String,
+    /// Polar centre point `[X, Y, Z]` on the work plane, in mm.
     pub(crate) point: [String; 3],
-    /// Polar rotation axis `[X, Y, Z]`.
+    /// Polar rotation axis `[X, Y, Z]` on the work plane.
     pub(crate) axis: [String; 3],
     /// Polar step angle in display degrees.
     pub(crate) angle_deg: String,
+    /// The work plane whose axes the directions and the centre follow.
+    pub(crate) plane: beamcraft_engine::work_plane::WorkPlane,
     /// Operation identity of the array the window is trying to commit. It survives an
     /// uncertain outcome, so resubmitting the form resolves the committed operation instead of
     /// writing a second array; any resolved outcome or Cancel clears it.
@@ -66,10 +69,11 @@ impl Panel {
             count: "3".into(),
             name: String::new(),
             direction: ["1".into(), "0".into(), "0".into()],
-            spacing: "3000".into(),
+            distances: "3*3000".into(),
             point: ["0".into(), "0".into(), "0".into()],
             axis: ["0".into(), "0".into(), "1".into()],
             angle_deg: "45".into(),
+            plane: Default::default(),
             pending_op: None,
             commit_job: None,
             note: None,
@@ -106,33 +110,35 @@ impl Panel {
             return Err("Select an element in the view to array.".into());
         }
         let source = ElementId::parse(source.trim()).map_err(|error| error.to_string())?;
-        let count = self
-            .count
-            .trim()
-            .parse::<u32>()
-            .map_err(|_| "Count: enter a positive integer.".to_owned())?;
-        if count == 0 {
-            return Err("Count: must be at least 1.".into());
-        }
-        let step = match self.kind {
+        let (count, step) = match self.kind {
             ArrayKind::Linear => {
-                let direction = triple("Direction", &self.direction)?;
-                let spacing_mm = self
-                    .spacing
-                    .trim()
-                    .parse::<f64>()
-                    .map_err(|_| "Spacing: enter a number of millimetres.".to_owned())?;
-                if !spacing_mm.is_finite() || spacing_mm <= 0.0 {
-                    return Err("Spacing: enter a positive number of millimetres.".into());
-                }
-                ArrayStep::Linear {
-                    direction,
-                    spacing_mm,
-                }
+                let direction = self
+                    .plane
+                    .vector_to_world(triple("Direction", &self.direction)?);
+                let distances_mm = array_distances(&self.distances)
+                    .map_err(|error| format!("Distances: {}.", error.message))?;
+                (
+                    distances_mm.len(),
+                    ArrayStep::Linear {
+                        direction,
+                        distances_mm,
+                    },
+                )
             }
             ArrayKind::Polar => {
-                let point_mm = triple("Point", &self.point)?;
-                let axis = triple("Axis", &self.axis)?;
+                let count = self
+                    .count
+                    .trim()
+                    .parse::<u32>()
+                    .map_err(|_| "Count: enter a positive integer.".to_owned())?;
+                if count == 0 {
+                    return Err("Count: must be at least 1.".into());
+                }
+                let point_mm = self
+                    .plane
+                    .to_world(triple("Point", &self.point)?)
+                    .map_err(|error| format!("Point: {}.", error.message))?;
+                let axis = self.plane.vector_to_world(triple("Axis", &self.axis)?);
                 let degrees = self
                     .angle_deg
                     .trim()
@@ -141,11 +147,14 @@ impl Panel {
                 if !degrees.is_finite() || degrees.abs() < 1e-6 {
                     return Err("Angle: enter a non-zero angle in degrees.".into());
                 }
-                ArrayStep::Polar {
-                    point_mm,
-                    axis,
-                    angle_rad: degrees.to_radians(),
-                }
+                (
+                    count as usize,
+                    ArrayStep::Polar {
+                        point_mm,
+                        axis,
+                        angle_rad: degrees.to_radians(),
+                    },
+                )
             }
         };
         let name = self.name.trim();
@@ -156,7 +165,7 @@ impl Panel {
             store: store.to_owned(),
             actor: actor.map(str::to_owned),
             source,
-            count: count as usize,
+            count,
             name: (!name.is_empty()).then(|| name.to_owned()),
             step,
             op: None,
@@ -171,6 +180,7 @@ impl App {
             self.array.note = Some(Err("Another command is running; wait for it.".into()));
             return;
         }
+        self.sync_work_axes();
         let id = self.editor.selected().map_or("", |info| info.id.as_str());
         let mut request =
             match self
@@ -269,6 +279,7 @@ impl App {
     pub(crate) fn array_panel(&mut self, ui: &mut egui::Ui) {
         use crate::kit;
         use crate::theme::Icon;
+        self.sync_work_axes();
         ui.set_max_width(ui.available_width());
         kit::type_box(ui, Icon::Array, "Array copies");
         let selected_label = self
@@ -288,7 +299,9 @@ impl App {
                         }
                     });
             });
-            super::field(ui, "Copies count", &mut self.array.count);
+            if self.array.kind == ArrayKind::Polar {
+                super::field(ui, "Copies count", &mut self.array.count);
+            }
             super::field(ui, "Name prefix", &mut self.array.name);
         });
 
@@ -300,7 +313,7 @@ impl App {
                 {
                     super::field(ui, label, val);
                 }
-                super::field(ui, "Spacing, mm", &mut self.array.spacing);
+                super::field(ui, "Distances, mm", &mut self.array.distances);
             }
             ArrayKind::Polar => {
                 for (label, val) in ["Center X, mm", "Center Y, mm", "Center Z, mm"]
@@ -332,19 +345,21 @@ mod tests {
     fn both_array_patterns_prepare_typed_steps() {
         let mut panel = Panel::empty();
         panel.name = " Bay ".into();
-        panel.count = "4".into();
-        panel.spacing = "6000".into();
+        panel.distances = "2*6000 4500".into();
         let linear = panel.prepare(Path::new("m"), Some(ID), ID).unwrap();
-        assert_eq!(linear.count, 4);
+        assert_eq!(linear.count, 3);
         assert_eq!(linear.actor.as_deref(), Some(ID));
         assert_eq!(linear.name.as_deref(), Some("Bay"));
         assert_eq!(
             linear.step,
             ArrayStep::Linear {
                 direction: [1.0, 0.0, 0.0],
-                spacing_mm: 6000.0
+                distances_mm: vec![6000.0, 6000.0, 4500.0]
             }
         );
+        panel.distances = "2x6000".into();
+        let refused = panel.prepare(Path::new("m"), None, ID).unwrap_err();
+        assert!(refused.contains("2*5000 3000"), "{refused}");
         panel.kind = ArrayKind::Polar;
         panel.angle_deg = "60".into();
         let polar = panel.prepare(Path::new("m"), None, ID).unwrap();
@@ -356,5 +371,23 @@ mod tests {
                 angle_rad: 60.0_f64.to_radians()
             }
         );
+    }
+    #[test]
+    fn an_array_runs_along_the_work_plane_axes() {
+        let mut panel = Panel::empty();
+        // X of the plane runs along model Y, its normal along model X.
+        panel.plane = beamcraft_engine::work_plane::WorkPlane::parallel("yz", 100.0).unwrap();
+        let linear = panel.prepare(Path::new("m"), None, ID).unwrap();
+        assert!(matches!(
+            linear.step,
+            ArrayStep::Linear { direction, .. } if direction == [0.0, 1.0, 0.0]
+        ));
+        panel.kind = ArrayKind::Polar;
+        let polar = panel.prepare(Path::new("m"), None, ID).unwrap();
+        assert!(matches!(
+            polar.step,
+            ArrayStep::Polar { point_mm, axis, .. }
+                if point_mm == [100.0, 0.0, 0.0] && axis == [1.0, 0.0, 0.0]
+        ));
     }
 }

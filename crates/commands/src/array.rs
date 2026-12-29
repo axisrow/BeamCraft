@@ -32,6 +32,39 @@ use session::pipeline::{
 use steel::engine::transaction::PriorOp;
 use steel::model::command::{ArrayElements, ArrayStep};
 
+/// Reads the distances of a linear array as a grid's are written: spacings separated by spaces
+/// or commas, `2*5000 3000` for two of 5000 mm and one of 3000 mm. Each one is a copy.
+pub fn array_distances(text: &str) -> Result<Vec<f64>, CommandError> {
+    use beamcraft_model::grid::{GridExpressionError, parse_grid_expression};
+    // A grid family starts with the coordinate of its first line; here that is the source.
+    let (_, positions) = parse_grid_expression(&format!("0 {text}")).map_err(|error| {
+        let (code, message) = match error {
+            GridExpressionError::Limit => (
+                ErrorCode::LimitExceeded,
+                "the distances are too many or too large",
+            ),
+            GridExpressionError::Spacing => (
+                ErrorCode::InvalidArgument,
+                "every distance is at least one millimetre",
+            ),
+            _ => (
+                ErrorCode::InvalidArgument,
+                "distances are a list like 2*5000 3000",
+            ),
+        };
+        CommandError::new(code, "distances", message)
+    })?;
+    let distances: Vec<f64> = positions
+        .windows(2)
+        .filter_map(|pair| match pair {
+            [a, b] => Some(b - a),
+            _ => None,
+        })
+        .collect();
+    ArrayElements::validate_count(distances.len())?;
+    Ok(distances)
+}
+
 /// Reserves identities for an admitted number of copies.
 pub fn array_ids(
     count: usize,
@@ -400,7 +433,7 @@ pub fn array_selection(
                     source_id,
                     name: request.name.clone(),
                     new_ids: new_ids.to_vec(),
-                    step: request.step,
+                    step: request.step.clone(),
                 },
             }
         };
@@ -486,4 +519,34 @@ pub fn array_selection(
         footprint: None,
         changed_layers: Vec::new(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::array_distances;
+    use beamcraft_model::error::ErrorCode;
+
+    #[test]
+    fn distances_are_written_as_on_a_grid() {
+        assert_eq!(array_distances("2*5000").unwrap(), [5000.0, 5000.0]);
+        assert_eq!(
+            array_distances(" 2*5000, 3000.5 ").unwrap(),
+            [5000.0, 5000.0, 3000.5]
+        );
+        for wrong in ["2*", "*5000", "2*-5000", "0*5000", "0", "abc", "2x5000"] {
+            assert_eq!(
+                array_distances(wrong).unwrap_err().code,
+                ErrorCode::InvalidArgument,
+                "{wrong}"
+            );
+        }
+        for many in ["", "101*5000", "500*5000"] {
+            assert_eq!(
+                array_distances(many).unwrap_err().code,
+                ErrorCode::LimitExceeded,
+                "{many}"
+            );
+        }
+    }
 }

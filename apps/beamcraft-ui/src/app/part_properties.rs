@@ -6,13 +6,15 @@
 use super::{
     App, choice_combo, class_field_with_hint, highest_first, level_choice_label, profile_row,
 };
-use crate::props::{Details, Form, MIXED_VALUE, MultiProperties};
+use crate::props::{Details, Form, MIXED_VALUE, MultiProperties, RevisionStamp};
 use crate::tools::{Definitions, MAX_TEXT};
 use beamcraft_host::control::Cancellation;
 use std::sync::mpsc::{Receiver, TryRecvError};
 
 pub(super) struct Read {
     ids: Vec<String>,
+    /// The head this reading was asked for.
+    head: Option<RevisionStamp>,
     cancel: Cancellation,
     pending: Option<Receiver<Result<MultiProperties, String>>>,
     pub(super) loaded: Option<Result<MultiProperties, String>>,
@@ -61,17 +63,37 @@ impl App {
                         Err("The property lookup ended without a result.".into())
                     }
                 };
+                // What was typed over the earlier reading and not applied yet stays.
+                let result = result.map(|mut properties| {
+                    if let Some(Ok(earlier)) = &read.loaded {
+                        earlier.carry_edits(&mut properties);
+                    }
+                    properties
+                });
                 read.loaded = Some(result);
                 read.pending = None;
             }
-            return;
+            // The model moved: the parts are read again, once for each head.
+            let head = self.props.head_stamp();
+            let current = matches!(&read.loaded, Some(Ok(p)) if Some(&p.revision) == head);
+            if head.is_none() || current || read.head.as_ref() == head || ids.len() > 100 {
+                return;
+            }
         }
+        // The earlier reading stays on screen until the new one arrives.
+        let earlier = self
+            .part_properties
+            .as_mut()
+            .filter(|read| read.ids == ids)
+            .and_then(|read| read.loaded.take())
+            .filter(Result::is_ok);
         let cancel = Cancellation::default();
         let mut read = Read {
             ids: ids.clone(),
+            head: self.props.head_stamp().cloned(),
             cancel: cancel.clone(),
             pending: None,
-            loaded: None,
+            loaded: earlier,
         };
         if ids.len() > 100 {
             read.loaded = Some(Err("Select up to 100 parts to edit together.".into()));
@@ -129,13 +151,15 @@ impl App {
         let Some(read) = self.part_properties.as_mut().filter(|r| r.ids == ids) else {
             return;
         };
+        // The status bar tells that they are being read.
         let Some(result) = &mut read.loaded else {
-            ui.spinner();
             return;
         };
         match result {
             Ok(properties) => {
                 let current = self.props.head_stamp() == Some(&properties.revision);
+                let reading =
+                    read.pending.is_some() || self.props.head_stamp() != read.head.as_ref();
                 let first = properties.details.first();
                 let same_kind = first.filter(|first| {
                     properties
@@ -182,6 +206,9 @@ impl App {
                             super::profile_catalog::ProfileTarget::PartSelection,
                         );
                     }
+                    return;
+                }
+                if reading {
                     return;
                 }
                 ui.label("The model changed. Reload properties before applying edits.");

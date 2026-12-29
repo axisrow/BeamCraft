@@ -30,13 +30,13 @@ use beamcraft_layer_engine::authored::{
 use beamcraft_model::command::CommandError;
 use beamcraft_model::digest::ContentDigest;
 use beamcraft_model::error::ErrorCode;
-use beamcraft_model::id::{OpId, ProjectId, RevisionId, WorkspaceId};
+use beamcraft_model::id::{ElementId, OpId, ProjectId, RevisionId, WorkspaceId};
 use session::Refusal;
 use session::pipeline::{
     Base, RevisionSummary, control, digest_of, has_head, host_uuid, integrity, load_base,
     open_base, summarize,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use steel::engine::committed::PlateRecord;
 pub use steel::engine::part::PartRecord;
 use steel::engine::plate_draft::{PlateDraft, UnsupportedPlate, create_plate_draft};
@@ -139,13 +139,25 @@ pub fn update_element(
     request: &UpdateRequest,
     hook: &mut dyn CommitHook,
 ) -> Result<Updated, Refusal> {
-    update_element_pinned(store, request, None, hook)
+    update_element_pinned(store, request, None, &BTreeSet::new(), hook)
+}
+
+/// [`update_element`] inside an operation that edits the bolt groups `beside` itself afterwards:
+/// they neither follow nor refuse this edit.
+pub(crate) fn update_element_beside(
+    store: &RevisionStore,
+    request: &UpdateRequest,
+    beside: &BTreeSet<ElementId>,
+    hook: &mut dyn CommitHook,
+) -> Result<Updated, Refusal> {
+    update_element_pinned(store, request, None, beside, hook)
 }
 
 fn update_element_pinned(
     store: &RevisionStore,
     request: &UpdateRequest,
     expected_manifest: Option<ContentDigest>,
+    beside: &BTreeSet<ElementId>,
     hook: &mut dyn CommitHook,
 ) -> Result<Updated, Refusal> {
     let command = &request.command;
@@ -586,6 +598,7 @@ fn update_element_pinned(
             patch_effect.mirror,
             patch_effect.material || patch_effect.shape,
             moved_plate,
+            beside,
         )?;
         bolt_changes = followed.changes;
         drilled = followed.parts;

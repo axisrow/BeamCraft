@@ -20,7 +20,8 @@
 //! part's assembly. Parts already in one assembly change nothing beyond the weld; a part in
 //! another assembly is a `DEPENDENCY_CONFLICT` that refuses the whole command (`DV-REL-004`, a
 //! part belongs to one assembly and is never moved silently). A site weld or `off` never touches
-//! assemblies.
+//! assemblies. Deleting a workshop weld undoes that step: the parts that no other workshop weld
+//! still joins to the main part leave the assembly ([`Parts::unweld`]).
 
 use beamcraft_engine::assembly::{Membership, PartKind as MemberKind};
 use beamcraft_engine::element::ElementKind;
@@ -31,12 +32,12 @@ use beamcraft_geom::tolerance::{COORDINATE_CAP_MM, DIMENSION_CAP_MM};
 use beamcraft_geom::{Frame3, Point3, RigidTransform, Translation3, Vec3};
 use beamcraft_kernel::profile::{Point2, extrude};
 use beamcraft_kernel::trimesh::TriMesh;
-use beamcraft_model::command::{AttachToAssembly, CommandError};
+use beamcraft_model::command::{AttachToAssembly, CommandError, ExplodeAssembly};
 use beamcraft_model::digest::{ContentDigest, Sha256};
 use beamcraft_model::error::ErrorCode;
 use beamcraft_model::id::ElementId;
 use beamcraft_model::limits::{MAX_WELD_LENGTH_MM, MAX_WELD_PATH_POINTS, MIN_WELD_SEGMENT_MM};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::weld_groove;
 use super::weld_joint::{across, tangent, validate_weld_grooves, validate_weld_runs};
@@ -91,6 +92,23 @@ pub struct WeldPlan {
     pub footprint: Footprint,
     /// The assembly work; `None` for a site weld, `off`, or parts already in one assembly.
     pub assembly: Option<AssemblyWork>,
+}
+
+/// What deleting a workshop weld does to the assembly of its two parts.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Unweld {
+    /// The assembly both parts were in.
+    pub assembly: ElementId,
+    /// The parts that leave it, in identity order.
+    pub leaving: Vec<ElementId>,
+    /// The assembly the leaving parts form when workshop welds still join them to each other,
+    /// with its main part. `None` for a single part, which becomes loose.
+    pub regroup: Option<(AssemblyWork, ElementId)>,
+    /// The members released because the assembly is dissolved: at most one was left. `None` when
+    /// the assembly stays.
+    pub dissolved: Option<Vec<ElementId>>,
+    /// The declared footprint of this step.
+    pub footprint: Footprint,
 }
 
 fn error(code: ErrorCode, field: &'static str, message: &'static str) -> CommandError {
@@ -225,6 +243,118 @@ impl Parts {
             footprint,
             assembly,
         })
+    }
+
+    /// Decides what deleting a workshop weld between `main` and `secondary` does to their assembly.
+    /// `others` are the part pairs of the workshop welds that stay. The parts that are no longer
+    /// joined to the side of the assembly's main part leave it; members without a weld are not
+    /// touched. `None` when the parts share no assembly or other welds still join them.
+    pub fn unweld(
+        &self,
+        main: ElementId,
+        secondary: ElementId,
+        others: &[(ElementId, ElementId)],
+        new_assembly: ElementId,
+    ) -> Result<Option<Unweld>, CommandError> {
+        let Some(assembly) = self.membership.parent(&main) else {
+            return Ok(None);
+        };
+        if self.membership.parent(&secondary) != Some(assembly) {
+            return Ok(None);
+        }
+        let members = self.membership.parts(&assembly);
+        let mut joined: BTreeMap<ElementId, Vec<ElementId>> = BTreeMap::new();
+        for (a, b) in others {
+            if members.binary_search(a).is_ok() && members.binary_search(b).is_ok() {
+                joined.entry(*a).or_default().push(*b);
+                joined.entry(*b).or_default().push(*a);
+            }
+        }
+        let side = |start: ElementId| {
+            let mut seen = BTreeSet::from([start]);
+            let mut open = vec![start];
+            while let Some(part) = open.pop() {
+                for next in joined.get(&part).into_iter().flatten() {
+                    if seen.insert(*next) {
+                        open.push(*next);
+                    }
+                }
+            }
+            seen
+        };
+        let welded = side(secondary);
+        if welded.contains(&main) {
+            return Ok(None);
+        }
+        let holds_main = |parts: &BTreeSet<ElementId>| {
+            self.membership
+                .main_part(&assembly)
+                .is_some_and(|part| parts.contains(&part))
+        };
+        let (leaving, first) = if holds_main(&welded) {
+            (side(main), main)
+        } else {
+            (welded, secondary)
+        };
+        let mut footprint = Footprint::for_membership_read(&members)?;
+        let regroup = if leaving.len() > 1 {
+            if self.kinds.contains_key(&new_assembly) {
+                return Err(error(
+                    ErrorCode::DuplicateId,
+                    "assembly_id",
+                    "the assembly identity is not free",
+                ));
+            }
+            let name = self.names.get(&first).cloned().ok_or_else(|| {
+                error(
+                    ErrorCode::IntegrityError,
+                    "target_id",
+                    "a welded part has no readable label",
+                )
+            })?;
+            footprint = footprint
+                .union(Footprint::for_create(new_assembly, None)?)?
+                .union(Footprint::for_main_part(new_assembly, first)?)?;
+            Some((
+                AssemblyWork::Create {
+                    assembly_id: new_assembly,
+                    name,
+                },
+                first,
+            ))
+        } else {
+            None
+        };
+        let chain: &[ElementId] = if regroup.is_some() {
+            &[new_assembly]
+        } else {
+            &[]
+        };
+        for part in &leaving {
+            footprint = footprint.union(Footprint::for_part_of(*part, chain)?)?;
+        }
+        let left: Vec<ElementId> = members
+            .iter()
+            .filter(|part| !leaving.contains(part))
+            .copied()
+            .collect();
+        // One part alone is no assembly. A nested one stays: its parent decides about it.
+        let dissolved = if left.len() <= 1 && self.membership.parent(&assembly).is_none() {
+            let explode = self.membership.explode(&ExplodeAssembly {
+                assembly_id: assembly,
+            })?;
+            footprint = footprint.union(explode.footprint)?;
+            Some(left)
+        } else {
+            None
+        };
+        Ok(Some(Unweld {
+            assembly,
+            leaving: leaving.into_iter().collect(),
+            regroup,
+            dissolved,
+            footprint,
+        }))
     }
 
     /// The amendment table: what assembly work a workshop weld performs, if any. A refused step
@@ -1224,6 +1354,83 @@ mod tests {
                 .unwrap_err()
                 .code,
             ErrorCode::LimitExceeded
+        );
+    }
+
+    /// The parts `1`, `2` and `6` in the assembly `3`, whose main part is `1`.
+    fn three_welded_parts() -> Parts {
+        let mut parts = assembled_parts();
+        parts.set_parent(id(6), id(3));
+        parts
+    }
+
+    #[test]
+    fn the_last_weld_of_a_part_takes_it_out_of_the_assembly() {
+        let parts = three_welded_parts();
+        let gone = parts
+            .unweld(id(1), id(2), &[(id(1), id(6))], id(8))
+            .unwrap()
+            .unwrap();
+        assert_eq!((gone.assembly, &gone.leaving), (id(3), &vec![id(2)]));
+        assert_eq!((gone.regroup, gone.dissolved), (None, None));
+        assert!(
+            gone.footprint
+                .writes()
+                .contains(&entry(id(2), Group::Relationship))
+        );
+        // Another weld still joins the two parts, directly or through a third one.
+        for others in [vec![(id(2), id(1))], vec![(id(1), id(6)), (id(6), id(2))]] {
+            assert_eq!(parts.unweld(id(1), id(2), &others, id(8)).unwrap(), None);
+        }
+        // Parts of no common assembly keep their membership.
+        assert_eq!(
+            assembled_parts().unweld(id(1), id(6), &[], id(8)).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn an_assembly_with_one_part_left_is_dissolved() {
+        let gone = assembled_parts()
+            .unweld(id(1), id(2), &[], id(8))
+            .unwrap()
+            .unwrap();
+        assert_eq!(gone.leaving, [id(2)]);
+        assert_eq!(gone.dissolved, Some(vec![id(1)]));
+        // A nested assembly stays for its parent.
+        let mut nested = assembled_parts();
+        nested.set_parent(id(3), id(7));
+        let gone = nested.unweld(id(1), id(2), &[], id(8)).unwrap().unwrap();
+        assert_eq!((gone.leaving, gone.dissolved), (vec![id(2)], None));
+    }
+
+    #[test]
+    fn the_side_without_the_main_part_leaves_and_stays_together() {
+        // 2 is welded to 6; the weld of 2 and the main part 1 goes, named either way round.
+        for (main, secondary) in [(1, 2), (2, 1)] {
+            let gone = three_welded_parts()
+                .unweld(id(main), id(secondary), &[(id(2), id(6))], id(8))
+                .unwrap()
+                .unwrap();
+            assert_eq!(gone.leaving, [id(2), id(6)]);
+            assert_eq!(
+                gone.regroup,
+                Some((
+                    AssemblyWork::Create {
+                        assembly_id: id(8),
+                        name: "P2".into()
+                    },
+                    id(2)
+                ))
+            );
+            assert_eq!(gone.dissolved, Some(vec![id(1)]));
+        }
+        assert_eq!(
+            three_welded_parts()
+                .unweld(id(1), id(2), &[(id(2), id(6))], id(7))
+                .unwrap_err()
+                .code,
+            ErrorCode::DuplicateId
         );
     }
 }

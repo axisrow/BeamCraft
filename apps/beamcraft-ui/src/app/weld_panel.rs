@@ -475,6 +475,11 @@ impl Panel {
         self.job.is_some()
     }
 
+    /// Whether the welds are being read.
+    pub(super) fn reading(&self) -> bool {
+        self.list_job.is_some()
+    }
+
     /// The weld of this identity in the last listing.
     pub(super) fn weld(&self, id: ElementId) -> Option<&WeldRow> {
         self.list.iter().find(|weld| weld.id == id)
@@ -938,10 +943,6 @@ impl App {
             if !self.other_command_running() {
                 self.weld_load();
             }
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label("Reading the weld…");
-            });
             return;
         }
         let Some(weld) = ElementId::parse(id)
@@ -949,7 +950,7 @@ impl App {
             .and_then(|id| self.weld.weld(id))
             .cloned()
         else {
-            ui.label("The weld is no longer in the model.");
+            self.panel_problem = Some("The weld is no longer in the model.".into());
             return;
         };
         let same = self.weld.edit.as_ref().filter(|edit| edit.id == id);
@@ -1008,25 +1009,16 @@ impl App {
         }
     }
 
-    /// Keeps Apply and the last outcome visible while the weld's fields scroll.
+    /// Keeps Apply visible while the weld's fields scroll.
     pub(super) fn weld_property_actions(&mut self, ui: &mut egui::Ui, id: &str) {
         let current = self.welds_current();
         let changed = self.weld.edit.as_ref().is_some_and(|edit| {
             current && edit.id == id && edit.base == self.weld.list_base && edit.form != edit.stored
         });
         let ready = changed && !self.other_command_running();
-        // The outcome stands beside the button, so the button never moves under the pointer.
-        ui.horizontal(|ui| {
-            if crate::theme::button(ui, crate::theme::Kind::Primary, "Apply", ready).clicked() {
-                self.start_weld_update();
-            }
-            let (message, colour) = match &self.weld.note {
-                Some(Err(message)) => (message, super::RED),
-                Some(Ok(message)) => (message, ui.visuals().text_color()),
-                None => return,
-            };
-            ui.add(egui::Label::new(egui::RichText::new(message).color(colour)).wrap());
-        });
+        if crate::theme::button(ui, crate::theme::Kind::Primary, "Apply", ready).clicked() {
+            self.start_weld_update();
+        }
     }
 
     /// Selects a weld and opens its properties on the Select bench.

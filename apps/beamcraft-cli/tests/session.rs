@@ -597,7 +597,7 @@ fn a_group_array_line_carries_one_array_per_source_in_one_batch_revision() {
     let mut session = Session::start(&store);
     assert_eq!(Session::outcome(&session.ask("batch-open")), "batch_opened");
     let drafted = session.ask(&format!(
-        "array-linear --store {root} --id {a},{c} --count 1 --direction 1,0,0 --spacing 600 --op-id 019a8540-0000-7000-8000-0000000000b1"
+        "array-linear --store {root} --id {a},{c} --direction 1,0,0 --distances 600 --op-id 019a8540-0000-7000-8000-0000000000b1"
     ));
     assert_eq!(Session::outcome(&drafted), "element_arrayed", "{drafted:?}");
     let sources: Vec<&str> = list(&drafted, "source_ids")

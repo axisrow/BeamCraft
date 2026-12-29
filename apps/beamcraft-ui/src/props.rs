@@ -828,6 +828,11 @@ impl MultiProperties {
         })
     }
 
+    /// Carries what was typed here and not applied over to a newer reading of the same parts.
+    pub(crate) fn carry_edits(&self, newer: &mut Self) {
+        self.form.carry_changes(&self.baseline, &mut newer.form);
+    }
+
     pub(crate) fn prepare(
         &self,
         store: &Path,
@@ -963,6 +968,19 @@ impl Properties {
                 self.read = None;
                 self.failure = Some(unknown_reason(&error));
             }
+        }
+    }
+
+    /// [`Self::load`] of a newer reading of the same element: what was typed and not applied yet
+    /// stays in the form.
+    pub(crate) fn load_keeping_edits(&mut self, id: &str, result: Result<Details, ToolError>) {
+        let typed = (self.id.as_deref() == Some(id) && self.read.is_some())
+            .then(|| (self.form.clone(), self.baseline.clone()));
+        self.load(id, result);
+        if let Some((form, baseline)) = typed
+            && self.read.is_some()
+        {
+            form.carry_changes(&baseline, &mut self.form);
         }
     }
 

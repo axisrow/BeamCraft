@@ -274,27 +274,18 @@ impl Approval {
     }
 }
 
-fn series_of(settings: &Settings, kind: GroupKind) -> &Series {
-    match kind {
-        GroupKind::Part(crate::numbering::PartKind::Plate) => &settings.plate,
-        GroupKind::Part(crate::numbering::PartKind::Beam) => &settings.beam,
-        GroupKind::Part(crate::numbering::PartKind::Column) => &settings.column,
-        GroupKind::Assembly => &settings.assembly,
-    }
-}
-
-fn mark_of(settings: &Settings, group: &Group) -> Mark {
+fn mark_of(group: &Group) -> Mark {
     Mark {
-        series: series_of(settings, group.kind).prefix.clone(),
+        series: group.prefix.clone(),
         number: group.number,
     }
 }
 
 /// The mark each numbered member gets. Overlapping groups give none.
-fn assignments(proposal: &Preview, settings: &Settings) -> Vec<Assignment> {
+fn assignments(proposal: &Preview) -> Vec<Assignment> {
     let mut all: BTreeMap<ElementId, Assignment> = BTreeMap::new();
     for group in proposal.groups.iter().filter(|g| g.status == Status::New) {
-        let mark = mark_of(settings, group);
+        let mark = mark_of(group);
         for member in &group.members {
             all.insert(
                 *member,
@@ -359,7 +350,7 @@ pub fn approve(
         ));
     }
     Ok(Approval {
-        assignments: assignments(&proposal, &command.settings),
+        assignments: assignments(&proposal),
         basis,
         groups: proposal.groups.len(),
     })
@@ -471,7 +462,7 @@ pub fn assess(
         report.reason = Some("the approved settings no longer evaluate");
         return Ok(report);
     };
-    let expected: BTreeMap<ElementId, Assignment> = assignments(&proposal, &basis.settings)
+    let expected: BTreeMap<ElementId, Assignment> = assignments(&proposal)
         .into_iter()
         .map(|a| (a.id, a))
         .collect();
@@ -613,6 +604,7 @@ mod tests {
             id: id(100),
             name: "Frame".into(),
             parent: None,
+            series: None,
         }];
         let approval = approve(&parts, &assemblies, &command(&parts, &assemblies)).unwrap();
         let texts: Vec<String> = approval

@@ -750,12 +750,10 @@ fn a_script_delivers_additional_findings_from_the_same_revision() {
             store.to_str().unwrap(),
             "--id",
             BASE,
-            "--count",
-            "35",
             "--direction",
             "1,0,0",
-            "--spacing",
-            "30",
+            "--distances",
+            "35*30",
         ]
         .into_iter()
         .map(Json::text)
