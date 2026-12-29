@@ -174,3 +174,95 @@ fn review_round_trip() {
     assert_eq!(row(&deleted, "records", &blocker), input);
     assert_ne!(f.run("delete-element", &["--id", &approved]).0, 0);
 }
+
+/// A missing input is a statement about what is not known, not a finding about the model:
+/// with a blocker open, the model checks answer exactly what they answered before it.
+#[test]
+fn a_missing_input_is_not_a_model_check() {
+    let f = StoreFixture::new("review-checks");
+    let run = |cmd: &str, args: &[&str]| {
+        let (code, reply) = f.run(cmd, args);
+        assert_eq!(code, 0, "{cmd} {args:?} {reply:?}");
+        reply
+    };
+    run(
+        "create-plate",
+        &[
+            "--width",
+            "1000",
+            "--length",
+            "500",
+            "--thickness",
+            "10",
+            "--name",
+            "base",
+        ],
+    );
+    // A red model makes `check-model` exit non-zero: the exit belongs to the comparison.
+    let check = || f.run("check-model", &[]);
+    let (exit, before) = check();
+    assert_eq!(text(&before, "outcome"), "model_checked");
+    let blockers = [run(
+        "record-create",
+        &[
+            "--kind",
+            "missing_input",
+            "--name",
+            "Roof",
+            "--scope",
+            "roof",
+            "--missing",
+            "pitch",
+            "--source",
+            "schedule A",
+            "--reason",
+            "not issued",
+        ],
+    )];
+    let (exit_after, after) = check();
+    assert_eq!(exit_after, exit);
+    // Status, rule counts and findings are what they were: nothing was substituted for a
+    // missing input, and a blocker became no finding. A record is an element of the model
+    // scope, as any recorded input is: it is counted and listed as not a part.
+    let count = |reply: &Json, path: &[&str]| at(reply, path).unsigned().unwrap();
+    assert_eq!(text(&after, "status"), text(&before, "status"));
+    for key in ["counts", "findings_total", "findings"] {
+        assert_eq!(at(&after, &[key]), at(&before, &[key]), "{key}");
+    }
+    let added = blockers.len() as u64;
+    let growth: [(&[&str], u64); 4] = [
+        (&["scope", "elements"], added),
+        (&["coverage", "not_applicable"], added),
+        (&["coverage", "checked"], 0),
+        (&["coverage", "unknown"], 0),
+    ];
+    for (path, grows) in growth {
+        assert_eq!(
+            count(&after, path),
+            count(&before, path) + grows,
+            "{path:?}"
+        );
+    }
+    // The coverage rows of one `check-model` reply.
+    fn rows(reply: &Json) -> &[Json] {
+        list(at(reply, &["coverage"]), "elements")
+    }
+    let known = rows(&before).len();
+    assert_eq!(rows(&after).len(), known + blockers.len());
+    assert!(rows(&after).starts_with(rows(&before)));
+    let not_a_part = (
+        "record".to_owned(),
+        "not_applicable".to_owned(),
+        "not_a_part".to_owned(),
+    );
+    for row in rows(&after).iter().skip(known) {
+        let state = (text(row, "kind"), text(row, "bucket"), text(row, "reason"));
+        assert_eq!(state, not_a_part);
+        let id = text(row, "id");
+        assert!(blockers.iter().any(|b| text(b, "element_id") == id), "{id}");
+    }
+    // Each blocker's own reply carries the same rule counts for the revision it wrote.
+    for blocker in &blockers {
+        assert_eq!(at(blocker, &["checks", "counts"]), at(&before, &["counts"]));
+    }
+}
