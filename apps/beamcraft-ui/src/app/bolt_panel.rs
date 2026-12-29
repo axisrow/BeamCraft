@@ -7,9 +7,9 @@
 use super::{App, PointText};
 use crate::camera::View;
 use crate::command;
-use crate::edit::{Ray, pick_in};
+use crate::edit::{Ray, mm_text, pick_in};
 use crate::tools::{MAX_TEXT, ToolError};
-use beamcraft_commands::bolt::{BoltGroupView, GroupInput, PinnedFastener};
+use beamcraft_commands::bolt::{BoltGroupView, GroupInput, GroupSpec, PinnedFastener};
 use beamcraft_commands::worker::{
     self, BoltEdit, CatalogueFastener, ChangedElement, EditBoltGroup, LibraryFastener,
 };
@@ -152,6 +152,8 @@ pub(crate) struct Panel {
     pub(super) spec_job: Option<Receiver<Result<PinnedFastener, ToolError>>>,
     /// The group loaded for editing, as its stored identity; `None` builds a new group.
     pub(crate) edit_target: Option<String>,
+    /// The loaded group's stored values: a field left alone sends these, not its rounded text.
+    stored: Option<GroupSpec>,
     /// The plane normal of the loaded group, kept across the edit (`--plane-normal`); `None`
     /// follows the active work plane, `0,0,1` without one.
     pub(crate) normal: Option<[f64; 3]>,
@@ -234,6 +236,7 @@ impl Default for Panel {
             spec_for: None,
             spec_job: None,
             edit_target: None,
+            stored: None,
             normal: None,
             repin: false,
             commit_job: None,
@@ -332,7 +335,7 @@ impl MultipleGroups {
             fields.push((
                 "Clearance, mm",
                 "--hole-clearance",
-                |row| row.spec.hole_clearance_mm.map_or_else(String::new, clean),
+                |row| row.spec.hole_clearance_mm.map_or_else(String::new, mm_text),
                 &[],
             ));
         }
@@ -340,7 +343,7 @@ impl MultipleGroups {
             fields.push((
                 "Hole diameter, mm",
                 "--hole-diameter",
-                |row| row.spec.hole_diameter_mm.map_or_else(String::new, clean),
+                |row| row.spec.hole_diameter_mm.map_or_else(String::new, mm_text),
                 &[],
             ));
         }
@@ -348,26 +351,31 @@ impl MultipleGroups {
             (
                 "On plane, mm",
                 "--on-plane",
-                |row| clean(row.spec.on_plane_mm),
+                |row| mm_text(row.spec.on_plane_mm),
                 &[],
             ),
             (
                 "Rotation, °",
                 "--rotation-deg",
-                |row| clean(row.spec.rotation_rad.to_degrees()),
+                |row| mm_text(row.spec.rotation_rad.to_degrees()),
                 &[],
             ),
-            ("Depth, mm", "--depth", |row| clean(row.spec.depth_mm), &[]),
+            (
+                "Depth, mm",
+                "--depth",
+                |row| mm_text(row.spec.depth_mm),
+                &[],
+            ),
             (
                 "Cut depth, mm",
                 "--cut-depth",
-                |row| row.spec.cut_depth_mm.map_or_else(String::new, clean),
+                |row| row.spec.cut_depth_mm.map_or_else(String::new, mm_text),
                 &[],
             ),
             (
                 "Offset start, mm",
                 "--offset-start",
-                |row| clean(row.spec.offset_start_mm),
+                |row| mm_text(row.spec.offset_start_mm),
                 &[],
             ),
         ]);
@@ -403,7 +411,7 @@ impl MultipleGroups {
             (
                 "Slot length, mm",
                 "--slot-length",
-                |row| row.spec.slot_length_mm.map_or_else(String::new, clean),
+                |row| row.spec.slot_length_mm.map_or_else(String::new, mm_text),
                 &[],
             ),
             (
@@ -670,17 +678,27 @@ impl MultipleGroups {
                     Err("Enter the values for the new spacing pattern.".into())
                 }
             };
+            // The group's own value stands behind its rounded text, but only in its own pattern.
+            let stored = (panel.spacing == pattern).then_some(spec.spacing_value_mm);
             input.spacing = match pattern {
-                Spacing::List => BoltSpacing::Spacings(spacings(
-                    &keep(&self.spacings, &panel.spacings)?,
-                    self.holes,
-                )?),
+                Spacing::List => {
+                    let text = keep(&self.spacings, &panel.spacings)?;
+                    BoltSpacing::Spacings(if panel.spacing == pattern && text == panel.spacings {
+                        spec.spacings_mm.clone()
+                    } else {
+                        spacings(&text, self.holes)?
+                    })
+                }
                 Spacing::Pitch => BoltSpacing::Pitch {
-                    pitch_mm: number("Pitch", &keep(&self.pitch, &panel.pitch)?)?,
+                    pitch_mm: typed_or_stored("Pitch", &keep(&self.pitch, &panel.pitch)?, stored)?,
                     count: count("Count", &keep(&self.count, &panel.count)?)?,
                 },
                 Spacing::OffsetEnd => BoltSpacing::OffsetEnd {
-                    offset_end_mm: number("Offset end", &keep(&self.end, &panel.offset_end)?)?,
+                    offset_end_mm: typed_or_stored(
+                        "Offset end",
+                        &keep(&self.end, &panel.offset_end)?,
+                        stored,
+                    )?,
                     count: count("Count", &keep(&self.count, &panel.count)?)?,
                 },
             };
@@ -910,6 +928,7 @@ impl Panel {
     /// the library fields and their listing stay.
     fn exit_edit(&mut self) {
         self.edit_target = None;
+        self.stored = None;
         self.normal = None;
         self.repin = false;
         self.pinned_digest = None;
@@ -941,6 +960,7 @@ impl Panel {
     pub(crate) fn load_group(&mut self, listing: &BoltGroupView) {
         let spec = &listing.spec;
         self.edit_target = Some(listing.id.to_string());
+        self.stored = Some(spec.clone());
         self.parts = listing.parts.iter().map(ToString::to_string).collect();
         self.parts_done = true;
         self.pinned_designation = None;
@@ -957,21 +977,21 @@ impl Panel {
         self.point2 = Some(spec.point2_mm);
         self.normal = Some(spec.plane_normal_mm);
         self.name = listing.name.clone();
-        self.rotation = clean(spec.rotation_rad.to_degrees());
-        self.on_plane = clean(spec.on_plane_mm);
-        self.depth = clean(spec.depth_mm);
-        self.cut_depth = spec.cut_depth_mm.map_or_else(String::new, clean);
-        self.offset_start = clean(spec.offset_start_mm);
+        self.rotation = mm_text(spec.rotation_rad.to_degrees());
+        self.on_plane = mm_text(spec.on_plane_mm);
+        self.depth = mm_text(spec.depth_mm);
+        self.cut_depth = spec.cut_depth_mm.map_or_else(String::new, mm_text);
+        self.offset_start = mm_text(spec.offset_start_mm);
         self.count = (spec.spacings_mm.len().saturating_add(1)).to_string();
         self.spacings = format_distances(&spec.spacings_mm);
         match spec.spacing_mode.as_str() {
             "pitch" => {
                 self.spacing = Spacing::Pitch;
-                self.pitch = clean(spec.spacing_value_mm);
+                self.pitch = mm_text(spec.spacing_value_mm);
             }
             "offset_end" => {
                 self.spacing = Spacing::OffsetEnd;
-                self.offset_end = clean(spec.spacing_value_mm);
+                self.offset_end = mm_text(spec.spacing_value_mm);
             }
             _ => {
                 self.spacing = Spacing::List;
@@ -985,15 +1005,15 @@ impl Panel {
             Some(HoleMode::Only) => Holes::Only,
             _ => Holes::Generate,
         };
-        self.clearance = spec.hole_clearance_mm.map_or_else(String::new, clean);
+        self.clearance = spec.hole_clearance_mm.map_or_else(String::new, mm_text);
         if let Some(diameter) = spec.hole_diameter_mm {
-            self.hole_diameter = clean(diameter);
+            self.hole_diameter = mm_text(diameter);
         }
         match spec.hole_type() {
             HoleType::Round => self.slotted = false,
             HoleType::Slotted { length_mm, axis } => {
                 self.slotted = true;
-                self.slot_length = clean(length_mm);
+                self.slot_length = mm_text(length_mm);
                 self.slot_axis = axis;
             }
         }
@@ -1001,7 +1021,6 @@ impl Panel {
     }
 }
 
-/// One stored number, back as the form's text: at most six decimals, no trailing zeros.
 /// The standard an entry is listed under; an entry without one is listed as unspecified.
 pub(super) fn standard_name(entry: &CatalogueFastener) -> String {
     entry
@@ -1018,21 +1037,9 @@ fn size_label(entry: &CatalogueFastener) -> String {
         .map_or_else(String::new, |grade| format!(" · {grade}"));
     format!(
         "{} mm{grade} · {}",
-        clean(entry.nominal_diameter_mm),
+        mm_text(entry.nominal_diameter_mm),
         entry.designation
     )
-}
-
-fn clean(value: f64) -> String {
-    let text = format!("{value:.6}")
-        .trim_end_matches('0')
-        .trim_end_matches('.')
-        .to_owned();
-    if text.is_empty() || text == "-" {
-        "0".into()
-    } else {
-        text
-    }
 }
 
 /// Formats stored distances back into compact detailer notation, grouping equal consecutive
@@ -1048,7 +1055,7 @@ fn format_distances(values: &[f64]) -> String {
         }
     };
     for &value in values {
-        let text = clean(value);
+        let text = mm_text(value);
         match &mut current {
             Some((prev, run)) if *prev == text => *run = run.saturating_add(1),
             Some((prev, run)) => {
@@ -1066,7 +1073,7 @@ fn format_distances(values: &[f64]) -> String {
 }
 
 /// One typed number of the form: a finite decimal, as the command takes it.
-fn number(label: &'static str, value: &str) -> Result<f64, String> {
+pub(super) fn number(label: &'static str, value: &str) -> Result<f64, String> {
     let value = value.trim();
     if value.is_empty() || value.len() > 32 {
         return Err(format!("{label}: enter a number"));
@@ -1085,6 +1092,15 @@ fn number(label: &'static str, value: &str) -> Result<f64, String> {
             }
         },
     )
+}
+
+/// The number a field names. One that still shows `stored` as [`mm_text`] wrote it keeps the
+/// exact stored value, so the three decimals on the screen never reach the model.
+fn typed_or_stored(label: &'static str, text: &str, stored: Option<f64>) -> Result<f64, String> {
+    match stored {
+        Some(value) if text.trim() == mm_text(value) => Ok(value),
+        _ => number(label, text),
+    }
 }
 
 /// The `--count` of a generator: a whole number.
@@ -1215,37 +1231,71 @@ fn checked_fastener(panel: &Panel) -> Result<LibraryFastener, String> {
 
 fn group_input(panel: &Panel, normal: [f64; 3]) -> Result<(String, GroupInput), String> {
     let (name, parts, point1_mm, point2_mm) = checked_placement(panel)?;
-    let offset_start_mm = number("Offset start", &panel.offset_start)?;
-    let on_plane_mm = number("On plane", &panel.on_plane)?;
-    let rotation_rad = number("Rotation", &panel.rotation)?.to_radians();
-    let depth_mm = number("Depth", &panel.depth)?;
+    let stored = panel.stored.as_ref();
+    let offset_start_mm = typed_or_stored(
+        "Offset start",
+        &panel.offset_start,
+        stored.map(|spec| spec.offset_start_mm),
+    )?;
+    let on_plane_mm = typed_or_stored(
+        "On plane",
+        &panel.on_plane,
+        stored.map(|spec| spec.on_plane_mm),
+    )?;
+    let rotation_rad = match stored.map(|spec| spec.rotation_rad) {
+        Some(angle) if panel.rotation.trim() == mm_text(angle.to_degrees()) => angle,
+        _ => number("Rotation", &panel.rotation)?.to_radians(),
+    };
+    let depth_mm = typed_or_stored("Depth", &panel.depth, stored.map(|spec| spec.depth_mm))?;
     let hole_group = panel.holes == Holes::Only;
     let hole_clearance_mm = match panel.clearance.trim() {
         _ if hole_group => None,
         "" => None,
-        value => Some(number("Clearance", value)?),
+        value => Some(typed_or_stored(
+            "Clearance",
+            value,
+            stored.and_then(|spec| spec.hole_clearance_mm),
+        )?),
     };
     let hole_diameter_mm = if hole_group {
-        Some(number("Hole diameter", &panel.hole_diameter)?)
+        Some(typed_or_stored(
+            "Hole diameter",
+            &panel.hole_diameter,
+            stored.and_then(|spec| spec.hole_diameter_mm),
+        )?)
     } else {
         None
     };
     let hole_type = if panel.slotted && panel.holes != Holes::Quiet {
         HoleType::Slotted {
-            length_mm: number("Slot length", &panel.slot_length)?,
+            length_mm: typed_or_stored(
+                "Slot length",
+                &panel.slot_length,
+                stored.and_then(|spec| spec.slot_length_mm),
+            )?,
             axis: panel.slot_axis,
         }
     } else {
         HoleType::Round
     };
+    let spaced = |mode: &str| {
+        stored
+            .filter(|spec| spec.spacing_mode == mode)
+            .map(|spec| spec.spacing_value_mm)
+    };
     let spacing = match panel.spacing {
-        Spacing::List => BoltSpacing::Spacings(spacings(&panel.spacings, hole_group)?),
+        Spacing::List => BoltSpacing::Spacings(match stored {
+            Some(spec) if panel.spacings.trim() == format_distances(&spec.spacings_mm) => {
+                spec.spacings_mm.clone()
+            }
+            _ => spacings(&panel.spacings, hole_group)?,
+        }),
         Spacing::Pitch => BoltSpacing::Pitch {
-            pitch_mm: number("Pitch", &panel.pitch)?,
+            pitch_mm: typed_or_stored("Pitch", &panel.pitch, spaced("pitch"))?,
             count: count("Count", &panel.count)?,
         },
         Spacing::OffsetEnd => BoltSpacing::OffsetEnd {
-            offset_end_mm: number("Offset end", &panel.offset_end)?,
+            offset_end_mm: typed_or_stored("Offset end", &panel.offset_end, spaced("offset_end"))?,
             count: count("Count", &panel.count)?,
         },
     };
@@ -1261,11 +1311,22 @@ fn group_input(panel: &Panel, normal: [f64; 3]) -> Result<(String, GroupInput), 
             depth_mm,
             cut_depth_mm: match panel.cut_depth.trim() {
                 "" => None,
-                text => Some(number("Cut depth", text)?),
+                text => Some(typed_or_stored(
+                    "Cut depth",
+                    text,
+                    stored.and_then(|spec| spec.cut_depth_mm),
+                )?),
             },
             offset_start_mm,
             spacing,
-            row_spacings_mm: Some(row_spacings(&panel.row_spacings, hole_group)?),
+            row_spacings_mm: Some(match stored {
+                Some(spec)
+                    if panel.row_spacings.trim() == format_distances(&spec.row_spacings_mm) =>
+                {
+                    spec.row_spacings_mm.clone()
+                }
+                _ => row_spacings(&panel.row_spacings, hole_group)?,
+            }),
             washer_under_head: Some(panel.washer_head),
             washer_under_nut: Some(panel.washer_nut),
             length: None,
@@ -1876,6 +1937,31 @@ impl App {
         }
     }
 
+    /// The part under the pointer, whatever else lies over it: only parts are picked, and with an
+    /// active model view only what the view shows.
+    pub(super) fn pick_part(&self, ray: Ray) -> Result<Option<String>, ToolError> {
+        if let Some((id, _)) = self.offered_part(ray) {
+            return Ok(Some(id));
+        }
+        let Some(loaded) = &self.loaded else {
+            return Ok(None);
+        };
+        let selection = self.parts_filter();
+        match self.views.active_view() {
+            Some(view) => beamcraft_engine::views::pick_visible(
+                &loaded.snapshot,
+                view,
+                ray.origin,
+                ray.direction,
+                selection,
+                false,
+            )
+            .map(|hit| hit.map(|part| part.element_id.to_string()))
+            .map_err(|e| ToolError::local("PICK_REFUSED", e.to_string())),
+            None => pick_in(&loaded.snapshot, &ray, selection),
+        }
+    }
+
     /// Resolves a placement click on the viewport during creation: pick parts until confirmed,
     /// then pick the two points on the work plane. Once both points are picked (or while editing
     /// an existing group), viewport clicks never overwrite the line.
@@ -1887,32 +1973,11 @@ impl App {
         {
             return;
         }
-        let Some(loaded) = &self.loaded else {
+        if self.loaded.is_none() {
             return;
-        };
+        }
         if !self.bolt.parts_done {
-            use beamcraft_engine::query::pick::SelectionClass;
-            let selection = SelectionClass::ALL
-                .into_iter()
-                .filter(|class| *class != SelectionClass::Parts)
-                .fold(self.selection.filter(), |filter, class| {
-                    filter.with(class, false)
-                });
-            let view = self.views.active_view().cloned();
-            let picked = match view.as_ref() {
-                Some(view) => beamcraft_engine::views::pick_visible(
-                    &loaded.snapshot,
-                    view,
-                    ray.origin,
-                    ray.direction,
-                    selection,
-                    false,
-                )
-                .map(|hit| hit.map(|part| part.element_id.to_string()))
-                .map_err(|e| ToolError::local("PICK_REFUSED", e.to_string())),
-                None => pick_in(&loaded.snapshot, &ray, selection),
-            };
-            match picked {
+            match self.pick_part(ray) {
                 Ok(Some(id)) => {
                     if self.bolt.parts.iter().any(|picked| picked == &id) {
                         self.bolt.note = Some(Err(
@@ -2296,6 +2361,8 @@ impl App {
                     self.bolt.centres_for.clear();
                     self.bolt.centres.clear();
                 }
+                // The model moved while the listing ran: read it again, there is nothing to tell.
+                Some(Err(error)) if error.code == "BASE_REVISION_MISMATCH" => self.bolt_load(),
                 Some(Err(error)) => self.bolt.note = Some(Err(error.to_string())),
                 None => {}
             }
@@ -2381,6 +2448,11 @@ impl App {
         if self.bolt.form_for.as_ref() != Some(&key) || self.bolt.edit_target.as_deref() != Some(id)
         {
             let Some(listed) = self.bolt.group(id).cloned() else {
+                if !self.welds_current() {
+                    self.weld_load();
+                    ui.spinner();
+                    return;
+                }
                 ui.label("The model did not return editable placement data for this bolt group.");
                 return;
             };
@@ -3192,7 +3264,7 @@ impl App {
                     .trim()
                     .parse::<f64>()
                     .unwrap_or(def.spec.hole_clearance_mm);
-                self.bolt.hole_diameter = clean(def.spec.nominal_diameter_mm + clearance);
+                self.bolt.hole_diameter = mm_text(def.spec.nominal_diameter_mm + clearance);
             } else {
                 self.bolt.hole_diameter.clear();
             }
@@ -3253,7 +3325,7 @@ impl App {
             let stored_size = stored.map(|def| {
                 format!(
                     "{} mm · {}",
-                    clean(def.spec.nominal_diameter_mm),
+                    mm_text(def.spec.nominal_diameter_mm),
                     def.spec.designation.as_deref().unwrap_or("Model")
                 )
             });
@@ -3440,7 +3512,7 @@ impl App {
                     ui,
                     "Click parts in the model view, then middle-click to pick Point 1 and Point 2.",
                 );
-                kit::prop_info(ui, &title, None, "Click a part");
+                kit::prop_info(ui, &title, None, "—");
             }
             let point1 = self.bolt.point1.map(|p| PointText(p).to_string());
             let point2 = self.bolt.point2.map(|p| PointText(p).to_string());
@@ -3448,12 +3520,12 @@ impl App {
                 ui,
                 "Start point (1) of the group axis; drag handle 1 in the view to move it.",
             );
-            kit::prop_info(ui, "Point 1", point1.as_deref(), "Click a point");
+            kit::prop_info(ui, "Point 1", point1.as_deref(), "—");
             kit::mark_next_tooltip(
                 ui,
                 "End point (2) setting the group X direction; drag handle 2 in the view to move it.",
             );
-            kit::prop_info(ui, "Point 2", point2.as_deref(), "Click a point");
+            kit::prop_info(ui, "Point 2", point2.as_deref(), "—");
             if !in_properties {
                 kit::prop_row(ui, "", |ui| {
                     if ui
@@ -3822,6 +3894,102 @@ mod tests {
         assert_eq!(panel.row_spacings, "2*80");
     }
 
+    #[test]
+    fn a_loaded_group_shows_three_decimals_and_sends_untouched_values_exactly() {
+        let spec = GroupSpec {
+            fastener: Some(beamcraft_model::digest::Sha256::digest(b"fastener").unwrap()),
+            point1_mm: [0.0, 0.0, 0.0],
+            point2_mm: [300.0, 0.0, 0.0],
+            plane_normal_mm: [0.0, 0.0, 1.0],
+            rotation_rad: 0.123_456_789,
+            on_plane_mm: 1.234_567_8,
+            depth_mm: -0.000_04,
+            offset_start_mm: 50.000_1,
+            spacing_mode: "spacings".into(),
+            spacing_value_mm: 0.0,
+            spacings_mm: vec![80.000_01, 80.000_02],
+            row_spacings_mm: vec![60.123_45],
+            length_mode: "auto".into(),
+            length_mm: 50.0,
+            washer_under_head: true,
+            washer_under_nut: true,
+            hole_mode: "generate".into(),
+            hole_clearance_mm: Some(2.000_3),
+            cut_depth_mm: Some(12.345_67),
+            hole_diameter_mm: None,
+            hole_type: "slotted".into(),
+            slot_length_mm: Some(40.000_4),
+            slot_axis: Some("y".into()),
+        };
+        let mut group = BoltGroupView {
+            pinned: None,
+            id: ElementId::parse(MAIN).unwrap(),
+            name: "G1".into(),
+            parts: [MAIN, OTHER]
+                .map(|id| ElementId::parse(id).unwrap())
+                .to_vec(),
+            spec: spec.clone(),
+        };
+        let normal = [0.0, 0.0, 1.0];
+        let mut panel = Panel::empty();
+        panel.load_group(&group);
+        assert_eq!(
+            [
+                &panel.on_plane,
+                &panel.depth,
+                &panel.spacings,
+                &panel.row_spacings
+            ],
+            ["1.235", "0", "2*80", "60.123"]
+        );
+        let (_, sent) = group_input(&panel, normal).unwrap();
+        assert_eq!(sent.rotation_rad, spec.rotation_rad);
+        assert_eq!(sent.on_plane_mm, spec.on_plane_mm);
+        assert_eq!(sent.depth_mm, spec.depth_mm);
+        assert_eq!(sent.offset_start_mm, spec.offset_start_mm);
+        assert_eq!(
+            sent.spacing,
+            BoltSpacing::Spacings(spec.spacings_mm.clone())
+        );
+        assert_eq!(sent.row_spacings_mm, Some(spec.row_spacings_mm.clone()));
+        assert_eq!(sent.hole_clearance_mm, spec.hole_clearance_mm);
+        assert_eq!(sent.cut_depth_mm, spec.cut_depth_mm);
+        assert_eq!(sent.hole_type, Some(spec.hole_type()));
+
+        // A typed value is taken as typed; the others stay exact.
+        panel.on_plane = "7.5".into();
+        let (_, sent) = group_input(&panel, normal).unwrap();
+        assert_eq!((sent.on_plane_mm, sent.depth_mm), (7.5, spec.depth_mm));
+
+        // Several groups: a new count keeps the exact pitch behind the rounded text.
+        group.spec.spacing_mode = "pitch".into();
+        group.spec.spacing_value_mm = 75.123_456;
+        let base = crate::props::RevisionStamp {
+            revision_id: String::new(),
+            manifest_digest: String::new(),
+            sequence: 1,
+        };
+        let mut several = MultipleGroups::new(vec![MAIN.into()], base, &[&group]).unwrap();
+        assert_eq!(several.pitch, "75.123");
+        several.count = "5".into();
+        several.pattern_edited = true;
+        let edit = several
+            .request(&group, PathBuf::from("S"), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            edit.input.spacing,
+            BoltSpacing::Pitch {
+                pitch_mm: 75.123_456,
+                count: 5
+            }
+        );
+
+        // Leaving the group forgets its values.
+        panel.exit_edit();
+        assert!(panel.stored.is_none());
+    }
+
     const MAIN: &str = "0197aabb-ccdd-7ebb-9beb-59df63a5fc11";
     const OTHER: &str = "0197aabb-ccdd-7ebb-9beb-59df63a5fc12";
 
@@ -4014,11 +4182,11 @@ mod tests {
 
     #[test]
     fn stored_numbers_come_back_without_trailing_zeros() {
-        assert_eq!(clean(0.0), "0");
-        assert_eq!(clean(150.0), "150");
-        assert_eq!(clean(1.5), "1.5");
-        assert_eq!(clean(-10.0), "-10");
-        assert_eq!(clean(2.25), "2.25");
+        assert_eq!(mm_text(0.0), "0");
+        assert_eq!(mm_text(150.0), "150");
+        assert_eq!(mm_text(1.5), "1.5");
+        assert_eq!(mm_text(-10.0), "-10");
+        assert_eq!(mm_text(2.25), "2.25");
     }
 
     #[test]

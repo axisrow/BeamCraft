@@ -203,6 +203,7 @@ fn append_plane_record(
         point_mm,
         normal,
         keep,
+        edge: None,
     };
     let outcome = CutByPlaneOutcome {
         target: found.appended(record),
@@ -1577,6 +1578,7 @@ pub fn split_part(
         point_mm: command.point_mm,
         normal: command.normal,
         keep: command.keep,
+        edge: None,
     };
     let flip = |keep| match keep {
         KeepSide::Positive => KeepSide::Negative,
@@ -1584,7 +1586,7 @@ pub fn split_part(
     };
     let other_record = CutRecord {
         keep: flip(command.keep),
-        ..kept_record
+        ..kept_record.clone()
     };
     let (kept, created) = match found {
         crate::engine::cut::Found::Plate(authored) => {
@@ -1757,8 +1759,16 @@ fn split_member_axis(authored: &AuthoredMember, record: &CutRecord) -> Option<Me
             (n > 0.0 && along.abs() >= 1e-6)
                 .then(|| dot(sub(cut.point_mm, start), cut.normal.map(|x| x / n)) / along)
         };
-        head.cuts.retain(|cut| meets(cut).is_none_or(|t| t < at));
-        tail.cuts.retain(|cut| meets(cut).is_none_or(|t| t > at));
+        // A cut along an edge goes to each half it reaches into.
+        let reaches = |cut: &CutRecord, before: bool| match &cut.edge {
+            Some(edge) => [cut.point_mm, edge.end_mm].iter().any(|p| {
+                let t = dot(sub(*p, start), direction);
+                if before { t < at } else { t > at }
+            }),
+            None => meets(cut).is_none_or(|t| if before { t < at } else { t > at }),
+        };
+        head.cuts.retain(|cut| reaches(cut, true));
+        tail.cuts.retain(|cut| reaches(cut, false));
         let axial = |hole: &crate::model::command::MemberHoleRecord| hole.axis_point_mm[2];
         head.hole_records.retain(|hole| axial(hole) < at);
         tail.hole_records.retain(|hole| axial(hole) > at);
@@ -3031,6 +3041,7 @@ mod tests {
             point_mm: [2000.0, 0.0, 0.0],
             normal: [1.0, 0.0, 0.0],
             keep: KeepSide::Negative,
+            edge: None,
         });
         assert_eq!(
             combine_parts(&command, Some(&survivor), Some(&cut), &none)

@@ -1,7 +1,7 @@
 # Q03: model checks contract draft (`check-model`), version 0.1.0
 
-Status: **draft.** This document is the slice 1 contract of [#634](https://github.com/axisrow/BeamCraft/issues/634)
-(delivery task [#661](https://github.com/axisrow/BeamCraft/issues/661)): it defines what the
+Status: **draft.** This document is the slice 1 contract of [fork issue axisrow/BeamCraft#634](https://github.com/axisrow/BeamCraft/issues/634)
+(delivery task [fork issue axisrow/BeamCraft#661](https://github.com/axisrow/BeamCraft/issues/661)): it defines what the
 `check-model` harness checks, against what basis, with what tolerances and report semantics.
 Slices 2–5 and the follow-ups of epic #634 (#721–#728, #741) implement it; every change of
 behaviour changes the code and this document together, and the "Validated" and "Amended"
@@ -59,6 +59,7 @@ Each planned check is classified by what kind of basis it may consume:
 | `PART_WITHOUT_MATERIAL` | geometric (completeness) | a part lacks a material and its mass is unknown |
 | `PART_DEGENERATE` | geometric (completeness) | established degenerate geometry state, reported with its existing `geometry_reason`; unsupported geometry is not relabelled degenerate |
 | `QUANTITY_STALE` | geometric (completeness) | the existing quantity assessment reports stale stored volume or mass; the existing status and cause are reused, accepted stale snapshots distinguished from integrity failures |
+| `BOLT_TOO_SHORT` | geometric | the length of a placed bolt group is less than its head, washers, thickest clamped pack, nut and thread protrusion need, measured as the placement measures them (F04 bolt amendment, Length); `measured_mm` is the length the bolts have and `required_mm` the length they need; a group whose parts cannot be measured gives no finding |
 | `PART_UNCONNECTED` | owner constraint + geometric | a required connection declared in joint intent is absent for an element in the declared scope; no declared scope ⇒ not applicable |
 | `WELD_WITHOUT_CONTACT` | owner constraint or normative | gap at the validated local joint outside the permitted range; v0.1 checks it only against an explicit owner gap requirement — no normative permitted-gap rule is supported yet (section 3.3): a declared weld connection with neither a recorded gap requirement nor a supported rule is `unknown` (`no_supported_rule`), and with no declared connection to judge the check is `not_applicable`; unvalidated local attachment is `unknown` too |
 | `CONTACT_WITHOUT_CONNECTION` | owner constraint + geometric | a contact that declared joint intent requires to be connected has no such connection; contact alone never proves a weld is needed |
@@ -80,8 +81,8 @@ automatic fixing or automatically changing cut geometry when related dimensions 
 
 ## 3. Normative research: the column-base joint
 
-The sample joint (from [#559](https://github.com/axisrow/BeamCraft/issues/559), corrected by
-[#634](https://github.com/axisrow/BeamCraft/issues/634)): a base plate on a foundation, a column
+The sample joint (from [fork issue axisrow/BeamCraft#559](https://github.com/axisrow/BeamCraft/issues/559), corrected by
+[fork issue axisrow/BeamCraft#634](https://github.com/axisrow/BeamCraft/issues/634)): a base plate on a foundation, a column
 standing on it, and vertical stiffener ribs between the column flanges. Each rib's **lower inner
 corner** — where the rib meets both the column flange and the base plate — carries a corner cut
 (clearance notch). The owner requested a **10 mm** cut for this example; that dimension is a user
@@ -221,7 +222,7 @@ certifies the weld.
 **Which weld counts.** Among the model's welds connecting the two recorded neighbours, the
 judged weld is one whose local attachment is validated (section 5.1) and whose authored path
 passes the derived corner: the corner lies within the product tolerance of one of its runs. Only a
-fillet weld is judged: the identity below is that of a fillet, so a butt weld counts as no
+fillet weld is judged: the identity below is that of a fillet, so a groove weld counts as no
 qualifying weld.
 A validated path that misses the corner is a weld elsewhere between the same parts (section
 4.3): it produces no corner finding. With no qualifying weld and no unvalidated weld between
@@ -808,7 +809,7 @@ dimensions `required_mm` and `tolerance_mm`. It requires the six parts in the sa
 and a clearance cut at both inner rib corners adjoining the base plate and the column. This
 template represents the #559 model with the footing and pedestal authored as columns. Its
 dimensions are supplied by the approved task. Extra requirements can specify the plate
-thickness or a recorded column trim. [#559](https://github.com/axisrow/BeamCraft/issues/559)
+thickness or a recorded column trim. [fork issue axisrow/BeamCraft#559](https://github.com/axisrow/BeamCraft/issues/559)
 
 For each approved corner, a missing record produces `TASK_CORNER_RECORD_MISSING`. A different
 size, tolerance, purpose or bound produces `TASK_CORNER_RECORD_MISMATCH`. BeamCraft measures
@@ -880,7 +881,7 @@ publication and diagnostic exports retain their check and exit behaviour.
 
 ## 15. The dimension calculator (fork issue 858)
 
-Added 2026-12-18 by slice 1 of [#858](https://github.com/axisrow/BeamCraft/issues/858). Rule 1 of
+Added 2026-12-18 by slice 1 of [fork issue axisrow/BeamCraft#858](https://github.com/axisrow/BeamCraft/issues/858). Rule 1 of
 section 1 keeps its meaning — the product invents nothing — and gains a second source beside the
 recorded requirement: **a derivation by a pinned rule from stated inputs**. `calc` is read-only:
 it changes no model and records nothing. The derived requirement as a `record-create` kind and
@@ -937,7 +938,7 @@ note 3), not by the steel grade.
 
 ### 15.5 Recorded derived requirements
 
-Added 2026-12-19 by the next slice of [#858](https://github.com/axisrow/BeamCraft/issues/858),
+Added 2026-12-19 by the next slice of [fork issue axisrow/BeamCraft#858](https://github.com/axisrow/BeamCraft/issues/858),
 and extended the same day to points by its following slice. A value that a source does not show
 becomes a requirement once the model must meet it. A value is a size — a length of a rule — or a
 point:
@@ -1055,7 +1056,7 @@ line meets no surface of the body, or the classification cannot prove the crossi
 
 ### 15.6 The audit of the recorded calculations
 
-Added 2026-12-25 by the next slice of [#858](https://github.com/axisrow/BeamCraft/issues/858).
+Added 2026-12-25 by the next slice of [fork issue axisrow/BeamCraft#858](https://github.com/axisrow/BeamCraft/issues/858).
 The calculator verifies a recorded value when the record is created (section 15.5) and, until
 this section, never again: a stored value that was no longer what its rule derives was judged as
 it lay. `check-calculations` closes that. It is a read command with the options of `check-model`

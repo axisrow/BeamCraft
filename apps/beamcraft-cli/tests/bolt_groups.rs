@@ -638,6 +638,49 @@ fn length_modes_and_washer_cases_follow_the_amendment() {
 }
 
 #[test]
+fn bolts_too_short_for_a_pack_that_grew_are_a_red_check_until_lengthened() {
+    let mut f = Fixture::new();
+    let parts = f.parts();
+    // Whether the model check is red for the group, with the two lengths it gives.
+    let short = |f: &Fixture| {
+        let (_, report) = f.run(&strs("check-model", &[]));
+        list(&report, "findings")
+            .iter()
+            .find(|finding| text(finding, "rule") == "BOLT_TOO_SHORT")
+            .map(|finding| {
+                ["measured_mm", "required_mm"].map(|key| at(finding, &[key]).float().unwrap())
+            })
+    };
+    let args = f.group_args(GROUP, &parts, BARE, &["--spacings", "150"]);
+    f.ok(&strs("create-bolt-group", &args));
+    let length = |f: &Fixture| -> f64 { text(&f.groups()[0], "length_mm").parse().unwrap() };
+    let placed = length(&f);
+    assert_eq!(short(&f), None, "the length chosen for the pack covers it");
+
+    let thickness = |f: &Fixture, mm: &str| {
+        f.ok(&owned(
+            "update-element",
+            &["--id", &parts[1], "--thickness", mm],
+        ));
+    };
+    thickness(&f, "40");
+    assert_eq!(length(&f), placed);
+    let [measured, required] = short(&f).unwrap();
+    assert_eq!(measured, placed);
+    // Lengthened by the user: the group is right again.
+    f.ok(&f_args_edit(GROUP, &["--length-mode", "auto"], &[]));
+    assert!(length(&f) >= required);
+    assert_eq!(short(&f), None);
+    // Air counts: parts moved apart need a longer bolt as well.
+    thickness(&f, "10");
+    f.ok(&owned(
+        "update-element",
+        &["--id", &parts[1], "--translation", "0,0,60"],
+    ));
+    assert!(short(&f).is_some());
+}
+
+#[test]
 fn the_definition_is_pinned_repinned_and_the_holes_follow_a_repin() {
     let mut f = Fixture::new();
     let parts = f.parts();

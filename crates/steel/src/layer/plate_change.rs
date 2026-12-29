@@ -8,7 +8,9 @@
 //! same. The facade constructors in [`super`] build the platform `Change` from these hooks.
 
 use super::read::cut_values;
-use super::write::{CUT_FIELDS, MHOLE_FIELDS, author_bends, author_corners, author_cuts};
+use super::write::{
+    CUT_EDGE_FIELDS, CUT_FIELDS, MHOLE_FIELDS, author_bends, author_corners, author_cuts,
+};
 use crate::model::command::{
     BendRecord, BendSpec, CutRecord, HoleExtent, HoleRecord, MAX_BENDS, MemberHoleRecord,
     PlateCorner, PlateSide,
@@ -325,11 +327,7 @@ impl ChangeHook for SetCuts {
     }
 
     fn check_finite(&self) -> Result<(), Diagnostic> {
-        finite(
-            self.cuts
-                .iter()
-                .flat_map(|c| c.point_mm.into_iter().chain(c.normal)),
-        )
+        finite(self.cuts.iter().flat_map(CutRecord::numbers))
     }
 
     fn author(&self, cx: &mut ChangeAuthorCx<'_>) -> Result<(), Diagnostic> {
@@ -342,7 +340,7 @@ impl ChangeHook for SetCuts {
     }
 
     fn attributes(&self) -> Vec<(&'static str, &'static str)> {
-        CUT_FIELDS.to_vec()
+        [CUT_FIELDS, CUT_EDGE_FIELDS].concat()
     }
 }
 

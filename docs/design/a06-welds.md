@@ -47,8 +47,8 @@ main part stays refused (the draft's open question O-W1); nested assemblies are 
 ## What is implemented
 
 ```text
-beamcraft create-weld --store ROOT --name TEXT --main PART_UUID --secondary PART_UUID --size MM
-                      --location workshop|site --side arrow|other|both [--type fillet]
+beamcraft create-weld --store ROOT --name TEXT --main PART_UUID --secondary PART_UUID --size MM|full
+                      --location workshop|site --side arrow|other|both [--type TYPE and the groove, see A15]
                       [--new-id UUID] [--op-id UUID ...]
 beamcraft welds --store ROOT
 ```
@@ -75,11 +75,12 @@ beamcraft welds --store ROOT
   joins parts, so an assembly target is refused as unsupported (`UNSUPPORTED_GEOMETRY` from the
   command, `UNSUPPORTED_PROPERTY` from loaded content), never accepted with a guessed meaning.
 - **Explicit properties.** Size, location and side have no default; omitting one is
-  `INVALID_ARGUMENT`. The type defaults to `fillet`, the only supported value; any other type is
-  `UNSUPPORTED_GEOMETRY`. Tokens are stored exactly (`steel:weld:type`, `steel:weld:location`,
+  `INVALID_ARGUMENT`. The type defaults to `fillet`; the groove types are in [A15](a15-weld-geometry.md), and any other type
+  is `UNSUPPORTED_GEOMETRY`. Tokens are stored exactly (`steel:weld:type`, `steel:weld:location`,
   `steel:weld:side` as `token`, `steel:weld:sizeMm` as `double`).
-- **No body.** A weld has no material and no derived mesh; a `Geometry` mesh under one is refused,
-  authored or loaded, and it adds nothing to the view snapshot. Its placement is the identity.
+- **A body only with a line.** A weld has no material. Without a line it has no derived mesh, a
+  `Geometry` mesh under it is refused, authored or loaded, and the view does not draw it; a line
+  adds the solid ([A15](a15-weld-geometry.md)). Its placement is the identity.
 - **The record lives with the weld** (vocabulary section 5.2). Creating a weld writes only the
   weld; the parts are read (lifecycle), so a concurrent delete of a part conflicts with it.
   Deleting a welded part is `DEPENDENCY_CONFLICT` while the weld connects it (`DV-REL-009`, through
@@ -134,10 +135,9 @@ used.
 
 ## Not done
 
-- No command renames, edits, moves or deletes a weld other than `delete-element`; changing a
-  weld from workshop to site has no command yet and will not change the assembly when it comes.
-- No weld geometry, length or quantity beyond A15's path solid; nothing is exported to IFC or a
-  BOM (E02/E03). The amendment's assembly is exported the way any A01 assembly is.
+- `update-weld` ([A15](a15-weld-geometry.md)) edits a weld; changing it from workshop to site does
+  not change the assembly.
+- No weld quantity is exported to a BOM. The amendment's assembly is exported the way any A01 assembly is.
 - `bim:discipline` is still not authored (no first-slice element writes it).
 - Domain vocabulary 0.1.0 lists `connection` as reserved (`DV-KIND-004`); implementing it needs
   the owner to admit the kind, with the weld attributes, in the next vocabulary version. This PR

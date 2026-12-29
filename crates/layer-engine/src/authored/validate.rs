@@ -1365,6 +1365,9 @@ pub(super) fn changes(
                     Change::LevelElevation { .. } => kind == "level",
                     Change::Discipline(hook) => hook.0.targets_kind(kind),
                     Change::Mesh(m) if kind == "grid" => m.quantities.is_none(),
+                    // The solid of an edited weld; the check of the candidate refuses a mesh
+                    // under a connection that has no line.
+                    Change::Mesh(_) if kind == "connection" => true,
                     Change::ReferenceUnits { .. } => wrapper,
                     // An explicit source update is an operation on the wrapper; the foreign
                     // content it now composes is never written.

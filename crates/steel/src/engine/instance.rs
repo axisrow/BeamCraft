@@ -4,7 +4,7 @@
 //! P11 shared-definition groups, independent of storage and UI.
 use crate::engine::command::AuthoredPlate;
 use crate::engine::member::AuthoredMember;
-use crate::model::command::CopyElement;
+use crate::model::command::{CopyElement, CutRecord};
 use crate::model::instance::{InstanceLink, PartKind};
 use beamcraft_model::{command::CommandError, error::ErrorCode, id::ElementId};
 use std::collections::BTreeMap;
@@ -126,12 +126,25 @@ impl InstanceGraph {
     }
 }
 
+/// The groove of a weld is one part's own; an instance shares every cut of its definition.
+fn refuse_grooved(cuts: &[CutRecord]) -> Result<(), CommandError> {
+    if cuts.iter().any(crate::engine::edge_cut::is_owned) {
+        return Err(CommandError::new(
+            ErrorCode::DependencyConflict,
+            "source_id",
+            "a weld has cut a groove into this part; make an ordinary copy of it",
+        ));
+    }
+    Ok(())
+}
+
 /// Instance authored state resolved for evaluation. Shared operations retain the canonical IDs;
 /// they are evaluated for each part, while the single authored definition owns the records.
 pub fn copy_plate_instance(
     source: &AuthoredPlate,
     command: &CopyElement,
 ) -> Result<AuthoredPlate, CommandError> {
+    refuse_grooved(&source.cuts)?;
     let mut next = crate::engine::copy::copy_plate(source, command)?;
     next.cuts.clone_from(&source.cuts);
     next.hole_records.clone_from(&source.hole_records);
@@ -142,6 +155,7 @@ pub fn copy_member_instance(
     source: &AuthoredMember,
     command: &CopyElement,
 ) -> Result<AuthoredMember, CommandError> {
+    refuse_grooved(&source.cuts)?;
     let mut next = crate::engine::copy::copy_member(source, command)?;
     next.cuts.clone_from(&source.cuts);
     next.hole_records.clone_from(&source.hole_records);
@@ -272,6 +286,7 @@ mod tests {
             point_mm: [500., 0., 0.],
             normal: [1., 0., 0.],
             keep: KeepSide::Negative,
+            edge: None,
         }];
         let copy = copy_plate_instance(&source, &command()).unwrap();
         // Identity, label and placement are the copy's own.
@@ -311,6 +326,7 @@ mod tests {
                 point_mm: [1000., 0., 0.],
                 normal: [1., 0., 0.],
                 keep: KeepSide::Negative,
+                edge: None,
             }],
             hole_records: Vec::new(),
         };

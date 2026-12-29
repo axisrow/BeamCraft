@@ -57,6 +57,7 @@ use steel::engine::bolt::MemberHoleInput;
 use steel::engine::committed::MemberRecord;
 use steel::engine::committed::PlateRecord;
 use steel::engine::member::{evaluate_member, member_quantities};
+use steel::engine::part::PartRecord;
 use steel::engine::transaction::PriorOp;
 use steel::engine::weld::{PartKind, Parts};
 use steel::layer as steel_layer;
@@ -344,6 +345,20 @@ impl GroupSpec {
             washer_under_nut: self.washer_under_nut,
         })
     }
+}
+
+/// A committed bolt group whose bolts are too short for the pack they clamp now.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShortBolts {
+    /// The bolt group.
+    #[serde(with = "crate::view::identity")]
+    pub id: ElementId,
+    /// Its label.
+    pub name: String,
+    /// The length the bolts have, in millimetres.
+    pub length_mm: f64,
+    /// The length the head, the washers, the pack, the nut and the thread past it need.
+    pub required_mm: f64,
 }
 
 /// One A14.3 bolt group of the head.
@@ -641,6 +656,7 @@ pub(crate) fn attach_bolt_scene(
     }
     let geometry = world_geometry_for(decoded, Framed::Skip).ok();
     let mut scene = Vec::new();
+    let mut short = Vec::new();
     for view in views {
         // A hole group cuts group-owned holes in its parts and places no 3D fastener hardware
         // or proxy mesh.
@@ -660,6 +676,26 @@ pub(crate) fn attach_bolt_scene(
             .hole_clearance_mm
             .unwrap_or(spec.hole_clearance_mm);
         let mut placed = view.spec.placed()?;
+        let missing = geometry.as_ref().and_then(|geometry| {
+            steel::engine::bolt::missing_length_mm(
+                &placed,
+                &spec,
+                clearance,
+                &view.parts,
+                &geometry.bounds,
+                &geometry.faces,
+                &geometry.member_inputs,
+                view.spec.cut_depth_mm,
+            )
+        });
+        if let Some(required_mm) = missing {
+            short.push(ShortBolts {
+                id: view.id,
+                name: view.name.clone(),
+                length_mm: placed.length_mm,
+                required_mm,
+            });
+        }
         let far = geometry
             .as_ref()
             .map(|geometry| {
@@ -686,7 +722,8 @@ pub(crate) fn attach_bolt_scene(
         }
         scene.push(element);
     }
-    decoded.bolt_scene = scene;
+    decoded.connection_scene.extend(scene);
+    decoded.short_bolts = short;
     Ok(())
 }
 
@@ -1067,7 +1104,7 @@ fn hole_changes(
 ) -> Result<(Vec<Change>, Footprint), Refusal> {
     let owned: Vec<_> = holes.iter().map(|hole| (group, hole)).collect();
     let member_owned: Vec<_> = member_holes.iter().map(|hole| (group, hole)).collect();
-    regenerated_holes(
+    let written = regenerated_holes(
         op_id,
         &owned,
         &member_owned,
@@ -1078,7 +1115,8 @@ fn hole_changes(
         control,
         footprint,
         None,
-    )
+    )?;
+    Ok((written.changes, written.footprint))
 }
 
 /// [`hole_changes`] over several groups at once, each new hole tagged with its owning group,
@@ -1099,7 +1137,7 @@ fn regenerated_holes(
     control: &Control,
     footprint: Footprint,
     moved: Option<&steel::engine::command::AuthoredPlate>,
-) -> Result<(Vec<Change>, Footprint), Refusal> {
+) -> Result<Followed, Refusal> {
     let mut reader = Reader::default();
     let opened = reader.open(base_request.clone(), control)?;
     let decoded = decode(&reader, &opened, control)?;
@@ -1143,6 +1181,7 @@ fn regenerated_holes(
     }
     let mut changes = Vec::new();
     let mut footprint = footprint;
+    let mut parts = Vec::new();
     let mut serial = 0usize;
     for (part, part_holes) in by_part {
         let head = plates
@@ -1203,6 +1242,7 @@ fn regenerated_holes(
             next.hole_records.clone(),
         ));
         changes.push(part_mesh_change(&record)?);
+        parts.push(PartRecord::Plate(Box::new(record)));
         footprint = footprint.union(Footprint::for_update(
             part, false, false, true, false, None,
         )?)?;
@@ -1272,11 +1312,26 @@ fn regenerated_holes(
             next.hole_records.clone(),
         ));
         changes.push(part_mesh_change(&record)?);
+        parts.push(PartRecord::Member(Box::new(record)));
         footprint = footprint.union(Footprint::for_update(
             part, false, false, true, false, None,
         )?)?;
     }
-    Ok((changes, footprint))
+    Ok(Followed {
+        changes,
+        footprint,
+        parts,
+    })
+}
+
+/// What writing the holes of bolt groups again changed.
+pub(crate) struct Followed {
+    /// The bolt groups, the hole records and the bodies of the changed parts.
+    pub(crate) changes: Vec<Change>,
+    /// What those changes write.
+    pub(crate) footprint: Footprint,
+    /// The parts whose holes were written, as they are now.
+    pub(crate) parts: Vec<PartRecord>,
 }
 
 /// The A14.3 group `id` as the operation committed at `sequence` wrote it, together with the
@@ -1911,7 +1966,7 @@ pub(crate) fn follow_moved_part(
     mirrored: bool,
     reshaped: bool,
     moved_plate: Option<&steel::engine::command::AuthoredPlate>,
-) -> Result<(Vec<Change>, Footprint), Refusal> {
+) -> Result<Followed, Refusal> {
     use steel::engine::transform::{placement_to_local, placement_to_world};
     let mut model = model_of(base_request, control)?;
     let groups: Vec<BoltGroupView> = model
@@ -1921,7 +1976,11 @@ pub(crate) fn follow_moved_part(
         .cloned()
         .collect();
     if groups.is_empty() {
-        return Ok((Vec::new(), Footprint::from_entries(&[], &[])?));
+        return Ok(Followed {
+            changes: Vec::new(),
+            footprint: Footprint::from_entries(&[], &[])?,
+            parts: Vec::new(),
+        });
     }
     if mirrored {
         return Err(CommandError::new(
@@ -2003,11 +2062,12 @@ pub(crate) fn follow_moved_part(
             name: None,
             inputs,
         };
-        let (placed, group_footprint) = model.parts.update_bolt_group_with_members(
+        let (placed, group_footprint) = model.parts.refit_bolt_group(
             &command,
             &model.bounds,
             &model.faces,
             &model.member_inputs,
+            spec.length_mm,
         )?;
         footprint = footprint.union(group_footprint)?;
         admit_drilled(&model.folded, &command.inputs)?;
@@ -2037,10 +2097,11 @@ pub(crate) fn follow_moved_part(
             layer_group(&command.inputs, &placed),
         ));
     }
+    let mut parts = Vec::new();
     if !regenerating.is_empty() {
         let owned: Vec<_> = owned_holes.iter().map(|(g, h)| (*g, h)).collect();
         let member_owned: Vec<_> = owned_member_holes.iter().map(|(g, h)| (*g, h)).collect();
-        let (hole_writes, next) = regenerated_holes(
+        let written = regenerated_holes(
             op_id,
             &owned,
             &member_owned,
@@ -2052,8 +2113,21 @@ pub(crate) fn follow_moved_part(
             footprint,
             moved_plate,
         )?;
-        footprint = next;
-        changes.extend(hole_writes);
+        footprint = written.footprint;
+        changes.extend(written.changes);
+        parts = written.parts;
     }
-    Ok((changes, footprint))
+    // A member's holes were written on the member as it stood before the move.
+    for part in &mut parts {
+        if let PartRecord::Member(member) = part
+            && member.authored.id == moved
+        {
+            member.authored.placement = *new;
+        }
+    }
+    Ok(Followed {
+        changes,
+        footprint,
+        parts,
+    })
 }

@@ -485,7 +485,8 @@ A contour point is addressed by its position `k` in the authored contour; the co
   `j`); edges `e.z0.<t>` and `e.z1.<t>` (bottom or top boundary edge starting at point `<t>`) and
   `e.v.<t>` (vertical edge at point `<t>`); vertices `v.z0.<t>` and `v.z1.<t>`.
 - `cut` (a face created by an operation with ordinal `n`, section 2): `f.h<n>.s<k>` (wall on edge
-  `k` of the polygon of hole `n`) and `f.p<n>` (the planar cap of plane cut `n`). Edges and
+  `k` of the polygon of hole `n`) `f.p<n>` (the planar cap of plane cut `n`), `f.g<n>.<piece>-<k>` (the faces of a cutter that stands
+  at a slope) and `f.e<n>.<piece>-<k>` (the faces of edge cut `n`). Edges and
   vertices created by an operation have no FeatureId in 0.1.x: they are not addressable until a
   later version, and a lookup of one is `GEO_FEATURE_NOT_FOUND`.
 - The origin rectangle plate keeps the `plate` ids of the box above, also after operations: the

@@ -120,6 +120,8 @@ pub struct ViewGuides {
     pub member_axes: Vec<MemberAxisView>,
     /// Active element classes in identity order.
     pub classes: Vec<ElementClass>,
+    /// Bolt groups whose bolts are too short for the pack they clamp.
+    pub short_bolts: Vec<crate::bolt::ShortBolts>,
 }
 
 /// Projects the verified grids into shared display records.
@@ -188,6 +190,7 @@ pub fn guides(inspection: &Inspection) -> Result<ViewGuides, Refusal> {
                 })
             })
             .collect(),
+        short_bolts: inspection.short_bolts.clone(),
     })
 }
 

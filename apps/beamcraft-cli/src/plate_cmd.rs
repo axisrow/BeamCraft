@@ -399,6 +399,19 @@ a13_options!(
     "--normal",
     "--keep"
 );
+a13_options!(
+    A13_CHAMFER_EDGE_OPTIONS_ALL,
+    "--from",
+    "--to",
+    "--face",
+    "--shape",
+    "--distance-x",
+    "--distance-y",
+    "--from-end",
+    "--from-end-length",
+    "--to-end",
+    "--to-end-length"
+);
 const A13_COMBINE_OPTIONS_ALL: &[&str] = &[
     "--store",
     "--survivor",
@@ -574,6 +587,7 @@ fn run(args: &[OsString], candidates: &mut Vec<Json>) -> Run<Json> {
         "fit-end-to-part" => A13_FIT_OPTIONS_ALL,
         "fit-end-to-line" => A13_FIT_LINE_OPTIONS_ALL,
         "chamfer-part" => A13_CHAMFER_OPTIONS_ALL,
+        "chamfer-edge" | "update-chamfer" => A13_CHAMFER_EDGE_OPTIONS_ALL,
         "split-part" => A13_SPLIT_OPTIONS_ALL,
         "combine-parts" => A13_COMBINE_OPTIONS_ALL,
         "bend-plate" => BEND_OPTIONS_ALL,
@@ -665,6 +679,8 @@ fn run(args: &[OsString], candidates: &mut Vec<Json>) -> Run<Json> {
         "fit-end-to-part" => a13_command(&store, "fit-end-to-part", &options),
         "fit-end-to-line" => a13_command(&store, "fit-end-to-line", &options),
         "chamfer-part" => a13_command(&store, "chamfer-part", &options),
+        "chamfer-edge" => chamfer_edge_command(&store, &options, false),
+        "update-chamfer" => chamfer_edge_command(&store, &options, true),
         "split-part" => a13_command(&store, "split-part", &options),
         "combine-parts" => a13_command(&store, "combine-parts", &options),
         "bend-plate" => bend_command(&store, &options),
@@ -1933,6 +1949,90 @@ fn cut_command(
                 "cut_applied"
             }),
         ),
+        ("op_id", Json::text(op_id.to_string())),
+        (
+            "record",
+            Json::object([
+                ("operation_id", Json::text(operation_id.to_string())),
+                ("ordinal", Json::uint(u64::from(cut.ordinal))),
+            ]),
+        ),
+        ("element", element),
+        ("revision", revision_json(&cut.revision)),
+        ("footprint", footprint_json(cut.footprint.as_ref())),
+    ]))
+}
+
+/// `chamfer-edge` and `update-chamfer` (A13): a chamfer along a straight outer edge.
+fn chamfer_edge_command(
+    store: &RevisionStore,
+    options: &BTreeMap<&str, &str>,
+    update: bool,
+) -> Run<Json> {
+    use steel::model::edge_cut::{ChamferEdge, EdgeEnd, EdgeShape};
+    let given = |key: &str| options.get(key).copied();
+    let required =
+        |key: &'static str, message: &'static str| given(key).ok_or_else(|| invalid(message));
+    let target_id = ElementId::parse(required("--id", "--id is required")?).map_err(id_error)?;
+    let operation_id =
+        OpId::parse(required("--operation-id", "--operation-id is required")?).map_err(id_error)?;
+    let length = |key: &str| -> Run<Option<f64>> {
+        given(key)
+            .map(|text| text.parse::<f64>())
+            .transpose()
+            .map_err(|_| invalid("a number is malformed"))
+    };
+    let end = |kind: &str, size: &str| -> Run<EdgeEnd> {
+        EdgeEnd::parse(
+            given(kind).unwrap_or("full"),
+            length(size)?.unwrap_or_default(),
+        )
+        .ok_or_else(|| invalid("an end is full, straight, or bevelled with a length"))
+    };
+    let first = length("--distance-x")?.ok_or_else(|| invalid("--distance-x is required"))?;
+    let command = ChamferEdge {
+        target_id,
+        operation_id,
+        points_mm: [
+            translation(required("--from", "--from is required")?)?,
+            translation(required("--to", "--to is required")?)?,
+        ],
+        first_face: given("--face").map(translation).transpose()?,
+        shape: EdgeShape::parse(given("--shape").unwrap_or("straight"))
+            .ok_or_else(|| invalid("--shape is straight, round, hollow or square"))?,
+        distances_mm: [first, length("--distance-y")?.unwrap_or(first)],
+        ends: [
+            end("--from-end", "--from-end-length")?,
+            end("--to-end", "--to-end-length")?,
+        ],
+    };
+    let mut source = IdSource::system();
+    let context = crate::command_context::parse(options, &mut || {
+        source.next_id().map_err(|_| Refusal {
+            rule_id: None,
+            code: ErrorCode::BackendUnavailable,
+            message: "no identity could be generated",
+        })
+    })?;
+    let op_id = context.op_id;
+    let cut = beamcraft_commands::cut::chamfer_edge_record(
+        store,
+        &context,
+        &command,
+        update,
+        &mut NoFault,
+    )?;
+    let element = match &cut.element {
+        CutElement::Plate(record) => plate_json(record)?,
+        CutElement::Member(record) => member_json(record)?,
+    };
+    let outcome = match (cut.replayed, update) {
+        (true, _) => "chamfer_replayed",
+        (false, true) => "chamfer_updated",
+        (false, false) => "chamfer_created",
+    };
+    Ok(Json::object([
+        ("outcome", Json::text(outcome)),
         ("op_id", Json::text(op_id.to_string())),
         (
             "record",
@@ -4185,16 +4285,45 @@ fn cuts_json(cuts: &[CutRecord]) -> Run<Json> {
     let records = cuts
         .iter()
         .map(|cut| {
-            Ok(Json::object([
+            let mut record = vec![
                 ("operation_id", Json::text(cut.operation_id.to_string())),
                 ("ordinal", Json::uint(u64::from(cut.ordinal))),
                 ("point_mm", triple(cut.point_mm)?),
                 ("normal", triple(cut.normal)?),
                 ("keep", Json::text(cut.keep.as_str())),
-            ]))
+            ];
+            if let Some(edge) = &cut.edge {
+                record.push(("edge", edge_json(edge)?));
+            }
+            Ok(Json::Object(
+                record.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
+            ))
         })
         .collect::<Run<Vec<_>>>()?;
     Ok(Json::Array(records))
+}
+
+/// What makes a cut record a chamfer or the groove of a weld (A13): the point of the record is
+/// where it starts on the edge and the normal its first direction.
+fn edge_json(edge: &steel::model::edge_cut::EdgeCut) -> Run<Json> {
+    let pair = |[a, b]: [f64; 2]| -> Run<Json> { Ok(Json::Array(vec![num(a)?, num(b)?])) };
+    let ends = edge.ends.map(|end| Json::text(end.as_str()));
+    Ok(Json::object([
+        ("shape", Json::text(edge.shape.as_str())),
+        ("end_mm", triple(edge.end_mm)?),
+        ("across", triple(edge.across)?),
+        ("distances_mm", pair(edge.distances_mm())?),
+        ("ends", Json::Array(ends.to_vec())),
+        (
+            "end_lengths_mm",
+            pair(edge.ends.map(steel::model::edge_cut::EdgeEnd::run_out_mm))?,
+        ),
+        (
+            "weld",
+            edge.owner
+                .map_or(Json::Null, |id| Json::text(id.to_string())),
+        ),
+    ]))
 }
 
 /// The authored corner treatments (A12.2) as authored, vertex position included.

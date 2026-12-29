@@ -62,7 +62,7 @@ pub use hole::{
 };
 pub use plane::CutPlane;
 pub use seal::{OpKind, OpResult};
-pub use subtract::{MAX_CUTTER_PLANES, convex_subtract, convex_subtract_with};
+pub use subtract::{CapFamily, MAX_CUTTER_PLANES, convex_subtract, convex_subtract_with};
 
 use crate::diagnostic::Stage;
 use crate::topology::Limits;

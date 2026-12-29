@@ -143,6 +143,8 @@ pub fn pick_id(
     cut: Option<&beamcraft_engine::view_clipping::Clipping>,
     include_reference: bool,
 ) -> Result<Option<String>, ToolError> {
+    let none = std::collections::BTreeSet::new();
+    let hidden = hidden.unwrap_or(&none);
     let picked = match view {
         Some(view) => beamcraft_engine::views::pick_visible_except(
             snapshot,
@@ -150,7 +152,7 @@ pub fn pick_id(
             ray.origin,
             ray.direction,
             selection,
-            hidden.unwrap_or(&std::collections::BTreeSet::new()),
+            hidden,
             cut,
             include_reference,
         )
@@ -161,6 +163,7 @@ pub fn pick_id(
             ray.origin,
             ray.direction,
             selection,
+            hidden,
             cut,
             include_reference,
         )

@@ -40,6 +40,11 @@ beamcraft delete-element --store ROOT --id UUID [--op-id UUID ...]
   `DEPENDENCY_CONFLICT`, an index that cannot prove the links complete is `DEPENDENCY_UNAVAILABLE`.
   There is no cascade and no foreign-source mutation. Elements author no links to each other yet;
   the end-to-end test adds a link the way another tool or a later command would.
+- Deleting a selection in the window (`worker::DeleteSelection`) is the exception to the refusal:
+  it removes the welds and bolt groups that join any selected part, adjusts or dissolves the
+  assemblies, and publishes everything as one revision, so a refusal changes nothing and one undo
+  restores it all. Only a selection beyond the 4096-entry footprint bound takes several revisions.
+  `delete-element` still refuses a connected part.
 - Pinned definitions are immutable and shared, so they stay when their last user is deleted.
 - Undo (P07) needs no change: a deleted element and a move come back with the restored layers
   (tested).

@@ -402,6 +402,9 @@ pub type OverrideMatch = (std::sync::Arc<BTreeSet<ElementId>>, Option<[f32; 4]>)
 /// The neutral tint: no overlay at all, the pipeline's own colours.
 pub const WHITE: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
 
+/// The tint of an element with an error, the red of the refused bolt preview.
+pub const FAULT: [f32; 4] = [0.9, 0.12, 0.12, 1.0];
+
 impl Overlay {
     /// Builds the overlay of rules in order: an element takes the first rule that matched it.
     pub fn from_rules(matches: Vec<(BTreeSet<ElementId>, [f32; 4])>) -> Self {
@@ -443,6 +446,21 @@ impl Overlay {
             }
         }
         Self(map, hidden)
+    }
+
+    /// The overlay with the elements that carry an error in [`FAULT`], over any other colour;
+    /// `None` when there is nothing to colour or hide.
+    pub fn with_faults<'a>(
+        base: Option<&'a Self>,
+        faults: impl IntoIterator<Item = ElementId>,
+    ) -> Option<std::borrow::Cow<'a, Self>> {
+        let mut faults = faults.into_iter().peekable();
+        if faults.peek().is_none() {
+            return base.map(std::borrow::Cow::Borrowed);
+        }
+        let mut overlay = base.cloned().unwrap_or_default();
+        overlay.0.extend(faults.map(|id| (id, FAULT)));
+        Some(std::borrow::Cow::Owned(overlay))
     }
 
     /// The tint of `id`: the matching rule's colour, or [`WHITE`].
@@ -610,6 +628,33 @@ mod tests {
         assert_eq!(sets, Sets::default());
         assert!(note.is_none(), "a missing file is a normal first run");
         assert!(!sets.has_own(), "the presets alone are not the user's own");
+    }
+
+    #[test]
+    fn an_error_colours_its_element_over_any_set_and_leaves_hidden_ones_hidden() {
+        let id = |n: u8| {
+            ElementId::parse(&format!("019a7bf0-0000-7000-8000-0000000000{n:02x}")).unwrap()
+        };
+        let green = [0.0, 1.0, 0.0, 1.0];
+        let base = Overlay::from_overrides(
+            vec![
+                (std::sync::Arc::new([id(1), id(2)].into()), Some(green)),
+                (std::sync::Arc::new([id(3)].into()), None),
+            ],
+            None,
+        );
+        let marked = Overlay::with_faults(Some(&base), [id(1), id(3)]).unwrap();
+        assert_eq!(marked.tint_of(id(1)), FAULT);
+        assert_eq!(marked.tint_of(id(2)), green);
+        assert!(marked.hides(id(3)));
+        // With no set shown the error still has its colour, and without errors nothing changes.
+        let alone = Overlay::with_faults(None, [id(1)]).unwrap();
+        assert_eq!((alone.tint_of(id(1)), alone.tint_of(id(2))), (FAULT, WHITE));
+        assert_eq!(
+            Overlay::with_faults(Some(&base), []).as_deref(),
+            Some(&base)
+        );
+        assert!(Overlay::with_faults(None, []).is_none());
     }
 
     #[test]
