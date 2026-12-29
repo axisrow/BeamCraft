@@ -1386,7 +1386,7 @@ fn open_on_stack(
     s1probe(&format!(
         "PHASE loop_ms={} reused={reused} total={}",
         loop_started.elapsed().as_millis(),
-        prims.len()
+        candidate.prims.len()
     ));
     memo.remember(key, &candidate, &request.root, request.assets);
     Ok(candidate)
