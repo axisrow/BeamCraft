@@ -127,6 +127,11 @@ fn on_parser_stack<T: Send>(
 /// open, and only the last composition is kept.
 static MEMO: Memo = Memo::new();
 
+/// The bytes of one kept layer and the digest they verify against.
+type KeptLayer = (ContentDigest, Arc<[u8]>);
+/// The kept composition's layers by name.
+type KeptLayers = Arc<BTreeMap<String, KeptLayer>>;
+
 /// The kept composition and everything a delta open needs beside it: the root, and every
 /// layer of it by name, with the digest its bytes verify against and the bytes themselves.
 /// The backend pin needs no entry: an open under another pin refuses before the memo is
@@ -135,7 +140,7 @@ struct Kept {
     key: ContentDigest,
     root: String,
     candidate: Arc<Candidate>,
-    layers: Arc<BTreeMap<String, (ContentDigest, Arc<[u8]>)>>,
+    layers: KeptLayers,
 }
 
 /// The last composition of a group of opens, and how many were built rather than reused, and
