@@ -438,7 +438,10 @@ impl Delta {
         else {
             return false;
         };
-        for source in &self.kept.prims[position].sources {
+        let Some(prim) = self.kept.prims.get(position) else {
+            return false;
+        };
+        for source in &prim.sources {
             if let Some(changes) = self.per_layer.get(source.layer.as_str()) {
                 let mut site: &str = &source.path;
                 loop {
