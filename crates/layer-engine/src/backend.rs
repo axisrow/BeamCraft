@@ -528,7 +528,13 @@ fn fields_differ(
     let new_fields = new.list_fields(path).unwrap_or_default();
     let mut fields: BTreeSet<&str> = old_fields.iter().map(String::as_str).collect();
     fields.extend(new_fields.iter().map(String::as_str));
+    let root = sdf::Path::abs_root();
+    let sublayer_pair = *path == root;
     for field in fields {
+        // Child names are not part of what the prim itself composes.
+        if field == "primChildren" {
+            continue;
+        }
         let left = old.try_field(path, field).ok().flatten();
         let right = new.try_field(path, field).ok().flatten();
         let same = match (&left, &right) {
@@ -538,11 +544,26 @@ fn fields_differ(
         if same {
             continue;
         }
-        let root = sdf::Path::abs_root();
-        if field == "subLayers"
-            && *path == root
-            && sublayer_change_is_tracked(left.as_deref(), right.as_deref(), added, removed)
-        {
+        // The pseudo-root's sublayer list and the identity offsets the parser
+        // materializes beside it change together with the layer set; one check covers
+        // both fields.
+        let tracked = sublayer_pair
+            && matches!(field, "subLayers" | "subLayerOffsets")
+            && sublayer_change_is_tracked(
+                old.try_field(path, "subLayers").ok().flatten().as_deref(),
+                new.try_field(path, "subLayers").ok().flatten().as_deref(),
+                old.try_field(path, "subLayerOffsets")
+                    .ok()
+                    .flatten()
+                    .as_deref(),
+                new.try_field(path, "subLayerOffsets")
+                    .ok()
+                    .flatten()
+                    .as_deref(),
+                added,
+                removed,
+            );
+        if tracked {
             continue;
         }
         return true;
@@ -550,12 +571,15 @@ fn fields_differ(
     false
 }
 
-/// Whether a `subLayers` difference only adds `added` layers and drops `removed` ones, with
-/// the common layers in their order. Strength between the common layers is untouched then,
-/// and what the added or removed layers contribute is found by their own specs.
+/// Whether a `subLayers` difference — with the identity offsets the parser materializes
+/// beside it — only adds `added` layers and drops `removed` ones, with the common layers
+/// in their order. Strength between the common layers is untouched then, and what the
+/// added or removed layers contribute is found by their own specs.
 fn sublayer_change_is_tracked(
     old: Option<&sdf::Value>,
     new: Option<&sdf::Value>,
+    old_offsets: Option<&sdf::Value>,
+    new_offsets: Option<&sdf::Value>,
     added: &BTreeSet<&str>,
     removed: &BTreeSet<&str>,
 ) -> bool {
@@ -564,6 +588,23 @@ fn sublayer_change_is_tracked(
     };
     let old_names: Vec<&str> = old.iter().map(String::as_str).collect();
     let new_names: Vec<&str> = new.iter().map(String::as_str).collect();
+    let identity_offsets = |offsets: Option<&sdf::Value>, names: usize| -> bool {
+        match offsets {
+            None => true,
+            Some(sdf::Value::LayerOffsetVec(list)) => {
+                list.len() == names
+                    && list
+                        .iter()
+                        .all(|offset| *offset == sdf::LayerOffset::IDENTITY)
+            }
+            Some(_) => false,
+        }
+    };
+    if !identity_offsets(old_offsets, old_names.len())
+        || !identity_offsets(new_offsets, new_names.len())
+    {
+        return false;
+    }
     if old_names
         .iter()
         .any(|name| !new_names.contains(name) && !removed.contains(name))
@@ -2416,12 +2457,12 @@ mod memo_tests {
 
     /// R7c: an unchanged displayed layer whose inert arc starts naming an added layer
     /// composes again; the delta never runs over such a remapping. The layer is sublayered,
-    /// so its prim composes and the pulled opinion is observable.
+    /// so its prim composes, and the arc is a sublayer of the displayed layer.
     #[test]
     fn r7c_a_displayed_arc_into_an_added_layer_composes_again() {
         const ROOT_WATCHER: &str = "#usda 1.0\n(\n    metersPerUnit=0.001\n    upAxis=\"Z\"\n    subLayers=[@a.usda@, @external/watcher.usda@]\n)\n";
-        let watcher = "#usda 1.0\n(metersPerUnit=0.001\nupAxis=\"Z\")\ndef Xform \"Watcher\"\n{\n    def \"Mark\" (references = @added.usda@</World>)\n    {\n    }\n}\n";
-        let pulled = "#usda 1.0\n(metersPerUnit=0.001\nupAxis=\"Z\")\ndef Xform \"World\"\n{\n    token bim:tag = \"pulled\"\n}\n";
+        let watcher = "#usda 1.0\n(metersPerUnit=0.001\nupAxis=\"Z\"\nsubLayers=[@added.usda@])\ndef Xform \"Watcher\"\n{\n    def \"Mark\"\n    {\n    }\n}\n";
+        let pulled = "#usda 1.0\n(metersPerUnit=0.001\nupAxis=\"Z\")\nover \"Watcher\"\n{\n    token bim:tag = \"pulled\"\n}\n";
         let shown = |added: bool, tag: &str| {
             let mut assets = vec![
                 asset("root.usda", ROOT_WATCHER),
