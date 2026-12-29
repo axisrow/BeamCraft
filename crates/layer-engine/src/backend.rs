@@ -310,11 +310,14 @@ impl Memo {
                 }
                 None => {
                     // A removed layer's inert-shared prim specs drop sites only; their
-                    // other specs change what their prims compose.
+                    // other specs change what their prims compose. The layer's own
+                    // pseudo-root metadata composes nothing for any prim.
+                    let root = sdf::Path::abs_root();
                     let mut relevant = BTreeSet::new();
                     for path in old.0.spec_paths() {
-                        if old.0.spec_type(&path) == Some(sdf::SpecType::Prim)
-                            && is_inert_shared(old.0.as_ref(), &path)
+                        if *path == root
+                            || (old.0.spec_type(&path) == Some(sdf::SpecType::Prim)
+                                && is_inert_shared(old.0.as_ref(), &path))
                         {
                             continue;
                         }
