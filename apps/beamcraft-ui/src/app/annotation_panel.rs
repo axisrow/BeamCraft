@@ -49,6 +49,7 @@ type ListReply = (Option<String>, Result<Vec<Row>, ToolError>);
 
 /// The stored state between frames; everything else is on [`App`].
 pub(crate) struct Panel {
+    pub(super) review: super::review_panel::Panel,
     pub(crate) tool: Tool,
     /// The first anchor of a two-click placement.
     pub(crate) anchor: Option<String>,
@@ -72,6 +73,7 @@ pub(crate) struct Panel {
 impl Panel {
     pub(super) fn empty() -> Self {
         Self {
+            review: Default::default(),
             tool: Tool::None,
             anchor: None,
             leader_end: None,
@@ -295,6 +297,9 @@ pub(crate) fn paint(
 impl App {
     /// What the annotation tool waits for next, for the status bar.
     pub(crate) fn annotation_prompt(&self) -> Option<&'static str> {
+        if self.annotation.review.active() {
+            return self.annotation.review.prompt();
+        }
         match self.annotation.tool {
             Tool::Dimension => Some(match self.annotation.anchor {
                 Some(_) => "Pick the second feature.",
@@ -313,6 +318,9 @@ impl App {
     pub(super) fn annotation_panel(&mut self, ui: &mut egui::Ui) {
         let palette = Palette::current(ui);
         crate::kit::type_box(ui, crate::theme::Icon::Callout, "Annotations");
+        if self.review_panel(ui) {
+            return;
+        }
         ui.label("Dimensions, marks and leaders bound to features. A lost feature stays unresolved: an address is never re-bound.");
         ui.add_space(6.0);
         ui.horizontal(|ui| {
@@ -394,6 +402,10 @@ impl App {
     /// Resolves a placement click on the viewport.
     pub(crate) fn annotation_click(&mut self, ray: Ray) {
         if self.other_command_running() || self.annotation.busy() {
+            return;
+        }
+        if self.annotation.review.active() {
+            self.review_pick(ray);
             return;
         }
         let Some(loaded) = &self.loaded else { return };
@@ -528,7 +540,7 @@ impl App {
         });
     }
 
-    fn run_annotation_write(
+    pub(super) fn run_annotation_write(
         &mut self,
         deleting: bool,
         operation: impl FnOnce(&Path, &Control) -> Result<(), worker::Failure> + Send + 'static,
@@ -595,6 +607,11 @@ impl App {
             )),
         };
         self.annotation.commit_job = None;
+        if self.annotation.review.saving {
+            self.annotation.review.finish(result);
+            self.reload();
+            return;
+        }
         let was_delete = self.annotation.deleting;
         self.annotation.deleting = false;
         match result {
