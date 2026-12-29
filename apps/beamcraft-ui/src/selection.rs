@@ -21,8 +21,6 @@ pub struct Selection {
     switches: SelectionFilter,
     /// Which snap kinds are active, in [`SnapKind::ALL`] order.
     snap: [bool; SnapKind::ALL.len()],
-    /// Global Snap switch. Individual kinds retain their settings while disabled.
-    pub snapping_enabled: bool,
     /// Constrain construction directions to the active frame's X/Y/Z axes.
     pub orthogonal: bool,
     /// Source gate for authored reference geometry, including eligible grids.
@@ -45,7 +43,6 @@ impl Default for Selection {
         Self {
             switches: SelectionFilter::ALL,
             snap: [true; SnapKind::ALL.len()],
-            snapping_enabled: true,
             orthogonal: false,
             snap_reference: true,
             snap_geometry: true,
@@ -110,11 +107,8 @@ impl Selection {
         }
     }
 
-    /// Effective kinds: global switch AND source AND point-kind settings.
+    /// Effective kinds: source AND point-kind settings.
     pub fn snap_kinds(&self) -> Vec<SnapKind> {
-        if !self.snapping_enabled {
-            return Vec::new();
-        }
         SnapKind::ALL
             .into_iter()
             .filter(|kind| self.snap_on(*kind))
@@ -216,10 +210,6 @@ mod tests {
                 .filter(|kind| *kind != SnapKind::Vertex)
                 .collect::<Vec<_>>()
         );
-        selection.snapping_enabled = false;
-        assert!(selection.snap_kinds().is_empty());
-        assert!(selection.snap_on(SnapKind::Midpoint));
-        selection.snapping_enabled = true;
         for kind in SnapKind::ALL {
             selection.set_snap(kind, false);
         }

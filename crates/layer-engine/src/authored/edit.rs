@@ -1586,6 +1586,18 @@ pub(super) fn apply(
                     pose(&mut authored, &p, placement)?;
                 }
             },
+            Change::AssemblySeries { prefix, start, .. } => {
+                let start = i32::try_from(*start).map_err(|_| invalid())?;
+                let prefix = sdf::Value::String(prefix.clone());
+                attr(&mut authored, &p, ASSEMBLY_PREFIX, "string", prefix)?;
+                attr(
+                    &mut authored,
+                    &p,
+                    ASSEMBLY_START,
+                    "int",
+                    sdf::Value::Int(start),
+                )?;
+            }
             Change::Mark { mark, .. } => {
                 let number = i32::try_from(mark.number).map_err(|_| invalid())?;
                 for (name, ty, value) in [
@@ -2033,6 +2045,8 @@ fn capture(
                     ("bim:mainPart", "rel"),
                     ("bim:level", "rel"),
                     ("bim:elevationMm", "double"),
+                    (ASSEMBLY_PREFIX, "string"),
+                    (ASSEMBLY_START, "int"),
                     (MARK_SERIES, "string"),
                     (MARK_NUMBER, "int"),
                     (MARK_BASIS, "string"),
@@ -2077,6 +2091,10 @@ fn capture(
                 add("steel:grid:localAxisMm", "double3[]", 0);
                 add("steel:grid:followOriginMm", "double3", 0);
                 add("steel:grid:followRotationZw", "double[]", 0);
+            }
+            Change::AssemblySeries { .. } => {
+                add(ASSEMBLY_PREFIX, "string", 0);
+                add(ASSEMBLY_START, "int", 0);
             }
             Change::Mark { .. } => {
                 add(MARK_SERIES, "string", 0);

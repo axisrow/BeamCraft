@@ -288,7 +288,8 @@ share frame and default span calculations, axis identity allocation and the mode
 protect existing references.
 
 Linear and polar arrays use the same copy allocation and transformation operations in both
-front ends. The copy count is admitted before either adapter allocates identities.
+front ends. The copy count is admitted before either adapter allocates identities. Moving, turning
+or mirroring a selection is one batch in `beamcraft_commands::transform` for both.
 
 The Weld bench and the properties of a selected weld submit typed `create-weld` and `update-weld`
 requests to the same weld validation and publication used by the CLI. The engine finds the line;

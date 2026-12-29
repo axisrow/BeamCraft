@@ -65,7 +65,7 @@ fn assemblies_can_be_edited_and_their_parts_deleted_without_the_cli() {
             EditAssembly {
                 store: store.clone(),
                 actor: None,
-                edit,
+                edits: vec![edit],
             },
             &control(),
         )
@@ -300,20 +300,163 @@ fn a_welded_and_bolted_assembly_is_deleted_whole_in_one_undo_step() {
     );
     assert_eq!(counts(), (1, 2, 1));
 
+    let undo = || {
+        step_history_at(
+            &worker,
+            HistoryStep {
+                scope: HistoryScope::Project(store.clone()),
+                direction: Direction::Undo,
+            },
+            &control(),
+        )
+        .unwrap()
+    };
+    // The assembly alone takes its workshop weld; its parts, the site weld and the bolts stay.
+    let assembly = assemblies_at(&worker, store.clone(), &control()).unwrap()[0].id;
+    remove(vec![assembly]).unwrap();
+    assert_eq!(counts(), (0, 1, 1));
+    undo();
+    assert_eq!(counts(), (1, 2, 1));
+    remove(vec![assembly, a, b]).unwrap();
+    assert_eq!(counts(), (0, 0, 0));
+    undo();
+
     remove(vec![a, b]).unwrap();
     assert_eq!(counts(), (0, 0, 0));
-    step_history_at(
-        &worker,
-        HistoryStep {
-            scope: HistoryScope::Project(store.clone()),
-            direction: Direction::Undo,
-        },
-        &control(),
-    )
-    .unwrap();
+    undo();
     assert_eq!(counts(), (1, 2, 1), "one undo restores the whole selection");
     // The plate that was only connected stays, without its connections.
     remove(vec![a, b]).unwrap();
     assert_eq!(remove(vec![c]).unwrap().id, c);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_new_assembly_with_its_parts_is_one_revision_and_one_undo_step() {
+    use beamcraft_commands::history::Direction;
+    use beamcraft_commands::worker::{HistoryScope, HistoryStep, step_history_at};
+
+    let worker = crate::support::worker_for(Path::new(env!("CARGO_BIN_EXE_beamcraft-ui")));
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("assembly-gesture-{}", crate::support::boot_nonce()));
+    let store = root.join("model");
+    std::fs::create_dir_all(&store).unwrap();
+    let control = || Control::new(None, Cancellation::default()).unwrap();
+    let [a, b, c] = std::array::from_fn(|_| {
+        create_part_at(
+            &worker,
+            NewPart {
+                store: store.clone(),
+                actor: None,
+                name: None,
+                class: 1,
+                material: None,
+                plane: None,
+                shape: Shape::Plate {
+                    outline: Outline::Rectangle {
+                        width_mm: 300.0,
+                        length_mm: 250.0,
+                    },
+                    thickness_mm: 12.0,
+                    thickness_side: None,
+                },
+            },
+            &control(),
+        )
+        .unwrap()
+        .id
+    });
+    let gesture = |edits| {
+        edit_assembly_at(
+            &worker,
+            EditAssembly {
+                store: store.clone(),
+                actor: None,
+                edits,
+            },
+            &control(),
+        )
+    };
+    let undo = || {
+        step_history_at(
+            &worker,
+            HistoryStep {
+                scope: HistoryScope::Project(store.clone()),
+                direction: Direction::Undo,
+            },
+            &control(),
+        )
+        .unwrap();
+    };
+    let list = || assemblies_at(&worker, store.clone(), &control()).unwrap();
+    let id = ElementId::parse("019a7bf0-0000-7000-8000-000000000003").unwrap();
+    let create = vec![
+        Edit::Create {
+            id,
+            name: "Frame".into(),
+        },
+        Edit::Attach {
+            assembly: id,
+            part: a,
+        },
+        Edit::SetMain {
+            assembly: id,
+            part: a,
+        },
+        Edit::Attach {
+            assembly: id,
+            part: b,
+        },
+    ];
+
+    // A refused edit at the end leaves nothing of the gesture behind.
+    let missing = ElementId::parse("019a7bf0-0000-7000-8000-0000000000ff").unwrap();
+    let mut refused = create.clone();
+    refused.push(Edit::Attach {
+        assembly: id,
+        part: missing,
+    });
+    assert_eq!(gesture(refused).unwrap_err().code, ErrorCode::NotFound);
+    assert!(list().is_empty());
+    assert_eq!(
+        gesture(Vec::new()).unwrap_err().code,
+        ErrorCode::InvalidArgument
+    );
+
+    let created = gesture(create).unwrap();
+    assert_eq!(
+        created.id, b,
+        "the reply names the subject of the last edit"
+    );
+    let rows = list();
+    let row = rows.first().unwrap();
+    assert_eq!((row.id, row.main), (id, Some(a)));
+    assert_eq!(row.parts, vec![a.min(b), a.max(b)]);
+
+    // Moving the main part to a new member and taking the old one out is one step too.
+    gesture(vec![
+        Edit::Attach {
+            assembly: id,
+            part: c,
+        },
+        Edit::SetMain {
+            assembly: id,
+            part: c,
+        },
+        Edit::Detach { part: a },
+    ])
+    .unwrap();
+    assert_eq!(list().first().unwrap().main, Some(c));
+    undo();
+    assert_eq!(
+        list().first().unwrap().main,
+        Some(a),
+        "one undo per gesture"
+    );
+    undo();
+    assert!(
+        list().is_empty(),
+        "one undo takes the whole new assembly back"
+    );
     std::fs::remove_dir_all(root).unwrap();
 }

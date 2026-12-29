@@ -5702,18 +5702,19 @@ impl CopyElement {
     }
 }
 
-/// T03: the placement rule of one array copy. The source stays as it is; the copy at index
-/// `i` (counting from one) takes the step `i` times.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// T03: the placement rule of the copies of one array. The source stays as it is.
+#[derive(Debug, Clone, PartialEq)]
 pub enum ArrayStep {
-    /// A linear array: copy `i` is the source translated by `direction * (spacing_mm * i)`.
+    /// A linear array: each copy stands at its own distance from the one before it along
+    /// `direction`, the first at `distances_mm[0]` from the source.
     Linear {
         /// Direction of the array; need not be unit, must be nonzero.
         direction: [f64; 3],
-        /// Distance between neighbouring copies along `direction`, in millimetres.
-        spacing_mm: f64,
+        /// Distances between neighbouring copies along `direction`, in millimetres: one per
+        /// copy, all positive.
+        distances_mm: Vec<f64>,
     },
-    /// A polar array: copy `i` is the source rotated by `angle_rad * i` about the world axis
+    /// A polar array: copy `i` (counting from one) is the source rotated by `angle_rad * i` about the world axis
     /// through `point_mm` along `axis`.
     Polar {
         /// A point on the array axis, in world millimetres.
@@ -5790,12 +5791,12 @@ impl ArrayElements {
             .with_rule("DV-BASE-003"));
         }
         let zero = |values: &[f64]| values.iter().all(|v| *v == 0.0);
-        match self.step {
+        match &self.step {
             ArrayStep::Linear {
                 direction,
-                spacing_mm,
+                distances_mm,
             } => {
-                if direction.iter().any(|v| !v.is_finite()) || !spacing_mm.is_finite() {
+                if direction.iter().chain(distances_mm).any(|v| !v.is_finite()) {
                     return Err(CommandError::new(
                         ErrorCode::NonFiniteNumber,
                         "step",
@@ -5803,20 +5804,30 @@ impl ArrayElements {
                     )
                     .with_rule("DV-ATTR-003"));
                 }
-                if zero(&direction) {
+                if zero(direction) {
                     return Err(CommandError::new(
                         ErrorCode::InvalidArgument,
                         "step",
                         "the array direction is the zero vector",
                     ));
                 }
-                if spacing_mm <= 0.0 || spacing_mm > COORDINATE_CAP_MM {
+                if distances_mm
+                    .iter()
+                    .any(|v| *v <= 0.0 || *v > COORDINATE_CAP_MM)
+                {
                     return Err(CommandError::new(
                         ErrorCode::LimitExceeded,
                         "step",
-                        "the spacing must be positive and within the coordinate cap",
+                        "every distance must be positive and within the coordinate cap",
                     )
                     .with_rule("DV-LIM-001"));
+                }
+                if distances_mm.len() != self.new_ids.len() {
+                    return Err(CommandError::new(
+                        ErrorCode::InvalidArgument,
+                        "step",
+                        "a linear array takes one distance per copy",
+                    ));
                 }
             }
             ArrayStep::Polar {
@@ -5834,14 +5845,14 @@ impl ArrayElements {
                     )
                     .with_rule("DV-ATTR-003"));
                 }
-                if zero(&axis) {
+                if zero(axis) {
                     return Err(CommandError::new(
                         ErrorCode::InvalidArgument,
                         "step",
                         "the array axis is the zero vector",
                     ));
                 }
-                if angle_rad == 0.0 || angle_rad.abs() > ROLL_CAP_RAD {
+                if *angle_rad == 0.0 || angle_rad.abs() > ROLL_CAP_RAD {
                     return Err(CommandError::new(
                         ErrorCode::LimitExceeded,
                         "step",
@@ -5858,7 +5869,7 @@ impl ArrayElements {
     pub fn content_fingerprint(&self) -> Result<ContentDigest, CommandError> {
         self.validate_arguments()?;
         let mut bytes = Vec::with_capacity(128);
-        bytes.extend_from_slice(b"BeamCraft/T03/ArrayElements/v1\0");
+        bytes.extend_from_slice(b"BeamCraft/T03/ArrayElements/v2\0");
         bytes.extend_from_slice(self.source_id.as_bytes());
         match &self.name {
             Some(name) => {
@@ -5872,9 +5883,9 @@ impl ArrayElements {
         for id in &self.new_ids {
             bytes.extend_from_slice(id.as_bytes());
         }
-        let push_vec = |bytes: &mut Vec<u8>, values: [f64; 3]| {
+        let push_values = |bytes: &mut Vec<u8>, values: &[f64]| {
             for v in values {
-                bytes.extend_from_slice(&canonical_f64_bytes(v).map_err(|_| {
+                bytes.extend_from_slice(&canonical_f64_bytes(*v).map_err(|_| {
                     CommandError::new(
                         ErrorCode::NonFiniteNumber,
                         "step",
@@ -5885,21 +5896,14 @@ impl ArrayElements {
             }
             Ok(())
         };
-        match self.step {
+        match &self.step {
             ArrayStep::Linear {
                 direction,
-                spacing_mm,
+                distances_mm,
             } => {
                 bytes.push(1);
-                push_vec(&mut bytes, direction)?;
-                bytes.extend_from_slice(&canonical_f64_bytes(spacing_mm).map_err(|_| {
-                    CommandError::new(
-                        ErrorCode::NonFiniteNumber,
-                        "step",
-                        "value cannot be encoded",
-                    )
-                    .with_rule("DV-ATTR-003")
-                })?);
+                push_values(&mut bytes, direction)?;
+                push_values(&mut bytes, distances_mm)?;
             }
             ArrayStep::Polar {
                 point_mm,
@@ -5907,16 +5911,9 @@ impl ArrayElements {
                 angle_rad,
             } => {
                 bytes.push(2);
-                push_vec(&mut bytes, point_mm)?;
-                push_vec(&mut bytes, axis)?;
-                bytes.extend_from_slice(&canonical_f64_bytes(angle_rad).map_err(|_| {
-                    CommandError::new(
-                        ErrorCode::NonFiniteNumber,
-                        "step",
-                        "value cannot be encoded",
-                    )
-                    .with_rule("DV-ATTR-003")
-                })?);
+                push_values(&mut bytes, point_mm)?;
+                push_values(&mut bytes, axis)?;
+                push_values(&mut bytes, &[*angle_rad])?;
             }
         }
         Sha256::digest(&bytes).map_err(|_| {
@@ -7891,10 +7888,10 @@ mod tests {
         assert!(set != other && set != clear && other != clear);
     }
 
-    fn linear(spacing_mm: f64) -> ArrayStep {
+    fn linear(distance_mm: f64) -> ArrayStep {
         ArrayStep::Linear {
             direction: [1.0, 0.0, 0.0],
-            spacing_mm,
+            distances_mm: vec![distance_mm; 2],
         }
     }
 
@@ -7916,7 +7913,7 @@ mod tests {
     }
 
     #[test]
-    fn array_elements_admission_refuses_the_limits_and_pins_its_v1_fingerprint() {
+    fn array_elements_admission_refuses_the_limits_and_pins_its_v2_fingerprint() {
         assert!(array(linear(600.0)).validate_arguments().is_ok());
         assert!(
             array(polar(core::f64::consts::FRAC_PI_2))
@@ -7973,7 +7970,7 @@ mod tests {
             error(ArrayElements {
                 step: ArrayStep::Linear {
                     direction: nan([1.0, 0.0, 0.0], 2),
-                    spacing_mm: 600.0,
+                    distances_mm: vec![600.0; 2],
                 },
                 ..array(linear(600.0))
             }),
@@ -7983,7 +7980,7 @@ mod tests {
             error(ArrayElements {
                 step: ArrayStep::Linear {
                     direction: [0.0; 3],
-                    spacing_mm: 600.0,
+                    distances_mm: vec![600.0; 2],
                 },
                 ..array(linear(600.0))
             }),
@@ -7996,6 +7993,14 @@ mod tests {
                 "spacing {spacing}"
             );
         }
+        assert_eq!(
+            error(ArrayElements {
+                new_ids: vec![id(6)],
+                ..array(linear(600.0))
+            }),
+            (ErrorCode::InvalidArgument, "step"),
+            "one distance per copy"
+        );
         // A polar step: finite values, a nonzero axis, a nonzero angle in the rotation cap.
         assert_eq!(
             error(ArrayElements {
@@ -8037,18 +8042,18 @@ mod tests {
                 "angle {angle}"
             );
         }
-        // The `T03/ArrayElements/v1` bytes are pinned: a stored journal replay compares its
+        // The `T03/ArrayElements/v2` bytes are pinned: a stored journal replay compares its
         // fingerprints against them, so a silent layout change would be an `OP_ID_REUSE`
         // waiting to happen and stops here instead. One digest per step kind.
         let pinned: &[(&str, &str, ArrayElements)] = &[
             (
                 "linear",
-                "4c49e790c5694a21579de7a558694d29720bd308f561f8a4e033bfd3f4430491",
+                "509a050970ba3faa808fd01be9f78788339e0f3c9e1a4c6faf9e72fb00ccae7e",
                 array(linear(600.0)),
             ),
             (
                 "polar",
-                "9f23457085737ab8b1466ee624da3efde2bff82ce6b30d09c1752025b5667056",
+                "222bc9cfee4ddd012d8313d5c8fe4ea0a705650ba700e33c88988500dd692c52",
                 array(polar(core::f64::consts::FRAC_PI_2)),
             ),
         ];
@@ -8084,8 +8089,15 @@ mod tests {
             },
             ArrayElements {
                 new_ids: vec![id(6), id(7), id(9)],
-                ..array(linear(600.0))
+                ..array(ArrayStep::Linear {
+                    direction: [1.0, 0.0, 0.0],
+                    distances_mm: vec![600.0; 3],
+                })
             },
+            array(ArrayStep::Linear {
+                direction: [1.0, 0.0, 0.0],
+                distances_mm: vec![600.0, 900.0],
+            }),
             array(linear(601.0)),
             array(polar(core::f64::consts::FRAC_PI_2)),
         ] {
@@ -8095,7 +8107,7 @@ mod tests {
         let mut direction = array(linear(600.0));
         direction.step = ArrayStep::Linear {
             direction: [0.0, 1.0, 0.0],
-            spacing_mm: 600.0,
+            distances_mm: vec![600.0; 2],
         };
         assert_ne!(direction.content_fingerprint().unwrap(), base);
         let flipped = array(polar(-core::f64::consts::FRAC_PI_2));

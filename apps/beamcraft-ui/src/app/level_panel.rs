@@ -381,7 +381,7 @@ impl App {
                     });
             }
             Some(Err(error)) => {
-                ui.colored_label(ui.visuals().error_fg_color, error.to_string());
+                self.panel_problem = Some(error.to_string());
             }
             None => {}
         }

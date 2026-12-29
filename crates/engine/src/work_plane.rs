@@ -225,6 +225,15 @@ impl WorkPlane {
         point(values)?;
         Ok(values)
     }
+    /// A direction or displacement given along this plane's axes, in model space.
+    pub fn vector_to_world(self, [a, b, c]: [f64; 3]) -> [f64; 3] {
+        let ([xx, xy, xz], [yx, yy, yz], [zx, zy, zz]) = (self.x(), self.y(), self.normal());
+        [
+            xx * a + yx * b + zx * c,
+            xy * a + yy * b + zy * c,
+            xz * a + yz * b + zz * c,
+        ]
+    }
     /// Map a model point to local coordinates.
     pub fn to_local(self, world: [f64; 3]) -> Result<[f64; 3], CommandError> {
         let delta = self

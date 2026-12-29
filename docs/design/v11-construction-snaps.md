@@ -78,7 +78,7 @@ The UI calls the engine in memory on the displayed snapshot; mouse motion starts
 process. It uses a ten-logical-pixel aperture and tests exact targets before nearest-line
 candidates, so a line does not steal a nearby intersection or midpoint. Hover, marker and click
 share the resolver. Hidden grids are omitted. Every supported switch changes the query;
-the global Snap switch preserves individual choices while disabled. O and the orthogonal
+with all of them off nothing snaps. O and the orthogonal
 button share the construction constraint. Unsupported perpendicular, extension, tangent and
 parallel constraints remain disabled.
 

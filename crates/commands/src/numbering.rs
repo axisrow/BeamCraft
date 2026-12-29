@@ -12,7 +12,7 @@ use crate::assembly::assemblies;
 use crate::numbering_approval::head_marks;
 use crate::plate::inspect;
 use beamcraft_engine::numbering::{
-    AssemblyFact, PartFact, PartGeometry, PartKind, Preview, Settings, preview,
+    AssemblyFact, PartFact, PartGeometry, PartKind, Preview, Series, Settings, preview,
 };
 use beamcraft_engine::numbering_approval::{Mark, Report, StoredMark, assess};
 use beamcraft_host::revision::RevisionStore;
@@ -188,6 +188,10 @@ pub(crate) fn state(store: &RevisionStore) -> Result<State, Refusal> {
                 id: v.id,
                 name: v.name.clone(),
                 parent: v.parent,
+                series: v.series.as_ref().map(|(prefix, start)| Series {
+                    prefix: prefix.clone(),
+                    start: u64::from(*start),
+                }),
             })
             .collect();
         return Ok(State {

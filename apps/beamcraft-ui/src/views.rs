@@ -1374,6 +1374,13 @@ pub fn preview_key(token: &str, view: &ModelView) -> u64 {
 }
 
 impl Views {
+    /// Forgets the refusal of the last action; an outcome stays.
+    pub fn drop_refusal(&mut self) {
+        if matches!(self.note, Some(Err(_))) {
+            self.note = None;
+        }
+    }
+
     /// The view the active pane shows; `None` is the free 3D view or no pane at all.
     pub fn active(&self) -> Option<Uuid7> {
         self.panes.last().and_then(|p| p.view)
