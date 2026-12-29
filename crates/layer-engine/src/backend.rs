@@ -697,6 +697,7 @@ fn open_on_stack(
         });
     }
     control.check()?;
+    let s1_prims = prims.len();
     let candidate = Candidate {
         identity: request.identity,
         prims,
@@ -714,7 +715,7 @@ fn open_on_stack(
         "P7_prim_queries",
         &mut s1_mark,
         assets.len(),
-        prims.len(),
+        s1_prims,
     );
     memo.remember(key, &candidate);
     Ok(candidate)
