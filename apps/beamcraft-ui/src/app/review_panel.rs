@@ -224,11 +224,16 @@ impl Panel {
                         point: [x, y, z],
                         camera,
                         resolved,
+                        reason,
                     } => {
                         ui.strong(&row.name);
                         ui.label(&row.status);
                         if !resolved {
-                            ui.colored_label(Palette::current(ui).error, "Unresolved target");
+                            // The note keeps its pin; the target is never re-bound.
+                            ui.colored_label(
+                                Palette::current(ui).error,
+                                format!("Unresolved target: {}", reason.as_deref().unwrap_or("")),
+                            );
                         }
                         ui.label(format!("{camera} · ({x:.2}, {y:.2}, {z:.2}) mm"));
                         ui.collapsing("Placement", |ui| {
@@ -615,7 +620,7 @@ mod tests {
         assert_eq!(crate::source::load_store(store).unwrap().len(), 0);
         let mut win = Window::open(store);
         win.press("Review notes");
-        win.label("Unresolved target");
+        win.label("Unresolved target: deleted");
         win.label("rejected");
         win.press("Missing inputs");
         win.label("Roof · resolved");

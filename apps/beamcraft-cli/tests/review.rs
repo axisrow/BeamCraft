@@ -145,18 +145,29 @@ fn review_round_trip() {
         text(row(&after, "reviews", &note), "target_state"),
         "resolved"
     );
+    // A matching target carries no reason.
+    assert_eq!(
+        at(row(&after, "reviews", &note), &["target_reason"]),
+        &Json::Null
+    );
     run(
         "update-element",
         &["--id", &target, "--translation", "5,0,0"],
     );
+    // The note keeps its pin and names why the target no longer matches.
+    let moved_state = query("base");
+    let moved = row(&moved_state, "reviews", &note);
     assert_eq!(
-        text(row(&query("base"), "reviews", &note), "target_state"),
-        "unresolved"
+        (text(moved, "target_state"), text(moved, "target_reason")),
+        ("unresolved".to_owned(), "changed".to_owned())
     );
     run("delete-element", &["--id", &target]);
     let deleted = query("roof");
     let state = row(&deleted, "reviews", &note);
-    assert_eq!(text(state, "target_state"), "unresolved");
+    assert_eq!(
+        (text(state, "target_state"), text(state, "target_reason")),
+        ("unresolved".to_owned(), "deleted".to_owned())
+    );
     assert_eq!(text(state, "status"), "rejected");
     assert_eq!(list(state, "history").len(), 3);
     assert_eq!(row(&deleted, "records", &note), pin);

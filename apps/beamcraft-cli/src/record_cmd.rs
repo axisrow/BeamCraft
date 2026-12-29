@@ -175,11 +175,17 @@ fn run(args: &[OsString]) -> Result<Json, Step> {
                                 ("status", Json::text(t.status.token())),
                                 (
                                     "target_state",
-                                    match t.resolved_target {
+                                    match t.target {
                                         None => Json::Null,
-                                        Some(true) => Json::text("resolved"),
-                                        Some(false) => Json::text("unresolved"),
+                                        Some(target) if target.resolved() => Json::text("resolved"),
+                                        Some(_) => Json::text("unresolved"),
                                     },
+                                ),
+                                (
+                                    "target_reason",
+                                    t.target
+                                        .filter(|target| !target.resolved())
+                                        .map_or(Json::Null, |target| Json::text(target.token())),
                                 ),
                                 (
                                     "blocked_scope",

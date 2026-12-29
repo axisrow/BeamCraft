@@ -91,6 +91,8 @@ pub enum Details {
         camera: String,
         /// Whether the body still matches.
         resolved: bool,
+        /// Why the target is unresolved, `changed` or `deleted`; absent while it matches.
+        reason: Option<String>,
     },
     /// Missing input details. The row name is the missing input.
     Block {
@@ -163,7 +165,13 @@ pub(super) fn list(path: &Path) -> Result<(Reply, Vec<u8>), Refusal> {
                     revision: revision.to_string(),
                     point: *point,
                     camera: view.name,
-                    resolved: t.resolved_target == Some(true),
+                    resolved: t
+                        .target
+                        .is_some_and(beamcraft_engine::record::Target::resolved),
+                    reason: t
+                        .target
+                        .filter(|target| !target.resolved())
+                        .map(|target| target.token().to_owned()),
                 }
             }
             RecordPayload::Review(Review::MissingInput {
