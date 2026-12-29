@@ -181,15 +181,23 @@ fn svg_of(out: &std::path::Path) -> String {
     fs::read_to_string(out).unwrap()
 }
 
-/// Whether the export draws both plates beside the beam, by whole path segments of the
-/// first real export: the plain plate's top edge (world x 100..1100 at z 310), the holed
-/// end plate's lower edge (world x 0..180 at z -200) and one edge of its hole (world x 40
-/// to 140). Paper millimetres at 1:100; the sheet's y is minus world z, so z -200 is y 2.
-fn draws_both_plates(svg: &str) -> bool {
-    svg.contains("label_mm=3000")
-        && svg.contains("M 1.0000 -3.1000 L 11.0000 -3.1000")
-        && svg.contains("M 0.0000 1.8800 L 1.8000 1.8800")
-        && svg.contains("M 0.4000 2.0000 L 1.4000 2.0000")
+/// Path segments of the first real export, one per plate path: the plain plate's top edge
+/// (world x 100..1100 at z 310), the holed end plate's lower edge (world x 0..180 at z -200)
+/// and one edge of its hole (world x 40 to 140). Paper millimetres at 1:100; the sheet's y is
+/// minus world z, so z -200 is y 2.
+const PLATE_SEGMENTS: [&str; 3] = [
+    "M 1.0000 -3.1000 L 11.0000 -3.1000",
+    "M 0.0000 1.8800 L 1.8000 1.8800",
+    "M 0.4000 2.0000 L 1.4000 2.0000",
+];
+
+/// The plate segments an export lacks, each judged on its own.
+fn missing_plate_segments(svg: &str) -> Vec<&'static str> {
+    PLATE_SEGMENTS
+        .iter()
+        .copied()
+        .filter(|segment| !svg.contains(segment))
+        .collect()
 }
 
 #[test]
@@ -473,7 +481,12 @@ fn a_plate_subject_draws_beside_the_primary_and_follows_the_model_history() {
     assert_eq!(code, 0, "{exported:?}");
     let plain_svg = svg_of(&plain_out);
     assert!(plain_svg.contains("label_mm=3000"), "{plain_svg}");
-    assert!(!draws_both_plates(&plain_svg), "{plain_svg}");
+    // Each plate path is absent on its own, not only all of them together.
+    assert_eq!(
+        missing_plate_segments(&plain_svg),
+        PLATE_SEGMENTS,
+        "{plain_svg}"
+    );
 
     // The plate (world x 100..1100, z 300..310) and the holed end plate (z -200..-188) draw
     // beside the beam as the second and third bodies, in document order.
@@ -497,7 +510,7 @@ fn a_plate_subject_draws_beside_the_primary_and_follows_the_model_history() {
     assert_eq!(code, 0, "{exported:?}");
     let first = fs::read(&out).unwrap();
     let svg = svg_of(&out);
-    assert!(draws_both_plates(&svg), "{svg}");
+    assert!(missing_plate_segments(&svg).is_empty(), "{svg}");
 
     // A second export, from a fresh process over the reopened stores, is the same bytes.
     let again = root.join("plates-again.svg");
@@ -567,7 +580,10 @@ fn a_plate_subject_draws_beside_the_primary_and_follows_the_model_history() {
     let (code, exported) = export_as(&f, &plate_dir, VERSION_AGAIN, &restored);
     assert_eq!(code, 0, "{exported:?}");
     let restored_svg = svg_of(&restored);
-    assert!(draws_both_plates(&restored_svg), "{restored_svg}");
+    assert!(
+        missing_plate_segments(&restored_svg).is_empty(),
+        "{restored_svg}"
+    );
 
     // Redo deletes the plate again; both published versions keep their captured sources.
     f.ok("redo-revision", &[]);
@@ -575,5 +591,8 @@ fn a_plate_subject_draws_beside_the_primary_and_follows_the_model_history() {
     let (code, exported) = export_as(&f, &plate_dir, VERSION_AGAIN, &redone);
     assert_eq!(code, 0, "{exported:?}");
     let redone_svg = svg_of(&redone);
-    assert!(draws_both_plates(&redone_svg), "{redone_svg}");
+    assert!(
+        missing_plate_segments(&redone_svg).is_empty(),
+        "{redone_svg}"
+    );
 }

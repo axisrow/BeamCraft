@@ -1379,6 +1379,196 @@ mod tests {
         }
     }
 
+    /// The lower and upper corners of a set of paper points.
+    fn extents(points: &[[f64; 2]]) -> ([f64; 2], [f64; 2]) {
+        let (mut low, mut high) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+        for [x, y] in points {
+            low[0] = low[0].min(*x);
+            low[1] = low[1].min(*y);
+            high[0] = high[0].max(*x);
+            high[1] = high[1].max(*y);
+        }
+        (low, high)
+    }
+
+    #[test]
+    fn a_section_through_the_plate_cuts_it_with_its_own_contour() {
+        // The plane at x = 11500 crosses the plate (x 10000..13000) and leaves the member and
+        // the other subject on its hidden side. Only the plate keeps a visible half, and its
+        // cut contour is exactly the plate's 200 x 300 section, 2 x 3 mm on paper at 1:100.
+        let (drawing, snapshot) = assembly_snapshot();
+        let section = SectionSpec {
+            id: DrawingViewId::parse(SECTION).unwrap(),
+            plane: Plane::Right,
+            cut_mm: 11_500.0,
+            side: CutSide::Positive,
+            scale_denominator: DEFAULT_SCALE_DENOMINATOR,
+            paper_origin_mm: [60.0, 140.0],
+            title: None,
+        };
+        let mut spec = drawing.spec().clone();
+        spec.subjects.push(ElementId::parse(PLATE_ELEMENT).unwrap());
+        spec.sections = vec![section.clone()];
+        let drawing = Drawing::admit(spec).unwrap();
+        let members = resolve_members_section(&drawing, &section, &snapshot).unwrap();
+        let MembersSectionProjection::Resolved(bodies) = members else {
+            panic!("the plate cuts");
+        };
+        assert_eq!(bodies.len(), 3);
+        for hidden in &bodies[..2] {
+            assert!(hidden.edges.is_empty());
+            assert!(hidden.cut_paper_mm.is_empty());
+        }
+        let plate = &bodies[2];
+        assert_eq!(plate.element.to_string(), PLATE_ELEMENT);
+        assert!(!plate.edges.is_empty());
+        assert_eq!(plate.cut_paper_mm.len(), 4, "{:?}", plate.cut_paper_mm);
+        assert_eq!(extents(&plate.cut_paper_mm).0, [60.0, 140.0]);
+        assert_eq!(extents(&plate.cut_paper_mm).1, [62.0, 143.0]);
+        for edge in &plate.edges {
+            assert_eq!(edge.feature.element(), plate.element);
+        }
+
+        // Seen from the other side, the same plane cuts the plate again with the same
+        // contour, and the member is whole beside it.
+        let mut spec = drawing.spec().clone();
+        let flipped = SectionSpec {
+            side: CutSide::Negative,
+            ..section.clone()
+        };
+        spec.sections = vec![flipped.clone()];
+        let drawing = Drawing::admit(spec).unwrap();
+        let members = resolve_members_section(&drawing, &flipped, &snapshot).unwrap();
+        let MembersSectionProjection::Resolved(bodies) = members else {
+            panic!("the other side resolves");
+        };
+        assert!(!bodies[0].edges.is_empty());
+        assert!(bodies[0].cut_paper_mm.is_empty());
+        assert!(!bodies[2].edges.is_empty());
+        assert_eq!(
+            bodies[2].cut_paper_mm.len(),
+            4,
+            "{:?}",
+            bodies[2].cut_paper_mm
+        );
+        assert_eq!(extents(&bodies[2].cut_paper_mm).0, [60.0, 140.0]);
+        assert_eq!(extents(&bodies[2].cut_paper_mm).1, [62.0, 143.0]);
+    }
+
+    #[test]
+    fn a_detail_over_the_plate_shows_its_clipped_edges_under_their_identity() {
+        // The detail's circle (centre x 101, radius 2 mm) covers the plate's left side in the
+        // front view (paper x 100..130, y 0..3). That side lies whole inside the circle, the
+        // top and bottom edges leave it, and every mapped edge stays the plate's own.
+        let (drawing, snapshot) = assembly_snapshot();
+        let detail = DetailSpec {
+            id: DrawingViewId::parse(DETAIL).unwrap(),
+            parent: drawing.spec().view.id,
+            center_paper_mm: [101.0, 1.5],
+            radius_mm: 2.0,
+            scale_denominator: 20.0,
+            paper_origin_mm: [120.0, 140.0],
+            title: None,
+        };
+        let mut spec = drawing.spec().clone();
+        spec.subjects.push(ElementId::parse(PLATE_ELEMENT).unwrap());
+        spec.details = vec![detail.clone()];
+        let drawing = Drawing::admit(spec).unwrap();
+        let members = resolve_members_detail(&drawing, &detail, &snapshot).unwrap();
+        let MembersDetailProjection::Resolved(geometry) = members else {
+            panic!("the detail over the plate resolves");
+        };
+        let plate = &geometry.members[2];
+        assert_eq!(plate.element.to_string(), PLATE_ELEMENT);
+        assert!(!plate.edges.is_empty());
+        // Magnified five times: the plate's 3 mm side is 15 mm, the region a 10 mm circle.
+        assert!((geometry.region_radius_mm - 10.0).abs() < 1e-9);
+        let [origin_x, origin_y] = detail.paper_origin_mm;
+        let mut lengths = Vec::new();
+        for edge in &plate.edges {
+            assert_eq!(edge.feature.element(), plate.element);
+            for point in edge.paper_mm {
+                assert!(
+                    (point[0] - origin_x).hypot(point[1] - origin_y)
+                        <= geometry.region_radius_mm + 1e-9
+                );
+            }
+            let [[ax, ay], [bx, by]] = edge.paper_mm;
+            lengths.push((ax - bx).hypot(ay - by));
+        }
+        assert!(
+            lengths.iter().any(|length| (length - 15.0).abs() < 1e-9),
+            "a whole side of the plate: {lengths:?}"
+        );
+        assert!(
+            lengths
+                .iter()
+                .any(|length| *length > 0.0 && *length < 15.0 - 1e-3),
+            "an edge clipped by the detail's circle: {lengths:?}"
+        );
+    }
+
+    #[test]
+    fn a_snapshot_of_another_source_refuses_before_any_geometry() {
+        let (drawing, snapshot) = assembly_snapshot();
+        let view = drawing.spec().view.clone();
+        let section = SectionSpec {
+            id: DrawingViewId::parse(SECTION).unwrap(),
+            plane: Plane::Right,
+            cut_mm: 2500.0,
+            side: CutSide::Positive,
+            scale_denominator: DEFAULT_SCALE_DENOMINATOR,
+            paper_origin_mm: [60.0, 140.0],
+            title: None,
+        };
+        let detail = DetailSpec {
+            id: DrawingViewId::parse(DETAIL).unwrap(),
+            parent: drawing.spec().view.id,
+            center_paper_mm: [40.0, 1.5],
+            radius_mm: 60.0,
+            scale_denominator: 20.0,
+            paper_origin_mm: [120.0, 140.0],
+            title: None,
+        };
+        let mut spec = drawing.spec().clone();
+        spec.sections = vec![section.clone()];
+        spec.details = vec![detail.clone()];
+        let drawing = Drawing::admit(spec).unwrap();
+        // The control: the same drawing resolves against the snapshot of its own pin.
+        assert!(resolve(&drawing, &snapshot).is_ok());
+
+        // Another generation of the same manifest, and another manifest of the same
+        // generation. The pin is checked before any geometry: even a snapshot without the
+        // elements refuses as stale instead of resolving them as missing.
+        let pin = drawing.spec().source;
+        let next_generation = ViewSnapshot::build(
+            ViewPin::new(pin.manifest, pin.generation + 1),
+            Vec::new(),
+            &Limits::default(),
+        )
+        .unwrap();
+        let other_manifest = ViewSnapshot::build(
+            ViewPin::new(ContentDigest::from_bytes([9; 32]), pin.generation),
+            Vec::new(),
+            &Limits::default(),
+        )
+        .unwrap();
+        for stale in [&next_generation, &other_manifest] {
+            for refusal in [
+                resolve(&drawing, stale).map(|_| ()),
+                resolve_primary(&drawing, stale).map(|_| ()),
+                resolve_view(&drawing, &view, stale).map(|_| ()),
+                resolve_members(&drawing, &view, stale).map(|_| ()),
+                resolve_section(&drawing, &section, stale).map(|_| ()),
+                resolve_members_section(&drawing, &section, stale).map(|_| ()),
+                resolve_detail(&drawing, &detail, stale).map(|_| ()),
+                resolve_members_detail(&drawing, &detail, stale).map(|_| ()),
+            ] {
+                assert_eq!(refusal.unwrap_err().code, ErrorCode::StaleWorkspace);
+            }
+        }
+    }
+
     #[test]
     fn an_assembly_section_cuts_every_member_with_its_own_contour() {
         let (drawing, snapshot) = assembly_snapshot();
