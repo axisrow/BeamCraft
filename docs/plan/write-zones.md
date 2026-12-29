@@ -3,7 +3,7 @@
 A zone is a directory and a domain name. The private paths of two zones never overlap, so pull
 requests that stay in two different zones bring no textual conflict into a merge of `master`.
 This note is the zone map of the tree. It comes from the structure plan for parallel work
-([axisrow/BeamCraft#737](https://github.com/axisrow/BeamCraft/issues/737), measures B2 and E4)
+([axisrow/BeamCraft#737](https://github.com/axisrow/BeamCraft/issues/737), measures B2, B3 and E4)
 and records no owner decision: the decisions stay in [decisions.md](decisions.md), and nothing
 enforces the map yet (see "What reads the map").
 
