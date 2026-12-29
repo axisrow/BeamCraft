@@ -30,6 +30,7 @@ use crate::engine::command::AuthoredPlate;
 use crate::engine::member::AuthoredMember;
 use crate::model::command::{ArrayElements, ArrayStep, ElementMirror, ElementRotate};
 use crate::model::command::{CutRecord, PlateSide};
+use crate::model::edge_cut::EdgeCut;
 use beamcraft_model::command::{CommandError, Placement};
 use beamcraft_model::error::ErrorCode;
 
@@ -328,7 +329,12 @@ pub fn reflect_cuts(cuts: &[CutRecord], local_symmetry: &Mat3) -> Vec<CutRecord>
         .map(|record| CutRecord {
             point_mm: apply(local_symmetry, record.point_mm),
             normal: apply(local_symmetry, record.normal),
-            ..*record
+            edge: record.edge.clone().map(|edge| EdgeCut {
+                end_mm: apply(local_symmetry, edge.end_mm),
+                across: apply(local_symmetry, edge.across),
+                ..edge
+            }),
+            ..record.clone()
         })
         .collect()
 }
@@ -766,8 +772,9 @@ mod tests {
             point_mm: [250.0, 0.0, 7.0],
             normal: [0.0, 0.0, 1.0],
             keep: KeepSide::Negative,
+            edge: None,
         };
-        let reflected = reflect_cuts(&[record], &PLATE_SYMMETRY);
+        let reflected = reflect_cuts(std::slice::from_ref(&record), &PLATE_SYMMETRY);
         assert_eq!(reflected.len(), 1);
         assert_eq!(reflected[0].operation_id, record.operation_id);
         assert_eq!(reflected[0].keep, KeepSide::Negative);
@@ -867,6 +874,7 @@ mod tests {
             point_mm: [500.0, 0.0, 3.0],
             normal: [0.0, 0.0, 1.0],
             keep: KeepSide::Positive,
+            edge: None,
         }];
         mirror_plate_local(&mut source).unwrap();
         // The default top side becomes the explicit bottom; the contour is untouched.
@@ -932,6 +940,7 @@ mod tests {
             point_mm: [600.0, 0.0, 0.0],
             normal: [1.0, 0.0, 0.0],
             keep: KeepSide::Negative,
+            edge: None,
         }];
         mirror_member_local(&mut source).unwrap();
         // The path reflects across the plane through the local origin perpendicular to the

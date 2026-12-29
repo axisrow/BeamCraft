@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // SPDX-FileCopyrightText: 2026 Apibim
 
-//! The `import-ifc` command (issue #857, slice 1): one received steel IFC file becomes
+//! The `import-ifc` command (fork issue axisrow/BeamCraft#857, slice 1): one received steel IFC file becomes
 //! native members of an editable project, or a typed refusal. The command takes exactly one
 //! destination: an existing store (`--store`), or a new project created beside the source
 //! (`--parent` with `--name`; the folder is created like `create-project` creates it, and a

@@ -13,7 +13,8 @@
 //! # Method
 //!
 //! * **Split.** Every triangle of the body is split by every cutter plane in turn, with the
-//!   exact side predicate of the plane cut. A strictly crossing edge gets one new vertex, the
+//!   exact side predicate of the plane cut, but for a vertex within a rounding of the plane, which
+//!   counts as on it. A strictly crossing edge gets one new vertex, the
 //!   correctly rounded exact intersection, shared by both triangles of the edge, so the split
 //!   surface has no T-junction. A vertex exactly on the plane is used as it is.
 //! * **Contact.** A body face lying in a cutter plane is resolved as if the cutter were moved
@@ -32,7 +33,8 @@
 //!   healing.
 //!
 //! Local feature ids: input faces keep their ids; the cap on cutter plane `k` of convex piece
-//! `piece` of operation `ordinal` is `cut:f.g<ordinal>.<piece>-<k>`.
+//! `piece` of operation `ordinal` is `cut:f.g<ordinal>.<piece>-<k>`, or `cut:f.e...` for a cut
+//! along an edge ([`CapFamily`]).
 
 use super::body::{Body, MAX_ORDINAL};
 use super::diagnostic::{OpCode, OpDefect, OpFailure, OpField};
@@ -43,10 +45,13 @@ use super::{ExactBudget, OpLimits, OpStats, poll};
 use crate::diagnostic::Stage;
 use crate::exact::project;
 use core::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Most planes of one convex cutter.
 pub const MAX_CUTTER_PLANES: usize = 48;
+
+/// How far off a plane rounding may leave a vertex that belongs on it, in millimetres.
+const ON_PLANE_MM: f64 = 1e-9;
 
 /// Planes that close an unbounded cutter around the body.
 const BOX_PLANES: usize = 6;
@@ -91,19 +96,48 @@ fn at<T: Copy>(items: &[T], index: u32) -> Result<T, OpFailure> {
 struct Piece {
     corners: [u32; 3],
     face: u16,
+    source: u32,
     inside: u64,
+}
+
+/// Which numbered records a cutter belongs to. Two families count on their own, so their caps are
+/// told apart by name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapFamily {
+    /// A hole, or a cut by a polygon or a part: `cut:f.g`.
+    Through,
+    /// A cut along an edge: `cut:f.e`.
+    Edge,
+}
+
+impl CapFamily {
+    const fn stem(self) -> &'static str {
+        match self {
+            Self::Through => "cut:f.g",
+            Self::Edge => "cut:f.e",
+        }
+    }
 }
 
 /// Subtracts the convex cutter bounded by `planes` from `body`, with the default bounds and no
 /// cancellation. `ordinal` (at most 999) and `piece` (the convex piece of a larger cutter,
-/// at most 999) name the caps `cut:f.g<ordinal>.<piece>-<k>`.
+/// at most 999) name the caps after the stem of `family`: `cut:f.g<ordinal>.<piece>-<k>`.
 pub fn convex_subtract(
     body: &Body,
     planes: &[CutPlane],
+    family: CapFamily,
     ordinal: u16,
     piece: u16,
 ) -> Result<OpResult, OpFailure> {
-    convex_subtract_with(body, planes, ordinal, piece, &OpLimits::DEFAULT, |_| false)
+    convex_subtract_with(
+        body,
+        planes,
+        family,
+        ordinal,
+        piece,
+        &OpLimits::DEFAULT,
+        |_| false,
+    )
 }
 
 /// Subtracts with explicit bounds and the F06 cancellation points (`Validation`, `Build`, then
@@ -111,6 +145,7 @@ pub fn convex_subtract(
 pub fn convex_subtract_with(
     body: &Body,
     planes: &[CutPlane],
+    family: CapFamily,
     ordinal: u16,
     piece: u16,
     limits: &OpLimits,
@@ -137,7 +172,7 @@ pub fn convex_subtract_with(
         ));
     }
     let cap_ids: Vec<String> = (0..planes.len())
-        .map(|k| format!("cut:f.g{ordinal}.{piece}-{k}"))
+        .map(|k| format!("{}{ordinal}.{piece}-{k}", family.stem()))
         .collect();
     if cap_ids.iter().any(|id| body.face_table().contains(id)) {
         return Err(OpFailure::new(
@@ -158,9 +193,11 @@ pub fn convex_subtract_with(
         .triangles()
         .iter()
         .zip(mesh.faces())
-        .map(|(corners, face)| Piece {
+        .zip(0u32..)
+        .map(|((corners, face), source)| Piece {
             corners: *corners,
             face: *face,
+            source,
             inside: 0,
         })
         .collect();
@@ -182,10 +219,14 @@ pub fn convex_subtract_with(
     };
     for (k, plane) in all.iter().enumerate() {
         let bit = 1u64 << k;
-        // The exact side of every vertex; on-plane vertices are marked.
+        // The exact side of every vertex; on-plane vertices are marked. A vertex an earlier cut
+        // left on this plane is off it by its rounding only, and counts as on it.
+        let n = plane.normal();
+        let reach = ON_PLANE_MM * dot(n, n).sqrt();
         let mut sides: Vec<i8> = Vec::with_capacity(positions.len());
         for (v, p) in positions.iter().enumerate() {
-            let (sign, _) = plane.evaluate(*p, &mut budget)?;
+            let (sign, value) = plane.evaluate(*p, &mut budget)?;
+            let sign = if value.abs() <= reach { 0 } else { sign };
             if sign == 0
                 && let Some(mark) = on.get_mut(v)
             {
@@ -205,7 +246,12 @@ pub fn convex_subtract_with(
             if !touches_face(&all, k, [pa, pb, pc]) {
                 continue;
             }
-            let facing = dot(cross(sub(pb, pa), sub(pc, pa)), plane.normal());
+            // The normal of a flat face; a sliver of it may have none to speak of.
+            let looks = match body.face_normals().get(usize::from(piece.face)) {
+                Some(Some(normal)) => *normal,
+                _ => cross(sub(pb, pa), sub(pc, pa)),
+            };
+            let facing = dot(looks, plane.normal());
             // Looking the same way: the cutter grows past the face (inside); else it shrinks.
             let wanted = if facing > 0.0 { -1 } else { 1 };
             if contact.is_some_and(|c| c != wanted) {
@@ -280,6 +326,7 @@ pub fn convex_subtract_with(
                     split.push(Piece {
                         corners,
                         face: piece.face,
+                        source: piece.source,
                         inside: piece.inside | if inside { bit } else { 0 },
                     });
                 }
@@ -327,81 +374,389 @@ pub fn convex_subtract_with(
         }
     }
 
-    let mut triangles: Vec<[u32; 3]> = Vec::new();
-    let mut faces: Vec<u16> = Vec::new();
-    for piece in pieces.iter().filter(|p| p.inside != full) {
-        triangles.push(piece.corners);
-        faces.push(piece.face);
-    }
-    let mut face_ids = body.face_table().to_vec();
-    let mut normals = body.face_normals().to_vec();
-    let mut corners: BTreeMap<[usize; 3], u32> = BTreeMap::new();
-    for (k, plane) in planes.iter().enumerate() {
-        let caps = Cap {
-            k,
-            all: &all,
-            full,
-            pieces: &pieces,
-            owner: &owner,
-            body,
+    stats.new_vertices = positions.len() - original;
+    let split = Split {
+        body,
+        planes,
+        all: &all,
+        full,
+        pieces: &pieces,
+        owner: &owner,
+        original,
+        positions: &positions,
+        on: &on,
+        created_by: &created_by,
+        cap_ids: &cap_ids,
+        limits,
+    };
+    // Faces laid out anew from their outlines are free of the slivers the split leaves around a
+    // many-sided cutter. Where an outline cannot be laid out, the split pieces stay as they are.
+    let used = budget.used();
+    let mut assemble = |outlines: Option<Outlines>| {
+        let mut budget = ExactBudget::new(limits.max_exact_predicates.saturating_sub(used));
+        let mut stats = stats;
+        let (candidate, deviation) = split.assemble(outlines.as_ref(), &mut budget, &mut stats)?;
+        stats.exact_predicates = used + budget.used();
+        seal(
+            candidate,
+            body.tolerance(),
             limits,
+            Expect {
+                kind: OpKind::ConvexSubtract,
+                euler: None,
+                genus: None,
+                analytic_volume: None,
+                plane_deviation_mm: Some(deviation),
+                stats,
+            },
+            &mut cancelled,
+        )
+    };
+    match split.outlines().map(|outlines| assemble(Some(outlines))) {
+        Some(Ok(result)) => Ok(result),
+        _ => assemble(None),
+    }
+}
+
+/// A body split by every cutter plane, ready to be put together without the cutter.
+struct Split<'a> {
+    body: &'a Body,
+    planes: &'a [CutPlane],
+    all: &'a [CutPlane],
+    full: u64,
+    pieces: &'a [Piece],
+    owner: &'a BTreeMap<(u32, u32), usize>,
+    /// How many vertices the body had.
+    original: usize,
+    positions: &'a [[f64; 3]],
+    on: &'a [u64],
+    created_by: &'a [Option<usize>],
+    cap_ids: &'a [String],
+    limits: &'a OpLimits,
+}
+
+/// What is laid out in one piece: a whole flat face, or one triangle of a curved one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Sheet {
+    Flat(u16),
+    Triangle(u32),
+}
+
+/// What an edge on the outline of a sheet runs along.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Along {
+    /// The sheet and the cutter planes of a new edge.
+    Section(Sheet, u64),
+    /// The two sheets that meet at an edge of the body.
+    Border(Sheet, Sheet),
+}
+
+/// The kept surface as outlines of its sheets.
+struct Outlines {
+    /// The outline edges of each sheet the cutter touches.
+    sheets: BTreeMap<Sheet, Vec<(u32, u32)>>,
+    /// Split vertices in the middle of a straight outline edge.
+    straight: BTreeSet<u32>,
+}
+
+impl Split<'_> {
+    fn sheet(&self, piece: &Piece) -> Sheet {
+        match self.body.face_normals().get(usize::from(piece.face)) {
+            Some(Some(_)) => Sheet::Flat(piece.face),
+            _ => Sheet::Triangle(piece.source),
         }
-        .build(
-            &mut positions,
-            &mut on,
-            &mut corners,
-            &mut budget,
-            &mut stats,
-        )?;
-        if caps.is_empty() {
-            continue;
-        }
-        let face = u16::try_from(face_ids.len()).map_err(|_| internal())?;
-        for corners in caps {
-            triangles.push(corners);
-            faces.push(face);
-        }
-        face_ids.push(cap_ids.get(k).cloned().ok_or_else(internal)?);
-        let n = plane.normal();
-        let length = dot(n, n).sqrt();
-        let outward = n.map(|v| {
-            let unit = -v / length;
-            if unit == 0.0 { 0.0 } else { unit }
-        });
-        if !outward.iter().all(|v| v.is_finite()) {
-            return Err(internal());
-        }
-        normals.push(Some(outward));
     }
 
-    let mut deviation = 0.0f64;
-    for (p, creator) in positions.iter().zip(&created_by).skip(original) {
-        if let Some(plane) = creator.and_then(|k| all.get(k)) {
-            deviation = deviation.max(plane.deviation_bound_mm(*p)?);
+    /// The outlines of the kept surface; `None` when an edge has no neighbour.
+    fn outlines(&self) -> Option<Outlines> {
+        let mark = |v: u32| self.on.get(usize::try_from(v).ok()?).copied();
+        let mut sheets: BTreeMap<Sheet, Vec<(u32, u32)>> = BTreeMap::new();
+        let mut touched: BTreeSet<Sheet> = BTreeSet::new();
+        // The one thing every outline edge at a split vertex runs along, if it is one.
+        let mut along: BTreeMap<u32, Option<Along>> = BTreeMap::new();
+        for piece in self.pieces {
+            let sheet = self.sheet(piece);
+            if piece.inside == self.full {
+                touched.insert(sheet);
+                continue;
+            }
+            let [a, b, c] = piece.corners;
+            for (u, v) in [(a, b), (b, c), (c, a)] {
+                let across = self.pieces.get(*self.owner.get(&(v, u))?)?;
+                let label = if across.inside == self.full {
+                    let planes = mark(u)? & mark(v)?;
+                    (planes != 0).then_some(Along::Section(sheet, planes))
+                } else {
+                    let other = self.sheet(across);
+                    if other == sheet {
+                        continue;
+                    }
+                    Some(Along::Border(sheet.min(other), sheet.max(other)))
+                };
+                sheets.entry(sheet).or_default().push((u, v));
+                for end in [u, v] {
+                    along
+                        .entry(end)
+                        .and_modify(|known| {
+                            if *known != label {
+                                *known = None;
+                            }
+                        })
+                        .or_insert(label);
+                }
+            }
         }
+        let is_new = |v: &u32| usize::try_from(*v).is_ok_and(|v| v >= self.original);
+        let straight: BTreeSet<u32> = along
+            .iter()
+            .filter(|(v, label)| is_new(v) && label.is_some())
+            .map(|(v, _)| *v)
+            .collect();
+        sheets.retain(|sheet, edges| {
+            touched.contains(sheet)
+                || edges
+                    .iter()
+                    .any(|(u, _)| is_new(u) && !straight.contains(u))
+        });
+        Some(Outlines { sheets, straight })
     }
-    stats.new_vertices = positions.len() - original;
-    stats.exact_predicates = budget.used();
-    seal(
-        Candidate {
+
+    /// The triangles of the kept faces with their face numbers.
+    fn kept(
+        &self,
+        outlines: Option<&Outlines>,
+        budget: &mut ExactBudget,
+        stats: &mut OpStats,
+    ) -> Result<Vec<([u32; 3], u16)>, OpFailure> {
+        let Some(outlines) = outlines else {
+            let kept = self.pieces.iter().filter(|p| p.inside != self.full);
+            return Ok(kept.map(|p| (p.corners, p.face)).collect());
+        };
+        let mesh = self.body.mesh();
+        let mut out = Vec::new();
+        let mut laid: BTreeSet<Sheet> = BTreeSet::new();
+        for ((corners, face), source) in mesh.triangles().iter().zip(mesh.faces()).zip(0u32..) {
+            let sheet = self.sheet(&Piece {
+                corners: *corners,
+                face: *face,
+                source,
+                inside: 0,
+            });
+            let Some(edges) = outlines.sheets.get(&sheet) else {
+                // Untouched, unless nothing of it is left.
+                out.push((*corners, *face));
+                continue;
+            };
+            if !laid.insert(sheet) {
+                continue;
+            }
+            let normal = match self.body.face_normals().get(usize::from(*face)) {
+                Some(Some(normal)) => *normal,
+                _ => {
+                    let [a, b, c] = *corners;
+                    let (a, b, c) = (
+                        at(self.positions, a)?,
+                        at(self.positions, b)?,
+                        at(self.positions, c)?,
+                    );
+                    cross(sub(b, a), sub(c, a))
+                }
+            };
+            let mut loops = super::section::chain_loops(edges, self.limits.max_loops)
+                .map_err(|_| section_refused())?;
+            for ring in &mut loops {
+                ring.retain(|v| !outlines.straight.contains(v));
+            }
+            let tiles = tile(
+                &loops,
+                normal,
+                self.positions,
+                self.body,
+                self.limits,
+                budget,
+                stats,
+            )?;
+            out.extend(tiles.into_iter().map(|corners| (corners, *face)));
+        }
+        Ok(out)
+    }
+
+    /// The kept faces and the caps as one candidate body, with how far its new vertices lie from
+    /// the cutter planes.
+    fn assemble(
+        &self,
+        outlines: Option<&Outlines>,
+        budget: &mut ExactBudget,
+        stats: &mut OpStats,
+    ) -> Result<(Candidate, f64), OpFailure> {
+        let mut positions = self.positions.to_vec();
+        let mut on = self.on.to_vec();
+        let (mut triangles, mut faces): (Vec<[u32; 3]>, Vec<u16>) =
+            self.kept(outlines, budget, stats)?.into_iter().unzip();
+        let none = BTreeSet::new();
+        let body = self.body;
+        let mut face_ids = body.face_table().to_vec();
+        let mut normals = body.face_normals().to_vec();
+        let mut corners: BTreeMap<[usize; 3], u32> = BTreeMap::new();
+        for (k, plane) in self.planes.iter().enumerate() {
+            let caps = Cap {
+                k,
+                all: self.all,
+                full: self.full,
+                pieces: self.pieces,
+                owner: self.owner,
+                straight: outlines.map_or(&none, |outlines| &outlines.straight),
+                body,
+                limits: self.limits,
+            }
+            .build(&mut positions, &mut on, &mut corners, budget, stats)?;
+            if caps.is_empty() {
+                continue;
+            }
+            let face = u16::try_from(face_ids.len()).map_err(|_| internal())?;
+            for corners in caps {
+                triangles.push(corners);
+                faces.push(face);
+            }
+            face_ids.push(self.cap_ids.get(k).cloned().ok_or_else(internal)?);
+            let n = plane.normal();
+            let length = dot(n, n).sqrt();
+            let outward = n.map(|v| {
+                let unit = -v / length;
+                if unit == 0.0 { 0.0 } else { unit }
+            });
+            if !outward.iter().all(|v| v.is_finite()) {
+                return Err(internal());
+            }
+            normals.push(Some(outward));
+        }
+
+        let mut deviation = 0.0f64;
+        for (p, creator) in positions.iter().zip(self.created_by).skip(self.original) {
+            if let Some(plane) = creator.and_then(|k| self.all.get(k)) {
+                deviation = deviation.max(plane.deviation_bound_mm(*p)?);
+            }
+        }
+        let candidate = Candidate {
             vertices: positions,
             triangles,
             faces,
             face_ids,
             normals,
-        },
-        body.tolerance(),
-        limits,
-        Expect {
-            kind: OpKind::ConvexSubtract,
-            euler: None,
-            genus: None,
-            analytic_volume: None,
-            plane_deviation_mm: Some(deviation),
-            stats,
-        },
-        &mut cancelled,
+        };
+        Ok((candidate, deviation))
+    }
+}
+
+fn section_refused() -> OpFailure {
+    OpFailure::unsupported(
+        OpField::Section,
+        OpDefect::SectionNotAdmissible,
+        Stage::Build,
     )
+}
+
+/// The projection along the main axis of `normal`, and whether it turns the winding around.
+fn frame_of(normal: [f64; 3]) -> (impl Fn([f64; 3]) -> [f64; 2] + Copy, bool) {
+    let axis = CutPlane::new([0.0; 3], normal).dominant_axis();
+    let reversed = normal.get(axis).copied().unwrap_or(0.0) < 0.0;
+    (move |p: [f64; 3]| project(p, axis), reversed)
+}
+
+/// The sign of a loop's area around `normal`: positive for an outline, negative for a hole.
+fn outline_sign(
+    ring: &[u32],
+    normal: [f64; 3],
+    positions: &[[f64; 3]],
+    budget: &mut ExactBudget,
+) -> Result<i8, OpFailure> {
+    let (frame, reversed) = frame_of(normal);
+    let flat = ring
+        .iter()
+        .map(|v| Ok(frame(at(positions, *v)?)))
+        .collect::<Result<Vec<_>, OpFailure>>()?;
+    let sign = area_sign(&flat, budget)?;
+    Ok(if reversed { -sign } else { sign })
+}
+
+/// Triangles of a flat region between loops: outlines run around `normal`, holes against it. The
+/// triangles run around it too.
+fn tile(
+    loops: &[Vec<u32>],
+    normal: [f64; 3],
+    positions: &[[f64; 3]],
+    body: &Body,
+    limits: &OpLimits,
+    budget: &mut ExactBudget,
+    stats: &mut OpStats,
+) -> Result<Vec<[u32; 3]>, OpFailure> {
+    let (frame, reversed) = frame_of(normal);
+    let position = |i: u32| at(positions, i).ok();
+    let mut outers: Vec<CapLoop> = Vec::new();
+    let mut holes: Vec<CapLoop> = Vec::new();
+    for ring in loops {
+        let ring: Vec<u32> = if reversed {
+            ring.iter().rev().copied().collect()
+        } else {
+            ring.clone()
+        };
+        let cap = canonical_loop(&ring, position).ok_or_else(internal)?;
+        let flat: Vec<[f64; 2]> = cap.xyz.iter().map(|p| frame(*p)).collect();
+        match area_sign(&flat, budget)? {
+            1 => outers.push(cap),
+            -1 => holes.push(cap),
+            _ => return Err(section_refused()),
+        }
+    }
+    if outers.is_empty() {
+        return if holes.is_empty() {
+            Ok(Vec::new())
+        } else {
+            Err(section_refused())
+        };
+    }
+    // Each hole belongs to the smallest outer loop around its first point.
+    let mut groups: Vec<Vec<CapLoop>> = vec![Vec::new(); outers.len()];
+    for hole in holes {
+        let probe = frame(*hole.xyz.first().ok_or_else(internal)?);
+        let mut best: Option<(usize, f64)> = None;
+        for (i, outer) in outers.iter().enumerate() {
+            let flat: Vec<[f64; 2]> = outer.xyz.iter().map(|p| frame(*p)).collect();
+            if contains(&flat, probe) {
+                let area = signed_area(&flat).abs();
+                if best.is_none_or(|(_, a)| area < a) {
+                    best = Some((i, area));
+                }
+            }
+        }
+        let (i, _) = best.ok_or_else(|| {
+            OpFailure::unsupported(
+                OpField::Section,
+                OpDefect::SectionNotAdmissible,
+                Stage::Build,
+            )
+        })?;
+        groups.get_mut(i).ok_or_else(internal)?.push(hole);
+    }
+    let mut out = Vec::new();
+    for (outer, mut holes) in outers.iter().zip(groups) {
+        super::section::sort_loops(&mut holes);
+        stats.loops += 1 + holes.len();
+        stats.cap_points += outer.ids.len() + holes.iter().map(|h| h.ids.len()).sum::<usize>();
+        let triangles = triangulate_cap(
+            outer,
+            &holes,
+            frame,
+            limits,
+            body.tolerance(),
+            OpField::Section,
+            true,
+        )?;
+        for [a, b, c] in triangles {
+            out.push(if reversed { [a, c, b] } else { [a, b, c] });
+        }
+    }
+    Ok(out)
 }
 
 /// Six planes of an axis box around the points, a margin away, normals pointing out.
@@ -492,6 +847,8 @@ struct Cap<'a> {
     full: u64,
     pieces: &'a [Piece],
     owner: &'a BTreeMap<(u32, u32), usize>,
+    /// Vertices in the middle of a straight section edge.
+    straight: &'a BTreeSet<u32>,
     body: &'a Body,
     limits: &'a OpLimits,
 }
@@ -526,10 +883,6 @@ impl Cap<'_> {
                 continue;
             }
             let [a, b, c] = piece.corners;
-            let flags = [at(on, a)? & bit, at(on, b)? & bit, at(on, c)? & bit];
-            if flags.iter().all(|f| *f != 0) {
-                continue;
-            }
             for (u, v) in [(a, b), (b, c), (c, a)] {
                 if at(on, u)? & bit == 0 || at(on, v)? & bit == 0 {
                     continue;
@@ -661,114 +1014,39 @@ impl Cap<'_> {
             loops.push(ring);
         }
 
-        // The projection frame: the dominant axis of the normal; loops are reversed when the
-        // cap faces the negative side of that axis, and the triangles flipped back.
-        let plane = *self.plane()?;
-        let axis = plane.dominant_axis();
-        let reversed = plane.normal().get(axis).copied().unwrap_or(0.0) > 0.0;
-        let frame = move |p: [f64; 3]| project(p, axis);
-        let oriented = |ring: &[u32]| -> Vec<u32> {
-            if reversed {
-                ring.iter().rev().copied().collect()
-            } else {
-                ring.to_vec()
-            }
-        };
-        let mut outers: Vec<CapLoop> = Vec::new();
-        let mut holes: Vec<CapLoop> = Vec::new();
-        let position = |i: u32| {
-            usize::try_from(i)
-                .ok()
-                .and_then(|i| positions.get(i))
-                .copied()
-        };
-        for ring in &loops {
-            let cap = canonical_loop(&oriented(ring), position).ok_or_else(internal)?;
-            let flat: Vec<[f64; 2]> = cap.xyz.iter().map(|p| frame(*p)).collect();
-            match area_sign(&flat, budget)? {
-                1 => outers.push(cap),
-                -1 => holes.push(cap),
-                _ => {
-                    return Err(OpFailure::unsupported(
-                        OpField::Section,
-                        OpDefect::SectionNotAdmissible,
-                        Stage::Build,
-                    ));
+        for ring in &mut loops {
+            ring.retain(|v| !self.straight.contains(v));
+        }
+        let cap_normal = self.plane()?.normal().map(|v| -v);
+        let mut holes_only = || -> Result<bool, OpFailure> {
+            for ring in &loops {
+                if outline_sign(ring, cap_normal, positions, budget)? > 0 {
+                    return Ok(false);
                 }
             }
-        }
+            Ok(true)
+        };
         let boundary_inside = if loops.is_empty() {
-            let centre = face_centre(&face);
-            self.inside_body(centre)
+            self.inside_body(face_centre(&face))
         } else {
-            outers.is_empty() && !holes.is_empty()
+            holes_only()?
         };
         if boundary_inside {
             let mut ring = Vec::with_capacity(face.len());
             for corner in &face {
                 ring.push(corner_vertex(*corner, positions, on, corner_ids)?);
             }
-            let position = |i: u32| {
-                usize::try_from(i)
-                    .ok()
-                    .and_then(|i| positions.get(i))
-                    .copied()
-            };
-            outers.push(canonical_loop(&oriented(&ring), position).ok_or_else(internal)?);
+            loops.push(ring);
         }
-        if outers.is_empty() {
-            return if holes.is_empty() {
-                Ok(Vec::new())
-            } else {
-                Err(OpFailure::unsupported(
-                    OpField::Section,
-                    OpDefect::SectionNotAdmissible,
-                    Stage::Build,
-                ))
-            };
-        }
-        // Each hole belongs to the smallest outer loop around its first point.
-        let mut groups: Vec<Vec<CapLoop>> = vec![Vec::new(); outers.len()];
-        for hole in holes {
-            let probe = frame(*hole.xyz.first().ok_or_else(internal)?);
-            let mut best: Option<(usize, f64)> = None;
-            for (i, outer) in outers.iter().enumerate() {
-                let flat: Vec<[f64; 2]> = outer.xyz.iter().map(|p| frame(*p)).collect();
-                if contains(&flat, probe) {
-                    let area = signed_area(&flat).abs();
-                    if best.is_none_or(|(_, a)| area < a) {
-                        best = Some((i, area));
-                    }
-                }
-            }
-            let (i, _) = best.ok_or_else(|| {
-                OpFailure::unsupported(
-                    OpField::Section,
-                    OpDefect::SectionNotAdmissible,
-                    Stage::Build,
-                )
-            })?;
-            groups.get_mut(i).ok_or_else(internal)?.push(hole);
-        }
-        let mut out = Vec::new();
-        for (outer, mut holes) in outers.iter().zip(groups) {
-            super::section::sort_loops(&mut holes);
-            stats.loops += 1 + holes.len();
-            stats.cap_points += outer.ids.len() + holes.iter().map(|h| h.ids.len()).sum::<usize>();
-            let triangles = triangulate_cap(
-                outer,
-                &holes,
-                frame,
-                self.limits,
-                self.body.tolerance(),
-                OpField::Section,
-                true,
-            )?;
-            for [a, b, c] in triangles {
-                out.push(if reversed { [a, c, b] } else { [a, b, c] });
-            }
-        }
-        Ok(out)
+        tile(
+            &loops,
+            cap_normal,
+            positions,
+            self.body,
+            self.limits,
+            budget,
+            stats,
+        )
     }
 
     /// The cutter face on plane `k`: its corners in order around the cap normal (into the

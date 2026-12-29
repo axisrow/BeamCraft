@@ -6,11 +6,12 @@ use crate::assembly::{Removal, assemblies, plan_removal};
 use crate::project::creation::fresh_id;
 use beamcraft_engine::limits::MAX_ELEMENTS;
 use beamcraft_host::{
-    control::Control,
+    control::{Cancellation, Control},
     revision::{NoFault, RevisionStore},
 };
 use beamcraft_model::ErrorCode;
 use beamcraft_model::id::{ElementId, OpId, ProjectId, RevisionId, WorkspaceId};
+use beamcraft_model::limits::MAX_FOOTPRINT_ENTRIES;
 use serde::{Deserialize, Serialize};
 use session::{Refusal, pipeline::host_uuid};
 use std::path::{Path, PathBuf};
@@ -88,7 +89,8 @@ pub struct SelectionCopied {
     pub replayed: bool,
 }
 
-/// Removes selected elements, adjusting affected assembly memberships first.
+/// Removes selected elements with the welds and bolt groups that join them, adjusting affected
+/// assembly memberships first.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct DeleteSelection {
     /// Model store.
@@ -127,8 +129,9 @@ pub fn delete_element_at(
     }
 }
 
-/// Deletes a selection through the verified assembly and element operations.
-/// Each accepted step retains its own revision, including when a later step is refused.
+/// Deletes a selection through the verified assembly and element operations as one revision.
+/// A refused step leaves the model unchanged; a selection beyond the footprint bound of one
+/// revision is published in several.
 pub fn delete_selection_at(
     executable: &Path,
     request: DeleteSelection,
@@ -311,15 +314,61 @@ pub(super) fn delete_selection(input: &DeleteSelection) -> Result<(Reply, Vec<u8
     }
     steel::layer::install();
     let store = crate::view::open_store(&input.store)?;
-    let plan = plan_removal(&assemblies(&store)?, &input.ids);
+    let (bolts, groups) = crate::bolt::bolt_listing(&store)?;
+    let connections: Vec<_> = crate::weld::welds(&store)?
+        .into_iter()
+        .map(|weld| (weld.id, vec![weld.main, weld.secondary]))
+        .chain(
+            bolts
+                .into_iter()
+                .map(|bolt| (bolt.id, vec![bolt.main, bolt.secondary])),
+        )
+        .chain(groups.into_iter().map(|group| (group.id, group.parts)))
+        .collect();
+    let plan = plan_removal(&assemblies(&store)?, &connections, &input.ids);
     let actor = input.actor.as_deref();
     let mut last = None;
-    for step in plan {
+    // Every step is drafted and published once: a refused step leaves the model as it was, and
+    // one undo brings the whole selection back. Only a selection too large for the footprint of
+    // one revision takes several.
+    let mut published = None;
+    let mut batch = crate::batch::BatchSession::new(&store);
+    batch.open()?;
+    let mut steps = plan.into_iter().peekable();
+    while let Some(step) = steps.next() {
         last = Some(match step {
-            Removal::Assembly(edit) => super::assembly::commit(&store, &edit, actor)?,
-            Removal::Element(id) => commit_delete(&store, id, actor)?,
+            Removal::Assembly(edit) => super::assembly::commit(&store, &edit, actor)?.id,
+            Removal::Element(id) => commit_delete(&store, id, actor)?.id,
         });
+        let drafted = session::draft::with(|draft| draft.union.entry_count()).unwrap_or(0);
+        if steps.peek().is_some() && drafted > MAX_FOOTPRINT_ENTRIES / 2 {
+            publish_batch(&mut batch, actor)?;
+            batch.open()?;
+        }
+        if steps.peek().is_none() {
+            published = Some(publish_batch(&mut batch, actor)?);
+        }
     }
-    let last = last.ok_or_else(|| Refusal::invalid("nothing is selected"))?;
-    Ok((Reply::SelectionDeleted(last), Vec::new()))
+    let (Some(id), Some(revision)) = (last, published) else {
+        return Err(Refusal::invalid("nothing is selected"));
+    };
+    Ok((
+        Reply::SelectionDeleted(ChangedElement {
+            id,
+            revision,
+            replayed: false,
+        }),
+        Vec::new(),
+    ))
+}
+
+fn publish_batch(
+    batch: &mut crate::batch::BatchSession<'_>,
+    actor: Option<&str>,
+) -> Result<crate::catalog::Revision, Refusal> {
+    let context = mutation_context(actor)?;
+    let control = Control::new(Some(120_000), Cancellation::default())
+        .map_err(|error| Refusal::new(error.code, error.message()))?;
+    let done = batch.commit(context.op_id, &context.revision_id, &control, &mut NoFault)?;
+    Ok((&session::pipeline::summarize(&done.committed.info)).into())
 }

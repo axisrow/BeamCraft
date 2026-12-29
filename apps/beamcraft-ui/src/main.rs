@@ -443,11 +443,14 @@ fn run() -> Result<Option<(String, u8)>, Error> {
                 })
             })?
         };
+        // Errors are red over any set, as in the window.
+        let overlay =
+            colour_sets::Overlay::with_faults(Some(&overlay), grids.bolt_faults.keys().copied());
         let scene = Scene::from_snapshot_showing(
             &snapshot,
             Representation::Full,
             &BTreeSet::new(),
-            Some(&overlay),
+            overlay.as_deref(),
             beamcraft_engine::KindFilter::SHOW_ALL,
         )?;
         // The resolved D06 annotations ride the screenshot like the grid guides (issue 562

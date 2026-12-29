@@ -82,6 +82,12 @@ the global Snap switch preserves individual choices while disabled. O and the or
 button share the construction constraint. Unsupported perpendicular, extension, tangent and
 parallel constraints remain disabled.
 
+Every point pick of the window (creation, copy and move, bolts, welds, cuts, view picks and
+drawn grid lines) goes through the one resolver `App::creation_hit` and shows its marker. A
+face-on view holds the snap to its own plane. A view that is turned, such as a plan switched to
+3D with Ctrl+P, uses its work plane for free points and grid guides only: vertices, edges and
+axes snap at any depth, and also where the pointer's ray misses the plane.
+
 The first points can be spatial; once three non-collinear points define a plate, further snap
 candidates respect that plane. Empty-space input uses the active/fallback plane. The final
 engine contour check refuses non-planar points, including precise numeric inputs, rather than
@@ -94,8 +100,7 @@ gesture remains a contour action, independently of model snap switches.
 
 For plates/members, discrete points are considered before continuous line points. Within a
 group, the UI chooses the closest projected point inside ten logical pixels, with engine
-ordering as the stable tie order. The grid-line authoring adapter also prefers discrete
-points but retains its existing 100 mm point-query band. No off source is retried as a fallback.
+ordering as the stable tie order. No off source is retried as a fallback.
 Engine queries retain their own bounded point/ray distances and deterministic ordering.
 
 O is an independent direction constraint through the last construction point, using the active

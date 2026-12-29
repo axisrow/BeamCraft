@@ -13,6 +13,10 @@
 //! * Every entry is decided by the engine function of its single command (`admit_create_plate`,
 //!   `create_bolt_group_with_members` with the hole decisions, `Parts::plan`, `add_hole_after`),
 //!   so their rules, caps and refusals hold unchanged.
+//! * A plate keeps the winding of its contour, as `create-plate` keeps it by default: a
+//!   clockwise contour is refused with the engine's reason, and the import saves no degenerate
+//!   plate. `normalize_winding` on the entry reverses it first, as `--normalize-winding true`
+//!   does.
 //! * A refused entry is skipped and reported with its index, kind, identity, code and message.
 //!   The others are authored. Nothing is written only for an unreadable or empty document, a
 //!   document that names one element id twice, a document beyond the bound of one revision, or
@@ -39,7 +43,7 @@ use crate::plate::{
     part_mesh_change, prior_op_with,
 };
 use crate::publication::{PublishRequest, publish_revision};
-use crate::weld;
+use crate::weld::{self, PartBodies, WeldView};
 use beamcraft_engine::assembly::PartKind as MemberKind;
 use beamcraft_engine::coordinate::normalize_contour_winding;
 use beamcraft_engine::footprint::Footprint;
@@ -71,7 +75,7 @@ use steel::layer as steel_layer;
 use steel::model::command::{
     AddHole, BoltLength, BoltSpacing, CreateBoltGroup, CreatePlate, CreateWeld, HoleKind,
     HoleRecord, HoleSpec, MAX_HOLES, MemberHoleKind, MemberHoleRecord, PlateSide, WeldAssemble,
-    WeldContour, WeldGeometry, WeldLocation, WeldSide, WeldSpec, WeldSymbol, WeldType,
+    WeldContour, WeldGeometry, WeldLine, WeldLocation, WeldSide, WeldSpec, WeldSymbol, WeldType,
     derived_op_id,
 };
 use steel::model::fastener::{HoleMode, HoleType, SlotAxis};
@@ -370,8 +374,8 @@ pub fn import_elements(
         decode(&reader, &opened, &control)?
     };
     let (head_plates, head_members) = evaluate_decoded(&decoded)?;
-    let parts = weld::parts_of(&base_request, &control)?;
-    let mut staged = Staged::new(parts, &decoded, &head_plates, &head_members);
+    let model = weld::parts_and_welds_of(&base_request, &control)?;
+    let mut staged = Staged::new(model, &decoded, &head_plates, &head_members);
     let mut report: Vec<EntryReport> = Vec::with_capacity(entries.len());
     let mut counts = Counts::default();
     for (index, read) in entries.iter().enumerate() {
@@ -612,6 +616,10 @@ struct PlateEntry {
     class: i32,
     #[serde(default)]
     contour_mm: Vec<[f64; 3]>,
+    /// Reverses a clockwise contour, keeping its first vertex, as `--normalize-winding true`
+    /// does; off by default, so the contour keeps its winding.
+    #[serde(default)]
+    normalize_winding: bool,
     #[serde(default)]
     width_mm: Option<f64>,
     #[serde(default)]
@@ -862,6 +870,8 @@ fn shared_instance() -> Refusal {
 struct Staged<'a> {
     /// The kinds, labels and membership of every element: the head's and those staged so far.
     parts: Parts,
+    /// The welds of the head and those staged so far: a later weld must not lie on one of them.
+    welds: Vec<WeldView>,
     decoded: &'a Decoded,
     head_plates: &'a [PlateRecord],
     head_members: &'a [MemberRecord],
@@ -886,7 +896,7 @@ struct Staged<'a> {
 
 impl<'a> Staged<'a> {
     fn new(
-        parts: Parts,
+        (parts, welds): (Parts, Vec<WeldView>),
         decoded: &'a Decoded,
         head_plates: &'a [PlateRecord],
         head_members: &'a [MemberRecord],
@@ -914,6 +924,7 @@ impl<'a> Staged<'a> {
         }));
         Self {
             parts,
+            welds,
             decoded,
             head_plates,
             head_members,
@@ -948,9 +959,12 @@ impl<'a> Staged<'a> {
                          the plate with orientation_xyzw instead",
                     ));
                 }
-                // A contour of the wrong size reaches the engine, which names the count; a
-                // well-sized one is normalized here.
-                if (MIN_CONTOUR_POINTS..=CONTOUR_POINT_CAP).contains(&points.len()) {
+                // The winding is the authored one, as `create-plate` keeps it by default, so a
+                // clockwise contour is refused by the engine with its reason. A contour of the
+                // wrong size reaches the engine too, which names the count; a well-sized one is
+                // reversed only when the entry asks for it.
+                let well_sized = (MIN_CONTOUR_POINTS..=CONTOUR_POINT_CAP).contains(&points.len());
+                if entry.normalize_winding && well_sized {
                     normalize_contour_winding(points)?
                 } else {
                     points.clone()
@@ -1008,12 +1022,14 @@ impl<'a> Staged<'a> {
         // Decided before anything is staged, so a plate whose body does not store as a mesh is
         // refused here, alone, and stages nothing. The same mesh serves a group placed after it.
         let mesh = kernel_mesh(&record.body.solid)?;
-        self.parts.insert(entry.id, PartKind::Part);
-        self.parts.insert_member(entry.id, MemberKind::Plate);
-        self.parts.set_name(entry.id, record.authored.name.clone());
+        // The staged geometry takes the plate before anything else of the entry is staged, so a
+        // refusal here leaves no trace of it.
         if let Some(geometry) = &mut self.geometry {
             geometry.extend(&[(record.authored.clone(), Some(mesh))])?;
         }
+        self.parts.insert(entry.id, PartKind::Part);
+        self.parts.insert_member(entry.id, MemberKind::Plate);
+        self.parts.set_name(entry.id, record.authored.name.clone());
         self.new_plates.push(entry.id);
         self.touched.insert(entry.id, Part::Plate(Box::new(record)));
         Ok(outcome.footprint)
@@ -1054,14 +1070,17 @@ impl<'a> Staged<'a> {
             quantities,
         }));
         part.stores()?;
+        // The footprint is built before anything is staged, so a refusal stages nothing.
+        let footprint = drilled(entry.element)?;
         self.touched.insert(entry.element, part);
         *self.added.entry(entry.element).or_default() += 1;
         self.record_ids.insert(op);
-        drilled(entry.element)
+        Ok(footprint)
     }
 
     /// Decides one bolt group against the staged model and stages the group with the holes it
-    /// generates. The holes land whole or not at all: one that does not fit skips the group.
+    /// generates. The group lands whole or not at all: a hole that does not fit, or a footprint
+    /// that passes the bound of one revision, skips it with nothing staged.
     fn stage_group(&mut self, entry: &BoltGroupEntry, op: OpId) -> Result<Footprint, Refusal> {
         let fastener = match entry.fastener {
             Some(digest) => {
@@ -1177,14 +1196,28 @@ impl<'a> Staged<'a> {
             let part = self.member_with_record(&pending, &hole.part, entry.id, hole, record)?;
             pending.push((hole.part, part));
         }
-        let mut footprint = group_footprint;
+        let footprint = self.stage_drilled(group_footprint, pending)?;
+        self.changes.push(bolt::created_group(&command, &placed));
+        self.parts.insert(entry.id, PartKind::Other);
+        Ok(footprint)
+    }
+
+    /// Stages the records a group's holes gave their parts, once the footprint of the whole
+    /// entry holds: a group whose footprint passes the bound of one revision is refused with
+    /// nothing of its holes staged, so no record of a group that is never created remains.
+    fn stage_drilled(
+        &mut self,
+        footprint: Footprint,
+        pending: Vec<(ElementId, Part)>,
+    ) -> Result<Footprint, Refusal> {
+        let mut footprint = footprint;
+        for (part, _) in &pending {
+            footprint = footprint.union(drilled(*part)?)?;
+        }
         for (part, record) in pending {
             *self.added.entry(part).or_default() += 1;
             self.touched.insert(part, record);
-            footprint = footprint.union(drilled(part)?)?;
         }
-        self.changes.push(bolt::created_group(&command, &placed));
-        self.parts.insert(entry.id, PartKind::Other);
         Ok(footprint)
     }
 
@@ -1208,7 +1241,7 @@ impl<'a> Staged<'a> {
                         .ok_or_else(|| invalid("contour is none, flush, concave or convex"))?,
                 };
                 Some(WeldGeometry {
-                    path_mm: path.clone(),
+                    line: WeldLine::Manual(path.clone()),
                     symbol: WeldSymbol {
                         all_around: entry.all_around,
                         contour,
@@ -1223,7 +1256,8 @@ impl<'a> Staged<'a> {
             secondary_id: entry.secondary,
             weld: WeldSpec {
                 weld_type: WeldType::Fillet,
-                size_mm: entry.size_mm,
+                size_mm: Some(entry.size_mm),
+                groove: None,
                 location,
                 side,
             },
@@ -1235,11 +1269,22 @@ impl<'a> Staged<'a> {
             footprint,
             assembly,
         } = self.parts.plan(&command, assembly_id)?;
-        let solid = match &command.geometry {
-            Some(geometry) => Some(steel::engine::weld::solid(command.weld.size_mm, geometry)?),
-            None => None,
+        let runs = match &command.geometry {
+            Some(geometry) => self
+                .bodies_of(&[entry.main, entry.secondary])?
+                .line(entry.main, entry.secondary, &command.weld, geometry)?
+                .required(command.weld.weld_type)?,
+            None => Vec::new(),
         };
-        let changes = weld::created_weld(&command, &assembly, &solid)?;
+        weld::refuse_overlap(
+            &self.welds,
+            [entry.main, entry.secondary],
+            command.weld.weld_type,
+            &runs,
+            None,
+        )?;
+        let changes = weld::created_weld(&command, &assembly, &runs)?;
+        self.welds.push(weld::staged_view(&command, runs)?);
         self.changes.extend(changes);
         self.parts.insert(entry.id, PartKind::Other);
         // The membership the amendment authors, as the revision will hold it: a later weld of
@@ -1260,6 +1305,18 @@ impl<'a> Staged<'a> {
             None => {}
         }
         Ok(footprint)
+    }
+
+    /// The world bodies of these parts as they stand: the head's, or as an earlier entry left them.
+    fn bodies_of(&self, ids: &[ElementId]) -> Result<PartBodies, Refusal> {
+        let mut bodies = PartBodies::of_decoded(self.decoded, ids)?;
+        for part in ids.iter().filter_map(|id| self.touched.get(id)) {
+            bodies.replace(&match part {
+                Part::Plate(record) => PartRecord::Plate(record.clone()),
+                Part::Member(record) => PartRecord::Member(record.clone()),
+            })?;
+        }
+        Ok(bodies)
     }
 
     /// The world geometry a bolt group is decided against: the head's, extended by the plates
@@ -1558,7 +1615,7 @@ mod tests {
                     thickness_mm: 3.0,
                 }),
                 hole_clearance_mm: 2.0,
-                lengths_mm: vec![30.0, 40.0, 50.0, 60.0, 80.0],
+                lengths_mm: vec![30.0, 40.0, 50.0, 60.0, 80.0, 120.0],
                 thread_protrusion_mm: 5.0,
                 washer_under_head: true,
                 washer_under_nut: true,
@@ -1769,6 +1826,31 @@ mod tests {
         assert_eq!(head_sequence(&store), head);
     }
 
+    /// A plate keeps the winding of its contour, as `create-plate` keeps it by default: a
+    /// clockwise one is refused with the engine's reason and writes nothing. The entry that asks
+    /// for the normalization lands with its first vertex kept and the rest reversed.
+    #[test]
+    fn a_clockwise_contour_is_refused_unless_the_entry_normalizes_it() {
+        const ID: &str = r#"{"kind":"plate","id":"019a7bf0-0000-7000-8000-00000000a001","contour_mm":"#;
+        const CLOCKWISE: &str = "[[0,0,0],[0,300,0],[200,300,0],[200,0,0]]";
+        let (_root, store) = fresh_project();
+        let head = head_sequence(&store);
+        let kept = document(&[&format!(r#"{ID}{CLOCKWISE},"thickness_mm":10}}"#)]);
+        let outcome = import(&store, &kept, &request());
+        assert_eq!(report(&outcome), [(0, "plate", Some(ErrorCode::InvalidArgument), false)]);
+        assert_eq!(outcome.revision, None);
+        let why = outcome.report[0].refusal.as_ref().expect("the entry is refused");
+        assert!(why.message.contains("contour winding is clockwise"), "{}", why.message);
+        assert_eq!(head_sequence(&store), head);
+        let normalized = document(&[&format!(r#"{ID}{CLOCKWISE},"thickness_mm":10,"normalize_winding":true}}"#)]);
+        let outcome = import(&store, &normalized, &request());
+        assert_eq!(report(&outcome), [(0, "plate", None, true)]);
+        assert_eq!(outcome.revision.unwrap().sequence, head + 1);
+        let plates = inspect(&store).unwrap().plates;
+        assert_eq!(plates.len(), 1);
+        assert_eq!(plates[0].authored.contour_points_mm, [[0.0, 0.0, 0.0], [200.0, 0.0, 0.0], [200.0, 300.0, 0.0], [0.0, 300.0, 0.0]]);
+    }
+
     /// A straight bar of the head above the two plates: 100 by 20 along X at y = 250, its wall
     /// from z = 35 to z = 55. Answers the bar's identity.
     fn define_bar(store: &RevisionStore) -> String {
@@ -1825,8 +1907,9 @@ mod tests {
         assert_eq!((hole_count(&store, LOW), hole_count(&store, HIGH), hole_count(&store, "019a7bf0-0000-7000-8000-00000000a006")), (4, 4, 2));
     }
 
-    /// The shank crosses the two plates and then the bar's wall: the bar takes one record per
-    /// fastener, owned by the group, beside the records of the plates.
+    /// The shank crosses the two plates and then the bar's wall, and the length reaches the far
+    /// face of the bar: the bar takes one record per fastener, owned by the group, beside the
+    /// records of the plates.
     #[test]
     fn a_group_drills_a_member_of_the_head_as_well_as_the_plates() {
         let (_root, store) = fresh_project();
@@ -1968,5 +2051,195 @@ mod tests {
         let error = import_elements(&store, &huge, &request(), &mut NoFault).unwrap_err();
         assert_eq!(error.code, ErrorCode::LimitExceeded);
         assert_eq!(head_sequence(&store), head);
+    }
+
+    /// One document authors every optional input in the shape the import reads: the two lengths
+    /// and the two hole shapes of a bolt group, the three spacings, a hole group without a
+    /// fastener, the generator holes beside a hand-placed polygon, and a weld path with its
+    /// symbol and the assembly choice. What the revision holds proves each mapping.
+    #[test]
+    fn one_document_authors_every_optional_input() {
+        use steel::model::command::{WeldContour, WeldLocation};
+        use steel::model::fastener::{HoleType, SlotAxis};
+        const FIXED: &str = "019a7bf0-0000-7000-8000-00000000b001";
+        const SLOT: &str = "019a7bf0-0000-7000-8000-00000000b002";
+        const HOLES: &str = "019a7bf0-0000-7000-8000-00000000b003";
+        const BLIND: &str = "019a7bf0-0000-7000-8000-00000000b004";
+        const SITE: &str = "019a7bf0-0000-7000-8000-00000000a004";
+        const OFF: &str = "019a7bf0-0000-7000-8000-00000000b005";
+        const JOINT: &str = "019a7bf0-0000-7000-8000-00000000b006";
+        const RECT_HOLE: &str = r#"{"kind":"hole","element":"019a7bf0-0000-7000-8000-00000000a001","hole":{"rectangle":{"corner_mm":[700,350],"width_mm":60,"height_mm":40}}}"#;
+        const POLYGON_HOLE: &str = r#"{"kind":"hole","element":"019a7bf0-0000-7000-8000-00000000a001","hole":{"polygon":{"points_mm":[[800,350],[800,450],[900,450],[900,350]]}}}"#;
+        const AUTO: &str = r#"{"kind":"bolt_group","id":"019a7bf0-0000-7000-8000-00000000a003","name":"Auto","parts":["019a7bf0-0000-7000-8000-00000000a001","019a7bf0-0000-7000-8000-00000000a002"],"fastener":"{FASTENER}","point1_mm":[100,250,0],"point2_mm":[600,250,0],"plane_normal_mm":[0,0,1],"spacing":{"spacings":{"spacings_mm":[150]}},"row_spacings_mm":[80],"length":"auto","hole_mode":"generate","hole_clearance_mm":2,"washer_under_head":true,"washer_under_nut":true,"hole_type":"round"}"#;
+        const FIXED_GROUP: &str = r#"{"kind":"bolt_group","id":"019a7bf0-0000-7000-8000-00000000b001","name":"Fixed","parts":["019a7bf0-0000-7000-8000-00000000a001","019a7bf0-0000-7000-8000-00000000a002"],"fastener":"{FASTENER}","point1_mm":[100,100,0],"point2_mm":[600,100,0],"plane_normal_mm":[0,0,1],"spacing":{"offset_end":{"count":2,"offset_end_mm":100}},"length":{"fixed":{"mm":80}}}"#;
+        const SLOT_GROUP: &str = r#"{"kind":"bolt_group","id":"019a7bf0-0000-7000-8000-00000000b002","name":"Slot","parts":["019a7bf0-0000-7000-8000-00000000a001","019a7bf0-0000-7000-8000-00000000a002"],"fastener":"{FASTENER}","point1_mm":[100,400,0],"point2_mm":[600,400,0],"plane_normal_mm":[0,0,1],"spacing":{"pitch":{"count":2,"pitch_mm":150}},"hole_type":{"slotted":{"length_mm":30,"axis":"x"}}}"#;
+        const HOLE_GROUP: &str = r#"{"kind":"bolt_group","id":"019a7bf0-0000-7000-8000-00000000b003","name":"Holes","parts":["019a7bf0-0000-7000-8000-00000000a001","019a7bf0-0000-7000-8000-00000000a002"],"point1_mm":[400,250,0],"point2_mm":[700,250,0],"plane_normal_mm":[0,0,1],"spacing":{"pitch":{"count":2,"pitch_mm":150}},"hole_diameter_mm":20,"hole_type":{"slotted":{"length_mm":40,"axis":"y"}}}"#;
+        const BLIND_GROUP: &str = r#"{"kind":"bolt_group","id":"019a7bf0-0000-7000-8000-00000000b004","name":"Blind","parts":["019a7bf0-0000-7000-8000-00000000a001","019a7bf0-0000-7000-8000-00000000a002"],"fastener":"{FASTENER}","point1_mm":[100,150,0],"point2_mm":[600,150,0],"plane_normal_mm":[0,0,1],"spacing":{"spacings":{"spacings_mm":[150]}},"hole_mode":"none","washer_under_head":false,"washer_under_nut":false}"#;
+        const SITE_WELD: &str = r#"{"kind":"weld","id":"019a7bf0-0000-7000-8000-00000000a004","name":"Site","main":"019a7bf0-0000-7000-8000-00000000a001","secondary":"019a7bf0-0000-7000-8000-00000000a002","size_mm":6,"location":"site","side":"both","path_mm":[[200,0,10],[800,0,10]],"all_around":false,"contour":"flush"}"#;
+        const OFF_WELD: &str = r#"{"kind":"weld","id":"019a7bf0-0000-7000-8000-00000000b005","name":"Off","main":"019a7bf0-0000-7000-8000-00000000a001","secondary":"019a7bf0-0000-7000-8000-00000000a002","size_mm":6,"location":"workshop","side":"arrow","assemble":"off","path_mm":[[200,500,10],[800,500,10]],"all_around":true,"contour":"concave"}"#;
+        const JOINT_WELD: &str = r#"{"kind":"weld","id":"019a7bf0-0000-7000-8000-00000000b006","name":"Joint","main":"019a7bf0-0000-7000-8000-00000000a002","secondary":"019a7bf0-0000-7000-8000-00000000a006","size_mm":6,"location":"workshop","side":"other","assemble":"auto","path_mm":[[100,0,20],[900,0,20]],"all_around":true,"contour":"convex"}"#;
+        let (_root, store) = fresh_project();
+        let fastener = define_bolt(&store);
+        let head = head_sequence(&store);
+        let entries = [LOW_ENTRY, HIGH_ENTRY, TOP_ENTRY, RECT_HOLE, POLYGON_HOLE, AUTO, FIXED_GROUP, SLOT_GROUP, HOLE_GROUP, BLIND_GROUP, SITE_WELD, OFF_WELD, JOINT_WELD];
+        let outcome = import(&store, &document_of(&entries, &fastener), &request());
+        let refused: Vec<String> = outcome.report.iter().filter_map(|entry| entry.refusal.as_ref().map(|why| format!("{} {}: {:?} {}", entry.index, entry.kind, why.code, why.message))).collect();
+        assert!(refused.is_empty(), "{refused:?}");
+        assert_eq!(outcome.revision.as_ref().unwrap().sequence, head + 1);
+        assert_eq!((outcome.plates, outcome.holes, outcome.bolt_groups, outcome.welds), (3, 2, 5, 3));
+        assert_eq!(report(&outcome), [
+            (0, "plate", None, true),
+            (1, "plate", None, true),
+            (2, "plate", None, true),
+            (3, "hole", None, true),
+            (4, "hole", None, true),
+            (5, "bolt_group", None, true),
+            (6, "bolt_group", None, true),
+            (7, "bolt_group", None, true),
+            (8, "bolt_group", None, true),
+            (9, "bolt_group", None, true),
+            (10, "weld", None, true),
+            (11, "weld", None, true),
+            (12, "weld", None, true),
+        ]);
+        // The four groups that cut land four, two, two and two holes in each plate they cross;
+        // the lower one also carries its two hand-placed holes, and the group under `none` cut
+        // none.
+        let plates = inspect(&store).unwrap().plates;
+        let plate = |id: &str| plates.iter().find(|plate| plate.authored.id.to_string() == id).unwrap();
+        assert_eq!((plate(LOW).authored.hole_records.len(), plate(HIGH).authored.hole_records.len(), plate("019a7bf0-0000-7000-8000-00000000a006").authored.hole_records.len()), (12, 10, 0));
+        // The two hand-placed holes keep the polygon of their generator, and the polygon as it
+        // was given, clockwise.
+        let hand: Vec<&HoleRecord> = plate(LOW).authored.hole_records.iter().filter(|record| record.owner.is_none()).collect();
+        assert_eq!(hand.len(), 2);
+        assert_eq!(hand[0].polygon_mm, [[700.0, 350.0], [700.0, 390.0], [760.0, 390.0], [760.0, 350.0]]);
+        assert_eq!(hand[1].polygon_mm, [[800.0, 350.0], [800.0, 450.0], [900.0, 450.0], [900.0, 350.0]]);
+        // The extent along x and along y of each hole one group cut in the lower plate, within
+        // the round-off of the polygon's vertices.
+        let extent = |owner: &str| -> Vec<(f64, f64)> {
+            plate(LOW).authored.hole_records.iter().filter(|record| record.owner.is_some_and(|id| id.to_string() == owner)).map(|record| {
+                let (mut low, mut high) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+                for point in &record.polygon_mm {
+                    for axis in 0..2 {
+                        low[axis] = low[axis].min(point[axis]);
+                        high[axis] = high[axis].max(point[axis]);
+                    }
+                }
+                (high[0] - low[0], high[1] - low[1])
+            }).collect()
+        };
+        let about = |owner: &str, count: usize, along: f64, across: f64| {
+            let holes = extent(owner);
+            assert_eq!(holes.len(), count, "{owner}");
+            assert!(holes.iter().all(|(x, y)| (x - along).abs() < 1e-6 && (y - across).abs() < 1e-6), "{owner}: {holes:?}");
+        };
+        // The bolt's hole is its nominal 16 mm plus the clearance of 2.
+        about(GROUP, 4, 18.0, 18.0);
+        about(FIXED, 2, 18.0, 18.0);
+        // A slot is longer than the hole it comes from: along the row for `x`, across it for `y`.
+        about(SLOT, 2, 30.0, 18.0);
+        about(HOLES, 2, 20.0, 40.0);
+        assert!(extent(BLIND).is_empty());
+        let groups = crate::bolt::bolt_groups(&store).unwrap();
+        assert_eq!(groups.len(), 5);
+        let group = |id: &str| groups.iter().find(|group| group.id.to_string() == id).unwrap();
+        // The two plates of 10 mm need 54 mm of bolt under this definition, so `auto` picks 60.
+        assert_eq!((group(GROUP).spec.length_mode.as_str(), group(GROUP).spec.length_mm), ("auto", 60.0));
+        assert_eq!((group(GROUP).spec.hole_mode.as_str(), group(GROUP).spec.hole_type.as_str()), ("generate", "round"));
+        assert_eq!(group(GROUP).spec.hole_clearance_mm, Some(2.0));
+        assert_eq!(group(GROUP).spec.row_spacings_mm, [80.0]);
+        assert_eq!((group(GROUP).spec.washer_under_head, group(GROUP).spec.washer_under_nut), (true, true));
+        // The row ends 100 before point2: two fasteners 400 apart.
+        assert_eq!(group(FIXED).spec.spacing_mode.as_str(), "offset_end");
+        assert_eq!(group(FIXED).spec.spacings_mm, [400.0]);
+        assert_eq!((group(FIXED).spec.length_mode.as_str(), group(FIXED).spec.length_mm), ("fixed", 80.0));
+        assert_eq!(group(SLOT).spec.hole_type(), HoleType::Slotted { length_mm: 30.0, axis: SlotAxis::X });
+        // A hole group names no fastener: its mode is `only`, its diameter its own, and it has
+        // no length.
+        assert_eq!(group(HOLES).spec.fastener, None);
+        assert_eq!((group(HOLES).spec.hole_mode.as_str(), group(HOLES).spec.hole_diameter_mm), ("only", Some(20.0)));
+        assert_eq!(group(HOLES).spec.hole_type(), HoleType::Slotted { length_mm: 40.0, axis: SlotAxis::Y });
+        assert_eq!(group(HOLES).spec.length_mm, 0.0);
+        assert_eq!(group(BLIND).spec.hole_mode.as_str(), "none");
+        assert_eq!((group(BLIND).spec.washer_under_head, group(BLIND).spec.washer_under_nut), (false, false));
+        let welds = crate::weld::welds(&store).unwrap();
+        assert_eq!(welds.len(), 3);
+        let weld = |id: &str| welds.iter().find(|weld| weld.id.to_string() == id).unwrap();
+        // A path gives the weld its solid, with the symbol as it was given.
+        assert_eq!(weld(SITE).spec.location, WeldLocation::Site);
+        assert_eq!(weld(SITE).line.as_ref().unwrap().geometry.line, WeldLine::Manual(vec![[200.0, 0.0, 10.0], [800.0, 0.0, 10.0]]));
+        assert_eq!((weld(SITE).line.as_ref().unwrap().geometry.symbol.all_around, weld(SITE).line.as_ref().unwrap().geometry.symbol.contour), (false, WeldContour::Flush));
+        assert_eq!(weld(OFF).spec.location, WeldLocation::Workshop);
+        assert_eq!((weld(OFF).line.as_ref().unwrap().geometry.symbol.all_around, weld(OFF).line.as_ref().unwrap().geometry.symbol.contour), (true, WeldContour::Concave));
+        assert_eq!((weld(JOINT).line.as_ref().unwrap().geometry.symbol.all_around, weld(JOINT).line.as_ref().unwrap().geometry.symbol.contour), (true, WeldContour::Convex));
+        // The site weld and the workshop weld under `off` join nothing; the one under `auto`
+        // joins its two plates.
+        let assemblies = inspect(&store).unwrap().elements.values().filter(|meta| meta.kind == "assembly").count();
+        assert_eq!(assemblies, 1);
+    }
+
+    /// A weld entry is refused by the rules of `create-weld`: a line that lies on a weld staged
+    /// before it, and one that lies on a weld of the head.
+    #[test]
+    fn a_weld_over_another_weld_of_the_document_or_the_head_is_refused() {
+        const SHELF: &str = r#"{"kind":"plate","id":"019a7bf0-0000-7000-8000-00000000a002","name":"Shelf","width_mm":600,"length_mm":200,"thickness_mm":10,"translation_mm":[200,100,10]}"#;
+        let line = |id: &str| format!(r#"{{"kind":"weld","id":"019a7bf0-0000-7000-8000-00000000{id}","main":"{LOW}","secondary":"{HIGH}","size_mm":6,"location":"site","side":"arrow","path_mm":[[200,100,10],[800,100,10]]}}"#);
+        let (_root, store) = fresh_project();
+        let (first, second, third) = (line("b001"), line("b002"), line("b003"));
+        let outcome = import(&store, &document(&[LOW_ENTRY, SHELF, &first, &second]), &request());
+        // A refused entry is reported first.
+        assert_eq!(report(&outcome), [(3, "weld", Some(ErrorCode::DependencyConflict), false), (0, "plate", None, true), (1, "plate", None, true), (2, "weld", None, true)]);
+        let outcome = import(&store, &document(&[&third]), &request());
+        assert_eq!(report(&outcome), [(0, "weld", Some(ErrorCode::DependencyConflict), false)]);
+        let welds = crate::weld::welds(&store).unwrap();
+        assert_eq!(welds.len(), 1);
+        // Half the square of the leg along 600 mm: the weld has its solid.
+        let volume = welds[0].line.as_ref().unwrap().volume_mm3;
+        assert!((volume - 18.0 * 600.0).abs() < 1.0, "{volume}");
+    }
+
+    /// A group whose footprint passes the bound of one revision stages none of the records its
+    /// holes gave their parts, so no record of a group that is never created remains; the same
+    /// records under a footprint that holds are staged.
+    #[test]
+    fn a_group_beyond_the_footprint_of_one_revision_stages_no_hole() {
+        let (_root, store) = fresh_project();
+        import(&store, &document(&[SMALL_PLATE]), &request());
+        // The staged state of an import that opens this head.
+        let control = control();
+        let (_, _, _, project, workspace) = five();
+        let (_, base) = load_base(&store, &project, &workspace).unwrap();
+        let base_request = open_base(&base).unwrap();
+        let decoded = {
+            let mut reader = Reader::default();
+            let opened = reader.open(base_request.clone(), &control).unwrap();
+            decode(&reader, &opened, &control).unwrap()
+        };
+        let (head_plates, head_members) = evaluate_decoded(&decoded).unwrap();
+        let model = weld::parts_and_welds_of(&base_request, &control).unwrap();
+        let mut staged = Staged::new(model, &decoded, &head_plates, &head_members);
+        let plate = head_plates[0].clone();
+        let id = plate.authored.id;
+        assert_eq!(id.to_string(), "019a7bf0-0000-7000-8000-00000000a005");
+        // Two records of one group, as two generated holes of the same plate are staged.
+        let pending = || vec![(id, Part::Plate(Box::new(plate.clone()))); 2];
+        // A footprint at the bound of one revision, 512 created elements.
+        let mut full = Footprint::default();
+        for index in 0..MAX_CREATED_PER_IMPORT {
+            let created = ElementId::parse(&format!("019a7bf0-0000-7000-8000-{:012x}", 0xd000 + index)).unwrap();
+            full = full.union(Footprint::for_create(created, None).unwrap()).unwrap();
+        }
+        assert_eq!(full.reads().len() + full.writes().len(), MAX_FOOTPRINT_ENTRIES);
+        let error = staged.stage_drilled(full, pending()).unwrap_err();
+        assert_eq!(error.code, ErrorCode::LimitExceeded);
+        assert!(staged.added.is_empty());
+        assert!(staged.touched.is_empty());
+        // Under a footprint that holds, the records are staged and the part counts its holes.
+        let footprint = staged.stage_drilled(Footprint::default(), pending()).unwrap();
+        assert_eq!(staged.added.get(&id), Some(&2));
+        assert_eq!(staged.touched.len(), 1);
+        // A drilled part reads its lifecycle and its shape inputs, and writes the shape inputs
+        // and the derived group.
+        assert_eq!(footprint.reads().len() + footprint.writes().len(), 4);
     }
 }

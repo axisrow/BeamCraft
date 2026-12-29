@@ -386,6 +386,9 @@ fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     ]
 }
 
+/// The rounding of stored geometry a committed length is compared through, in millimetres.
+const LENGTH_ROUNDING_MM: f64 = 1e-3;
+
 /// The number of rays on the bearing ring that measure a part's grip next to the axis itself
 /// (issue 555 finding 1): eight, 45 degrees apart, so a ring that touches material on any side
 /// of a hole or an outline edge is seen.
@@ -694,6 +697,19 @@ pub fn place_bolt_group_with_members(
     faces: &BTreeMap<ElementId, Faces>,
     members: &BTreeMap<ElementId, MemberHoleInput>,
 ) -> Result<BoltGroupPlaced, CommandError> {
+    place(inputs, bounds, faces, members, None)
+}
+
+/// Places a group. `kept_length_mm` is the length a group already has when it only follows a
+/// moved part: it stays when no length covers the pack, so the move is not refused and the short
+/// bolts show as an error (see [`missing_length_mm`]).
+fn place(
+    inputs: &BoltGroupInputs,
+    bounds: &BTreeMap<ElementId, Bounds>,
+    faces: &BTreeMap<ElementId, Faces>,
+    members: &BTreeMap<ElementId, MemberHoleInput>,
+    kept_length_mm: Option<f64>,
+) -> Result<BoltGroupPlaced, CommandError> {
     inputs.validate_arguments()?;
     let spec = inputs.fastener.as_ref().map(|fastener| &fastener.spec);
     let washer_under_head =
@@ -778,13 +794,9 @@ pub fn place_bolt_group_with_members(
                 .map(|interval| interval.1)
                 .fold(0.0, f64::max),
         );
-        // An explicit reach can span separated walls. The shank must bridge the gap too.
-        let grip = if inputs.cut_depth_mm.is_some() {
-            seats.last().copied().unwrap_or_default()
-        } else {
-            grip_of(intervals)
-        };
-        max_grip = max_grip.max(grip);
+        // The shank also bridges the air between separated walls, so the pack is measured to its
+        // far face and not as the sum of its material.
+        max_grip = max_grip.max(seats.last().copied().unwrap_or_default());
     }
     if crossed.iter().any(|done| !done) {
         return Err(CommandError::new(
@@ -822,35 +834,14 @@ pub fn place_bolt_group_with_members(
             seats_mm: seats,
         });
     };
-    let washer_thickness = spec.washer.map(|w| w.thickness_mm).unwrap_or(0.0);
-    let near_washer = if washer_under_head {
-        washer_thickness
-    } else {
-        0.0
-    };
-    let far_washer = if washer_under_nut {
-        washer_thickness
-    } else {
-        0.0
-    };
-    let nut_height = spec.nut_height_mm.unwrap_or(0.0);
-    // The prototype stacks the head assembly on the outside of the joint, below the bearing
-    // plane, and the length runs from the head's far face to the thread tip (issue 562 item 5):
-    // the head height is spent before the grip begins, so the length must cover it on top of
-    // the grip, the nut washer, the nut and the protrusion — otherwise
-    // the nut lands short of the far plate and floats on bare shank.
-    let required = max_grip
-        + near_washer
-        + far_washer
-        + nut_height
-        + spec.head_height_mm
-        + spec.thread_protrusion_mm;
+    let required = required_length_mm(spec, washer_under_head, washer_under_nut, max_grip);
     let length = match inputs.length {
         BoltLength::Auto => spec
             .lengths_mm
             .iter()
             .find(|l| **l >= required)
             .copied()
+            .or(kept_length_mm)
             .ok_or_else(|| {
                 CommandError::new(
                     ErrorCode::UnsupportedGeometry,
@@ -858,7 +849,7 @@ pub fn place_bolt_group_with_members(
                     "no standard length covers the grip, the nut and the protrusion",
                 )
             })?,
-        BoltLength::Fixed(length) if length >= required => length,
+        BoltLength::Fixed(length) if length >= required || kept_length_mm.is_some() => length,
         BoltLength::Fixed(_) => {
             return Err(CommandError::new(
                 ErrorCode::UnsupportedGeometry,
@@ -885,6 +876,100 @@ pub fn place_bolt_group_with_members(
 fn chord_of(point1_mm: [f64; 3], point2_mm: [f64; 3]) -> f64 {
     (point2_mm[0] - point1_mm[0])
         .hypot((point2_mm[1] - point1_mm[1]).hypot(point2_mm[2] - point1_mm[2]))
+}
+
+/// The length a fastener needs to clamp a pack of `grip_mm`, in millimetres. The prototype stacks
+/// the head assembly on the outside of the joint, below the bearing plane, and the length runs
+/// from the head's far face to the thread tip (issue 562 item 5): the head height is spent before
+/// the grip begins, so the length must cover it on top of the grip, the washers, the nut and the
+/// protrusion — otherwise the nut lands short of the far plate.
+pub fn required_length_mm(
+    spec: &FastenerSpec,
+    washer_under_head: bool,
+    washer_under_nut: bool,
+    grip_mm: f64,
+) -> f64 {
+    let washer = spec.washer.map_or(0.0, |w| w.thickness_mm);
+    let washers = [washer_under_head, washer_under_nut]
+        .into_iter()
+        .filter(|placed| *placed)
+        .count() as f64;
+    grip_mm
+        + washers * washer
+        + spec.nut_height_mm.unwrap_or(0.0)
+        + spec.head_height_mm
+        + spec.thread_protrusion_mm
+}
+
+/// The length a committed group needs for the thickest pack its fasteners clamp now, when that is
+/// more than the length it has: the parts became thicker or moved apart after the group was
+/// placed, and the nut no longer reaches the thread. `None` while the length covers the pack, and
+/// when no part could be measured. The pack is measured exactly as [`place_bolt_group`] does, so
+/// a group is short here only when the same placement would refuse its length.
+#[allow(clippy::too_many_arguments)]
+pub fn missing_length_mm(
+    placed: &BoltGroupPlaced,
+    spec: &FastenerSpec,
+    clearance_mm: f64,
+    parts: &[ElementId],
+    bounds: &BTreeMap<ElementId, Bounds>,
+    faces: &BTreeMap<ElementId, Faces>,
+    members: &BTreeMap<ElementId, MemberHoleInput>,
+    cut_depth: Option<f64>,
+) -> Option<f64> {
+    let rays = ring_offsets(
+        spec.nominal_diameter_mm + clearance_mm,
+        bearing_diameter(spec, placed.washer_under_head),
+        placed.x,
+        placed.y,
+    );
+    let pack = placed
+        .bearings_mm
+        .iter()
+        .filter_map(|bearing| {
+            let mut bearing = *bearing;
+            let limit = seat_head(
+                &mut bearing,
+                placed.z,
+                &rays,
+                parts,
+                bounds,
+                faces,
+                cut_depth,
+            );
+            parts
+                .iter()
+                .filter_map(|part| {
+                    let admitted = bounds
+                        .get(part)
+                        .and_then(|b| axis_interval(&bearing, &placed.z, b))?;
+                    match faces.get(part) {
+                        Some(part_faces) => ring_intervals(
+                            &bearing,
+                            &placed.z,
+                            &rays,
+                            part_faces,
+                            members.get(part),
+                            limit,
+                        )
+                        .iter()
+                        .map(|(_, end)| *end)
+                        .reduce(f64::max),
+                        None => limit
+                            .is_none_or(|limit| admitted.1 <= limit + 1e-6)
+                            .then_some(admitted.1),
+                    }
+                })
+                .reduce(f64::max)
+        })
+        .reduce(f64::max)?;
+    let required = required_length_mm(
+        spec,
+        placed.washer_under_head,
+        placed.washer_under_nut,
+        pack,
+    );
+    (required > placed.length_mm + LENGTH_ROUNDING_MM).then_some(required)
 }
 
 /// The far face of the joint each fastener of a committed group clamps, along its shank axis
@@ -1532,6 +1617,31 @@ impl crate::engine::weld::Parts {
         faces: &BTreeMap<ElementId, Faces>,
         members: &BTreeMap<ElementId, MemberHoleInput>,
     ) -> Result<(BoltGroupPlaced, Footprint), CommandError> {
+        self.decide_update(command, bounds, faces, members, None)
+    }
+
+    /// Places a stored group again after one of its parts moved. Unlike an edit of the group, it
+    /// keeps `length_mm`, the length the group has, when no length covers the pack any more: the
+    /// part moves and the bolts are reported as too short.
+    pub fn refit_bolt_group(
+        &self,
+        command: &UpdateBoltGroup,
+        bounds: &BTreeMap<ElementId, Bounds>,
+        faces: &BTreeMap<ElementId, Faces>,
+        members: &BTreeMap<ElementId, MemberHoleInput>,
+        length_mm: f64,
+    ) -> Result<(BoltGroupPlaced, Footprint), CommandError> {
+        self.decide_update(command, bounds, faces, members, Some(length_mm))
+    }
+
+    fn decide_update(
+        &self,
+        command: &UpdateBoltGroup,
+        bounds: &BTreeMap<ElementId, Bounds>,
+        faces: &BTreeMap<ElementId, Faces>,
+        members: &BTreeMap<ElementId, MemberHoleInput>,
+        kept_length_mm: Option<f64>,
+    ) -> Result<(BoltGroupPlaced, Footprint), CommandError> {
         command.validate_arguments()?;
         if !self.kinds.contains_key(&command.target_id) {
             return Err(CommandError::new(
@@ -1541,7 +1651,7 @@ impl crate::engine::weld::Parts {
             ));
         }
         check_parts(&command.inputs.parts, self)?;
-        let placed = place_bolt_group_with_members(&command.inputs, bounds, faces, members)?;
+        let placed = place(&command.inputs, bounds, faces, members, kept_length_mm)?;
         let footprint = Footprint::for_bolt_group_edit(
             command.target_id,
             &command.inputs.parts,
@@ -2466,7 +2576,12 @@ mod tests {
         // between (z 10..25 and 35..50). One record spans entry to exit; the cavity is
         // free space, so the removed material is both walls (the amendment's case 3).
         let member = id(3);
-        let inputs = member_group_inputs(member);
+        let mut inputs = member_group_inputs(member);
+        // The shank bridges the cavity: 50 to the far wall and 35.8 of hardware, although the
+        // two walls and the plate are only 40 of material.
+        if let Some(fastener) = &mut inputs.fastener {
+            fastener.spec.lengths_mm.push(90.0);
+        }
         let mut bounds = group_bounds(1000.0);
         bounds.insert(member, [[0.0, -100.0, 10.0], [1000.0, 100.0, 50.0]]);
         let mut faces = box_faces_of(&bounds);
@@ -2478,6 +2593,7 @@ mod tests {
         });
         let placed = place_bolt_group(&inputs, &bounds, &faces).unwrap();
         assert_eq!(placed.seats_mm, vec![50.0, 50.0, 50.0]);
+        assert_eq!(placed.length_mm, 90.0);
         let mut member_inputs = flanged_member_inputs(member);
         let input = member_inputs.get_mut(&member).unwrap();
         input.faces = faces.get(&member).unwrap().clone();
@@ -3074,11 +3190,11 @@ mod tests {
         inputs.offset_start_mm = 400.0;
         inputs.spacing = BoltSpacing::Spacings(vec![100.0]);
         // The row runs along the caps' (0,0)-(1000,500) ear-clip diagonal, so both bearings
-        // land on the shared edge of each cap's two triangles, below the plate: grip 10, so
-        // the requirement is 10 + washers 2 x 3 + nut 14.8 + head 10 + protrusion 5 = 45.8
-        // and the length is 50; collapsed (t, t) pairings would pick 40.
+        // land on the shared edge of each cap's two triangles, 5 mm below the plate: the
+        // far face is 15 away, so the requirement is 15 + washers 2 x 3 + nut 14.8 + head 10 +
+        // protrusion 5 = 50.8 and the length is 60; collapsed (t, t) pairings would pick 40.
         let placed = place(&inputs, &group_bounds(1000.0)).unwrap();
-        assert_eq!(placed.length_mm, 50.0);
+        assert_eq!(placed.length_mm, 60.0);
     }
 
     #[test]

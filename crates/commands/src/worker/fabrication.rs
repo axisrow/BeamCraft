@@ -3,8 +3,8 @@
 
 use super::{ChangedElement, Failure, Reply, Request, exchange, unknown_outcome};
 use crate::cut::{
-    A13Command, A13Request, CutRequest, RemoveCutRequest, a13_record, cut_by_plane_record,
-    part_placement, remove_cut_record, update_cut_record,
+    A13Command, A13Request, CutRequest, RemoveCutRequest, a13_record, chamfer_edge_record,
+    cut_by_plane_record, part_placement, remove_cut_record, update_cut_record,
 };
 use crate::hole::{AddHoleRequest, RemoveHoleRequest, add_hole_command, remove_hole_command};
 use crate::project::creation::fresh_id;
@@ -20,6 +20,7 @@ use steel::model::command::{
     AddHole, CombineParts, CutByLine, CutByPart, CutByPlane, FitEndToLine, FitEndToPart,
     HoleExtent, HoleSpec, KeepSide, MemberHole, RemoveCut, RemoveHole, SplitPart,
 };
+use steel::model::edge_cut::{ChamferEdge, EdgeEnd, EdgeShape};
 
 #[derive(Serialize, Deserialize)]
 #[serde(remote = "KeepSide")]
@@ -101,6 +102,61 @@ pub struct FittingLine {
     pub point_b_mm: [f64; 3],
     /// The sight direction: the plane contains the line and this direction.
     pub axis: [f64; 3],
+}
+
+/// A chamfer along one straight edge of a part.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EdgeChamfer {
+    /// Where the chamfer starts and ends on the edge, millimetres.
+    pub points_mm: [[f64; 3]; 2],
+    /// The outward normal of the face the first distance is measured on; without it the part
+    /// decides.
+    pub first_face: Option<[f64; 3]>,
+    /// The shape: `straight`, `round`, `hollow` or `square`.
+    pub shape: String,
+    /// How far the chamfer reaches from the edge along the first and the second face.
+    pub distances_mm: [f64; 2],
+    /// How it ends at each point, `full`, `straight` or `bevelled`, and the length a bevelled
+    /// end runs out over.
+    pub ends: [(String, f64); 2],
+}
+
+impl EdgeChamfer {
+    /// The chamfer a cut record holds, in the part's own frame. `None` for any other cut and for
+    /// the groove of a weld.
+    pub fn of(record: &steel::model::command::CutRecord) -> Option<Self> {
+        let edge = record.edge.as_ref().filter(|edge| edge.owner.is_none())?;
+        // Out of the first face: square to the direction in it, away from the second face.
+        let (first, second) = (record.normal, edge.across);
+        let lean: f64 = first.iter().zip(second).map(|(a, b)| a * b).sum();
+        let [fx, fy, fz] = first;
+        let [sx, sy, sz] = second;
+        Some(Self {
+            points_mm: [record.point_mm, edge.end_mm],
+            first_face: Some([lean * fx - sx, lean * fy - sy, lean * fz - sz]),
+            shape: edge.shape.as_str().into(),
+            distances_mm: edge.distances_mm(),
+            ends: edge.ends.map(|end| (end.as_str().into(), end.run_out_mm())),
+        })
+    }
+
+    /// The command that puts this chamfer, given in the frame of the part, on it.
+    fn command(&self, target_id: ElementId, operation_id: OpId) -> Result<ChamferEdge, Refusal> {
+        let unknown = |field| CommandError::new(ErrorCode::InvalidArgument, field, "unknown token");
+        let end = |(kind, length): &(String, f64)| {
+            EdgeEnd::parse(kind, *length).ok_or_else(|| unknown("ends"))
+        };
+        let [start, stop] = &self.ends;
+        Ok(ChamferEdge {
+            target_id,
+            operation_id,
+            points_mm: self.points_mm,
+            first_face: self.first_face,
+            shape: EdgeShape::parse(&self.shape).ok_or_else(|| unknown("shape"))?,
+            distances_mm: self.distances_mm,
+            ends: [end(start)?, end(stop)?],
+        })
+    }
 }
 
 /// One through-hole in a plate or member.
@@ -192,6 +248,16 @@ pub enum FabricationEdit {
     CutLine(CuttingLine),
     /// Cuts the target with the prism of a picked polygon.
     CutPolygon(CuttingPolygon),
+    /// Chamfers an edge of the target between two picked points.
+    ChamferEdge(EdgeChamfer),
+    /// Gives a chamfer other values, in the part's own frame.
+    UpdateChamfer {
+        /// The record to change.
+        #[serde(serialize_with = "write_op", deserialize_with = "read_op")]
+        operation_id: OpId,
+        /// The chamfer as it shall be.
+        chamfer: EdgeChamfer,
+    },
     /// Fits the target's end to a picked line.
     FitLine(FittingLine),
     /// Authors one new hole.
@@ -373,6 +439,22 @@ pub(super) fn commit(request: FabricatePart) -> Result<(Reply, Vec<u8>), Refusal
                 },
                 &mut NoFault,
             )?;
+            (change.revision, change.replayed)
+        }
+        FabricationEdit::ChamferEdge(mut chamfer) => {
+            let frame = placement()?;
+            chamfer.points_mm = chamfer.points_mm.map(|p| to_local_point(&frame, p));
+            chamfer.first_face = chamfer.first_face.map(|n| to_local_vector(&frame, n));
+            let command = chamfer.command(target_id, OpId::from_uuid(fresh_id()?))?;
+            let change = chamfer_edge_record(&store, &context, &command, false, &mut NoFault)?;
+            (change.revision, change.replayed)
+        }
+        FabricationEdit::UpdateChamfer {
+            operation_id,
+            chamfer,
+        } => {
+            let command = chamfer.command(target_id, operation_id)?;
+            let change = chamfer_edge_record(&store, &context, &command, true, &mut NoFault)?;
             (change.revision, change.replayed)
         }
         FabricationEdit::CutPlane(plane) => {

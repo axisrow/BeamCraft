@@ -20,7 +20,7 @@ mod member;
 mod plate;
 mod plate_change;
 mod read;
-pub use read::decode_plate_corners;
+pub use read::{decode_plate_corners, element_cut};
 mod write;
 
 pub use connection::*;
@@ -121,7 +121,7 @@ pub fn instance(kind: PartKind, definition: String) -> Shape {
     Shape::Discipline(HookedShape::new(InstanceShape { kind, definition }))
 }
 
-/// An A06 fillet weld between two parts; see [`Weld`].
+/// A weld between two parts; see [`Weld`].
 pub fn weld(weld: Weld) -> Shape {
     Shape::Discipline(HookedShape::new(weld))
 }
@@ -350,6 +350,11 @@ pub fn patch_changes(
         }
     }
     changes
+}
+
+/// Replace the properties and the line of a weld (A15); see [`ReplaceWeld`].
+pub fn replace_weld(id: String, weld: Weld) -> Change {
+    Change::Discipline(HookedChange::new(ReplaceWeld { id, weld }))
 }
 
 /// Replace the complete authored record of an A14.3 bolt group; see [`ReplaceBoltGroup`].

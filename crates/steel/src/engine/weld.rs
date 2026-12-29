@@ -23,10 +23,12 @@
 //! assemblies.
 
 use beamcraft_engine::assembly::{Membership, PartKind as MemberKind};
+use beamcraft_engine::element::ElementKind;
 use beamcraft_engine::footprint::Footprint;
+use beamcraft_engine::scene::SceneElement;
 use beamcraft_engine::solid::SolidMesh;
 use beamcraft_geom::tolerance::{COORDINATE_CAP_MM, DIMENSION_CAP_MM};
-use beamcraft_geom::{Frame3, Point3, RigidTransform, Vec3};
+use beamcraft_geom::{Frame3, Point3, RigidTransform, Translation3, Vec3};
 use beamcraft_kernel::profile::{Point2, extrude};
 use beamcraft_kernel::trimesh::TriMesh;
 use beamcraft_model::command::{AttachToAssembly, CommandError};
@@ -36,7 +38,11 @@ use beamcraft_model::id::ElementId;
 use beamcraft_model::limits::{MAX_WELD_LENGTH_MM, MAX_WELD_PATH_POINTS, MIN_WELD_SEGMENT_MM};
 use std::collections::BTreeMap;
 
-use crate::model::command::{CreateWeld, WeldAssemble, WeldGeometry, WeldLocation};
+use super::weld_groove;
+use super::weld_joint::{across, tangent, validate_weld_grooves, validate_weld_runs};
+use crate::model::command::{
+    CreateWeld, WeldAssemble, WeldGroove, WeldLocation, WeldRun, WeldSpec,
+};
 
 /// The kind of an element as far as a weld is concerned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,8 +174,11 @@ impl Parts {
             }
         }
         let assembly = self.assembly_work(command, assembly_id)?;
-        let mut footprint =
-            Footprint::for_weld(command.new_id, [command.main_id, command.secondary_id])?;
+        let parts = [command.main_id, command.secondary_id];
+        let mut footprint = Footprint::for_weld(command.new_id, parts)?;
+        if command.geometry.is_some() {
+            footprint = footprint.union(Footprint::for_weld_line(&parts)?)?;
+        }
         match &assembly {
             None => {}
             Some(AssemblyWork::Create { assembly_id, .. }) => {
@@ -296,7 +305,8 @@ impl WeldSolid {
         self.length_mm
     }
     /// Analytic volume in mm3: the sum of the per-segment certified extrusion volumes, which is
-    /// `size^2 / 2 * length` for a fillet weld.
+    /// `size^2 / 2 * length` for a fillet weld in a right corner and the area of the groove times
+    /// the length for a groove weld.
     pub const fn volume_mm3(&self) -> f64 {
         self.volume_mm3
     }
@@ -442,16 +452,105 @@ pub fn circular_weld_path(
     Ok(path)
 }
 
-/// Builds the solid of a fillet weld (A15) along `geometry.path_mm`.
+/// Builds the solid of a weld (A15) along its runs.
 ///
-/// Every segment carries one right-triangle prism whose legs are the weld size, extruded by the
-/// kernel (G05) with its per-segment volume certificate, and placed by a deterministic frame
-/// rule: the segment tangent, the reference up axis (Z, then X only when the tangent is nearly
-/// vertical) and the perpendicular the up axis projects onto. The volume is analytic by
-/// construction: the prism area is `size^2 / 2`, so the whole solid is `size^2 / 2 * length`.
-/// Segment treatment at corners is plain butt joins, so the length is exactly the polyline
-/// length; mitred corners stay open (they are G12's sweep work, not this slice's).
-pub fn solid(size_mm: f64, geometry: &WeldGeometry) -> Result<WeldSolid, CommandError> {
+/// Every segment carries one prism extruded by the kernel (G05) with its volume certificate. The
+/// cross-section lies on the two stored directions of the segment: a fillet weld is the triangle
+/// between two legs of the weld size, a groove weld the filled groove, which overlaps the metal
+/// of the parts: they are not cut. Segments meet as plain butt joins, so the length is exactly the length
+/// of the runs; mitred corners stay open.
+pub fn solid(spec: &WeldSpec, runs: &[WeldRun]) -> Result<WeldSolid, CommandError> {
+    built(spec, runs, 0.0)
+}
+
+/// How far the drawn face and the free ends of a groove weld stand out of the parts, in
+/// millimetres. They lie in the surfaces of the parts, and two faces at one depth tear the picture.
+const GROOVE_FACE_LIFT_MM: f64 = 0.05;
+
+/// The weld as a view draws it, in world millimetres at the identity pose: the face and the free
+/// ends of a groove weld are raised a hair out of the surfaces of the parts.
+pub fn scene_element(
+    id: ElementId,
+    spec: &WeldSpec,
+    runs: &[WeldRun],
+) -> Result<SceneElement, CommandError> {
+    let lift = if spec.weld_type.is_groove() {
+        GROOVE_FACE_LIFT_MM
+    } else {
+        0.0
+    };
+    let solid = built(spec, runs, lift)?;
+    let identity = Translation3::new(0.0, 0.0, 0.0)
+        .map_err(|_| error(ErrorCode::NonFiniteNumber, "placement", "unreachable"))?;
+    Ok(SceneElement::new(
+        id,
+        ElementKind::Connection,
+        identity,
+        solid.mesh().scene_mesh(),
+    ))
+}
+
+/// The corners of the cross-section of one segment along its two directions, before they are
+/// placed; `None` for a weld without the dimensions of its type.
+fn section(spec: &WeldSpec, placed: Option<&WeldGroove>, lift_mm: f64) -> Option<Vec<[f64; 2]>> {
+    match (&spec.groove, placed) {
+        (None, None) => {
+            let size = spec.size_mm?;
+            Some(vec![[0.0, 0.0], [size, 0.0], [0.0, size]])
+        }
+        (Some(groove), Some(placed)) => Some(
+            weld_groove::section(spec.weld_type, groove, placed)
+                .into_iter()
+                .map(|[across, deep]| [across, deep - lift_mm])
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
+/// The corners of one segment as the mesh keeps them, in float32; `None` when two of them become
+/// one point there.
+///
+/// Neighbouring segments compute their common corner separately and differ in the last bits. The
+/// rounding here makes it one point, which the check of the whole mesh would otherwise report as
+/// a loss of vertices.
+fn stored_vertices(vertices: &[[f64; 3]]) -> Option<Vec<[f64; 3]>> {
+    let stored: Vec<[f64; 3]> = vertices
+        .iter()
+        .map(|vertex| vertex.map(|v| f64::from(v as f32) + 0.0))
+        .collect();
+    let distinct = |points: &[[f64; 3]]| {
+        points
+            .iter()
+            .map(|point| point.map(|v| (v + 0.0).to_bits()))
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+    };
+    (distinct(&stored) == distinct(vertices)).then_some(stored)
+}
+
+/// The points of a run with its free ends moved out by `lift_mm`; a closed run has none.
+fn lengthened(points: &[[f64; 3]], lift_mm: f64) -> Vec<[f64; 3]> {
+    let mut moved = points.to_vec();
+    if let ([first, second, ..], [.., before, last]) = (points, points)
+        && lift_mm > 0.0
+        && path_length(&[*first, *last]) > MIN_WELD_SEGMENT_MM
+    {
+        let out = |from: [f64; 3], to: [f64; 3]| {
+            tangent(from, to).map_or(to, |way| super::weld_joint::along(to, way, lift_mm))
+        };
+        let ends = [out(*second, *first), out(*before, *last)];
+        if let Some(point) = moved.first_mut() {
+            *point = ends[0];
+        }
+        if let Some(point) = moved.last_mut() {
+            *point = ends[1];
+        }
+    }
+    moved
+}
+
+fn built(spec: &WeldSpec, runs: &[WeldRun], lift_mm: f64) -> Result<WeldSolid, CommandError> {
     let unsupported = || {
         CommandError::new(
             ErrorCode::UnsupportedGeometry,
@@ -459,100 +558,123 @@ pub fn solid(size_mm: f64, geometry: &WeldGeometry) -> Result<WeldSolid, Command
             "the weld solid failed the kernel admission",
         )
     };
+    validate_weld_grooves(spec.weld_type, runs)?;
     let mut vertices = Vec::new();
     let mut triangles = Vec::new();
     let mut volume = 0.0;
-    for pair in geometry.path_mm.windows(2) {
-        let [from, to] = pair else {
-            continue;
-        };
-        let [fx, fy, fz] = from;
-        let [tx, ty, tz] = to;
-        let (dx, dy, dz) = (tx - fx, ty - fy, tz - fz);
-        let length = (dx * dx + dy * dy + dz * dz).sqrt();
-        if !length.is_finite() || length <= 0.0 {
-            return Err(unsupported());
-        }
-        let tangent = [dx / length, dy / length, dz / length];
-        // The reference up axis, falling back to X only for a near-vertical tangent.
-        let up = if tangent[2].abs() > 0.999 {
-            [1.0, 0.0, 0.0]
-        } else {
-            [0.0, 0.0, 1.0]
-        };
-        let projection = up[0] * tangent[0] + up[1] * tangent[1] + up[2] * tangent[2];
-        let n = [
-            up[0] - projection * tangent[0],
-            up[1] - projection * tangent[1],
-            up[2] - projection * tangent[2],
-        ];
-        let n = Vec3::new(n[0], n[1], n[2])
-            .map_err(|_| unsupported())?
-            .normalized()
-            .map_err(|_| unsupported())?;
-        let t = Vec3::new(tangent[0], tangent[1], tangent[2]).map_err(|_| unsupported())?;
-        let b = n.cross(t).map_err(|_| unsupported())?;
-        let frame = Frame3::try_new(b, n, t).map_err(|_| unsupported())?;
-        let transform =
-            RigidTransform::from_body_frame(frame, Point3::new(from[0], from[1], from[2]))
+    for run in runs {
+        let points = lengthened(&run.points_mm, lift_mm);
+        for (at, (pair, legs)) in points.windows(2).zip(&run.legs).enumerate() {
+            let &[from, to] = pair else {
+                continue;
+            };
+            let corners = section(spec, run.grooves.get(at), lift_mm).ok_or_else(unsupported)?;
+            let along = tangent(from, to).ok_or_else(unsupported)?;
+            let [first, second] = *legs;
+            let first = across(first, along).ok_or_else(unsupported)?;
+            let second = across(second, along).ok_or_else(unsupported)?;
+            let vector = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z).map_err(|_| unsupported());
+            let (t, b, leg) = (vector(along)?, vector(first)?, vector(second)?);
+            let n = t.cross(b).map_err(|_| unsupported())?;
+            let frame = Frame3::try_new(b, n, t).map_err(|_| unsupported())?;
+            let [x, y, z] = from;
+            let transform = RigidTransform::from_body_frame(frame, Point3::new(x, y, z))
                 .map_err(|_| unsupported())?;
-        // The fillet cross-section: a right triangle with both legs equal to the weld size,
-        // extruded along the local +Z by the segment length.
-        let outer = [
-            Point2 { x: 0.0, y: 0.0 },
-            Point2 { x: size_mm, y: 0.0 },
-            Point2 { x: 0.0, y: size_mm },
-        ];
-        let extrusion = extrude(&outer, &[], length).map_err(|_| unsupported())?;
-        let placed = TriMesh::from_blob(extrusion.mesh().blob())
-            .map_err(|_| unsupported())?
-            .placed(&transform)
-            .map_err(|_| unsupported())?;
-        volume += extrusion.volume_mm3();
-        let offset = vertices.len() as u32;
-        vertices.extend(placed.vertices().iter().copied());
-        for triangle in placed.triangles() {
-            triangles.push([
-                triangle[0] + offset,
-                triangle[1] + offset,
-                triangle[2] + offset,
-            ]);
+            // The second direction in the frame of the first.
+            let part = |axis: Vec3| leg.dot(axis).map_err(|_| unsupported());
+            let (over, up) = (part(b)?, part(n)?);
+            let mut outer: Vec<Point2> = corners
+                .iter()
+                .map(|&[u, v]| Point2 {
+                    x: u + v * over,
+                    y: v * up,
+                })
+                .collect();
+            if up < 0.0 {
+                outer.reverse();
+            }
+            let extrusion = extrude(&outer, &[], path_length(pair)).map_err(|_| unsupported())?;
+            let placed = TriMesh::from_blob(extrusion.mesh().blob())
+                .map_err(|_| unsupported())?
+                .placed(&transform)
+                .map_err(|_| unsupported())?;
+            volume += extrusion.volume_mm3();
+            let offset = u32::try_from(vertices.len()).map_err(|_| unsupported())?;
+            vertices.extend(stored_vertices(placed.vertices()).ok_or_else(|| {
+                CommandError::new(
+                    ErrorCode::UnsupportedGeometry,
+                    "path_mm",
+                    "a segment of the weld line is too short this far from the model origin",
+                )
+            })?);
+            triangles.extend(
+                placed
+                    .triangles()
+                    .iter()
+                    .map(|triangle| triangle.map(|corner| corner + offset)),
+            );
         }
     }
     let merged = TriMesh::from_buffers(&vertices, &triangles).map_err(|_| unsupported())?;
     let mesh = SolidMesh::composed(&merged, volume).ok_or_else(unsupported)?;
     Ok(WeldSolid {
         mesh,
-        length_mm: path_length(&geometry.path_mm),
+        length_mm: runs_length(runs),
         volume_mm3: volume,
-        shape_signature: signature(size_mm, geometry)?,
+        shape_signature: signature(spec, runs)?,
     })
 }
 
+/// The world length of all runs together.
+pub fn runs_length(runs: &[WeldRun]) -> f64 {
+    // An empty `sum` of floats is minus zero, which would be shown as "-0".
+    runs.iter()
+        .fold(0.0, |total, run| total + path_length(&run.points_mm))
+}
+
 /// The signature of the inputs a weld solid's volume was computed from.
-fn signature(size_mm: f64, geometry: &WeldGeometry) -> Result<ContentDigest, CommandError> {
-    let mut bytes = Vec::with_capacity(64 + geometry.path_mm.len() * 24);
-    bytes.extend_from_slice(b"BeamCraft/A15/WeldSolid/v1\0");
-    bytes.extend_from_slice(&beamcraft_geom::canonical_f64_bytes(size_mm).map_err(|_| {
-        CommandError::new(
-            ErrorCode::NonFiniteNumber,
-            "size_mm",
-            "weld size must be finite",
-        )
-        .with_rule("DV-ATTR-003")
-    })?);
-    for point in &geometry.path_mm {
-        for coordinate in point {
-            bytes.extend_from_slice(&beamcraft_geom::canonical_f64_bytes(*coordinate).map_err(
-                |_| {
-                    CommandError::new(
-                        ErrorCode::NonFiniteNumber,
-                        "path_mm",
-                        "a weld path point must be finite",
-                    )
-                    .with_rule("DV-ATTR-003")
-                },
-            )?);
+fn signature(spec: &WeldSpec, runs: &[WeldRun]) -> Result<ContentDigest, CommandError> {
+    validate_weld_runs(runs)?;
+    let mut bytes = b"BeamCraft/A15/WeldSolid/v2\0".to_vec();
+    bytes.extend_from_slice(spec.weld_type.as_token().as_bytes());
+    let mut write = |value: f64| {
+        beamcraft_geom::canonical_f64_bytes(value)
+            .map(|encoded| bytes.extend_from_slice(&encoded))
+            .map_err(|_| {
+                CommandError::new(
+                    ErrorCode::NonFiniteNumber,
+                    "path_mm",
+                    "a weld value must be finite",
+                )
+                .with_rule("DV-ATTR-003")
+            })
+    };
+    write(spec.size_mm.unwrap_or(0.0))?;
+    if let Some(groove) = spec.groove {
+        for value in [
+            groove.gap_mm,
+            groove.root_face_mm,
+            groove.angle_rad,
+            groove.radius_mm,
+        ] {
+            write(value)?;
+        }
+    }
+    for run in runs {
+        // The point count keeps two runs apart from one longer run.
+        write(run.points_mm.len() as f64)?;
+        for value in run
+            .points_mm
+            .iter()
+            .chain(run.legs.iter().flatten())
+            .flatten()
+        {
+            write(*value)?;
+        }
+        for groove in &run.grooves {
+            for value in [groove.depth_mm, groove.root_face_mm, groove.root_start_mm] {
+                write(value)?;
+            }
         }
     }
     Sha256::digest(&bytes)
@@ -562,7 +684,7 @@ fn signature(size_mm: f64, geometry: &WeldGeometry) -> Result<ContentDigest, Com
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::command::{WeldLocation, WeldSide, WeldSpec, WeldType};
+    use crate::model::command::{WeldGeometry, WeldLine, WeldSide, WeldType};
     use beamcraft_engine::footprint::{Entry, Group, Target};
 
     fn id(n: u32) -> ElementId {
@@ -577,7 +699,8 @@ mod tests {
             secondary_id: id(secondary),
             weld: WeldSpec {
                 weld_type: WeldType::Fillet,
-                size_mm: 5.0,
+                size_mm: Some(5.0),
+                groove: None,
                 location: WeldLocation::Site,
                 side: WeldSide::Other,
             },
@@ -865,26 +988,71 @@ mod tests {
         );
     }
 
-    fn geometry(path: &[[f64; 3]]) -> WeldGeometry {
-        WeldGeometry {
-            path_mm: path.to_vec(),
-            symbol: crate::model::command::WeldSymbol {
-                all_around: false,
-                contour: crate::model::command::WeldContour::None,
-            },
+    #[test]
+    fn a_weld_with_a_line_reads_the_shape_and_placement_of_both_parts() {
+        let lined = CreateWeld {
+            geometry: Some(WeldGeometry {
+                line: WeldLine::Contact,
+                symbol: crate::model::command::WeldSymbol {
+                    all_around: false,
+                    contour: crate::model::command::WeldContour::None,
+                },
+            }),
+            ..command(1, 2)
+        };
+        let footprint = parts().plan(&lined, id(8)).unwrap().footprint;
+        for part in [id(1), id(2)] {
+            for group in [Group::ShapeInputs, Group::Placement] {
+                assert!(footprint.reads().contains(&entry(part, group)));
+            }
         }
+        assert_eq!(footprint.writes().len(), 7);
+    }
+
+    /// The solid of one upright fillet run along `path`.
+    fn fillet(size_mm: f64, path: &[[f64; 3]]) -> Result<WeldSolid, CommandError> {
+        let spec = WeldSpec {
+            size_mm: Some(size_mm),
+            ..command(1, 2).weld
+        };
+        let legs = path
+            .windows(2)
+            .map(|pair| {
+                let along = tangent(pair[0], pair[1]).unwrap_or([1.0, 0.0, 0.0]);
+                let up = if along[2].abs() > 0.999 {
+                    [1.0, 0.0, 0.0]
+                } else {
+                    [0.0, 0.0, 1.0]
+                };
+                let up = across(up, along).unwrap();
+                let aside = [
+                    up[1] * along[2] - up[2] * along[1],
+                    up[2] * along[0] - up[0] * along[2],
+                    up[0] * along[1] - up[1] * along[0],
+                ];
+                [aside, up]
+            })
+            .collect();
+        solid(
+            &spec,
+            &[WeldRun {
+                points_mm: path.to_vec(),
+                legs,
+                grooves: Vec::new(),
+            }],
+        )
     }
 
     #[test]
     fn a_fillet_solid_volume_is_half_the_size_squared_times_the_length() {
         // One straight segment: the prism area is size^2/2, so V = s^2/2 * L exactly.
-        let straight = solid(6.0, &geometry(&[[0.0; 3], [100.0, 0.0, 0.0]])).unwrap();
+        let straight = fillet(6.0, &[[0.0; 3], [100.0, 0.0, 0.0]]).unwrap();
         assert_eq!(straight.length_mm(), 100.0);
         assert_eq!(straight.volume_mm3(), 0.5 * 36.0 * 100.0);
         assert!(straight.mesh().vertices().len() >= 6);
         // The same size along a rotated, placed segment keeps the analytic area-length volume
         // (compared within a relative 1e-12: the length is irrational here).
-        let lifted = solid(6.0, &geometry(&[[10.0, 20.0, 30.0], [40.0, 75.0, 110.0]])).unwrap();
+        let lifted = fillet(6.0, &[[10.0, 20.0, 30.0], [40.0, 75.0, 110.0]]).unwrap();
         let expected = 0.5 * 36.0 * (30.0f64.powi(2) + 55.0f64.powi(2) + 80.0f64.powi(2)).sqrt();
         assert!(
             (lifted.volume_mm3() - expected).abs() <= expected.abs() * 1e-12,
@@ -902,7 +1070,7 @@ mod tests {
             [100.0, 50.0, 0.0],
             [100.0, 50.0, 25.0],
         ];
-        let bent = solid(8.0, &geometry(&path)).unwrap();
+        let bent = fillet(8.0, &path).unwrap();
         assert_eq!(bent.length_mm(), 175.0);
         assert_eq!(bent.volume_mm3(), 0.5 * 64.0 * 175.0);
         // One 3-vertex cross-section ring per path point.
@@ -913,27 +1081,25 @@ mod tests {
     fn a_degenerate_or_nonfinite_segment_is_refused_by_the_kernel_admission() {
         // The command validation refuses these first; the builder still fails closed.
         assert_eq!(
-            solid(6.0, &geometry(&[[0.0; 3], [0.0; 3]]))
-                .unwrap_err()
-                .code,
+            fillet(6.0, &[[0.0; 3], [0.0; 3]]).unwrap_err().code,
             ErrorCode::UnsupportedGeometry
         );
         assert_eq!(
-            solid(6.0, &geometry(&[[0.0; 3], [f64::NAN, 0.0, 0.0]]))
+            fillet(6.0, &[[0.0; 3], [f64::NAN, 0.0, 0.0]])
                 .unwrap_err()
                 .code,
             ErrorCode::UnsupportedGeometry
         );
-        assert!(solid(6.0, &geometry(&[[0.0; 3], [0.0, 10.0, 0.0]])).is_ok());
+        assert!(fillet(6.0, &[[0.0; 3], [0.0, 10.0, 0.0]]).is_ok());
     }
 
     #[test]
     fn the_solid_signature_binds_the_size_and_the_whole_path() {
-        let base = solid(6.0, &geometry(&[[0.0; 3], [100.0, 0.0, 0.0]])).unwrap();
-        let same = solid(6.0, &geometry(&[[0.0; 3], [100.0, 0.0, 0.0]])).unwrap();
+        let base = fillet(6.0, &[[0.0; 3], [100.0, 0.0, 0.0]]).unwrap();
+        let same = fillet(6.0, &[[0.0; 3], [100.0, 0.0, 0.0]]).unwrap();
         assert_eq!(base.shape_signature(), same.shape_signature());
-        let bigger = solid(8.0, &geometry(&[[0.0; 3], [100.0, 0.0, 0.0]])).unwrap();
-        let moved = solid(6.0, &geometry(&[[1.0, 0.0, 0.0], [101.0, 0.0, 0.0]])).unwrap();
+        let bigger = fillet(8.0, &[[0.0; 3], [100.0, 0.0, 0.0]]).unwrap();
+        let moved = fillet(6.0, &[[1.0, 0.0, 0.0], [101.0, 0.0, 0.0]]).unwrap();
         assert_ne!(base.shape_signature(), bigger.shape_signature());
         assert_ne!(base.shape_signature(), moved.shape_signature());
         assert_eq!(path_length(&[[0.0; 3], [3.0, 4.0, 0.0]]), 5.0);
@@ -1014,7 +1180,7 @@ mod tests {
             let length = (dx * dx + dy * dy + dz * dz).sqrt();
             assert!(length >= MIN_WELD_SEGMENT_MM, "{length}");
         }
-        let placed = solid(8.0, &geometry(&ring)).unwrap();
+        let placed = fillet(8.0, &ring).unwrap();
         let expected = 0.5 * 64.0 * path_length(&ring);
         assert!(
             (placed.volume_mm3() - expected).abs() <= expected.abs() * 1e-12,

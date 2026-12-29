@@ -165,3 +165,155 @@ fn assemblies_can_be_edited_and_their_parts_deleted_without_the_cli() {
     assert!(list().is_empty());
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn a_welded_and_bolted_assembly_is_deleted_whole_in_one_undo_step() {
+    use beamcraft_commands::bolt::GroupInput;
+    use beamcraft_commands::history::Direction;
+    use beamcraft_commands::worker::{
+        BoltEdit, EditBoltGroup, HistoryScope, HistoryStep, NewWeld, WeldPath, bolt_groups_at,
+        create_weld_at, edit_bolt_group_at, step_history_at, welds_at,
+    };
+    use steel::model::command::{BoltSpacing, WeldContour, WeldLocation, WeldSide, WeldType};
+    use steel::model::fastener::{HoleMode, HoleType};
+
+    let worker = crate::support::worker_for(Path::new(env!("CARGO_BIN_EXE_beamcraft-ui")));
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("delete-connected-{}", crate::support::boot_nonce()));
+    let store = root.join("model");
+    std::fs::create_dir_all(&store).unwrap();
+    let control = || Control::new(None, Cancellation::default()).unwrap();
+    let [a, b, c] = std::array::from_fn(|_| {
+        create_part_at(
+            &worker,
+            NewPart {
+                store: store.clone(),
+                actor: None,
+                name: None,
+                class: 1,
+                material: None,
+                plane: None,
+                shape: Shape::Plate {
+                    outline: Outline::Rectangle {
+                        width_mm: 300.0,
+                        length_mm: 250.0,
+                    },
+                    thickness_mm: 12.0,
+                    thickness_side: None,
+                },
+            },
+            &control(),
+        )
+        .unwrap()
+        .id
+    });
+    let weld = |main, secondary, location| {
+        create_weld_at(
+            &worker,
+            NewWeld {
+                store: store.clone(),
+                actor: None,
+                name: "W".into(),
+                main,
+                secondary,
+                weld_type: WeldType::Fillet,
+                size_mm: Some(5.0),
+                groove: None,
+                location,
+                side: WeldSide::Arrow,
+                path: WeldPath::None,
+                all_around: false,
+                contour: WeldContour::None,
+            },
+            &control(),
+        )
+        .unwrap()
+        .id
+    };
+    // The workshop weld puts its parts into an assembly; the site weld joins a plate that stays.
+    weld(a, b, WeldLocation::Workshop);
+    weld(b, c, WeldLocation::Site);
+    edit_bolt_group_at(
+        &worker,
+        EditBoltGroup {
+            store: store.clone(),
+            actor: None,
+            name: "Holes".into(),
+            input: GroupInput {
+                parts: vec![a, c],
+                point1_mm: [50.0, 100.0, 0.0],
+                point2_mm: [250.0, 100.0, 0.0],
+                plane_normal_mm: [0.0, 0.0, 1.0],
+                rotation_rad: 0.0,
+                on_plane_mm: 0.0,
+                depth_mm: 0.0,
+                cut_depth_mm: None,
+                offset_start_mm: 0.0,
+                spacing: BoltSpacing::Spacings(vec![100.0]),
+                row_spacings_mm: None,
+                washer_under_head: None,
+                washer_under_nut: None,
+                length: None,
+                hole_mode: Some(HoleMode::Only),
+                hole_clearance_mm: None,
+                hole_diameter_mm: Some(22.0),
+                hole_type: Some(HoleType::Round),
+            },
+            edit: BoltEdit::Create(None),
+        },
+        &control(),
+    )
+    .unwrap();
+    let counts = || {
+        (
+            assemblies_at(&worker, store.clone(), &control())
+                .unwrap()
+                .len(),
+            welds_at(&worker, store.clone(), &control())
+                .unwrap()
+                .welds
+                .len(),
+            bolt_groups_at(&worker, store.clone(), &control())
+                .unwrap()
+                .groups
+                .len(),
+        )
+    };
+    assert_eq!(counts(), (1, 2, 1));
+    let remove = |ids| {
+        delete_selection_at(
+            &worker,
+            DeleteSelection {
+                store: store.clone(),
+                actor: None,
+                ids,
+            },
+            &control(),
+        )
+    };
+
+    // A refusal in the middle keeps the assembly, its connections and its parts.
+    let missing = ElementId::parse("019a7bf0-0000-7000-8000-0000000000ff").unwrap();
+    assert_eq!(
+        remove(vec![a, b, missing]).unwrap_err().code,
+        ErrorCode::NotFound
+    );
+    assert_eq!(counts(), (1, 2, 1));
+
+    remove(vec![a, b]).unwrap();
+    assert_eq!(counts(), (0, 0, 0));
+    step_history_at(
+        &worker,
+        HistoryStep {
+            scope: HistoryScope::Project(store.clone()),
+            direction: Direction::Undo,
+        },
+        &control(),
+    )
+    .unwrap();
+    assert_eq!(counts(), (1, 2, 1), "one undo restores the whole selection");
+    // The plate that was only connected stays, without its connections.
+    remove(vec![a, b]).unwrap();
+    assert_eq!(remove(vec![c]).unwrap().id, c);
+    std::fs::remove_dir_all(root).unwrap();
+}

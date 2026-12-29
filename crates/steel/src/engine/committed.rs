@@ -211,6 +211,11 @@ fn push_cut(key: &mut Vec<u8>, cuts: &[CutRecord]) {
         for value in cut.point_mm.iter().chain(cut.normal.iter()) {
             push_f64(key, *value);
         }
+        let edge = cut.edge.as_ref().map(|edge| edge.shape_inputs());
+        push_len(key, edge.as_ref().map_or(0, Vec::len));
+        for value in edge.into_iter().flatten() {
+            push_f64(key, value);
+        }
     }
 }
 
@@ -911,6 +916,7 @@ mod tests {
             point_mm: [250.0, 0.0, 0.0],
             normal: [1.0, 0.0, 0.0],
             keep: KeepSide::Negative,
+            edge: None,
         }]
     }
 

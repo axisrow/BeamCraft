@@ -77,8 +77,8 @@ use steel::engine::transaction::{Admission, PriorOp, admit_create_plate};
 use steel::layer as steel_layer;
 use steel::layer::PlateShape;
 use steel::model::command::{
-    BendRecord, BendSpec, CreatePlate, CutRecord, HoleExtent, HoleKind, HoleRecord, KeepSide,
-    MAX_BENDS, MemberHoleRecord, MemberKind, PlateSide, SectionDepthPosition, SectionPlacement,
+    BendRecord, BendSpec, CreatePlate, CutRecord, HoleExtent, HoleKind, HoleRecord, MAX_BENDS,
+    MemberHoleRecord, MemberKind, PlateSide, SectionDepthPosition, SectionPlacement,
     SectionPlanePosition,
 };
 
@@ -268,10 +268,12 @@ pub(crate) struct Decoded {
         steel::engine::loft_plate::AuthoredLoftedPlate,
         Option<DerivedMesh>,
     )>,
-    /// The scene elements of the committed A14.3 bolt groups (issue 512): each group's
-    /// fasteners merged into one world-space mesh at the identity pose. An A05 bolt row and a
-    /// weld carry no geometry this version draws.
-    pub(crate) bolt_scene: Vec<beamcraft_engine::scene::SceneElement>,
+    /// The scene elements of the committed connections, each one world-space mesh at the identity
+    /// pose: the merged fasteners of an A14.3 bolt group (issue 512) and the solid of a weld with
+    /// a line (A15). An A05 bolt row and a weld without a line are not drawn.
+    pub(crate) connection_scene: Vec<beamcraft_engine::scene::SceneElement>,
+    /// The bolt groups whose bolts are too short for the pack they clamp.
+    pub(crate) short_bolts: Vec<crate::bolt::ShortBolts>,
     other_elements: usize,
     pub(crate) definitions: BTreeMap<ContentDigest, DefinitionRecord>,
     /// The levels of the model and the level of every plate, beam and column (D2).
@@ -627,91 +629,11 @@ pub(crate) fn decode_class(prim: &Prim) -> Result<i32, Refusal> {
     }
 }
 
-/// The owned plane-cut records of a committed element (A03, amendment A-2): five parallel
-/// attributes, all five or none, of one common length. A damaged or half-authored list is an
+/// The owned cut records of a committed element (A03, A13). A damaged or half-authored list is an
 /// integrity error, never a default; the engine re-admits every record on replay.
 fn decode_cut(prim: &Prim) -> Result<Vec<CutRecord>, Refusal> {
-    const FIELDS: [&str; 5] = [
-        "steel:cut:operationId",
-        "steel:cut:ordinal",
-        "steel:cut:pointMm",
-        "steel:cut:normal",
-        "steel:cut:keep",
-    ];
-    let bad = || integrity("committed element has inconsistent cut attributes");
-    let declared = |name: &str| prim.properties.iter().any(|p| p.name == name);
-    let count = FIELDS.iter().filter(|name| declared(name)).count();
-    if count == 0 {
-        return Ok(Vec::new());
-    }
-    if count != FIELDS.len() {
-        return Err(bad());
-    }
-    let strings = |name: &str| -> Result<Vec<String>, Refusal> {
-        match property(prim, name) {
-            Some(Value::Array(values)) => values
-                .iter()
-                .map(|v| text(v).map(|s| s.to_owned()).ok_or_else(bad))
-                .collect(),
-            _ => Err(bad()),
-        }
-    };
-    let ids = strings(FIELDS[0])?;
-    let ordinals: Vec<u16> = match property(prim, FIELDS[1]) {
-        Some(Value::Array(values)) => values
-            .iter()
-            .map(|v| u16::try_from(integer(v).ok_or_else(bad)?).map_err(|_| bad()))
-            .collect::<Result<_, _>>()?,
-        _ => return Err(bad()),
-    };
-    let mut points = Vec::new();
-    let mut normals = Vec::new();
-    match property(prim, FIELDS[2]) {
-        Some(Value::Array(values)) => {
-            for v in values {
-                points.push(numbers::<3>(v).ok_or_else(bad)?);
-            }
-        }
-        _ => return Err(bad()),
-    }
-    match property(prim, FIELDS[3]) {
-        Some(Value::Array(values)) => {
-            for v in values {
-                normals.push(numbers::<3>(v).ok_or_else(bad)?);
-            }
-        }
-        _ => return Err(bad()),
-    }
-    let keeps: Vec<KeepSide> = match property(prim, FIELDS[4]) {
-        Some(Value::Array(values)) => values
-            .iter()
-            .map(|v| KeepSide::parse(text(v).ok_or_else(bad)?).ok_or_else(bad))
-            .collect::<Result<_, _>>()?,
-        _ => return Err(bad()),
-    };
-    if ids.len() != ordinals.len()
-        || points.len() != ordinals.len()
-        || normals.len() != ordinals.len()
-        || keeps.len() != ordinals.len()
-    {
-        return Err(bad());
-    }
-    ids.iter()
-        .zip(
-            ordinals
-                .iter()
-                .zip(points.iter().zip(normals.iter().zip(keeps.iter()))),
-        )
-        .map(|(id, (ordinal, (point, (normal, keep))))| {
-            Ok(CutRecord {
-                operation_id: OpId::parse(id).map_err(|_| bad())?,
-                ordinal: *ordinal,
-                point_mm: *point,
-                normal: *normal,
-                keep: *keep,
-            })
-        })
-        .collect()
+    steel::layer::element_cut(prim)
+        .map_err(|_| integrity("committed element has inconsistent cut attributes"))
 }
 
 /// The member-hole operation records of a committed member (A04.2): all eleven attributes or
@@ -1193,6 +1115,7 @@ fn decode_observing(
     let mut members = Vec::new();
     let mut lofted = Vec::new();
     let mut bolt_views = Vec::new();
+    let mut weld_views = Vec::new();
     let mut other = 0usize;
     let mut elements = BTreeMap::new();
     let ids: BTreeMap<&str, ElementId> = prims
@@ -1255,6 +1178,12 @@ fn decode_observing(
             {
                 other += 1;
                 bolt_views.push(crate::bolt::bolt_group_of(prim, id, &ids)?);
+            }
+            Some("connection")
+                if property(prim, "steel:connection:type").and_then(text) == Some("weld") =>
+            {
+                other += 1;
+                weld_views.push(crate::weld::weld_of(prim, id, &ids, &prims)?);
             }
             _ => other += 1,
         }
@@ -1371,7 +1300,8 @@ fn decode_observing(
         plates,
         members,
         lofted,
-        bolt_scene: Vec::new(),
+        connection_scene: Vec::new(),
+        short_bolts: Vec::new(),
         other_elements: other,
         definitions,
         levels,
@@ -1386,6 +1316,7 @@ fn decode_observing(
     // The bolt groups are drawn once the parts they clamp are decoded: each fastener's nut
     // stack seats on the far face of its joint (issue 562 item 5).
     crate::bolt::attach_bolt_scene(&mut decoded, bolt_views)?;
+    crate::weld::attach_weld_scene(&mut decoded, &weld_views)?;
     observe(&prims);
     Ok(decoded)
 }
@@ -2472,6 +2403,8 @@ pub struct Inspection {
     pub annotations: Vec<beamcraft_model::annotation::Annotation>,
     /// The common facts of every element except levels, by id (E02).
     pub elements: BTreeMap<ElementId, ElementMeta>,
+    /// The bolt groups whose bolts are too short for the pack they clamp, in id order.
+    pub short_bolts: Vec<crate::bolt::ShortBolts>,
     /// Every coordination connection of the revision's descriptor, with whether it is drawn
     /// and how much of it is (issue 855).
     pub connections: Vec<ConnectionView>,
@@ -2617,7 +2550,7 @@ fn inspect_manifest_assets_observing(
         let body = steel::engine::loft_plate::evaluate_lofted_plate(authored)?;
         scene.push(steel::engine::loft_plate::scene_element(authored, &body)?);
     }
-    scene.extend(decoded.bolt_scene);
+    scene.extend(decoded.connection_scene);
     scene.sort_by_key(beamcraft_engine::SceneElement::id);
     let reference_view_error = match decoded.reference_scene {
         Ok(references) => {
@@ -2693,6 +2626,7 @@ fn inspect_manifest_assets_observing(
         constructions: decoded.constructions,
         annotations: decoded.annotations,
         elements: decoded.elements,
+        short_bolts: decoded.short_bolts,
         connections,
         marks,
     })
@@ -2753,7 +2687,7 @@ fn pinned_connection_scene(
         let body = steel::engine::loft_plate::evaluate_lofted_plate(authored)?;
         scene.push(steel::engine::loft_plate::scene_element(authored, &body)?);
     }
-    scene.extend(decoded.bolt_scene);
+    scene.extend(decoded.connection_scene);
     scene.extend(decoded.reference_scene?);
     let scene = steel::engine::committed::place_by_connection(scene, &placement)?;
     Ok(scene)

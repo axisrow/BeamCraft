@@ -22,7 +22,7 @@
 //! * [`shapes`]: a bounded reader of the placed triangle bodies of a received file: products,
 //!   placement chains, tessellations, units — in millimetres, with explicit losses. It also
 //!   builds no elements; what a converter admits stays an owner decision.
-//! * [`members`]: a bounded reader of the steel members of a received file (issue #857): the
+//! * [`members`]: a bounded reader of the steel members of a received file (fork issue axisrow/BeamCraft#857): the
 //!   `IfcBeam`/`IfcColumn` products whose body is an `IfcExtrudedAreaSolid` over an admitted
 //!   profile definition, with their placement chains, profile dimensions and designations, in
 //!   millimetres and with explicit losses. It reads candidates only; the mapping into an

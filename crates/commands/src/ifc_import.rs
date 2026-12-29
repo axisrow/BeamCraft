@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // SPDX-FileCopyrightText: 2026 Apibim
 
-//! The steel IFC import (issue #857, slice 1): one received IFC file becomes native members
+//! The steel IFC import (fork issue axisrow/BeamCraft#857, slice 1): one received IFC file becomes native members
 //! of an editable project, or is refused as a whole.
 //!
 //! The reader ([`beamcraft_ifc::members`]) pins the member candidates: beam and column

@@ -203,6 +203,14 @@ fn push_cuts(bytes: &mut Vec<u8>, cuts: &[CutRecord]) {
         cut.point_mm.into_iter().chain(cut.normal).for_each(|v| {
             float(bytes, v);
         });
+        push_edge(bytes, cut);
+    }
+}
+
+/// The shape of a cut along an edge; nothing for a plane cut, whose signature stays as it was.
+fn push_edge(bytes: &mut Vec<u8>, cut: &CutRecord) {
+    for value in cut.edge.iter().flat_map(|edge| edge.shape_inputs()) {
+        float(bytes, value);
     }
 }
 
@@ -374,6 +382,7 @@ fn cut_operation_digest(record: &CutRecord) -> ContentDigest {
     bytes.extend_from_slice(b"normal");
     record.normal.iter().for_each(|v| float(&mut bytes, *v));
     bytes.extend_from_slice(record.keep.as_str().as_bytes());
+    push_edge(&mut bytes, record);
     digest(&bytes)
 }
 
@@ -794,6 +803,7 @@ mod tests {
             point_mm: [1000.0, 0.0, 0.0],
             normal: [1.0, 0.0, 0.0],
             keep: KeepSide::Negative,
+            edge: None,
         });
         let digests = member_operation_digests(&retagged);
         assert_eq!(digests.len(), 2);
