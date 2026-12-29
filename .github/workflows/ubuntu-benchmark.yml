@@ -48,7 +48,7 @@ jobs:
 
       - name: Build the base variant
         run: |
-          cp -a "$RUNNER_TEMP/base-src/." .
+          tar -C "$RUNNER_TEMP/base-src" --exclude=.git -cf - . | tar -xf -
           cargo build --locked --profile ${{ matrix.profile }} -p beamcraft-cli
           cp "target/${{ matrix.profile }}/beamcraft" "$RUNNER_TEMP/beamcraft-base"
 
