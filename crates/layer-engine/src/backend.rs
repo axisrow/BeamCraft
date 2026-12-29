@@ -424,9 +424,7 @@ impl Delta {
             return *hit;
         }
         let verdict = self.deep.contains(node) || self.provenance(node);
-        self.walked
-            .borrow_mut()
-            .insert(node.to_owned(), verdict);
+        self.walked.borrow_mut().insert(node.to_owned(), verdict);
         verdict
     }
 
