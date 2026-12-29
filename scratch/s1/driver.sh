@@ -37,7 +37,7 @@ cli "$RUNNER_TEMP/prof.json" define-profile --store "$S" --family i_shape \
   --op-id "$(uuid 105)" --revision-id "$(uuid 106)" --actor-id "$(uuid 100)"
 
 "$bin" definitions --store "$S" --timeout-ms 120000 > "$RUNNER_TEMP/defs.json" 2>>"$LOG"
-pd=$(jq -r '[.. | objects | select((.kind? // "") | ascii_downcase | contains("profile")) | .digest? // empty] | first // empty' "$RUNNER_TEMP/defs.json")
+pd=$(jq -r '[.. | objects | select(.designation? == "IPE200") | .digest? // empty] | first // empty' "$RUNNER_TEMP/defs.json")
 md=$(jq -r '[.. | objects | select((.kind? // "") | ascii_downcase | contains("material")) | .digest? // empty] | first // empty' "$RUNNER_TEMP/defs.json")
 {
   echo "profile_digest=$pd"
