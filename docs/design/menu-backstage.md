@@ -88,7 +88,7 @@ and the state (`ready`, `empty`, `missing` or the code of an unreadable store). 
 the read every 50 ms and shows a spinner meanwhile, so a large model never freezes the window.
 Its second part is this session: the environment, the author, the units (mm) and the revision
 on screen with its element count, from the pinned snapshot in the format of the Details window.
-The Details window stays reachable from the status bar and the command search.
+The Details window stays reachable from the ribbon and the command search.
 
 A muted sentence says that project information (number, client, building and site address,
 designer, dates and custom fields) is not stored in models yet. Editable project properties are

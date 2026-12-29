@@ -18,7 +18,7 @@ use steel::model::command::{ArrayElements, ArrayStep};
 enum Step {
     Linear {
         direction: [f64; 3],
-        spacing_mm: f64,
+        distances_mm: Vec<f64>,
     },
     Polar {
         point_mm: [f64; 3],
@@ -37,7 +37,7 @@ pub struct ArrayParts {
     /// Part to copy.
     #[serde(with = "crate::view::identity")]
     pub source: ElementId,
-    /// Number of copies to make.
+    /// Number of copies to make; a linear array takes one distance per copy.
     pub count: usize,
     /// Label to use for copies when supplied.
     pub name: Option<String>,

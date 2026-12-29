@@ -17,8 +17,10 @@
 //! Other unsupported relationships still refuse the copy.
 
 use crate::definition::material_lookup;
+use crate::edit::{UpdateRequest, update_element};
 use crate::plate::{decode, evaluate_decoded, part_mesh_change, prior_op_with, replay_summary};
 use crate::publication::{PublicationTail, prepare_and_publish};
+use crate::transform::{SelectionTransform, replayed_batch};
 use beamcraft_engine::footprint::Footprint;
 use beamcraft_host::revision::{CommitHook, RevisionStore, Uuid7};
 use beamcraft_layer_engine::Reader;
@@ -40,7 +42,7 @@ use session::pipeline::{
 pub use steel::engine::part::PartRecord;
 use steel::engine::transaction::PriorOp;
 use steel::layer as steel_layer;
-use steel::model::command::CopyElement;
+use steel::model::command::{CopyElement, ElementPatch, UpdateElement};
 
 /// Inputs of one `copy_element` call beyond the command itself.
 #[derive(Debug, Clone)]
@@ -395,8 +397,8 @@ fn copy_with_mode(
     })
 }
 
-/// Inputs of one [`copy_selection`] call: one or more source elements copied together at a shared
-/// translation offset, carrying along every A14.3 bolt or hole group whose connected parts are all
+/// Inputs of one [`copy_selection`] call: one or more source elements copied together by a shared
+/// transform, carrying along every A14.3 bolt or hole group whose connected parts are all
 /// included in the copied set, committed as one atomic revision.
 #[derive(Debug, Clone)]
 pub struct CopySelectionRequest {
@@ -419,8 +421,8 @@ pub struct CopySelectionRequest {
     pub new_ids: Option<Vec<ModelElementId>>,
     /// Optional label applied to copied parts when supplied.
     pub name: Option<String>,
-    /// Model-space displacement in millimetres.
-    pub offset_mm: [f64; 3],
+    /// Where the copies stand relative to the sources: displaced, turned or mirrored.
+    pub transform: SelectionTransform,
 }
 
 /// Result of [`copy_selection`].
@@ -469,7 +471,7 @@ pub(crate) fn derived_selection_uuid(
     ModelUuid7::from_bytes(bytes).map_err(|_| integrity("copy selection identity is invalid"))
 }
 
-/// Copies one or more parts at a shared displacement and automatically copies every A14.3 bolt or
+/// Copies one or more parts by a shared transform and automatically copies every A14.3 bolt or
 /// hole group whose connected parts are all included in the copied set, publishing one atomic
 /// revision and one undo step.
 ///
@@ -488,6 +490,14 @@ pub fn copy_selection(
         )
         .into());
     }
+    request.transform.validate()?;
+    // A turned or mirrored copy is a copy in place and an edit of it in the same revision.
+    let (offset_mm, turned) = match request.transform {
+        SelectionTransform::Move(offset) => (offset, None),
+        SelectionTransform::Rotate(_) | SelectionTransform::Mirror(_) => {
+            ([0.0; 3], Some(request.transform.patch()))
+        }
+    };
     if request.source_ids.len() > beamcraft_engine::limits::MAX_ELEMENTS {
         return Err(CommandError::new(
             ErrorCode::LimitExceeded,
@@ -559,7 +569,7 @@ pub fn copy_selection(
                     source_id: first,
                     new_id: fallback_new,
                     name: request.name.clone(),
-                    offset_mm: request.offset_mm,
+                    offset_mm,
                 },
             },
             hook,
@@ -592,7 +602,7 @@ pub fn copy_selection(
         .filter(|g| !g.parts.is_empty() && g.parts.iter().all(|p| source_set.contains(p)))
         .collect();
 
-    if part_sources.len() == 1 && dependent_groups.is_empty() {
+    if part_sources.len() == 1 && dependent_groups.is_empty() && turned.is_none() {
         let source_id = part_sources
             .first()
             .copied()
@@ -618,7 +628,7 @@ pub fn copy_selection(
                     source_id,
                     new_id,
                     name: request.name.clone(),
-                    offset_mm: request.offset_mm,
+                    offset_mm,
                 },
             },
             hook,
@@ -633,6 +643,77 @@ pub fn copy_selection(
         });
     }
 
+    let new_ids = (0..part_sources.len())
+        .map(|index| match &request.new_ids {
+            Some(ids) => ids
+                .get(index)
+                .copied()
+                .ok_or_else(|| integrity("missing explicit new_id")),
+            None => Ok(ModelElementId::from_uuid(derived_selection_uuid(
+                request.op_id,
+                b"part_id",
+                index,
+            )?)),
+        })
+        .collect::<Result<Vec<_>, Refusal>>()?;
+    let turn = |index: usize, new_id: ModelElementId, patch: &ElementPatch| {
+        Ok::<_, Refusal>(UpdateRequest {
+            op_id: OpId::from_uuid(derived_selection_uuid(request.op_id, b"turn_op", index)?),
+            revision_id: RevisionId::from_uuid(derived_selection_uuid(
+                request.op_id,
+                b"turn_rev",
+                index,
+            )?),
+            actor: request.actor.clone(),
+            project: request.project,
+            workspace: request.workspace,
+            command: UpdateElement {
+                target_id: new_id,
+                patch: patch.clone(),
+            },
+        })
+    };
+    if let Some(patch) = &turned {
+        let mut commands = Vec::with_capacity(new_ids.len() * 2);
+        for (index, (&source_id, &new_id)) in part_sources.iter().zip(&new_ids).enumerate() {
+            let copy = CopyElement {
+                source_id,
+                new_id,
+                name: request.name.clone(),
+                offset_mm,
+            };
+            let edit = turn(index, new_id, patch)?;
+            commands.push((
+                OpId::from_uuid(derived_selection_uuid(request.op_id, b"part_op", index)?),
+                copy.content_fingerprint()?,
+            ));
+            commands.push((edit.op_id, edit.command.content_fingerprint()?));
+        }
+        if let Some(revision) = replayed_batch(store, &head, &commands)? {
+            let elements = new_ids
+                .iter()
+                .map(|id| {
+                    PartRecord::find(&plates, &members, *id)
+                        .ok_or_else(|| integrity("replayed element is absent from the head"))
+                })
+                .collect::<Result<Vec<_>, Refusal>>()?;
+            let bolt_groups = (0..dependent_groups.len())
+                .map(|index| {
+                    derived_selection_uuid(request.op_id, b"bolt_id", index)
+                        .map(ModelElementId::from_uuid)
+                })
+                .collect::<Result<Vec<_>, Refusal>>()?;
+            return Ok(CopiedSelection {
+                replayed: true,
+                elements,
+                bolt_groups,
+                revision,
+                footprint: None,
+                changed_layers: Vec::new(),
+            });
+        }
+    }
+
     let mut owned_batch = if session::draft::is_open() {
         None
     } else {
@@ -645,16 +726,7 @@ pub fn copy_selection(
     let mut copied_map = std::collections::BTreeMap::new();
     let mut copied_ids = Vec::with_capacity(part_sources.len());
     let mut initial_elements = Vec::with_capacity(part_sources.len());
-    for (index, &source_id) in part_sources.iter().enumerate() {
-        let new_id = match &request.new_ids {
-            Some(ids) => ids
-                .get(index)
-                .copied()
-                .ok_or_else(|| integrity("missing explicit new_id"))?,
-            None => {
-                ModelElementId::from_uuid(derived_selection_uuid(request.op_id, b"part_id", index)?)
-            }
-        };
+    for (index, (&source_id, &new_id)) in part_sources.iter().zip(&new_ids).enumerate() {
         let sub_op = OpId::from_uuid(derived_selection_uuid(request.op_id, b"part_op", index)?);
         let sub_rev =
             RevisionId::from_uuid(derived_selection_uuid(request.op_id, b"part_rev", index)?);
@@ -670,18 +742,24 @@ pub fn copy_selection(
                     source_id,
                     new_id,
                     name: request.name.clone(),
-                    offset_mm: request.offset_mm,
+                    offset_mm,
                 },
             },
             &mut beamcraft_host::revision::NoFault,
         )?;
         all_replayed &= copied.replayed;
+        if let Some(patch) = &turned {
+            update_element(
+                store,
+                &turn(index, new_id, patch)?,
+                &mut beamcraft_host::revision::NoFault,
+            )?;
+        }
         copied_map.insert(source_id, copied.element.id());
         copied_ids.push(copied.element.id());
         initial_elements.push(copied.element);
     }
 
-    let [ox, oy, oz] = request.offset_mm;
     let mut copied_bolt_groups = Vec::with_capacity(dependent_groups.len());
     for (index, group) in dependent_groups.iter().enumerate() {
         let definition = group
@@ -709,16 +787,7 @@ pub fn copy_selection(
         let sub_rev =
             RevisionId::from_uuid(derived_selection_uuid(request.op_id, b"bolt_rev", index)?);
         let mut inputs = group.spec.stored_inputs(mapped_parts, &definitions)?;
-        inputs.point1_mm = [
-            group.spec.point1_mm[0] + ox,
-            group.spec.point1_mm[1] + oy,
-            group.spec.point1_mm[2] + oz,
-        ];
-        inputs.point2_mm = [
-            group.spec.point2_mm[0] + ox,
-            group.spec.point2_mm[1] + oy,
-            group.spec.point2_mm[2] + oz,
-        ];
+        request.transform.carry_group(&mut inputs)?;
         let created = crate::bolt::create_bolt_group(
             store,
             &crate::CommandContext {
@@ -776,7 +845,7 @@ pub fn copy_selection(
         )
     };
 
-    let elements = if copied_bolt_groups.is_empty() {
+    let elements = if copied_bolt_groups.is_empty() && turned.is_none() {
         initial_elements
     } else {
         let (_, post_base) = load_base(store, &request.project, &request.workspace)?;

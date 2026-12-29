@@ -220,11 +220,14 @@ impl App {
                 format!("{count} plate corners selected")
             };
             form.draw(ui, &title, editable);
-            if shared {
-                ui.label(
-                    "Unlink the selected plates that share a shape before editing their corners.",
-                );
-            }
+            self.panel_problem = if shared {
+                Some(
+                    "Unlink the selected plates that share a shape before editing their corners."
+                        .into(),
+                )
+            } else {
+                form.problem()
+            };
         }
     }
 
@@ -544,6 +547,7 @@ impl App {
             from: None,
             endpoint: None,
             points: Some(points),
+            turn: super::turn_panel::Mode::Points,
         });
         self.edit_note = Some(Ok(
             "Move points: pick the origin and destination, or type an axis offset.".into(),

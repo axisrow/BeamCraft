@@ -321,7 +321,8 @@ pub fn delete_element(
             )?)?;
         }
     }
-    // A groove weld takes the grooves it cut in its parts with it (A15).
+    // A groove weld takes the grooves it cut in its parts with it (A15), and a workshop weld its
+    // hold on the assembly: a part no other weld joins to the main part leaves it (A06.2).
     if kind == DeletedKind::Weld {
         let grooved =
             crate::weld::without_weld(&base_request, &control, request.op_id, command.target_id)?;

@@ -26,7 +26,7 @@ beamcraft-ui --store ROOT --perf-run PLAN [--samples 1|4]
   adapter; `--samples 1|4` overrides it.
 - Controls, `Mouse` preset (the default): the left button is reserved for selection and never
   moves the camera, middle-button drag pans, Ctrl + middle-button drag orbits, the wheel zooms
-  toward the cursor. `Trackpad (macOS)` preset (Details window, from the status bar): primary drag orbits, Shift +
+  toward the cursor. `Trackpad (macOS)` preset (Details window, from the ribbon): primary drag orbits, Shift +
   primary drag or secondary drag pans, the wheel or a two-finger scroll or pinch zooms toward
   the cursor (the "Invert zoom" toggle flips the scroll direction for macOS natural scrolling;
   pinch and keys keep theirs). Both presets: `+` and `-` zoom from the keyboard, F fits, R
@@ -143,10 +143,13 @@ beamcraft-ui --store ROOT --perf-run PLAN [--samples 1|4]
   of suggesting unsupported functionality. Inner pages (catalog lists, About) have ‹ Back; Esc
   goes back one level and, on a top-level page, returns to the model. See
   [the menu](../../docs/design/menu-backstage.md).
+- The bottom-left corner of the status bar is the one place for messages, one at a time: a refusal,
+  the running command, something wrong until it is mended, reading, the last outcome or the next step
+  of the tool, and the selection. No panel shows a message of its own.
 - The bottom toolbar has 20 compact 24-point entity controls and 13 snap/constraint controls,
   in separate dense rows on the left and right with small group separators. Glyphs are
   contributor-original Rust drawings. The eight upstream selection-class filters and nine
-  engine snap kinds are wired to these controls; Snap toggles snapping globally.
+  engine snap kinds are wired to these controls; with every snap off nothing snaps.
   Reference and physical geometry are independent source masters. Grids is an additional
   reference-source gate. Endpoints/midpoints/intersections and Nearest are independent point
   kinds: grids ON with Nearest OFF permits only the selected discrete grid points. The same
@@ -166,6 +169,8 @@ beamcraft-ui --store ROOT --perf-run PLAN [--samples 1|4]
   hidden grids are excluded, and exact targets take priority over nearest-line candidates.
   The contour outline, snap marker and member axis
   follow the same resolved point as the final click. Supported member body previews use the engine.
+  Move and Copy work by two points, by rotation or by mirror; Array takes distances such as
+  `2*5000 3000`. Their X, Y and Z are the axes of the work plane, shown in the corner of the view.
   Move/Copy/Delete also use direct modelling actions, while their existing verified command
   adapters remain internal. See [the design note](../../docs/design/v06-properties-interactive-creation.md).
 - While the interactive window is up, the process stays silent. When it ends because the user

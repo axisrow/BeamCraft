@@ -4,6 +4,32 @@ Decisions that shape the plan, newest first. Each names its date and, where one 
 document that records it in detail. A later decision overrides an earlier one where they differ.
 Open questions are at the end.
 
+## 2026-12-28
+
+- **Deleting a workshop weld takes the part out of the assembly
+  ([#844](https://github.com/Apibim-com/BeamCraft/issues/844)).** This replaces the rule that the
+  assembly stays. The rule is in
+  [the weld assembly amendment](../contracts/f04-weld-assembly-amendment-draft-v0.1.md), section 2.
+- **An assembly has properties of its own, and no list in the project browser (#844).** Selecting an
+  assembly shows its name, numbering series, parts and mass, not what its parts have in common. The
+  name, the prefix and the start number belong to that one assembly.
+  Lists of assemblies belong to the schedules.
+  Edit in those properties opens the assembly itself, and a click in the view changes it at once.
+- **Dissolving an assembly deletes its workshop welds (#844).** Site welds and the welds inside a
+  sub-assembly stay.
+- **Snapping has no master switch.** The snap switches of the status bar say what is snapped to; with
+  all of them off nothing is. The Details button left the status bar; the window opens from the ribbon.
+- **Axes of the work plane.** The corner of a view shows the axes of the work plane, and X, Y and Z
+  in Move, Copy, Rotate, Mirror and Array mean these axes, never those of the view.
+- **One place for messages.** Every error, warning, state and hint of the model window shows in the
+  bottom-left corner of the status bar, one at a time and the most urgent first. An error takes the
+  place of the selection count. The panels show no message of their own; separate windows keep theirs.
+- **Array by distances, and move or copy by rotation and mirror
+  ([#845](https://github.com/Apibim-com/BeamCraft/issues/845)).** A linear array is described by
+  its distances, written as on a grid (`2*5000 3000`), not by a count and one spacing. Move and Copy
+  also rotate and mirror the whole selection with its bolts. Details are in
+  [the T03 note](../design/t03-transform-ops.md).
+
 ## 2026-12-27
 
 - **Weld types with penetration (A15, [#843](https://github.com/Apibim-com/BeamCraft/issues/843)).**

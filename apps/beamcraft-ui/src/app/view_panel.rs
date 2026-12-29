@@ -1776,10 +1776,6 @@ impl App {
         for action in actions {
             self.browser_action(action);
         }
-        if let Some(Err(note)) = &self.views.note {
-            let note = note.clone();
-            ui.colored_label(palette.error, note);
-        }
     }
     /// One folder of the browser tree, collapsible, with its subfolders and its views. A view dropped on the node's header moves into it;
     /// its menu makes a folder inside it, opens or closes everything in it, and deletes it when
@@ -3020,7 +3016,6 @@ impl App {
             .id
             .and_then(|id| self.views.overlays.get(&id))
             .map_or(OverlayState::default(), |o| OverlayState {
-                waiting: !o.complete,
                 refused: o.refused.clone(),
             });
         let mut edit_filter: Option<Option<String>> = None;
@@ -3804,9 +3799,6 @@ impl App {
             reset = self.views.form.id.is_some()
                 && theme::button(ui, theme::Kind::Secondary, "Reset", !busy && dirty).clicked();
             cancel = theme::button(ui, theme::Kind::Secondary, "Close", true).clicked();
-            if busy {
-                ui.spinner();
-            }
         });
         if cancel {
             self.views.picking = None;
@@ -4117,8 +4109,6 @@ fn type_box(ui: &mut egui::Ui, header: &TypeBox) {
 /// What the filters table knows of the evaluation of the shown view's filters.
 #[derive(Default)]
 struct OverlayState {
-    /// Some filters are still being evaluated.
-    waiting: bool,
     /// Filters the evaluator refused, with the reason.
     refused: Vec<(String, String)>,
 }
@@ -4258,12 +4248,6 @@ fn filters_table(
             *edit = Some(None);
         }
     });
-    if state.waiting {
-        ui.horizontal(|ui| {
-            ui.spinner();
-            ui.small("Finding what the filters match…");
-        });
-    }
 }
 
 /// The field choices of the filter editor.

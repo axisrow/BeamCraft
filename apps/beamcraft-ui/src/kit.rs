@@ -445,6 +445,37 @@ pub fn prop_button(ui: &mut Ui, label: &str, text: &str) -> bool {
     })
 }
 
+/// The commands of a block, under its rows: framed buttons of one height and equal width, as wide
+/// together as the panel. Each is its text, its hover text and whether it is enabled. Returns the
+/// index of the one clicked. Two short texts fit the narrowest panel.
+pub fn button_row<const N: usize>(ui: &mut Ui, buttons: [(&str, &str, bool); N]) -> Option<usize> {
+    let mut clicked = None;
+    ui.add_space(SPACE_XS);
+    ui.scope(|ui| {
+        ui.set_width((ui.available_width() - FIT).max(60.0));
+        ui.columns(N, |columns| {
+            for (index, (column, (text, hover, enabled))) in
+                columns.iter_mut().zip(buttons).enumerate()
+            {
+                column.with_layout(
+                    egui::Layout::top_down_justified(egui::Align::Center),
+                    |ui| {
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                        let kind = crate::theme::Kind::Secondary;
+                        if crate::theme::button(ui, kind, text, enabled)
+                            .on_hover_text(hover)
+                            .clicked()
+                        {
+                            clicked = Some(index);
+                        }
+                    },
+                );
+            }
+        });
+    });
+    clicked
+}
+
 /// A text property in a table row: the field fills the value cell.
 pub fn prop_text(ui: &mut Ui, label: &str, text: &mut String) -> Response {
     prop_text_edit(ui, label, egui::TextEdit::singleline(text).char_limit(4096))
@@ -553,6 +584,8 @@ fn choice_row<T: PartialEq + Copy>(
 pub fn prop_info(ui: &mut Ui, label: &str, value: Option<&str>, missing: &str) {
     prop_row(ui, label, |ui| {
         let palette = Palette::current(ui);
+        // The text starts where the text of a field in the rows around it does.
+        ui.add_space(ui.spacing().button_padding.x);
         match value {
             Some(text) => ui.add(egui::Label::new(egui::RichText::new(text).size(12.0)).truncate()),
             None => ui.label(egui::RichText::new(missing).size(12.0).color(palette.muted)),
@@ -570,8 +603,8 @@ pub struct Actions {
 }
 
 /// The action bar every editor of the properties panel ends with: the main action filled, then
-/// Cancel, at the full width of the panel and the same height everywhere; a spinner while a
-/// command runs.
+/// Cancel, at the full width of the panel and the same height everywhere. Both are off while a command
+/// runs; the status bar says that it does.
 pub fn actions(
     ui: &mut Ui,
     primary: &str,
@@ -610,12 +643,6 @@ pub fn actions(
                 .inner;
         }
     });
-    if busy {
-        ui.horizontal(|ui| {
-            ui.spinner();
-            ui.label(egui::RichText::new("Running…").size(11.0));
-        });
-    }
     out
 }
 
