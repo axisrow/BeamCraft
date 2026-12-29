@@ -2,7 +2,7 @@
 
 Date: 2026-10-31. Status: design note for the A10 bent plate (`beamcraft-model` command
 `BendPlate`, `beamcraft-engine` module `bend`, the `bend-plate` CLI command). Task card:
-`docs/plan/tasks.md` A10 / M (milestone M1); issue axisrow/BeamCraft#190. Depends on G13 (the ruled
+`docs/plan/tasks.md` A10 / M (milestone M1); issue axisrow#190. Depends on G13 (the ruled
 loft primitive, merged) and A12 (thickness side and corner treatments, merged). Foundation
 for nothing else; A11 (lofted plate) shares the G13 primitive but authors its two face
 contours directly.

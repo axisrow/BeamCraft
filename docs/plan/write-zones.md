@@ -70,6 +70,22 @@ data and tools, `skills/`, `apps/boundaries`, `apps/beamcraft-usd-worker`, and w
 README, the examples and `tests/` of `crates/steel`, `apps/beamcraft-ui/build.rs` and
 `apps/beamcraft-ui/tests/support/`.
 
+## The lower layers are a platform lane
+
+A pull request that writes in `core`, `platform`, the `store format` or the `worker protocol` is
+cross-zone, whatever its issue says: those zones underlie every other zone, so a change in one of
+them can reach every zone that builds on it. The orchestrator runs one such pull request at a
+time in each crate of `core` and `platform`, and one at all in the `store format` and the
+`worker protocol`, as the last column of the map says, and lands a lower-layer pull request
+before the feature pull requests that depend on it.
+
+The P0 item of the structure plan on `SCHEMA_DESCRIPTOR` needs no work here. The text of the
+authored descriptor is spelled once, in
+[`crates/layer-engine/src/authored.rs`](../../crates/layer-engine/src/authored.rs); the 0.2
+additions of `authored/coordination.rs` compose it by reference, the views descriptor of
+`authored/views.rs` and the three drawing descriptors of `crates/commands/src/drawing/` are
+constants of their own, and the tests read the constants instead of embedding their values.
+
 ## What reads the map
 
 The recorded gate's path classifier is the first place the map is code. `zone` in

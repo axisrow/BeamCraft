@@ -96,7 +96,7 @@ mark of a groove names its weld and selects it.
 Limits: one straight edge at a time, no chain of edges and no arcs; the edge moves neither with the
 contour nor with the length of the part.
 
-## The member polygon cut (axisrow/BeamCraft#556 slice 1)
+## The member polygon cut (#556 slice 1)
 
 `cut-by-polygon` grows the member form: `--axis-point "U,V,W" --axis-direction "X,Y,Z"` plus
 the polygon, in the A04.2 member-hole frame (the origin is the first axis point, `u` along
