@@ -147,12 +147,6 @@ pub(crate) struct Memo {
 }
 
 impl Memo {
-    // S1DEBUG: temporary traces for the failing delta tests on the stand; removed once read.
-    fn trace_none(reason: &str) -> Option<Delta> {
-        eprintln!("S1DEBUG delta=None reason={reason}");
-        None
-    }
-
     pub(crate) const fn new() -> Self {
         Self {
             last: Mutex::new(None),
@@ -225,7 +219,7 @@ impl Memo {
             })
         }?;
         if kept.root != request.root || !budgets_equal(&request.budgets, &kept.candidate.budgets) {
-            return Self::trace_none("root-or-budgets");
+            return None;
         }
         let mut unchanged = Vec::new();
         let mut changed: Vec<(&str, ContentDigest, &Arc<[u8]>)> = Vec::new();
@@ -235,7 +229,7 @@ impl Memo {
             match assets.get(name) {
                 Some(asset) if asset.digest == *digest => {
                     if request.owned_layers.contains(name) != kept_owned {
-                        return Self::trace_none("owned-unchanged");
+                        return None;
                     }
                     unchanged.push(name.as_str());
                 }
@@ -245,14 +239,14 @@ impl Memo {
                     if request.owned_layers.contains(name) != kept_owned
                         || displayed(name, &request.owned_layers)
                     {
-                        return Self::trace_none("displayed-changed");
+                        return None;
                     }
                     changed.push((name.as_str(), *digest, bytes));
                 }
                 None => {
                     if displayed(name, &request.owned_layers) || (!kept_owned && is_external(name))
                     {
-                        return Self::trace_none("displayed-removed");
+                        return None;
                     }
                     removed.push((name.as_str(), *digest, bytes));
                 }
@@ -267,7 +261,7 @@ impl Memo {
         let removed_set: BTreeSet<&str> = removed.iter().map(|(name, _, _)| *name).collect();
         for name in &added {
             if displayed(name, &request.owned_layers) {
-                return Self::trace_none("displayed-added");
+                return None;
             }
         }
         let absent: BTreeSet<&str> = added_set.union(&removed_set).copied().collect();
@@ -279,7 +273,7 @@ impl Memo {
                     .flatten()
                     .any(|dependency| absent.contains(dependency.as_str()))
             {
-                return Self::trace_none("displayed-arc-remap");
+                return None;
             }
         }
         let mut per_layer: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -288,9 +282,7 @@ impl Memo {
         let mut removed_deep = BTreeSet::new();
         for name in &added {
             control.check().ok()?;
-            let Some(data) = parsed.get(*name) else {
-                return Self::trace_none("added-not-parsed");
-            };
+            let data = parsed.get(*name)?;
             for path in data.spec_paths() {
                 mark_spec(&path, data.as_ref(), &mut added_sites, &mut added_deep);
             }
@@ -309,10 +301,6 @@ impl Memo {
                 &mut Counters::default(),
                 false,
             )
-            .map_err(|error| {
-                eprintln!("S1DEBUG delta=None reason=old-parse {name} {error:?}");
-                error
-            })
             .ok()?;
             let new = parsed.get(*name);
             let mut changes = match new {
@@ -360,16 +348,6 @@ impl Memo {
         for (position, prim) in kept.candidate.prims.iter().enumerate() {
             index.insert(prim.path.clone(), position);
         }
-        eprintln!(
-            "S1DEBUG delta=Some changed={:?} added={:?} removed={:?} per_layer={:?} sites={:?} deep={:?} stored_prims={}",
-            changed.iter().map(|(n, _, _)| *n).collect::<Vec<_>>(),
-            added,
-            removed.iter().map(|(n, _, _)| *n).collect::<Vec<_>>(),
-            per_layer,
-            sites,
-            deep,
-            kept.candidate.prims.len(),
-        );
         Some(Delta {
             kept: Arc::clone(&kept.candidate),
             index,
@@ -550,7 +528,13 @@ fn fields_differ(
     let new_fields = new.list_fields(path).unwrap_or_default();
     let mut fields: BTreeSet<&str> = old_fields.iter().map(String::as_str).collect();
     fields.extend(new_fields.iter().map(String::as_str));
+    let root = sdf::Path::abs_root();
+    let sublayer_pair = *path == root;
     for field in fields {
+        // Child names are not part of what the prim itself composes.
+        if field == "primChildren" {
+            continue;
+        }
         let left = old.try_field(path, field).ok().flatten();
         let right = new.try_field(path, field).ok().flatten();
         let same = match (&left, &right) {
@@ -560,13 +544,25 @@ fn fields_differ(
         if same {
             continue;
         }
-        let root = sdf::Path::abs_root();
-        let tracked = field == "subLayers"
-            && *path == root
-            && sublayer_change_is_tracked(left.as_deref(), right.as_deref(), added, removed);
-        eprintln!(
-            "S1DEBUG field-diff path={path} field={field} tracked={tracked} left={left:?} right={right:?}"
-        );
+        // The pseudo-root's sublayer list and the identity offsets the parser
+        // materializes beside it change together with the layer set; one check covers
+        // both fields.
+        let tracked = sublayer_pair
+            && matches!(field, "subLayers" | "subLayerOffsets")
+            && sublayer_change_is_tracked(
+                old.try_field(path, "subLayers").ok().flatten().as_deref(),
+                new.try_field(path, "subLayers").ok().flatten().as_deref(),
+                old.try_field(path, "subLayerOffsets")
+                    .ok()
+                    .flatten()
+                    .as_deref(),
+                new.try_field(path, "subLayerOffsets")
+                    .ok()
+                    .flatten()
+                    .as_deref(),
+                added,
+                removed,
+            );
         if tracked {
             continue;
         }
@@ -575,12 +571,15 @@ fn fields_differ(
     false
 }
 
-/// Whether a `subLayers` difference only adds `added` layers and drops `removed` ones, with
-/// the common layers in their order. Strength between the common layers is untouched then,
-/// and what the added or removed layers contribute is found by their own specs.
+/// Whether a `subLayers` difference — with the identity offsets the parser materializes
+/// beside it — only adds `added` layers and drops `removed` ones, with the common layers
+/// in their order. Strength between the common layers is untouched then, and what the
+/// added or removed layers contribute is found by their own specs.
 fn sublayer_change_is_tracked(
     old: Option<&sdf::Value>,
     new: Option<&sdf::Value>,
+    old_offsets: Option<&sdf::Value>,
+    new_offsets: Option<&sdf::Value>,
     added: &BTreeSet<&str>,
     removed: &BTreeSet<&str>,
 ) -> bool {
@@ -589,21 +588,33 @@ fn sublayer_change_is_tracked(
     };
     let old_names: Vec<&str> = old.iter().map(String::as_str).collect();
     let new_names: Vec<&str> = new.iter().map(String::as_str).collect();
-    eprintln!(
-        "S1DEBUG tracked old={old_names:?} new={new_names:?} added={added:?} removed={removed:?}"
-    );
+    let identity_offsets = |offsets: Option<&sdf::Value>, names: usize| -> bool {
+        match offsets {
+            None => true,
+            Some(sdf::Value::LayerOffsetVec(list)) => {
+                list.len() == names
+                    && list
+                        .iter()
+                        .all(|offset| *offset == sdf::LayerOffset::IDENTITY)
+            }
+            Some(_) => false,
+        }
+    };
+    if !identity_offsets(old_offsets, old_names.len())
+        || !identity_offsets(new_offsets, new_names.len())
+    {
+        return false;
+    }
     if old_names
         .iter()
         .any(|name| !new_names.contains(name) && !removed.contains(name))
     {
-        eprintln!("S1DEBUG tracked=false old-only");
         return false;
     }
     if new_names
         .iter()
         .any(|name| !old_names.contains(name) && !added.contains(name))
     {
-        eprintln!("S1DEBUG tracked=false new-only");
         return false;
     }
     let common_old: Vec<&str> = old_names
@@ -1275,15 +1286,6 @@ fn clone_unaffected(
             .iter()
             .all(|source| assets.contains_key(&source.layer))
     {
-        eprintln!(
-            "S1DEBUG no-clone path={path} stored-match={} affected={} sources-known={}",
-            stored.path.as_str() == path,
-            delta.affected(path),
-            stored
-                .sources
-                .iter()
-                .all(|source| assets.contains_key(&source.layer)),
-        );
         return None;
     }
     let mut prim = stored.clone();
