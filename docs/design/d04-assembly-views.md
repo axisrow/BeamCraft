@@ -7,7 +7,8 @@ every view of a document today resolves exactly one subject, `DrawingSpec.member
 view that shows several members together, each with its position mark. The design was
 specified as a draft, acked by the owner unchanged, and the deferred items (section
 callout trace on a parent view, plates/bolts/welds as subjects, an assembly-reference
-subject, auto-fit scale) stay open in the issue.
+subject, auto-fit scale) stay open in the issue. Plates as subjects landed afterwards
+(fork issue #946, "What is drawn per member" below); bolts, welds and the rest stay open.
 
 ## Subject model: an explicit element set
 
@@ -37,17 +38,22 @@ Bounds and identity: `MAX_SUBJECTS = 16` (parity with `MAX_VIEWS`), so one view 
 at most 17 member bodies. Subjects are pairwise distinct and distinct from `member`
 (`INVALID_ARGUMENT`); the count over the cap refuses `LIMIT_EXCEEDED`. They are model
 element identities and do **not** join the document/paper identity space, exactly as
-`member` does not. Admission grants no claim the elements exist or are members: an
-absent or non-member subject resolves to the explicit unresolved state, named with
-its element — never silently dropped.
+`member` does not. Admission grants no claim the elements exist or what kind they have:
+an absent subject, or one that is neither a member nor a plate, resolves to the explicit
+unresolved state, named with its element — never silently dropped.
 
 ## What is drawn per member
 
 Exactly the existing per-member wireframe contract, per subject: the canonical twelve
 named box edges in frozen role order, or the evaluated face-boundary wireframe of a
 reshaped body (cut/fitted member), each edge keeping its semantic `FeatureId`;
-`BOUNDARY_WIREFRAME_BUDGET` (64) stays per member. Members only: a subject whose body
-is not a member body is `unsupported_body` — plate/bolt/weld representation is its own
+`BOUNDARY_WIREFRAME_BUDGET` (64) stays per body. Members and plates: a plate draws by the
+same two rules under its own identity and its own feature addresses (fork issue #946 — a
+joint's end plate is a subject, never the primary member, whose dimension binds member
+vertices). Measured on a 300 × 200 × 12 plate: twelve named edges without holes; one
+sixteen-point hole is 56 boundary edges and takes the boundary path; two are 108 named
+edges and keep the named-edge wireframe, so the outline and the holes always draw. A
+subject of any other kind is `unsupported_body` — bolt and weld representation is its own
 future contract change.
 
 ## Unresolved semantics: one unresolved member refuses the view
@@ -147,7 +153,8 @@ a paper object, and changing subjects means a fresh `create-drawing`, exactly li
 changing the member. `inspect-drawing` reports `subjects`; the marks read opens the
 retained source archive, no live store on the command line. Typed refusals: unknown
 subject UUID → `INVALID_ID` at CLI parse; absent subject → `missing_owner` named with
-its element; non-member subject → `unsupported_body`; unresolved members on a drawn
+its element; subject that is neither a member nor a plate → `unsupported_body`; unresolved
+members on a drawn
 export → `InvalidArgument`; `--subject` repeated or equal to the member → admission
 refusal.
 

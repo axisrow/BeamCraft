@@ -215,9 +215,11 @@ pub struct DrawingSpec {
     /// Additional elements of the assembly subject, drawn by every view of the document
     /// beside the primary member (fork issue 825: frame, canopy and joint sheets). A joint
     /// is an ad-hoc selection of members, so the subject is the explicit element set, never
-    /// an assembly reference. Admission grants no claim that these elements exist or are
-    /// members: an absent or non-member subject resolves to the explicit unresolved state,
-    /// named with its element.
+    /// an assembly reference. Admission grants no claim that these elements exist or what
+    /// kind they have: an absent subject, or one that is neither a member nor a plate,
+    /// resolves to the explicit unresolved state, named with its element. A plate draws
+    /// only as a subject (fork issue 946: a joint's end plate); the primary member's place
+    /// stays a member's, because the dimension binds its vertices.
     pub subjects: Vec<ElementId>,
     /// The sole view.
     pub view: ViewSpec,

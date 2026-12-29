@@ -28,7 +28,7 @@ pub const ALGORITHM: &str = "drawing-orthographic-box/1;collapse-mm=0.001;sectio
 pub enum UnresolvedReason {
     /// Selected owner was deleted or is absent.
     MissingOwner,
-    /// Owner is not a member or no longer has canonical box topology.
+    /// Owner is not a member (nor a plate assembly subject) or has no named topology.
     UnsupportedBody,
     /// A retained semantic role no longer resolves; never repaired by index/nearest geometry.
     MissingFeature,
@@ -281,14 +281,19 @@ enum MemberWireframe {
 /// whole cut solid). Such a member draws the evaluated boundary of its own named faces
 /// instead, each boundary edge addressed by its owning face; the wireframe then shows
 /// exactly the solid the model carries, hidden and coincident edges included.
+///
+/// `subject` marks an assembly subject, which may also be a plate (fork issue 946: a joint's
+/// end plate draws beside the members by the same rules). The primary place stays a member's.
 fn member_edges(
     member: ElementId,
+    subject: bool,
     snapshot: &ViewSnapshot,
 ) -> Result<MemberWireframe, UnresolvedReason> {
     let Some(owner) = snapshot.element(&member) else {
         return Err(UnresolvedReason::MissingOwner);
     };
-    if BodyKind::of(owner.kind) != Some(BodyKind::Member) {
+    let body = BodyKind::of(owner.kind);
+    if body != Some(BodyKind::Member) && !(subject && body == Some(BodyKind::Plate)) {
         return Err(UnresolvedReason::UnsupportedBody);
     }
     if BoxFeatures::world(snapshot, owner).is_none() {
@@ -359,9 +364,10 @@ fn face_boundary_edges(
 fn member_projection(
     view: &ViewSpec,
     element: ElementId,
+    subject: bool,
     snapshot: &ViewSnapshot,
 ) -> Result<Result<Vec<ProjectedEdge>, UnresolvedReason>, CommandError> {
-    let world = match member_edges(element, snapshot) {
+    let world = match member_edges(element, subject, snapshot) {
         Ok(world) => world,
         Err(reason) => return Ok(Err(reason)),
     };
@@ -393,7 +399,7 @@ fn body_edges(
     member: ElementId,
     snapshot: &ViewSnapshot,
 ) -> Result<BodyProjection, CommandError> {
-    Ok(match member_projection(view, member, snapshot)? {
+    Ok(match member_projection(view, member, false, snapshot)? {
         Ok(edges) => BodyProjection::Resolved(edges),
         Err(reason) => BodyProjection::Unresolved(reason),
     })
@@ -437,7 +443,7 @@ fn members_projection(
     let count = 1 + drawing.spec().subjects.len();
     let mut members = Vec::with_capacity(count);
     for element in document_members(drawing) {
-        match member_projection(view, element, snapshot)? {
+        match member_projection(view, element, element != drawing.spec().member, snapshot)? {
             Ok(edges) => members.push(MemberBody { element, edges }),
             Err(reason) => {
                 return Ok(MembersProjection::Unresolved(AssemblyUnresolved {
@@ -711,7 +717,7 @@ pub fn resolve_section(
             "section does not belong to this document",
         ));
     }
-    let world = match member_edges(spec.member, snapshot) {
+    let world = match member_edges(spec.member, false, snapshot) {
         Ok(MemberWireframe::Box(edges) | MemberWireframe::Boundary(edges)) => edges,
         Err(reason) => return Ok(SectionProjection::Unresolved(reason)),
     };
@@ -743,7 +749,7 @@ pub fn resolve_members_section(
     let count = 1 + spec.subjects.len();
     let mut members = Vec::with_capacity(count);
     for element in document_members(drawing) {
-        let world = match member_edges(element, snapshot) {
+        let world = match member_edges(element, element != spec.member, snapshot) {
             Ok(MemberWireframe::Box(edges) | MemberWireframe::Boundary(edges)) => edges,
             Err(reason) => {
                 return Ok(MembersSectionProjection::Unresolved(AssemblyUnresolved {
@@ -911,7 +917,7 @@ pub fn resolve_members_detail(
     let count = 1 + spec.subjects.len();
     let mut members = Vec::with_capacity(count);
     for element in document_members(drawing) {
-        let edges = match member_projection(parent, element, snapshot)? {
+        let edges = match member_projection(parent, element, element != spec.member, snapshot)? {
             Ok(edges) => edges,
             Err(reason) => {
                 return Ok(MembersDetailProjection::Unresolved(AssemblyUnresolved {
@@ -970,6 +976,7 @@ mod tests {
     const SUBJECT: &str = "019a7bf0-0000-7000-8000-000000700003";
     const PLATE_ELEMENT: &str = "019a7bf0-0000-7000-8000-000000700004";
     const ABSENT: &str = "019a7bf0-0000-7000-8000-000000700005";
+    const ASSEMBLY_ELEMENT: &str = "019a7bf0-0000-7000-8000-000000700006";
     const SECTION: &str = "01900000-0000-7000-8000-000000000341";
     const DETAIL: &str = "01900000-0000-7000-8000-000000000342";
 
@@ -1002,12 +1009,14 @@ mod tests {
         SceneMesh::new(blob, digest, vertices)
     }
 
-    /// Two straight members at separate world positions (both keep canonical box topology)
-    /// and one plate element for the unsupported-subject refusal.
+    /// Two straight members at separate world positions (both keep canonical box topology),
+    /// one plate element beside them and one body-less assembly element for the
+    /// unsupported-subject refusal.
     fn assembly_snapshot() -> (Drawing, ViewSnapshot) {
         let member = ElementId::parse(MEMBER).unwrap();
         let subject = ElementId::parse(SUBJECT).unwrap();
         let plate_element = ElementId::parse(PLATE_ELEMENT).unwrap();
+        let assembly_element = ElementId::parse(ASSEMBLY_ELEMENT).unwrap();
         let scene = vec![
             crate::scene::SceneElement::new(
                 member,
@@ -1027,7 +1036,22 @@ mod tests {
                 Translation3::new(10_000.0, 0.0, 0.0).expect("placement"),
                 member_mesh(),
             ),
+            crate::scene::SceneElement::new(
+                assembly_element,
+                ElementKind::Assembly,
+                Translation3::new(20_000.0, 0.0, 0.0).expect("placement"),
+                member_mesh(),
+            ),
         ];
+        admitted(scene, vec![subject])
+    }
+
+    /// Admits the assembly document over `scene` with the given subjects and pins the
+    /// snapshot to it.
+    fn admitted(
+        scene: Vec<crate::scene::SceneElement>,
+        subjects: Vec<ElementId>,
+    ) -> (Drawing, ViewSnapshot) {
         let drawing = Drawing::admit(DrawingSpec {
             id: DrawingId::parse(A).unwrap(),
             name: "Assembly".to_owned(),
@@ -1038,8 +1062,8 @@ mod tests {
                 schema: ContentDigest::from_bytes([2; 32]),
                 generation: 42,
             },
-            member,
-            subjects: vec![subject],
+            member: ElementId::parse(MEMBER).unwrap(),
+            subjects,
             view: ViewSpec {
                 id: DrawingViewId::parse(B).unwrap(),
                 plane: Plane::Front,
@@ -1085,6 +1109,37 @@ mod tests {
             }
         }
         (low, high)
+    }
+
+    /// Whether an edge of the body crosses its paper bounds at `x`, strictly inside them:
+    /// a hole wall seen across the plate's thickness.
+    fn crosses_at(body: &MemberBody, x: f64) -> bool {
+        let (low, high) = body_bounds(body);
+        body.edges.iter().any(|edge| {
+            edge.paper_mm
+                .iter()
+                .all(|[px, _]| *px > low[0] + 0.01 && *px < high[0] - 0.01 && (px - x).abs() < 0.02)
+        })
+    }
+
+    /// Whether whole edges form the four sides of the body's paper bounds.
+    fn outline_is_complete(body: &MemberBody) -> bool {
+        let ([lx, ly], [hx, hy]) = body_bounds(body);
+        let near =
+            |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).abs() < 1e-9 && (a[1] - b[1]).abs() < 1e-9;
+        [
+            [[lx, ly], [hx, ly]],
+            [[hx, ly], [hx, hy]],
+            [[hx, hy], [lx, hy]],
+            [[lx, hy], [lx, ly]],
+        ]
+        .into_iter()
+        .all(|[from, to]| {
+            body.edges.iter().any(|edge| {
+                let [a, b] = edge.paper_mm;
+                (near(a, from) && near(b, to)) || (near(a, to) && near(b, from))
+            })
+        })
     }
 
     #[test]
@@ -1143,18 +1198,19 @@ mod tests {
         assert_eq!(unresolved.element.to_string(), ABSENT);
         assert_eq!(unresolved.reason, UnresolvedReason::MissingOwner);
 
-        // A plate subject is unsupported_body, and the primary resolution shares the
-        // reason across body and dimension: no partial assembly is ever reported resolved.
+        // A subject without a body is unsupported_body, and the primary resolution shares
+        // the reason across body and dimension: no partial assembly is ever reported resolved.
         let (drawing, snapshot) = assembly_snapshot();
         let mut spec = drawing.spec().clone();
-        spec.subjects.push(ElementId::parse(PLATE_ELEMENT).unwrap());
+        spec.subjects
+            .push(ElementId::parse(ASSEMBLY_ELEMENT).unwrap());
         let drawing = Drawing::admit(spec).unwrap();
         let view = drawing.spec().view.clone();
         let members = resolve_members(&drawing, &view, &snapshot).unwrap();
         let MembersProjection::Unresolved(unresolved) = members else {
-            panic!("the plate subject leaves the view unresolved");
+            panic!("the assembly subject leaves the view unresolved");
         };
-        assert_eq!(unresolved.element.to_string(), PLATE_ELEMENT);
+        assert_eq!(unresolved.element.to_string(), ASSEMBLY_ELEMENT);
         assert_eq!(unresolved.reason, UnresolvedReason::UnsupportedBody);
         let projection = resolve(&drawing, &snapshot).unwrap();
         assert!(matches!(
@@ -1165,6 +1221,162 @@ mod tests {
             projection.dimension,
             DimensionProjection::Unresolved(UnresolvedReason::UnsupportedBody)
         ));
+    }
+
+    #[test]
+    fn a_plate_subject_draws_beside_the_members_and_never_takes_the_primary_place() {
+        // Fork issue 946: a joint's end plate is an assembly subject. It draws its own named
+        // edges under its own identity, after the members, in document order.
+        let (drawing, snapshot) = assembly_snapshot();
+        let mut spec = drawing.spec().clone();
+        spec.subjects.push(ElementId::parse(PLATE_ELEMENT).unwrap());
+        let drawing = Drawing::admit(spec).unwrap();
+        let view = drawing.spec().view.clone();
+        let members = resolve_members(&drawing, &view, &snapshot).unwrap();
+        let MembersProjection::Resolved(bodies) = members else {
+            panic!("the plate subject resolves");
+        };
+        assert_eq!(bodies.len(), 3);
+        let plate = &bodies[2];
+        assert_eq!(plate.element.to_string(), PLATE_ELEMENT);
+        assert_eq!(plate.edges.len(), 12);
+        for edge in &plate.edges {
+            assert_eq!(edge.feature.element(), plate.element);
+            assert_eq!(edge.feature.body(), BodyKind::Plate);
+        }
+        // The plate sits beside the members on the paper, not on top of them.
+        let (_, high_subject) = body_bounds(&bodies[1]);
+        let (low_plate, _) = body_bounds(plate);
+        assert!(high_subject[0] < low_plate[0]);
+
+        // The primary place stays a member's: the document's dimension binds the selected
+        // member's vertices, so a plate selected as that member is still unsupported.
+        let mut spec = drawing.spec().clone();
+        spec.member = plate.element;
+        spec.subjects = vec![ElementId::parse(SUBJECT).unwrap()];
+        spec.dimension.anchors = ["v.x0.y0.z0", "v.x0.y0.z1"]
+            .map(|role| FeatureId::parse(&format!("fid1:{PLATE_ELEMENT}:member:{role}")).unwrap());
+        let drawing = Drawing::admit(spec).unwrap();
+        let members = resolve_members(&drawing, &view, &snapshot).unwrap();
+        let MembersProjection::Unresolved(unresolved) = members else {
+            panic!("a plate primary leaves the view unresolved");
+        };
+        assert_eq!(unresolved.element.to_string(), PLATE_ELEMENT);
+        assert_eq!(unresolved.reason, UnresolvedReason::UnsupportedBody);
+    }
+
+    /// A 300 × 200 × 12 plate with one sixteen-point through hole of radius 9 per centre,
+    /// cut by the real kernel, as a scene mesh that carries the last operation's face table.
+    fn holed_plate_mesh(centres: &[f64]) -> SceneMesh {
+        use beamcraft_kernel::ops::{HoleCutter, through_hole};
+        use beamcraft_kernel::profile::{Cavity, Point2};
+        let plate = rectangular_plate(RectangularPlate {
+            width_mm: 300.0,
+            length_mm: 200.0,
+            thickness_mm: 12.0,
+        })
+        .expect("plate body");
+        let mut body = Body::from_plate(&plate).expect("kernel body");
+        let mut holed = None;
+        for (ordinal, cx) in centres.iter().enumerate() {
+            let cavity = Cavity::polygon(
+                (0..16)
+                    .map(|i| {
+                        let angle = -std::f64::consts::TAU * i as f64 / 16.0;
+                        Point2::new(cx + 9.0 * angle.cos(), 100.0 + 9.0 * angle.sin())
+                    })
+                    .collect(),
+            );
+            let result = through_hole(&body, &HoleCutter::new(cavity, -1.0, 13.0, ordinal as u16))
+                .expect("hole");
+            body = result.body().clone();
+            holed = Some(result);
+        }
+        let holed = holed.expect("a hole");
+        let blob: Vec<u8> = holed.body().to_blob();
+        let digest = Sha256::digest(&blob).expect("mesh digest");
+        let count =
+            u32::from_le_bytes(blob.get(12..16).expect("header").try_into().expect("count"));
+        let vertices = (0..count)
+            .map(|i| {
+                let at = 32 + i as usize * 24;
+                let mut p = [0.0; 3];
+                for (axis, value) in p.iter_mut().enumerate() {
+                    let bytes = blob
+                        .get(at + axis * 8..at + axis * 8 + 8)
+                        .expect("position");
+                    *value = f64::from_le_bytes(bytes.try_into().expect("f64"));
+                }
+                Point3::new(p[0], p[1], p[2])
+            })
+            .collect();
+        SceneMesh::new(blob, digest, vertices).with_face_table(holed.face_table().to_vec())
+    }
+
+    #[test]
+    fn a_holed_plate_subject_draws_its_outline_and_holes() {
+        let plate_element = ElementId::parse(PLATE_ELEMENT).unwrap();
+        let document = |mesh| {
+            let scene = vec![
+                crate::scene::SceneElement::new(
+                    ElementId::parse(MEMBER).unwrap(),
+                    ElementKind::Beam,
+                    Translation3::new(0.0, 0.0, 0.0).expect("placement"),
+                    member_mesh(),
+                ),
+                crate::scene::SceneElement::new(
+                    plate_element,
+                    ElementKind::Plate,
+                    Translation3::new(5000.0, 0.0, 0.0).expect("placement"),
+                    mesh,
+                ),
+            ];
+            let (drawing, snapshot) = admitted(scene, vec![plate_element]);
+            let view = drawing.spec().view.clone();
+            let MembersProjection::Resolved(bodies) =
+                resolve_members(&drawing, &view, &snapshot).unwrap()
+            else {
+                panic!("the plate subject resolves");
+            };
+            assert_eq!(bodies.len(), 2);
+            bodies.into_iter().nth(1).expect("the plate body")
+        };
+
+        // One hole: measured 56 boundary edges, inside the 64-edge boundary budget, so the
+        // hole draws through the evaluated boundary of the plate's named faces.
+        let plate = document(holed_plate_mesh(&[75.0]));
+        assert_eq!(plate.element, plate_element);
+        assert!(
+            plate
+                .edges
+                .iter()
+                .all(|edge| edge.feature.kind() == FeatureKind::Face)
+        );
+        assert!(
+            crosses_at(&plate, 50.75),
+            "the hole walls draw inside the plate outline"
+        );
+        assert!(outline_is_complete(&plate), "the plate outline is complete");
+        for edge in &plate.edges {
+            assert_eq!(edge.feature.element(), plate_element);
+        }
+
+        // Two holes: measured 108 named edges, over the budget, so the plate keeps the named
+        // edge wireframe of any over-budget body, frozen role order and coincident edges
+        // retained. Its outline and both holes still draw, under their own edge addresses.
+        let plate = document(holed_plate_mesh(&[75.0, 225.0]));
+        assert!(
+            plate
+                .edges
+                .iter()
+                .all(|edge| edge.feature.kind() == FeatureKind::Edge)
+        );
+        assert!(crosses_at(&plate, 50.75), "the first hole draws");
+        assert!(crosses_at(&plate, 52.25), "the second hole draws");
+        assert!(outline_is_complete(&plate), "the plate outline is complete");
+        for edge in &plate.edges {
+            assert_eq!(edge.feature.element(), plate_element);
+        }
     }
 
     #[test]
@@ -1180,21 +1392,25 @@ mod tests {
             title: None,
         };
         let mut spec = drawing.spec().clone();
+        spec.subjects.push(ElementId::parse(PLATE_ELEMENT).unwrap());
         spec.sections = vec![section.clone()];
         let drawing = Drawing::admit(spec).unwrap();
         let members = resolve_members_section(&drawing, &section, &snapshot).unwrap();
         let MembersSectionProjection::Resolved(bodies) = members else {
-            panic!("both members cut");
+            panic!("both members and the plate cut");
         };
-        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies.len(), 3);
         assert_eq!(bodies[0].element, drawing.spec().member);
         assert_eq!(bodies[1].element, drawing.spec().subjects[0]);
         // The cut crosses the primary member: it keeps its visible half and its own contour.
         assert!(bodies[0].cut_paper_mm.len() >= 3);
         assert!(!bodies[0].edges.is_empty());
-        // The cut plane stops before the subject: the subject stays whole with no contour.
+        // The cut plane stops before the subject and the plate: both stay whole, no contour.
         assert!(bodies[1].cut_paper_mm.is_empty());
         assert!(!bodies[1].edges.is_empty());
+        assert_eq!(bodies[2].element.to_string(), PLATE_ELEMENT);
+        assert!(bodies[2].cut_paper_mm.is_empty());
+        assert!(!bodies[2].edges.is_empty());
         for member in &bodies {
             for edge in &member.edges {
                 assert_eq!(edge.feature.element(), member.element);
@@ -1215,17 +1431,20 @@ mod tests {
             title: None,
         };
         let mut spec = drawing.spec().clone();
+        spec.subjects.push(ElementId::parse(PLATE_ELEMENT).unwrap());
         spec.details = vec![detail.clone()];
         let drawing = Drawing::admit(spec).unwrap();
         let members = resolve_members_detail(&drawing, &detail, &snapshot).unwrap();
         let MembersDetailProjection::Resolved(geometry) = members else {
-            panic!("both members magnify");
+            panic!("both members and the plate magnify");
         };
-        assert_eq!(geometry.members.len(), 2);
+        assert_eq!(geometry.members.len(), 3);
         assert_eq!(geometry.members[0].element, drawing.spec().member);
         assert_eq!(geometry.members[1].element, drawing.spec().subjects[0]);
+        // The plate keeps its place in document order; it lies outside this detail's region.
+        assert_eq!(geometry.members[2].element.to_string(), PLATE_ELEMENT);
         assert!(geometry.region_radius_mm > 0.0);
-        for member in &geometry.members {
+        for member in &geometry.members[..2] {
             assert!(!member.edges.is_empty());
             for edge in &member.edges {
                 assert_eq!(edge.feature.element(), member.element);
