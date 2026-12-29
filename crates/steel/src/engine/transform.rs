@@ -449,16 +449,17 @@ fn stepped_placement(
     step: &ArrayStep,
     index: usize,
 ) -> Result<Placement, CommandError> {
-    let distance = index as f64;
-    match *step {
+    match step {
         ArrayStep::Linear {
             direction,
-            spacing_mm,
+            distances_mm,
         } => {
+            let distance: f64 = distances_mm.iter().take(index).sum();
+            let [dx, dy, dz] = unit_or_z(*direction);
             let offset = [
-                source.translation_mm[0] + direction[0] * spacing_mm * distance,
-                source.translation_mm[1] + direction[1] * spacing_mm * distance,
-                source.translation_mm[2] + direction[2] * spacing_mm * distance,
+                source.translation_mm[0] + dx * distance,
+                source.translation_mm[1] + dy * distance,
+                source.translation_mm[2] + dz * distance,
             ];
             let next = Placement {
                 translation_mm: offset,
@@ -474,13 +475,13 @@ fn stepped_placement(
         } => {
             // The cumulative angle is derived, not authored input: the step cap bounds one
             // angle, so a sweep past a full turn wraps instead of refusing a valid placement.
-            let turns = angle_rad * distance;
+            let turns = angle_rad * index as f64;
             let wrapped = turns % core::f64::consts::TAU;
             rotate_placement(
                 source,
                 &ElementRotate {
-                    pivot_mm: point_mm,
-                    axis,
+                    pivot_mm: *point_mm,
+                    axis: *axis,
                     angle_rad: wrapped,
                 },
             )
@@ -488,7 +489,7 @@ fn stepped_placement(
     }
 }
 
-/// The array's copy placements: copy `i` takes the step `i` times. A copy whose placement
+/// The array's copy placements, in array order. A copy whose placement
 /// leaves the coordinate range refuses the whole array with `LIMIT_EXCEEDED`.
 pub fn array_placements(
     source: &Placement,
@@ -786,16 +787,26 @@ mod tests {
     fn a_linear_array_steps_the_translation_and_validates_the_range() {
         let step = ArrayStep::Linear {
             direction: [1.0, 0.0, 0.0],
-            spacing_mm: 500.0,
+            distances_mm: vec![500.0, 500.0, 750.0],
         };
         let placements = array_placements(&Placement::IDENTITY, &step, 3).unwrap();
         assert_eq!(placements.len(), 3);
         assert_eq!(placements[0].translation_mm, [500.0, 0.0, 0.0]);
-        assert_eq!(placements[2].translation_mm, [1500.0, 0.0, 0.0]);
+        assert_eq!(placements[1].translation_mm, [1000.0, 0.0, 0.0]);
+        assert_eq!(placements[2].translation_mm, [1750.0, 0.0, 0.0]);
+        // The distances are millimetres whatever the length of the direction vector.
+        let long = ArrayStep::Linear {
+            direction: [0.0, 4.0, 0.0],
+            distances_mm: vec![500.0],
+        };
+        assert_eq!(
+            array_placements(&Placement::IDENTITY, &long, 1).unwrap()[0].translation_mm,
+            [0.0, 500.0, 0.0]
+        );
         // A copy that leaves the coordinate range refuses the whole array.
         let far = ArrayStep::Linear {
             direction: [1.0, 0.0, 0.0],
-            spacing_mm: 900_000_000.0,
+            distances_mm: vec![900_000_000.0; 3],
         };
         assert_eq!(
             array_placements(&Placement::IDENTITY, &far, 3)
@@ -1171,7 +1182,7 @@ mod tests {
             new_ids: vec![id(6), id(7)],
             step: ArrayStep::Linear {
                 direction: [0.0, 1.0, 0.0],
-                spacing_mm: 600.0,
+                distances_mm: vec![600.0; 2],
             },
         };
         let copies = array_plate_copies(&plate(), &command).unwrap();

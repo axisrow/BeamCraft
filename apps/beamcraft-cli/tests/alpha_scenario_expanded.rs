@@ -2804,12 +2804,10 @@ fn tools_rotate_mirror_and_array_exactly() {
         &[
             "--id",
             &arrayed,
-            "--count",
-            "3",
             "--direction",
             "1,0,0",
-            "--spacing",
-            "2000",
+            "--distances",
+            "3*2000",
         ],
     );
     assert_eq!(text(&array, "outcome"), "element_arrayed");

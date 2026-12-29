@@ -605,12 +605,10 @@ fn a_drilled_member_refuses_the_copy_the_array_and_the_mirror() {
             &dir,
             "--id",
             &id,
-            "--count",
-            "2",
             "--direction",
             "1,0,0",
-            "--spacing",
-            "3000",
+            "--distances",
+            "2*3000",
         ]),
         "DEPENDENCY_UNAVAILABLE"
     );
@@ -684,12 +682,10 @@ fn a_linear_array_is_one_revision_and_one_undo_step() {
             "array-linear",
             "--id",
             &id,
-            "--count",
-            "3",
             "--direction",
             "1,0,0",
-            "--spacing",
-            "1500",
+            "--distances",
+            "3*1500",
         ],
     );
     assert_eq!(text(&arrayed, "outcome"), "element_arrayed");
@@ -780,12 +776,10 @@ fn a_polar_array_rotates_each_copy_about_the_axis() {
             &dir,
             "--id",
             &id,
-            "--count",
-            "2",
             "--direction",
             "0,0,0",
-            "--spacing",
-            "100",
+            "--distances",
+            "2*100",
         ]),
         "INVALID_ARGUMENT"
     );
@@ -817,12 +811,10 @@ fn a_linear_array_of_several_sources_is_one_revision_and_one_undo_step() {
         "array-linear",
         "--id",
         &format!("{first},{second}"),
-        "--count",
-        "2",
         "--direction",
         "1,0,0",
-        "--spacing",
-        "1500",
+        "--distances",
+        "2*1500",
     ];
     let before = f.edit(&dir, &["open-revision"]);
     let sequence = text(&before, "sequence").parse::<u64>().unwrap();
@@ -873,7 +865,7 @@ fn a_group_array_retries_by_its_operation_id_and_refuses_whole() {
     let (dir, first, second) = f.pair("group-retry");
     let group = format!("{first},{second}");
     let op = "019a7bf0-0000-7000-8000-0000000005a1";
-    let step = ["--count", "1", "--direction", "1,0,0", "--spacing", "1500"];
+    let step = ["--direction", "1,0,0", "--distances", "1*1500"];
     let mut line = vec!["array-linear", "--id", &group, "--op-id", op];
     line.extend_from_slice(&step);
     let arrayed = f.edit(&dir, &line);
@@ -1006,12 +998,10 @@ fn ten_members_of_an_assembly_array_over_sixteen_axes_in_one_revision() {
         &published,
         "--id",
         &members.join(","),
-        "--count",
-        "16",
         "--direction",
         "0,1,0",
-        "--spacing",
-        "6000",
+        "--distances",
+        "16*6000",
     ]));
     let replies = f.shared.script(Path::new(&published), &lines);
     let arrayed = replies.last().unwrap();
@@ -1118,4 +1108,37 @@ fn two_point_moves_and_copies_are_the_same_operations_as_vectors() {
         ]),
         "INVALID_ARGUMENT"
     );
+}
+
+#[test]
+fn a_linear_array_takes_its_distances_as_a_grid_does() {
+    let f = Fixture::new();
+    let (dir, first, _) = f.pair("array-distances");
+    let line = |distances: &'static str| {
+        vec![
+            "array-linear",
+            "--store",
+            &dir,
+            "--id",
+            &first,
+            "--direction",
+            "0,2,0",
+            "--distances",
+            distances,
+        ]
+    };
+    let start = translation(
+        f.plates(&dir)
+            .iter()
+            .find(|p| text(p, "element_id") == first)
+            .unwrap(),
+    );
+    let arrayed = f.ok(&line("2*5000 3000"));
+    let steps: Vec<f64> = list(&arrayed, "elements")
+        .iter()
+        .map(|element| translation(element)[1] - start[1])
+        .collect();
+    assert_eq!(steps, [5000.0, 10_000.0, 13_000.0]);
+    assert_eq!(f.code(&line("2*")), "INVALID_ARGUMENT");
+    assert_eq!(f.code(&line("101*5000")), "LIMIT_EXCEEDED");
 }

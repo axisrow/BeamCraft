@@ -40,7 +40,8 @@ the bare weld footprint. The layer engine's same-batch rule now admits a `MainPa
 an assembly created in the same batch; the candidate snapshot re-validates the records as a
 whole.
 
-Deleting the weld keeps the assembly; only an explicit detach or explode removes it. A refused
+Deleting a workshop weld takes the parts it alone joined to the main part out of the assembly in the
+same revision (`Parts::unweld`); the contract has the rule. A refused
 assembly step refuses the whole command and writes nothing. Welding a finished sub-assembly to a
 main part stays refused (the draft's open question O-W1); nested assemblies are A16.
 

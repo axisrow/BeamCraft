@@ -71,12 +71,10 @@ impl Fixture {
             &store,
             "--id",
             &self.plate,
-            "--count",
-            "3",
             "--direction",
             "1,0,0",
-            "--spacing",
-            "1500",
+            "--distances",
+            "3*1500",
         ];
         args.extend_from_slice(control);
         self.run(&args)

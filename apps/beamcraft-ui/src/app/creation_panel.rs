@@ -976,8 +976,9 @@ impl App {
             .distance_input
             .trim_start()
             .starts_with(['x', 'X', 'y', 'Y', 'z', 'Z']);
-        let frame = if typed_axis && flat.is_some() {
-            None
+        // X, Y and Z are the axes the corner of the view shows, whatever the view looks along.
+        let frame = if typed_axis {
+            Some(self.work_axes())
         } else {
             flat.or(self.tools.plane)
         };
@@ -1402,7 +1403,7 @@ impl App {
         }
     }
 
-    /// Label an axial placement guide with its displacement along the global model axes.
+    /// Label an axial placement guide with its displacement along the work plane axes.
     pub(super) fn paint_axis_dimension(
         &self,
         painter: &egui::Painter,
@@ -1429,12 +1430,15 @@ impl App {
         {
             return false;
         }
-        let [x, y, z] = from;
-        let [tx, ty, tz] = to;
+        let axes = self.work_axes();
+        let (Ok([x, y, z]), Ok([tx, ty, tz])) = (axes.to_local(from), axes.to_local(to)) else {
+            return false;
+        };
+        let [red, green, blue] = super::axes_mark::COLOURS;
         let axes = [
-            ("X", tx - x, egui::Color32::from_rgb(245, 88, 86)),
-            ("Y", ty - y, egui::Color32::from_rgb(66, 196, 99)),
-            ("Z", tz - z, egui::Color32::from_rgb(69, 148, 255)),
+            ("X", tx - x, red),
+            ("Y", ty - y, green),
+            ("Z", tz - z, blue),
         ];
         let active: Vec<_> = axes.into_iter().filter(|(_, v, _)| nonzero(*v)).collect();
         let (label, color) = match active.as_slice() {
@@ -2020,14 +2024,23 @@ mod tests {
     }
 
     #[test]
-    fn placement_guides_show_global_displacement_in_a_section() {
-        use beamcraft_engine::work_plane::WorkPlane;
+    fn placement_guides_show_work_plane_displacement_in_a_section() {
+        use beamcraft_engine::{views::ModelView, work_plane::WorkPlane};
+        use beamcraft_model::id::Uuid7;
 
         let Some(mut app) = crate::app::tests::headless() else {
             return;
         };
         let origin = [10.0, 20.0, 5.0];
-        app.tools.plane = Some(WorkPlane::vertical(origin, [110.0, 120.0, 5.0]).unwrap());
+        // The section installs its plane for picking; the axes stay those of the work plane.
+        let id = Uuid7::parse("019a7bf0-0000-7000-8000-000000000009").unwrap();
+        let section = WorkPlane::vertical(origin, [110.0, 120.0, 5.0]).unwrap();
+        app.views
+            .book
+            .insert(ModelView::new(id, "Section", section, 5000.0))
+            .unwrap();
+        app.open_pane(Some(id));
+        assert_eq!(app.tools.plane, Some(section));
         app.selection.orthogonal = true;
         let ctx = egui::Context::default();
         for (target, expected) in [

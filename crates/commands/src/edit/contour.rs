@@ -220,5 +220,5 @@ pub fn edit_contour(
     };
     // Draft batches already bind every publication to the draft's own base and generation.
     let expected = (!session::draft::is_open()).then_some(manifest);
-    update_element_pinned(store, &request, expected, hook)
+    update_element_pinned(store, &request, expected, &Default::default(), hook)
 }

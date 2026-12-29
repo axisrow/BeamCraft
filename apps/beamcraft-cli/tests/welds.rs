@@ -10,8 +10,8 @@
 //! amendment: a workshop weld under the default `assemble = auto` also joins its two parts into
 //! one assembly in the same revision — a new assembly named after the main part, or the second
 //! part attached to the main part's assembly — a conflicting membership refuses the whole
-//! command, one undo unit removes the weld and the assembly work, and deleting the weld keeps
-//! the assembly.
+//! command, one undo unit removes the weld and the assembly work, and deleting the last workshop
+//! weld between a part and the main part takes that part out of the assembly.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
@@ -572,7 +572,7 @@ fn a_second_workshop_weld_attaches_the_third_part_to_the_same_assembly() {
 }
 
 #[test]
-fn a_weld_inside_one_assembly_and_a_deleted_weld_change_no_membership() {
+fn deleting_the_last_workshop_weld_takes_the_part_out_of_the_assembly() {
     let f = Fixture::new();
     let main = f.named_plate(PART_A, "Gusset");
     let second = f.named_plate(PART_B, "Flange");
@@ -585,20 +585,98 @@ fn a_weld_inside_one_assembly_and_a_deleted_weld_change_no_membership() {
     assert_eq!(groups(&inside, "writes").len(), 7);
     let after = f.assemblies();
     assert_eq!(after, listed);
-    // Deleting a workshop weld keeps the assembly and its members.
+    // The other weld still joins the two parts, so the first delete changes no membership.
     f.ok("delete-element", &["--id", WELD_B]);
     assert_eq!(f.welds().len(), 1);
     assert_eq!(f.assemblies(), listed);
+    // The last weld takes the second part out; one part alone is no assembly.
     f.ok("delete-element", &["--id", WELD]);
     assert!(f.welds().is_empty());
+    assert!(f.assemblies().is_empty());
+    // One undo brings back the weld and the assembly together.
+    f.ok("undo-revision", &[]);
+    assert_eq!(f.welds().len(), 1);
+    assert_eq!(f.assemblies(), listed);
+    // A part joined by a weld of its own stays with the main part.
+    let third = f.named_plate(PART_C, "Rib");
+    f.amendment_weld(WELD_B, &main, &third);
+    f.ok("delete-element", &["--id", WELD]);
     let kept = f.assemblies();
     assert_eq!(kept.len(), 1);
-    assert_eq!(text(&kept[0], "name"), "Gusset");
     assert_eq!(text(&kept[0], "main"), main);
     let parts = list(&kept[0], "parts");
     assert_eq!(parts.len(), 2);
-    assert_eq!(parts[0].string(), Ok(main.as_str()));
-    assert_eq!(parts[1].string(), Ok(second.as_str()));
+    assert!(!parts.iter().any(|p| p.string() == Ok(second.as_str())));
+}
+
+#[test]
+fn dissolving_an_assembly_deletes_its_workshop_welds_only() {
+    const WELD_C: &str = "019a7bf0-0000-7000-8000-00000060000c";
+    let f = Fixture::new();
+    let main = f.named_plate(PART_A, "Gusset");
+    let second = f.named_plate(PART_B, "Flange");
+    let third = f.named_plate(PART_C, "Rib");
+    f.amendment_weld(WELD, &main, &second);
+    let site: Vec<&str> = Fixture::weld_args(WELD_B, &main, &second)
+        .into_iter()
+        .map(|arg| if arg == "workshop" { "site" } else { arg })
+        .collect();
+    f.ok("create-weld", &site);
+    let inner = text(&f.assemblies()[0], "id");
+    let ids = || -> Vec<String> { f.welds().iter().map(|w| text(w, "id")).collect() };
+
+    // The assembly is nested, and a workshop weld joins a loose part of the outer one to it.
+    f.ok("create-assembly", &["--name", "Frame", "--new-id", FRAME]);
+    for part in [&inner, &third] {
+        f.ok(
+            "attach-to-assembly",
+            &["--id", part, "--assembly-id", FRAME],
+        );
+    }
+    f.weld(WELD_C, &main, &third);
+    let (before, listed) = (ids(), f.assemblies());
+    assert_eq!(before.len(), 3);
+
+    // The outer level takes the weld between its own parts; the inner assembly keeps its weld.
+    f.ok("explode-assembly", &["--id", FRAME]);
+    assert_eq!(ids(), [WELD, WELD_B]);
+    f.ok("explode-assembly", &["--id", &inner]);
+    assert_eq!(ids(), [WELD_B]);
+    assert!(f.assemblies().is_empty());
+    // One undo per level brings back the assembly with its welds.
+    f.ok("undo-revision", &[]);
+    assert_eq!(ids(), [WELD, WELD_B]);
+    f.ok("undo-revision", &[]);
+    assert_eq!(ids(), before);
+    assert_eq!(f.assemblies(), listed);
+}
+
+#[test]
+fn dissolving_an_assembly_makes_the_grooved_edges_whole_again() {
+    let joint = Joint::welded(&["--type", "bevel"]);
+    assert!(!strings(&joint.read(), "cut_parts").is_empty());
+    let cuts = || {
+        let read = joint.f.ok("inspect-elements", &[]);
+        let plates = list(&read, "plates");
+        let count = |plate: &Json| {
+            plate
+                .get("cuts")
+                .map_or(0, |cuts| cuts.array().unwrap().len())
+        };
+        plates.iter().map(count).sum::<usize>()
+    };
+    assert!(cuts() > 0);
+    let f = &joint.f;
+    f.ok("create-assembly", &["--name", "Frame", "--new-id", FRAME]);
+    for part in [&joint.base, &joint.rib] {
+        f.ok(
+            "attach-to-assembly",
+            &["--id", part, "--assembly-id", FRAME],
+        );
+    }
+    f.ok("explode-assembly", &["--id", FRAME]);
+    assert!(joint.f.welds().is_empty());
+    assert_eq!(cuts(), 0);
 }
 
 #[test]
@@ -1185,4 +1263,55 @@ fn a_line_through_points_welds_three_sides_of_four() {
     assert_eq!(code, 2);
     assert_eq!(text(&body, "code"), "DEPENDENCY_CONFLICT");
     assert_eq!(weld("arrow", "100,180,10;100,120,10").0, 0);
+}
+
+#[test]
+fn a_welded_pair_turns_and_mirrors_with_its_weld_and_its_assembly() {
+    let f = Fixture::new();
+    let main = f.named_plate(PART_A, "A");
+    let secondary = text(
+        at(
+            &f.ok(
+                "create-plate",
+                &[
+                    "--new-id",
+                    PART_B,
+                    "--width",
+                    "1000",
+                    "--length",
+                    "500",
+                    "--thickness",
+                    "10",
+                    "--translation",
+                    "0,0,10",
+                ],
+            ),
+            &["plate"],
+        ),
+        "element_id",
+    );
+    f.amendment_weld(WELD, &main, &secondary);
+    let (welds, assemblies) = (f.welds(), f.assemblies());
+    let both = format!("{main},{secondary}");
+    for options in [
+        [
+            "--rotate-about",
+            "5000,0,0",
+            "--rotate-axis",
+            "0,0,1",
+            "--rotate-angle",
+            "1.2",
+        ]
+        .as_slice(),
+        &["--mirror-point", "0,-900,0", "--mirror-normal", "0,1,0"],
+    ] {
+        let mut args = vec!["--id", both.as_str()];
+        args.extend_from_slice(options);
+        let done = f.ok("transform-elements", &args);
+        // The parts still touch: the weld finds its line in the new place.
+        let counts = at(&done, &["checks", "counts", "WELD_WITHOUT_CONTACT"]);
+        assert_eq!(at(counts, &["fail"]).float().unwrap(), 0.0);
+        assert_eq!(format!("{:?}", f.welds()), format!("{welds:?}"));
+        assert_eq!(format!("{:?}", f.assemblies()), format!("{assemblies:?}"));
+    }
 }

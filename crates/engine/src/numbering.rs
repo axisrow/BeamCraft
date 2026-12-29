@@ -111,10 +111,12 @@ pub struct AssemblyFact {
     pub name: String,
     /// The assembly it is nested in.
     pub parent: Option<ElementId>,
+    /// Its own numbering series; without one it takes the assembly series of the settings.
+    pub series: Option<Series>,
 }
 
 /// A numbering series: prefix and start number.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Series {
     /// Position prefix. Part prefixes use letters, digits and `_`; an assembly prefix may also
     /// hold `-`.
@@ -217,6 +219,8 @@ impl Status {
 pub struct Group {
     /// What it groups.
     pub kind: GroupKind,
+    /// The prefix of its series.
+    pub prefix: String,
     /// The number within its series.
     pub number: u64,
     /// The proposed position or mark.
@@ -332,7 +336,7 @@ fn same_part(
         })
 }
 
-fn check_series(series: &Series, assembly: bool) -> Result<(), NumberingError> {
+pub(crate) fn check_series(series: &Series, assembly: bool) -> Result<(), NumberingError> {
     let allowed = |c: char| c.is_alphanumeric() || c == '_' || (assembly && c == '-');
     if series.prefix.chars().count() > MAX_PREFIX || !series.prefix.chars().all(allowed) {
         return Err(NumberingError(
@@ -498,6 +502,7 @@ pub fn preview(
         *counter += 1;
         groups.push(Group {
             kind: GroupKind::Part(kind),
+            prefix: series.prefix.clone(),
             number,
             position: format!("{}{}", series.prefix, number),
             status: Status::New,
@@ -516,7 +521,7 @@ pub fn preview(
         .collect();
 
     // Assemblies: signature = sorted references of the groups of every descendant part, plus the
-    // name when compared.
+    // name when compared. Equal assemblies of different series are different groups.
     let parent: BTreeMap<ElementId, Option<ElementId>> =
         assemblies.iter().map(|a| (a.id, a.parent)).collect();
     if parent.len() != assemblies.len() {
@@ -550,9 +555,11 @@ pub fn preview(
     }
     let mut sorted_assemblies: Vec<&AssemblyFact> = assemblies.iter().collect();
     sorted_assemblies.sort_by_key(|a| a.id);
-    let mut assembly_groups: Vec<(ElementId, Vec<ElementId>, String)> = Vec::new();
-    let mut by_signature: BTreeMap<ContentDigest, usize> = BTreeMap::new();
+    let mut assembly_groups: Vec<(&Series, ElementId, Vec<ElementId>, String)> = Vec::new();
+    let mut by_signature: BTreeMap<(&Series, ContentDigest), usize> = BTreeMap::new();
     for assembly in sorted_assemblies {
+        let series = assembly.series.as_ref().unwrap_or(&settings.assembly);
+        check_series(series, true)?;
         let mut references = signatures.remove(&assembly.id).unwrap_or_default();
         references.sort();
         let mut key = references
@@ -566,15 +573,16 @@ pub fn preview(
         // The signature of a large assembly is long; its digest is the key.
         let signature = Sha256::digest(key.as_bytes())
             .map_err(|_| NumberingError("an assembly signature is too long"))?;
-        match by_signature.get(&signature) {
+        match by_signature.get(&(series, signature)) {
             Some(&at) => {
                 if let Some(group) = assembly_groups.get_mut(at) {
-                    group.1.push(assembly.id);
+                    group.2.push(assembly.id);
                 }
             }
             None => {
-                by_signature.insert(signature, assembly_groups.len());
+                by_signature.insert((series, signature), assembly_groups.len());
                 assembly_groups.push((
+                    series,
                     assembly.id,
                     vec![assembly.id],
                     format!("{} parts", references.len()),
@@ -582,16 +590,19 @@ pub fn preview(
             }
         }
     }
-    for (index, (reference, members, description)) in assembly_groups.into_iter().enumerate() {
-        let number = settings
-            .assembly
+    let mut counters: BTreeMap<&Series, u64> = BTreeMap::new();
+    for (series, reference, members, description) in assembly_groups {
+        let counter = counters.entry(series).or_insert(0);
+        let number = series
             .start
-            .checked_add(index as u64)
+            .checked_add(*counter)
             .ok_or(NumberingError("a position number overflows"))?;
+        *counter += 1;
         groups.push(Group {
             kind: GroupKind::Assembly,
+            prefix: series.prefix.clone(),
             number,
-            position: format!("{}-{}", settings.assembly.prefix, number),
+            position: format!("{}-{}", series.prefix, number),
             status: Status::New,
             overlaps_with: None,
             reference,
@@ -931,16 +942,19 @@ mod tests {
                 id: id(101),
                 name: "A".into(),
                 parent: None,
+                series: None,
             },
             AssemblyFact {
                 id: id(102),
                 name: "B".into(),
                 parent: None,
+                series: None,
             },
             AssemblyFact {
                 id: id(103),
                 name: "C".into(),
                 parent: None,
+                series: None,
             },
         ];
         let p = preview(&[a1, a2, b1, b2, c1], &assemblies, &Settings::default()).unwrap();
@@ -954,6 +968,46 @@ mod tests {
     }
 
     #[test]
+    fn an_assembly_is_numbered_in_its_own_series() {
+        let part = |n, assembly| {
+            let mut part = beam(n, "ipe200", 3000.0);
+            part.assembly = Some(id(assembly));
+            part
+        };
+        let assembly = |n, series: Option<(&str, u64)>| AssemblyFact {
+            id: id(n),
+            name: "A".into(),
+            parent: None,
+            series: series.map(|(prefix, start)| Series {
+                prefix: prefix.into(),
+                start,
+            }),
+        };
+        let parts = [part(1, 101), part(2, 102), part(3, 103), part(4, 104)];
+        let marks = |assemblies: &[AssemblyFact]| -> Vec<(String, usize)> {
+            preview(&parts, assemblies, &Settings::default())
+                .unwrap()
+                .groups
+                .iter()
+                .filter(|g| g.kind == GroupKind::Assembly)
+                .map(|g| (g.position.clone(), g.members.len()))
+                .collect()
+        };
+        // Equal assemblies share a mark within a series and never across two.
+        assert_eq!(
+            marks(&[
+                assembly(101, None),
+                assembly(102, Some(("FR", 10))),
+                assembly(103, Some(("FR", 10))),
+                assembly(104, Some(("A", 1))),
+            ]),
+            [("A-1".into(), 2), ("FR-10".into(), 2)]
+        );
+        let wrong = [assembly(101, Some(("F R", 1)))];
+        assert!(preview(&parts, &wrong, &Settings::default()).is_err());
+    }
+
+    #[test]
     fn nested_assemblies_count_their_descendants() {
         let mut part = beam(1, "ipe200", 3000.0);
         part.assembly = Some(id(102));
@@ -962,11 +1016,13 @@ mod tests {
                 id: id(101),
                 name: "outer".into(),
                 parent: None,
+                series: None,
             },
             AssemblyFact {
                 id: id(102),
                 name: "inner".into(),
                 parent: Some(id(101)),
+                series: None,
             },
         ];
         let p = preview(&[part], &assemblies, &Settings::default()).unwrap();
@@ -1201,6 +1257,7 @@ mod tests {
                 id: id(n + 1),
                 name: format!("A{n}"),
                 parent: None,
+                series: None,
             })
             .collect();
         let named = Settings {

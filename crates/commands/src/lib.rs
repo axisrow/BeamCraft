@@ -69,6 +69,7 @@ pub mod source_file;
 pub mod store_schema;
 pub mod task_check;
 pub mod template;
+pub mod transform;
 pub mod view;
 pub mod weld;
 pub mod worker;

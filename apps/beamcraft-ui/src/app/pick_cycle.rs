@@ -10,10 +10,11 @@
 //! - Every cut, fitting, chamfer and hole of a part has a small mark on its face, like the
 //!   centre marks of hole groups. Clicking a mark selects that record. The marks are a view
 //!   setting that can be turned off; they never change the model.
-//! - A selected record shows in the properties panel, where a plane record can be changed
-//!   and any record removed, through the same commands as the CLI.
-//! - A selected plane record also shows an arrow grip along its normal: dragging it moves the
-//!   cut plane, released as one `update-cut`.
+//! - A selected record shows in the properties panel, where it can be removed, through the same
+//!   commands as the CLI.
+//! - A selected plane record is changed in the view: an arrow towards the removed side moves it,
+//!   two arcs turn it about the middle of its face, and the double triangle behind the arrow
+//!   changes the removed side. A drag shows the new plane and its release is one `update-cut`.
 
 use super::App;
 use crate::command;
@@ -37,21 +38,113 @@ const MARK_RADIUS: f32 = 7.0;
 /// Length of a plane cut's arrow grip on screen, in points.
 const ARROW: f32 = 42.0;
 
-/// A drag of the selected plane cut's arrow grip: where it began, the screen movement of one
-/// millimetre along the cut normal, and the distance the drag names now.
+/// Radius of the arcs that turn a plane cut on screen, in points.
+const ARC: f32 = 58.0;
+/// Distance of the side switch behind the mark, in points.
+const SWITCH: f32 = 24.0;
+/// Pointer distance that hits a turning handle or the side switch, in points.
+const HANDLE: f32 = 9.0;
+/// Where the handle of an arc sits, in degrees from the arrow.
+const REST: f64 = 45.0;
+
+/// What a drag of the selected plane cut does, and how far it is now.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct CutDrag {
-    from: egui::Pos2,
-    per_mm: egui::Vec2,
-    distance_mm: f64,
+pub(crate) enum CutDrag {
+    /// Moves it along the arrow, from a screen point.
+    Move { from: egui::Pos2, distance_mm: f64 },
+    /// Turns it about one of its two axes; `at` is where the pointer is on the arc, in degrees.
+    Turn { axis: usize, at: f64, degrees: f64 },
 }
 
-/// Where the selected plane record's arrow grip sits: the mark, the screen direction of one
-/// millimetre along the world normal, and the record.
+/// A plane cut in the world: a point of its face, the unit normal towards the removed side and
+/// the two directions in the plane it turns about.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct CutFrame {
+    centre: [f64; 3],
+    normal: [f64; 3],
+    axes: [[f64; 3]; 2],
+}
+
+/// The handles of the selected plane record on screen.
 struct CutGrip {
+    frame: CutFrame,
     at: egui::Pos2,
-    per_mm: egui::Vec2,
+    /// The screen movement of one millimetre along the arrow, `None` when it points along the
+    /// view.
+    per_mm: Option<egui::Vec2>,
+    /// Radius of the arcs in the model.
+    radius_mm: f64,
+    /// Orientation of the part.
+    rotation: [f64; 4],
     record: Fabrication,
+}
+
+fn cross([ax, ay, az]: [f64; 3], [bx, by, bz]: [f64; 3]) -> [f64; 3] {
+    [ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx]
+}
+
+fn unit(v: [f64; 3]) -> Option<[f64; 3]> {
+    let length = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+    (length.is_finite() && length > 1e-12).then(|| v.map(|x| x / length))
+}
+
+fn moved([x, y, z]: [f64; 3], [dx, dy, dz]: [f64; 3], by: f64) -> [f64; 3] {
+    [x + dx * by, y + dy * by, z + dz * by]
+}
+
+impl CutFrame {
+    /// The frame of a plane in a part with this orientation. It turns about the direction in the
+    /// plane nearest to an axis of the part, which for a chamfer is its edge, and across it.
+    fn new(centre: [f64; 3], normal: [f64; 3], rotation: [f64; 4]) -> Option<Self> {
+        use beamcraft_engine::solid::rotate_vector;
+        let normal = unit(normal)?;
+        let dot = |a: [f64; 3]| a.iter().zip(normal).map(|(a, n)| a * n).sum::<f64>();
+        let axis = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+            .map(|axis| rotate_vector(axis, rotation))
+            .into_iter()
+            .min_by(|a, b| dot(*a).abs().total_cmp(&dot(*b).abs()))?;
+        let first = unit(moved(axis, normal, -dot(axis)))?;
+        Some(Self {
+            centre,
+            normal,
+            axes: [first, cross(normal, first)],
+        })
+    }
+
+    /// The direction `degrees` away from the normal, turning about one of the axes.
+    fn turned(&self, axis: usize, degrees: f64) -> [f64; 3] {
+        let axis = self.axes.get(axis).copied().unwrap_or_default();
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        moved(self.normal.map(|x| x * cos), cross(axis, self.normal), sin)
+    }
+
+    /// The frame a drag makes of this one.
+    fn dragged(&self, drag: CutDrag) -> Self {
+        match drag {
+            CutDrag::Move { distance_mm, .. } => Self {
+                centre: moved(self.centre, self.normal, distance_mm),
+                ..*self
+            },
+            CutDrag::Turn { axis, degrees, .. } => {
+                let normal = self.turned(axis, degrees);
+                let mut axes = self.axes;
+                if let Some(other) = axes.get_mut(1 - axis.min(1)) {
+                    let kept = self.axes.get(axis).copied().unwrap_or_default();
+                    // The first axis, the second and the normal stay right-handed.
+                    *other = if axis == 0 {
+                        cross(normal, kept)
+                    } else {
+                        cross(kept, normal)
+                    };
+                }
+                Self {
+                    normal,
+                    axes,
+                    ..*self
+                }
+            }
+        }
+    }
 }
 
 /// The candidates under a resting pointer and the one Tab offers now.
@@ -71,27 +164,13 @@ pub(crate) struct RecordMarks {
     marks: Vec<(ElementId, RecordKind, u16, [f64; 3])>,
 }
 
-/// The record panel's edit fields for a selected plane record (part-local values).
+/// The record panel's edit fields for a selected record.
+#[derive(Default)]
 pub(crate) struct RecordForm {
     /// The record the fields were loaded from: (part, kind, ordinal).
     of: Option<(ElementId, RecordKind, u16)>,
-    point: [String; 3],
-    normal: [String; 3],
-    keep_positive: bool,
     /// The fields of a chamfer along an edge.
     edge: super::fit_panel::EdgeForm,
-}
-
-impl Default for RecordForm {
-    fn default() -> Self {
-        Self {
-            of: None,
-            point: Default::default(),
-            normal: Default::default(),
-            keep_positive: true,
-            edge: Default::default(),
-        }
-    }
 }
 
 /// The plain name of a record kind for the window.
@@ -105,10 +184,6 @@ fn record_label(kind: &str) -> &'static str {
         "groove" => "Weld groove",
         _ => "Cut",
     }
-}
-
-fn number(text: &str) -> Option<f64> {
-    text.trim().parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
 impl App {
@@ -133,6 +208,37 @@ impl App {
             })
             .collect();
         self.record_marks = RecordMarks { from: key, marks };
+        self.select_new_chamfer();
+    }
+
+    /// How many plane cuts the shown model has on a part.
+    pub(super) fn cuts_of(&self, part: ElementId) -> usize {
+        let on_part = |(p, kind, ..): &&(ElementId, RecordKind, u16, [f64; 3])| {
+            *p == part && *kind == RecordKind::Plane
+        };
+        self.record_marks.marks.iter().filter(on_part).count()
+    }
+
+    /// Selects the end chamfer just made, so that its handles are at hand.
+    fn select_new_chamfer(&mut self) {
+        let Some((part, had)) = self.fit.chamfered else {
+            return;
+        };
+        if self.cuts_of(part) <= had {
+            return;
+        }
+        self.fit.chamfered = None;
+        let last = self
+            .record_marks
+            .marks
+            .iter()
+            .filter(|(p, kind, ..)| *p == part && *kind == RecordKind::Plane)
+            .map(|(.., ordinal, _)| *ordinal)
+            .max();
+        self.set_bench(super::workbench::Bench::Select);
+        self.editor.select_id(part.to_string());
+        self.refresh_selection();
+        self.picked_record = last.map(|ordinal| (part, RecordKind::Plane, ordinal));
     }
 
     /// Whether a record is the one selected now.
@@ -219,48 +325,79 @@ impl App {
         best.map(|(_, record)| record)
     }
 
-    /// The arrow grip of the selected plane record, `None` when no plane record is selected,
-    /// its mark is off screen or its normal points along the view.
+    /// The handles of the selected plane record, `None` when no plane record is selected or its
+    /// mark is off screen.
     fn cut_grip(&self, rect: egui::Rect, view: &crate::camera::View) -> Option<CutGrip> {
         if !self.show_cuts {
             return None;
         }
         let (part, kind, ordinal) = self.picked_record?;
         let record = self.picked_fabrication()?;
-        let (_, normal, _) = record.plane?;
-        let at = self
+        let (_, normal, keep_positive) = record.plane?;
+        let centre = self
             .record_marks
             .marks
             .iter()
             .find(|(p, k, o, _)| *p == part && *k == kind && *o == ordinal)
             .map(|m| m.3)?;
         let rotation = self
-            .props
-            .details()
-            .and_then(|d| d.orientation_xyzw)
-            .unwrap_or([0.0, 0.0, 0.0, 1.0]);
+            .loaded
+            .as_ref()?
+            .snapshot
+            .element(&part)?
+            .orientation_xyzw;
         let world = beamcraft_engine::solid::rotate_vector(normal, rotation);
-        let length = (world[0] * world[0] + world[1] * world[1] + world[2] * world[2]).sqrt();
-        if !(length.is_finite() && length > 0.0) {
-            return None;
-        }
+        let removed = if keep_positive {
+            world.map(|x| -x)
+        } else {
+            world
+        };
+        let frame = CutFrame::new(centre, removed, rotation)?;
         let origin = self.view_origin();
-        let start = crate::grid::project(at, rect, view, origin)?;
+        let at = crate::grid::project(centre, rect, view, origin)?;
         let probe = 100.0;
-        let ahead = std::array::from_fn(|i| {
-            at.get(i).copied().unwrap_or(0.0)
-                + world.get(i).copied().unwrap_or(0.0) / length * probe
-        });
-        let end = crate::grid::project(ahead, rect, view, origin)?;
-        let per_mm = (end - start) / probe as f32;
-        (per_mm.length() > 1e-4).then_some(CutGrip {
-            at: start,
-            per_mm,
+        let step = |direction| {
+            crate::grid::project(moved(centre, direction, probe), rect, view, origin)
+                .map(|end| (end - at) / probe as f32)
+        };
+        let scale = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+            .into_iter()
+            .filter_map(step)
+            .map(|v| v.length())
+            .fold(0.0_f32, f32::max);
+        (scale > 1e-4).then(|| CutGrip {
+            frame,
+            at,
+            per_mm: step(frame.normal).filter(|v| v.length() > 0.05 * scale),
+            radius_mm: f64::from(ARC / scale),
+            rotation,
             record,
         })
     }
 
-    /// Draws the selected plane record's arrow grip, and the moved plane during a drag.
+    /// A point of an arc on screen.
+    fn arc_point(
+        &self,
+        grip: &CutGrip,
+        frame: &CutFrame,
+        axis: usize,
+        degrees: f64,
+        rect: egui::Rect,
+        view: &crate::camera::View,
+    ) -> Option<egui::Pos2> {
+        let at = moved(frame.centre, frame.turned(axis, degrees), grip.radius_mm);
+        crate::grid::project(at, rect, view, self.view_origin())
+    }
+
+    /// Where the side switch is on screen: behind the arrow.
+    fn side_switch(grip: &CutGrip) -> egui::Pos2 {
+        let back = grip
+            .per_mm
+            .map_or(egui::vec2(0.0, 1.0), |v| -v.normalized());
+        grip.at + back * SWITCH
+    }
+
+    /// Draws the handles of the selected plane record, and the new plane during a drag.
     pub(super) fn paint_cut_grip(
         &self,
         painter: &egui::Painter,
@@ -271,109 +408,270 @@ impl App {
         let Some(grip) = self.cut_grip(rect, view) else {
             return;
         };
-        let direction = grip.per_mm.normalized();
+        let origin = self.view_origin();
         let colour = palette.link;
         let stroke = egui::Stroke::new(2.0, colour);
-        let offset = self
+        let frame = self
             .cut_drag
-            .map_or(egui::Vec2::ZERO, |d| grip.per_mm * d.distance_mm as f32);
-        let base = grip.at + offset;
-        let tip = base + direction * ARROW;
-        painter.line_segment([base, tip], stroke);
-        let side = egui::vec2(-direction.y, direction.x) * 5.0;
-        painter.add(egui::Shape::convex_polygon(
-            vec![tip + direction * 8.0, tip + side, tip - side],
-            colour,
-            egui::Stroke::NONE,
-        ));
-        if let Some(drag) = self.cut_drag {
-            painter.add(egui::Shape::dashed_line(&[grip.at, base], stroke, 4.0, 3.0));
-            painter.text(
-                tip + egui::vec2(10.0, -10.0),
-                egui::Align2::LEFT_BOTTOM,
-                format!("{:+.1} mm", drag.distance_mm),
-                egui::FontId::proportional(11.5),
-                colour,
-            );
+            .map_or(grip.frame, |drag| grip.frame.dragged(drag));
+        let project = |p| crate::grid::project(p, rect, view, origin);
+        let Some(base) = project(frame.centre) else {
+            return;
+        };
+        if self.cut_drag.is_some() {
+            let red = egui::Color32::from_rgb(230, 70, 70);
+            let [u, v] = frame.axes;
+            let size = grip.radius_mm * 1.6;
+            let corners: Option<Vec<_>> = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
+                .into_iter()
+                .map(|(a, b)| project(moved(moved(frame.centre, u, a * size), v, b * size)))
+                .collect();
+            if let Some(corners) = corners {
+                painter.add(egui::Shape::convex_polygon(
+                    corners,
+                    egui::Color32::from_rgba_unmultiplied(230, 70, 70, 50),
+                    egui::Stroke::new(1.5, red),
+                ));
+            }
         }
+        for axis in [0, 1] {
+            let arc: Option<Vec<_>> = (4..=14)
+                .map(|step| self.arc_point(&grip, &frame, axis, f64::from(step) * 5.0, rect, view))
+                .collect();
+            if let Some(arc) = arc {
+                painter.add(egui::Shape::line(arc, stroke));
+            }
+            if let Some(handle) = self.arc_point(&grip, &frame, axis, REST, rect, view) {
+                painter.circle(handle, 5.0, egui::Color32::WHITE, stroke);
+            }
+        }
+        let ahead = project(moved(frame.centre, frame.normal, grip.radius_mm));
+        if let Some(direction) = ahead
+            .map(|ahead| ahead - base)
+            .filter(|v| v.length() > 0.05 * ARC)
+            .map(egui::Vec2::normalized)
+        {
+            let tip = base + direction * ARROW;
+            let side = egui::vec2(-direction.y, direction.x);
+            let head = |at: egui::Pos2, length: f32, width: f32| {
+                egui::Shape::convex_polygon(
+                    vec![
+                        at + direction * length,
+                        at + side * width,
+                        at - side * width,
+                    ],
+                    colour,
+                    egui::Stroke::NONE,
+                )
+            };
+            painter.line_segment([base, tip], stroke);
+            painter.add(head(tip, 8.0, 5.0));
+        }
+        if self.cut_drag.is_none() {
+            // Two triangles back to back: the side switch.
+            let at = Self::side_switch(&grip);
+            let direction = grip
+                .per_mm
+                .map_or(egui::vec2(0.0, -1.0), egui::Vec2::normalized);
+            let side = egui::vec2(-direction.y, direction.x) * 5.0;
+            painter.circle(at, HANDLE, palette.head, egui::Stroke::new(1.0, colour));
+            for way in [1.0, -1.0] {
+                let foot = at + direction * way;
+                painter.add(egui::Shape::convex_polygon(
+                    vec![foot + direction * 5.0 * way, foot + side, foot - side],
+                    colour,
+                    egui::Stroke::NONE,
+                ));
+            }
+        }
+        let label = match self.cut_drag {
+            Some(CutDrag::Move { distance_mm, .. }) => format!("{distance_mm:+.1} mm"),
+            Some(CutDrag::Turn { degrees, .. }) => format!("{degrees:+.0}°"),
+            None => return,
+        };
+        painter.text(
+            base + egui::vec2(14.0, -14.0),
+            egui::Align2::LEFT_BOTTOM,
+            label,
+            egui::FontId::proportional(12.5),
+            palette.text,
+        );
     }
 
-    /// Takes the pointer for the selected plane record's arrow grip: a drag from the arrow
-    /// moves the cut along its normal and the release saves it. `true` while the grip holds
-    /// the pointer.
+    /// Takes the pointer for the handles of the selected plane record: a drag moves or turns the
+    /// cut and the release saves it, a click on the side switch changes the removed side. `true`
+    /// while a handle holds the pointer.
     pub(super) fn cut_grip_input(
         &mut self,
         ui: &egui::Ui,
         response: &egui::Response,
         view: &crate::camera::View,
     ) -> bool {
-        let Some(grip) = self.cut_grip(response.rect, view) else {
+        let rect = response.rect;
+        let Some(grip) = self.cut_grip(rect, view) else {
             self.cut_drag = None;
             return false;
         };
-        let pointer = ui.input(|i| i.pointer.interact_pos());
-        if response.drag_started_by(egui::PointerButton::Primary)
-            && let Some(pos) = ui.input(|i| i.pointer.press_origin())
+        let (pointer, pressed, fine) = ui.input(|i| {
+            (
+                i.pointer.interact_pos(),
+                i.pointer.press_origin(),
+                i.modifiers.shift,
+            )
+        });
+        if response.clicked_by(egui::PointerButton::Primary)
+            && pointer.is_some_and(|p| p.distance(Self::side_switch(&grip)) <= HANDLE)
         {
-            let direction = grip.per_mm.normalized();
-            let (base, tip) = (grip.at, grip.at + direction * (ARROW + 8.0));
-            let along = (pos - base).dot(direction);
-            let across = (pos - base)
-                .dot(egui::vec2(-direction.y, direction.x))
-                .abs();
-            if (0.0..=ARROW + 12.0).contains(&along) && across <= 7.0 || pos.distance(tip) <= 9.0 {
-                self.cut_drag = Some(CutDrag {
-                    from: pos,
-                    per_mm: grip.per_mm,
-                    distance_mm: 0.0,
-                });
-            }
+            self.flip_picked_cut(&grip.record);
+            return true;
+        }
+        if response.drag_started_by(egui::PointerButton::Primary)
+            && let Some(pos) = pressed
+        {
+            self.cut_drag = self.cut_drag_from(&grip, pos, rect, view);
         }
         let Some(mut drag) = self.cut_drag else {
             return false;
         };
         if let Some(pos) = pointer {
-            let moved = pos - drag.from;
-            let distance = f64::from(moved.dot(drag.per_mm) / drag.per_mm.length_sq());
-            // Whole millimetres, or tenths with Shift.
-            let step = if ui.input(|i| i.modifiers.shift) {
-                0.1
-            } else {
-                1.0
-            };
-            drag.distance_mm = (distance / step).round() * step;
+            match &mut drag {
+                CutDrag::Move { from, distance_mm } => {
+                    if let Some(per_mm) = grip.per_mm {
+                        let distance = f64::from((pos - *from).dot(per_mm) / per_mm.length_sq());
+                        // Whole millimetres, or tenths with Shift.
+                        let step = if fine { 0.1 } else { 1.0 };
+                        *distance_mm = (distance / step).round() * step;
+                    }
+                }
+                CutDrag::Turn { axis, at, degrees } => {
+                    // The nearest point of the circle, not far from the last one: on a circle
+                    // seen from its edge two points lie under one another.
+                    let nearest = (-40..=40)
+                        .filter_map(|step| {
+                            let angle = *at + f64::from(step);
+                            let on_arc =
+                                self.arc_point(&grip, &grip.frame, *axis, angle, rect, view)?;
+                            Some((on_arc.distance(pos), angle))
+                        })
+                        .min_by(|a, b| a.0.total_cmp(&b.0));
+                    if let Some((_, angle)) = nearest {
+                        *at = angle;
+                    }
+                    // Steps of five degrees, or single ones with Shift.
+                    let step = if fine { 1.0 } else { 5.0 };
+                    *degrees = ((*at - REST) / step).round() * step;
+                }
+            }
             self.cut_drag = Some(drag);
         }
         if response.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
             self.cut_drag = None;
-            if drag.distance_mm.abs() >= 0.05 {
-                self.move_picked_cut(&grip.record, drag.distance_mm);
+            let changed = match drag {
+                CutDrag::Move { distance_mm, .. } => distance_mm.abs() >= 0.05,
+                CutDrag::Turn { degrees, .. } => degrees.abs() >= 0.5,
+            };
+            if changed {
+                self.drag_picked_cut(&grip, drag);
             }
         }
         true
     }
 
-    /// Moves a plane record along its own normal by `distance_mm`, as one `update-cut`.
-    fn move_picked_cut(&mut self, record: &Fabrication, distance_mm: f64) {
-        let Some((point, normal, keep_positive)) = record.plane else {
+    /// The drag a press at `pos` starts: the nearest turning handle, or the arrow.
+    fn cut_drag_from(
+        &self,
+        grip: &CutGrip,
+        pos: egui::Pos2,
+        rect: egui::Rect,
+        view: &crate::camera::View,
+    ) -> Option<CutDrag> {
+        let handle = [0, 1]
+            .into_iter()
+            .filter_map(|axis| {
+                let at = self.arc_point(grip, &grip.frame, axis, REST, rect, view)?;
+                Some((at.distance(pos), axis))
+            })
+            .filter(|(distance, _)| *distance <= HANDLE)
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        if let Some((_, axis)) = handle {
+            return Some(CutDrag::Turn {
+                axis,
+                at: REST,
+                degrees: 0.0,
+            });
+        }
+        let direction = grip.per_mm?.normalized();
+        let along = (pos - grip.at).dot(direction);
+        let across = (pos - grip.at).dot(egui::vec2(-direction.y, direction.x));
+        ((0.0..=ARROW + 12.0).contains(&along) && across.abs() <= 7.0).then_some(CutDrag::Move {
+            from: pos,
+            distance_mm: 0.0,
+        })
+    }
+
+    /// Saves a finished drag of a plane record as one `update-cut`.
+    fn drag_picked_cut(&mut self, grip: &CutGrip, drag: CutDrag) {
+        let Some((point, normal, keep_positive)) = grip.record.plane else {
             return;
         };
-        let length = (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]).sqrt();
-        if !(length.is_finite() && length > 0.0) {
+        let [x, y, z, w] = grip.rotation;
+        let local = |v| beamcraft_engine::solid::rotate_vector(v, [-x, -y, -z, w]);
+        let frame = grip.frame.dragged(drag);
+        let (point_mm, normal) = match drag {
+            CutDrag::Move { distance_mm, .. } => {
+                (moved(point, local(frame.normal), distance_mm), normal)
+            }
+            CutDrag::Turn { .. } => {
+                let Some(placement) = self
+                    .picked_record
+                    .and_then(|(part, ..)| self.loaded.as_ref()?.snapshot.element(&part))
+                    .map(|element| element.placement_mm)
+                else {
+                    return;
+                };
+                let removed = local(frame.normal);
+                (
+                    local(moved(frame.centre, placement, -1.0)),
+                    if keep_positive {
+                        removed.map(|x| -x)
+                    } else {
+                        removed
+                    },
+                )
+            }
+        };
+        let done = match drag {
+            CutDrag::Move { .. } => "Cut moved.",
+            CutDrag::Turn { .. } => "Cut turned.",
+        };
+        self.change_picked_cut(&grip.record, point_mm, normal, keep_positive, done);
+    }
+
+    /// Removes the other side of a plane record instead.
+    fn flip_picked_cut(&mut self, record: &Fabrication) {
+        if let Some((point, normal, keep_positive)) = record.plane {
+            self.change_picked_cut(record, point, normal, !keep_positive, "Cut side changed.");
+        }
+    }
+
+    fn change_picked_cut(
+        &mut self,
+        record: &Fabrication,
+        point_mm: [f64; 3],
+        normal: [f64; 3],
+        keep_positive: bool,
+        done: &'static str,
+    ) {
+        if self.fit.busy() || self.other_command_running() {
             return;
         }
-        if let Some((part, kind, ordinal)) = self.picked_record {
-            self.record_form.of = Some((part, kind, ordinal));
-        }
+        self.record_form.of = self.picked_record;
         let edit = OpId::parse(&record.operation_id)
             .map_err(|error| error.to_string())
             .map(|operation_id| FabricationEdit::UpdateCut {
                 operation_id,
                 plane: CuttingPlane {
-                    point_mm: std::array::from_fn(|i| {
-                        point.get(i).copied().unwrap_or(0.0)
-                            + normal.get(i).copied().unwrap_or(0.0) / length * distance_mm
-                    }),
+                    point_mm,
                     normal,
                     keep: if keep_positive {
                         KeepSide::Positive
@@ -382,7 +680,15 @@ impl App {
                     },
                 },
             });
-        self.run_record_edit(edit, "Cut moved.");
+        self.run_record_edit(edit, done);
+    }
+
+    /// What the handles of the selected cut do, for the status bar.
+    pub(super) fn cut_grip_prompt(&self) -> Option<&'static str> {
+        self.picked_fabrication()?.plane.map(|_| {
+            "Drag the arrow to change the depth, an arc to change the angle. The double triangle \
+             changes the side."
+        })
     }
 
     /// Whether a click of the armed tool takes a part, so Tab offers the parts under the pointer.
@@ -698,11 +1004,6 @@ impl App {
                 of: Some(key),
                 ..RecordForm::default()
             };
-            if let Some((point, normal, keep_positive)) = record.plane {
-                self.record_form.point = point.map(|v| format!("{v:.1}"));
-                self.record_form.normal = normal.map(|v| format!("{v:.4}"));
-                self.record_form.keep_positive = keep_positive;
-            }
             if let Some(chamfer) = &record.chamfer {
                 self.record_form.edge = chamfer.into();
             }
@@ -711,30 +1012,6 @@ impl App {
         let title = record_label(&record.kind);
         let mut weld = None;
         kit::section(ui, "record", title, true, |ui| {
-            kit::prop_info(ui, "Record", Some(&record.operation_id), "");
-            if record.plane.is_some() {
-                ui.label(
-                    egui::RichText::new("Plane in the part's own coordinates")
-                        .size(11.0)
-                        .color(crate::theme::Palette::current(ui).muted),
-                );
-                for (label, value) in ["Point X, mm", "Point Y, mm", "Point Z, mm"]
-                    .into_iter()
-                    .zip(&mut self.record_form.point)
-                {
-                    super::field(ui, label, value);
-                }
-                for (label, value) in ["Normal X", "Normal Y", "Normal Z"]
-                    .into_iter()
-                    .zip(&mut self.record_form.normal)
-                {
-                    super::field(ui, label, value);
-                }
-                kit::prop_row(ui, "Keep side", |ui| {
-                    ui.radio_value(&mut self.record_form.keep_positive, true, "Positive");
-                    ui.radio_value(&mut self.record_form.keep_positive, false, "Negative");
-                });
-            }
             if record.chamfer.is_some() {
                 self.record_form.edge.rows(ui);
             }
@@ -750,7 +1027,13 @@ impl App {
                 return;
             }
             kit::prop_row(ui, "", |ui| {
-                if (record.plane.is_some() || record.chamfer.is_some())
+                if record.plane.is_some()
+                    && crate::theme::button(ui, crate::theme::Kind::Secondary, "Flip side", !busy)
+                        .clicked()
+                {
+                    self.flip_picked_cut(&record);
+                }
+                if record.chamfer.is_some()
                     && crate::theme::button(ui, crate::theme::Kind::Primary, "Apply", !busy)
                         .clicked()
                 {
@@ -771,44 +1054,21 @@ impl App {
     }
 
     fn update_picked_record(&mut self, record: &Fabrication) {
-        let form = &self.record_form;
-        if let Some(chamfer) = &record.chamfer {
-            let edit = form
-                .edge
-                .read(chamfer.points_mm, chamfer.first_face)
-                .and_then(|chamfer| {
-                    Ok(FabricationEdit::UpdateChamfer {
-                        operation_id: OpId::parse(&record.operation_id)
-                            .map_err(|error| error.to_string())?,
-                        chamfer,
-                    })
-                });
-            self.run_record_edit(edit, "Chamfer changed.");
+        let Some(chamfer) = &record.chamfer else {
             return;
-        }
-        let read = |values: &[String; 3], label: &str| -> Result<[f64; 3], String> {
-            let mut out = [0.0; 3];
-            for (slot, text) in out.iter_mut().zip(values) {
-                *slot = number(text).ok_or_else(|| format!("{label}: enter a number."))?;
-            }
-            Ok(out)
         };
-        let edit = (|| {
-            Ok(FabricationEdit::UpdateCut {
-                operation_id: OpId::parse(&record.operation_id)
-                    .map_err(|error| error.to_string())?,
-                plane: CuttingPlane {
-                    point_mm: read(&form.point, "Point")?,
-                    normal: read(&form.normal, "Normal")?,
-                    keep: if form.keep_positive {
-                        KeepSide::Positive
-                    } else {
-                        KeepSide::Negative
-                    },
-                },
-            })
-        })();
-        self.run_record_edit(edit, "Cut changed.");
+        let edit = self
+            .record_form
+            .edge
+            .read(chamfer.points_mm, chamfer.first_face)
+            .and_then(|chamfer| {
+                Ok(FabricationEdit::UpdateChamfer {
+                    operation_id: OpId::parse(&record.operation_id)
+                        .map_err(|error| error.to_string())?,
+                    chamfer,
+                })
+            });
+        self.run_record_edit(edit, "Chamfer changed.");
     }
 
     fn remove_picked_record(&mut self, record: &Fabrication) {
@@ -866,6 +1126,149 @@ impl App {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cut_turns_about_its_edge_and_moves_towards_the_removed_side() {
+        let near = |a: [f64; 3], b: [f64; 3]| {
+            assert!(
+                a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-9),
+                "{a:?} {b:?}"
+            );
+        };
+        // A chamfer of the edge along Y at 45 degrees.
+        let half = std::f64::consts::FRAC_1_SQRT_2;
+        let frame =
+            CutFrame::new([100.0, 0.0, 10.0], [2.0, 0.0, 2.0], [0.0, 0.0, 0.0, 1.0]).unwrap();
+        near(frame.normal, [half, 0.0, half]);
+        near(frame.axes[0], [0.0, 1.0, 0.0]);
+        let turn = |axis, degrees| CutDrag::Turn {
+            axis,
+            at: 0.0,
+            degrees,
+        };
+        let turned = frame.dragged(turn(0, 45.0));
+        near(turned.normal, [1.0, 0.0, 0.0]);
+        near(turned.centre, frame.centre);
+        for axis in [0, 1] {
+            let made = frame.dragged(turn(axis, 30.0));
+            near(made.axes[axis], frame.axes[axis]);
+            near(cross(made.axes[0], made.axes[1]), made.normal);
+            near(made.dragged(turn(axis, -30.0)).normal, frame.normal);
+        }
+        let moved = frame.dragged(CutDrag::Move {
+            from: egui::Pos2::ZERO,
+            distance_mm: 10.0,
+        });
+        near(moved.centre, [100.0 + 10.0 * half, 0.0, 10.0 + 10.0 * half]);
+        assert!(CutFrame::new([0.0; 3], [0.0; 3], [0.0, 0.0, 0.0, 1.0]).is_none());
+    }
+
+    #[test]
+    fn an_end_chamfer_is_selected_and_its_handles_change_it() {
+        use super::super::fit_panel::Detail;
+        use std::time::{Duration, Instant};
+        let mut app = super::super::tests::headless().expect("a graphics adapter is required");
+        let store = app.source.config_dir.as_ref().unwrap().join("chamfer");
+        std::fs::create_dir(&store).unwrap();
+        app.source.store = store.clone();
+        let output = std::process::Command::new(super::super::tests::workspace_cli())
+            .args(["create-plate", "--width", "500", "--length", "500"])
+            .args(["--thickness", "10", "--translation", "1000,0,0", "--store"])
+            .arg(&store)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        fn wait(app: &mut App, what: &str, done: impl Fn(&App) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !done(app) {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out: {what}: {:?} {:?}",
+                    app.fit.note,
+                    app.props_note
+                );
+                app.poll_fit();
+                app.poll_select();
+                app.poll_reload();
+                app.refresh_record_marks();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        app.reload();
+        wait(&mut app, "the model", |app| app.loaded.is_some());
+        app.open_detail(Detail::ChamferEnd);
+        // From above, near the edge at the far end of X.
+        app.fit_click(Ray {
+            origin: [1480.0, 200.0, 1000.0],
+            direction: [0.0, 0.0, -1.0],
+        });
+        wait(&mut app, "the chamfer", |app| {
+            app.picked_fabrication().is_some_and(|r| r.plane.is_some())
+        });
+        assert!(app.bench == super::super::workbench::Bench::Select);
+        assert!(app.cut_grip_prompt().is_some());
+        let removed = |app: &App| {
+            let (point, normal, keep) = app.picked_fabrication().unwrap().plane.unwrap();
+            (point, normal.map(|x| if keep { -x } else { x }))
+        };
+        let half = std::f64::consts::FRAC_1_SQRT_2;
+        let near = |a: [f64; 3], b: [f64; 3]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-6);
+        let (_, normal) = removed(&app);
+        assert!(near(normal, [half, 0.0, half]), "{normal:?}");
+        let grip = |app: &App| {
+            let record = app.picked_fabrication().unwrap();
+            let (part, ..) = app.picked_record.unwrap();
+            let centre = app.record_marks.marks[0].3;
+            assert_eq!(app.cuts_of(part), 1);
+            CutGrip {
+                frame: CutFrame::new(centre, removed(app).1, [0.0, 0.0, 0.0, 1.0]).unwrap(),
+                at: egui::Pos2::ZERO,
+                per_mm: None,
+                radius_mm: 1.0,
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                record,
+            }
+        };
+        // Turned about the edge until it stands upright, through the middle of its face.
+        let turned = grip(&app);
+        let centre = turned.frame.centre;
+        app.drag_picked_cut(
+            &turned,
+            CutDrag::Turn {
+                axis: 0,
+                at: REST,
+                degrees: 45.0,
+            },
+        );
+        wait(&mut app, "the turned cut", |app| {
+            !app.fit.busy()
+                && app.picked_fabrication().is_some()
+                && near(removed(app).1, [1.0, 0.0, 0.0])
+        });
+        assert!((removed(&app).0[0] - (centre[0] - 1000.0)).abs() < 1e-6);
+        // Moved 30 mm into the plate.
+        let before = removed(&app).0;
+        app.drag_picked_cut(
+            &grip(&app),
+            CutDrag::Move {
+                from: egui::Pos2::ZERO,
+                distance_mm: -30.0,
+            },
+        );
+        wait(&mut app, "the moved cut", |app| {
+            !app.fit.busy()
+                && app.picked_fabrication().is_some()
+                && (removed(app).0[0] - (before[0] - 30.0)).abs() < 1e-6
+        });
+        // The other side goes instead.
+        let record = app.picked_fabrication().unwrap();
+        app.flip_picked_cut(&record);
+        wait(&mut app, "the other side", |app| {
+            !app.fit.busy()
+                && app.picked_fabrication().is_some()
+                && near(removed(app).1, [-1.0, 0.0, 0.0])
+        });
+    }
 
     #[test]
     fn a_click_takes_what_tab_offered_only_where_it_was_offered() {

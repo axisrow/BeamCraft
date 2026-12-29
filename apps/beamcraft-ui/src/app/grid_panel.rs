@@ -6,7 +6,7 @@
 use super::{App, workbench::Bench};
 use crate::command;
 use crate::grid::{DrawAction, FamilyForm, GridForm, GridProperties, GridScene};
-use crate::theme::{self, Palette};
+use crate::theme;
 use crate::tools::ToolError;
 use beamcraft_commands::worker::EditGrid;
 use beamcraft_model::grid_edit::GridFamilyId;
@@ -596,7 +596,11 @@ impl App {
                     if editing { "Grid" } else { "New grid" },
                 );
                 if self.grid_edit.as_ref().is_some_and(|edit| edit.stale) {
-                    ui.colored_label(Palette::current(ui).error, "This grid changed while you were editing. Select it again before applying changes.");
+                    self.panel_problem = Some(
+                        "This grid changed while you were editing. Select it again before applying \
+                         changes."
+                            .into(),
+                    );
                 }
                 // The kind is chosen once, when the grid is made: a regular grid (positions by
                 // spacing) and a drawn grid (lines one by one) never convert into each other, so an

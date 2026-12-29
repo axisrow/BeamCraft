@@ -86,6 +86,9 @@ pub(super) fn input_bounds(input: &Prepare, b: Budgets) -> Result<(), Diagnostic
                 preflight::charge(&mut bytes, size, 1024 * 1024)?;
             }
             Change::Mark { mark: m, .. } => mark(m)?,
+            Change::AssemblySeries { prefix, start, .. } => {
+                series_values(prefix, i64::from(*start))?;
+            }
             Change::AttachReference(r) if r.name.len() > 256 => {
                 return Err(limit().with_rule("DV-BASE-003"));
             }
@@ -724,6 +727,7 @@ pub(super) fn snapshot(
     disciplines::validate_connections(prims)?;
     level_links(prims)?;
     marks(prims)?;
+    assembly_series(prims)?;
     for p in prims
         .iter()
         .filter(|p| p.type_name.as_deref() == Some("Mesh") && p.sources.iter().all(|s| s.owned))
@@ -847,16 +851,21 @@ pub fn supported_kind(p: &Prim) -> Option<&str> {
 
 /// The values of an A09 mark: a series of at most 16 letters, digits, `_` and `-`, a number in
 /// `0..=i32::MAX` and a non-empty printable-UTF8 approval record of at most 512 bytes.
-fn mark_values(series: &str, number: i64, basis: &str) -> Result<(), Diagnostic> {
-    if series.chars().count() > MARK_MAX_SERIES
-        || !series
+fn series_values(prefix: &str, number: i64) -> Result<(), Diagnostic> {
+    if prefix.chars().count() > MARK_MAX_SERIES
+        || !prefix
             .chars()
             .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
         || !(0..=i64::from(i32::MAX)).contains(&number)
-        || basis.is_empty()
-        || basis.len() > MARK_MAX_BASIS
-        || basis.chars().any(char::is_control)
     {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn mark_values(series: &str, number: i64, basis: &str) -> Result<(), Diagnostic> {
+    series_values(series, number)?;
+    if basis.is_empty() || basis.len() > MARK_MAX_BASIS || basis.chars().any(char::is_control) {
         return Err(invalid());
     }
     Ok(())
@@ -865,6 +874,33 @@ fn mark_values(series: &str, number: i64, basis: &str) -> Result<(), Diagnostic>
 /// Checks a mark about to be authored.
 pub(super) fn mark(m: &Mark) -> Result<(), Diagnostic> {
     mark_values(&m.series, i64::from(m.number), &m.basis)
+}
+
+fn integer(value: &Value) -> Result<i64, Diagnostic> {
+    match value {
+        Value::Int(n) => Ok(*n),
+        Value::Uint(n) => i64::try_from(*n).map_err(|_| invalid()),
+        _ => Err(invalid()),
+    }
+}
+
+/// The numbering series of the assemblies: only an assembly has one, and both properties of it.
+fn assembly_series(prims: &[Prim]) -> Result<(), Diagnostic> {
+    for p in prims {
+        let Some(kind) = supported_kind(p) else {
+            continue;
+        };
+        match (
+            optional(p, ASSEMBLY_PREFIX, "string")?,
+            optional(p, ASSEMBLY_START, "int")?,
+        ) {
+            (None, None) => {}
+            (Some(_), Some(_)) if kind != "assembly" => return Err(unsupported()),
+            (Some(Value::Text(prefix)), Some(start)) => series_values(prefix, integer(start)?)?,
+            _ => return Err(invalid()),
+        }
+    }
+    Ok(())
 }
 
 /// A09 marks on loaded or authored elements: only a plate, beam, column or assembly carries one,
@@ -884,12 +920,7 @@ fn marks(prims: &[Prim]) -> Result<(), Diagnostic> {
                 if !(is_part_kind(kind) || matches!(kind, "assembly")) {
                     return Err(unsupported());
                 }
-                let number = match number {
-                    Value::Int(n) => *n,
-                    Value::Uint(n) => i64::try_from(*n).map_err(|_| invalid())?,
-                    _ => return Err(invalid()),
-                };
-                mark_values(series, number, basis)?;
+                mark_values(series, integer(number)?, basis)?;
             }
             _ => return Err(invalid()),
         }
@@ -1399,7 +1430,7 @@ pub(super) fn changes(
                     }
                     Change::PartOf { .. } => is_part_kind(kind) || matches!(kind, "assembly"),
                     // The main-part record lives on the assembly; only it is a source.
-                    Change::MainPart { .. } => kind == "assembly",
+                    Change::MainPart { .. } | Change::AssemblySeries { .. } => kind == "assembly",
                     Change::Level { .. } => is_part_kind(kind),
                     // A grid binding lives on the placed part; plates join in a later slice.
                     Change::Follow { .. } => is_part_kind(kind),
@@ -1447,7 +1478,7 @@ pub(super) fn changes(
             Change::AttrSet { .. } => {
                 (&[Group::Lifecycle, Group::Attributes], &[Group::Attributes])
             }
-            Change::PartClass { .. } | Change::Label { .. } => {
+            Change::PartClass { .. } | Change::Label { .. } | Change::AssemblySeries { .. } => {
                 (&[Group::Lifecycle, Group::Label], &[Group::Label])
             }
             Change::Grid { .. } => (
@@ -1631,6 +1662,7 @@ pub(super) fn changes(
                 | Change::Delete { .. }
                 | Change::PartOf { .. }
                 | Change::MainPart { .. }
+                | Change::AssemblySeries { .. }
                 | Change::Level { .. }
                 | Change::Mark { .. }
         ) && let Some(p) = existing

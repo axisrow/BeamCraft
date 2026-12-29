@@ -567,6 +567,19 @@ impl Footprint {
         Ok(footprint)
     }
 
+    /// The footprint of `RenameAssembly` and `SetAssemblySeries`: only the assembly's label group is written; its
+    /// lifecycle and its label are read, so a concurrent delete or rename must conflict.
+    pub fn for_assembly_rename(assembly: ElementId) -> Result<Self, CommandError> {
+        let entry = |group| Entry {
+            target: Target::Element(assembly),
+            group,
+        };
+        Self::from_entries(
+            &[Group::Lifecycle, Group::Label].map(entry),
+            &[entry(Group::Label)],
+        )
+    }
+
     /// The footprint of `UpdateLevel`: it reads the level's lifecycle and the groups it replaces,
     /// and writes only those. A level has no derived result, so no derived group is written.
     pub fn for_level_update(

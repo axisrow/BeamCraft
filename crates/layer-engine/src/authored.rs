@@ -111,6 +111,7 @@ pub const SCHEMA_DESCRIPTOR: &str = concat!(
     "bim:instanceOf=rel(1 canonical owned plate|beam|column of same kind;source instance);shared shape/profile/material/operations;no chains or shadow fields\n",
     "bim:partOf=rel(0..1 element target of kind assembly;source plate|beam|column|assembly;no self;acyclic)\n",
     "bim:mainPart=rel(0..1 element target that is a direct part of the assembly;source assembly;one main per assembly)\n",
+    "steel:assembly:prefix=string(<=16 letters,digits,_ or -);steel:assembly:startNumber=int(0..=2147483647);both or none;source assembly;absent=the assembly series of the numbering settings\n",
     "connection=element;bim:elementKind=connection;kind=component;a weld (A06) or bolt group (A05);no material;placement=identity;",
     "no authored Geometry except a weld with steel:weld:pathMm\n",
     "steel:connection:type=token(weld|bolt_group);steel:weld:type=token(fillet|square|v|bevel|u|j);steel:weld:sizeMm=double(>0,<=1000,absent for full penetration);steel:weld:penetration=token(full|partial);steel:weld:gapMm,rootFaceMm,grooveRadiusMm=double(>=0,<=1000);steel:weld:grooveAngleRad=double;steel:weld:preparation=token(auto|none);the last six together and not on a fillet;steel:weld:location=token(workshop|site);",
@@ -221,7 +222,7 @@ pub const SCHEMA_DESCRIPTOR: &str = concat!(
     "color3f[] primvars:displayColor=[one linear sRGB->linear palette triple];i=unsigned|class| mod 8;both properties replaced together with steel:class\n",
     "looks=/World/Looks=Scope;PartClass0..7=Material;outputs:surface=token connected to the child shader;child=Shader PreviewSurface;",
     "info:id=token(UsdPreviewSurface);inputs:diffuseColor=color3f(palette entry,linear);outputs:surface=token;no other owned prim under /World/Looks\n",
-    "changes=Create|Label|Contour|Thickness|ThicknessSide|Corners|Bends|Axis|Roll|Profile|Material|Placement|Mesh|AttachReference|ReferenceUnits|ReferenceSource|PartOf|MainPart|Level|Mark|Cuts|HoleRecords|Delete;",
+    "changes=Create|Label|Contour|Thickness|ThicknessSide|Corners|Bends|Axis|Roll|Profile|Material|Placement|Mesh|AttachReference|ReferenceUnits|ReferenceSource|PartOf|MainPart|AssemblySeries|Level|Mark|Cuts|HoleRecords|Delete;",
     "opinion=Absent|Block|Value|Remove;relationship=Targets|Empty|Remove\n",
     "snapshot=Prim(path,element_id,type_name,active,properties,relationships,sources);",
     "property=(name,type_name,optional-value);relationship=(name,ordered-targets)\n",
@@ -256,7 +257,11 @@ pub fn pin_accepted(pin: &str) -> Result<bool, Diagnostic> {
         "1adf2e03017362cb58d315db3daec11d67f0b3ed0083b7274f560c89c59e86e1";
     const BEFORE_CUT_DEPTH: &str =
         "aa6731f71f8df989a83d6cef31487f6227d6845201c6e84e76d99489ec06c720";
-    Ok(pin == BEFORE_CUT_DEPTH
+    // An assembly without its own series is numbered as before.
+    const BEFORE_ASSEMBLY_SERIES: &str =
+        "c886fffc76c4a6460c969011973e6d67ebf019f0be9922bbe6901e6082db109a";
+    Ok(pin == BEFORE_ASSEMBLY_SERIES
+        || pin == BEFORE_CUT_DEPTH
         || pin == BEFORE_CORNER_PROFILES
         || pin == schema_identity()?.digest.to_string())
 }
@@ -359,6 +364,12 @@ pub enum Opinion<T> {
     /// Remove the property spec from the selected layer (reveals weaker opinions).
     Remove,
 }
+
+/// The numbering prefix of one assembly, stored with [`ASSEMBLY_START`]. An assembly without the
+/// two takes the assembly series of the numbering settings.
+pub const ASSEMBLY_PREFIX: &str = "steel:assembly:prefix";
+/// The number the series of one assembly starts with; see [`ASSEMBLY_PREFIX`].
+pub const ASSEMBLY_START: &str = "steel:assembly:startNumber";
 
 /// Names of the A09 numbering properties of a plate, beam, column or assembly. A reader outside
 /// this crate (IFC and BOM export) reads exactly these three: the mark of an element is its
@@ -682,6 +693,15 @@ pub enum Change {
         /// Full UUIDv7 of the main part.
         part: String,
     },
+    /// Set the numbering series of one assembly: its own prefix and start number.
+    AssemblySeries {
+        /// Full target UUIDv7: the assembly.
+        id: String,
+        /// The prefix of its mark; may be empty.
+        prefix: String,
+        /// The first number of the series.
+        start: u32,
+    },
     /// Set or remove the one `bim:level` record of a plate, beam or column (D2). The target must
     /// be an active owned level; kind, cardinality and dangling targets are re-checked on the
     /// candidate.
@@ -768,6 +788,7 @@ impl Change {
             Self::ReferenceSource { id, .. } => (id, "reference:source"),
             Self::PartOf { id, .. } => (id, "bim:partOf"),
             Self::MainPart { id, .. } => (id, "bim:mainPart"),
+            Self::AssemblySeries { id, .. } => (id, "steel:assembly"),
             Self::Level { id, .. } => (id, "bim:level"),
             Self::Follow { id, .. } => (id, "steel:grid:follows"),
             Self::Mark { id, .. } => (id, "steel:numbering"),

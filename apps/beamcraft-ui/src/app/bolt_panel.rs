@@ -2438,10 +2438,6 @@ impl App {
             if self.bolt.groups_job.is_none() && !self.other_command_running() {
                 self.bolt_load();
             }
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label("Reading the bolt group…");
-            });
             return;
         }
         let key = (id.to_owned(), self.bolt.groups_base.clone());
@@ -2450,10 +2446,11 @@ impl App {
             let Some(listed) = self.bolt.group(id).cloned() else {
                 if !self.welds_current() {
                     self.weld_load();
-                    ui.spinner();
                     return;
                 }
-                ui.label("The model did not return editable placement data for this bolt group.");
+                self.panel_problem = Some(
+                    "The model did not return editable placement data for this bolt group.".into(),
+                );
                 return;
             };
             let note = self
@@ -2469,7 +2466,7 @@ impl App {
         self.bolt_form(ui, true);
     }
 
-    /// Keeps Apply and the last outcome visible while the group's fields scroll.
+    /// Keeps Apply visible while the group's fields scroll.
     pub(super) fn bolt_property_actions(&mut self, ui: &mut egui::Ui, id: &str) {
         let editing = self.bolt.edit_target.as_deref() == Some(id);
         let ready = editing
@@ -2490,26 +2487,7 @@ impl App {
             self.start_bolt_commit();
         }
         if editing {
-            match &self.bolt.note {
-                Some(Err(message)) => {
-                    ui.colored_label(super::RED, message);
-                    if let Some(warning) = &live_warning {
-                        ui.colored_label(super::RED, warning);
-                    }
-                }
-                Some(Ok(message)) => {
-                    if let Some(warning) = &live_warning {
-                        ui.colored_label(super::RED, warning);
-                    } else {
-                        ui.label(message);
-                    }
-                }
-                None => {
-                    if let Some(warning) = &live_warning {
-                        ui.colored_label(super::RED, warning);
-                    }
-                }
-            }
+            self.panel_problem = live_warning;
         }
     }
 
@@ -2535,12 +2513,14 @@ impl App {
         if self.props.head_stamp().is_none()
             || self.bolt.groups_base.as_ref() != self.props.head_stamp()
         {
-            if self.bolt.groups_job.is_some() {
-                ui.spinner();
-            } else if ui
-                .add_enabled(!busy, egui::Button::new("Reload properties"))
-                .clicked()
-            {
+            // The status bar tells that they are being read.
+            let failed = matches!(self.bolt.note, Some(Err(_)));
+            // A failed read waits for the user; the first one starts by itself.
+            let retry = failed
+                && ui
+                    .add_enabled(!busy, egui::Button::new("Reload properties"))
+                    .clicked();
+            if self.bolt.groups_job.is_none() && !busy && (!failed || retry) {
                 self.bolt_load();
             }
             return;

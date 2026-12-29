@@ -15,7 +15,10 @@ beamcraft update-element --store ROOT --id UUID --move-from P --move-to P
 beamcraft update-element --store ROOT --id UUID --rotate-about P --rotate-axis V --rotate-angle RAD
 beamcraft update-element --store ROOT --id UUID --mirror-point P --mirror-normal V
 beamcraft copy-element   --store ROOT --id UUID --copy-from P --copy-to P
-beamcraft array-linear   --store ROOT --id UUID[,UUID...] --count N --direction V --spacing MM
+beamcraft copy-element   --store ROOT --id UUID[,UUID...] --rotate-about P --rotate-axis V --rotate-angle RAD
+beamcraft copy-element   --store ROOT --id UUID[,UUID...] --mirror-point P --mirror-normal V
+beamcraft transform-elements --store ROOT --id UUID[,UUID...] (one of the move, rotate or mirror forms)
+beamcraft array-linear   --store ROOT --id UUID[,UUID...] --direction V --distances "2*5000 3000"
 beamcraft array-polar    --store ROOT --id UUID --count N --point P --axis V --angle RAD
 ```
 
@@ -85,6 +88,26 @@ beamcraft array-polar    --store ROOT --id UUID --count N --point P --axis V --a
 - The quantity records of a copy are the source's body remapped to the copy's identity; the
   level link follows every copy (tested end to end through the `levels` listing).
 
+- A linear array takes its distances as a grid does (2026-12-28,
+  [#845](https://github.com/Apibim-com/BeamCraft/issues/845)): `2*5000 3000` is two copies 5000 mm
+  apart and a third 3000 mm further. `ArrayStep::Linear` holds one distance per copy, and the
+  direction only gives the direction: its length no longer scales the spacing.
+- A selection is moved, turned or mirrored whole by `transform-elements`, as one revision and one
+  undo step (#845). Every part takes the relative patch of `update-element`. A bolt or hole group
+  whose parts are all selected keeps its identity: its line, plane and rows take the same
+  transform and its holes are cut again. The frame of a group is right-handed, so a mirror also
+  negates its offset on the plane and its rotation and reverses its row spacings. A group that
+  joins a part outside the selection follows the rules of a single edit. Welds and assemblies
+  name parts, so they stay. A refusal of any part refuses the selection.
+- `copy-element` takes the same rotation and mirror (#845): the copy is made in place, with the
+  bolt groups and welds a copy carries, and transformed in the same batch.
+- In the window the Move and Copy tools have a method: by two points, rotate or mirror (#845). A
+  rotation asks for a centre, an angle and an axis of the work plane, Z unless another is chosen. A
+  mirror asks for a line of two points; the mirror plane stands on the work plane. The coordinates,
+  the copy offset and the direction, centre and axis of an array follow the
+  [axes of the work plane](v08-work-planes.md), which the corner of the view shows, and not the
+  view.
+
 ## Evidence
 
 `apps/beamcraft-cli/tests/transform.rs` (12 end-to-end tests): a rotation turns the placement,
@@ -107,6 +130,6 @@ patch-level side flip and the polybeam refusal.
 - Mirrored-profile definitions for sections without a height symmetry (the honesty limit
   above).
 - Arrays that instance a shared definition (P11 follow-up).
-- A group `array-polar`, a mirror over several sources, and naming an assembly by its own id:
+- A group `array-polar`, and naming an assembly by its own id:
   the command names the parts, and `assemblies` lists them (#854).
-- A GUI entry point: the UI calls the same commands (V05.2 covers select and move today).
+- Several sources in the window's Array tool, and bolt groups or welds in an array.
