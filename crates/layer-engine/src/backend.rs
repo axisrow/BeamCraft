@@ -147,6 +147,12 @@ pub(crate) struct Memo {
 }
 
 impl Memo {
+    // S1DEBUG: temporary traces for the failing delta tests on the stand; removed once read.
+    fn trace_none(reason: &str) -> Option<Delta> {
+        eprintln!("S1DEBUG delta=None reason={reason}");
+        None
+    }
+
     pub(crate) const fn new() -> Self {
         Self {
             last: Mutex::new(None),
@@ -219,7 +225,7 @@ impl Memo {
             })
         }?;
         if kept.root != request.root || !budgets_equal(&request.budgets, &kept.candidate.budgets) {
-            return None;
+            return Self::trace_none("root-or-budgets");
         }
         let mut unchanged = Vec::new();
         let mut changed: Vec<(&str, ContentDigest, &Arc<[u8]>)> = Vec::new();
@@ -229,7 +235,7 @@ impl Memo {
             match assets.get(name) {
                 Some(asset) if asset.digest == *digest => {
                     if request.owned_layers.contains(name) != kept_owned {
-                        return None;
+                        return Self::trace_none("owned-unchanged");
                     }
                     unchanged.push(name.as_str());
                 }
@@ -239,14 +245,14 @@ impl Memo {
                     if request.owned_layers.contains(name) != kept_owned
                         || displayed(name, &request.owned_layers)
                     {
-                        return None;
+                        return Self::trace_none("displayed-changed");
                     }
                     changed.push((name.as_str(), *digest, bytes));
                 }
                 None => {
                     if displayed(name, &request.owned_layers) || (!kept_owned && is_external(name))
                     {
-                        return None;
+                        return Self::trace_none("displayed-removed");
                     }
                     removed.push((name.as_str(), *digest, bytes));
                 }
@@ -261,7 +267,7 @@ impl Memo {
         let removed_set: BTreeSet<&str> = removed.iter().map(|(name, _, _)| *name).collect();
         for name in &added {
             if displayed(name, &request.owned_layers) {
-                return None;
+                return Self::trace_none("displayed-added");
             }
         }
         let absent: BTreeSet<&str> = added_set.union(&removed_set).copied().collect();
@@ -273,7 +279,7 @@ impl Memo {
                     .flatten()
                     .any(|dependency| absent.contains(dependency.as_str()))
             {
-                return None;
+                return Self::trace_none("displayed-arc-remap");
             }
         }
         let mut per_layer: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -282,7 +288,9 @@ impl Memo {
         let mut removed_deep = BTreeSet::new();
         for name in &added {
             control.check().ok()?;
-            let data = parsed.get(*name)?;
+            let Some(data) = parsed.get(*name) else {
+                return Self::trace_none("added-not-parsed");
+            };
             for path in data.spec_paths() {
                 mark_spec(&path, data.as_ref(), &mut added_sites, &mut added_deep);
             }
@@ -301,6 +309,10 @@ impl Memo {
                 &mut Counters::default(),
                 false,
             )
+            .map_err(|error| {
+                eprintln!("S1DEBUG delta=None reason=old-parse {name} {error:?}");
+                error
+            })
             .ok()?;
             let new = parsed.get(*name);
             let mut changes = match new {
@@ -348,6 +360,16 @@ impl Memo {
         for (position, prim) in kept.candidate.prims.iter().enumerate() {
             index.insert(prim.path.clone(), position);
         }
+        eprintln!(
+            "S1DEBUG delta=Some changed={:?} added={:?} removed={:?} per_layer={:?} sites={:?} deep={:?} stored_prims={}",
+            changed.iter().map(|(n, _, _)| *n).collect::<Vec<_>>(),
+            added,
+            removed.iter().map(|(n, _, _)| *n).collect::<Vec<_>>(),
+            per_layer,
+            sites,
+            deep,
+            kept.candidate.prims.len(),
+        );
         Some(Delta {
             kept: Arc::clone(&kept.candidate),
             index,
@@ -1245,6 +1267,15 @@ fn clone_unaffected(
             .iter()
             .all(|source| assets.contains_key(&source.layer))
     {
+        eprintln!(
+            "S1DEBUG no-clone path={path} stored-match={} affected={} sources-known={}",
+            stored.path.as_str() == path,
+            delta.affected(path),
+            stored
+                .sources
+                .iter()
+                .all(|source| assets.contains_key(&source.layer)),
+        );
         return None;
     }
     let mut prim = stored.clone();
