@@ -128,7 +128,7 @@ fn on_parser_stack<T: Send>(
 static MEMO: Memo = Memo::new();
 
 // scratch probe (bench branch only): per-open trace of delta engagement on stderr.
-fn s1probe(what: &str) {
+pub(crate) fn s1probe(what: &str) {
     eprintln!("S1PROBE {what}");
 }
 
@@ -1031,11 +1031,14 @@ fn open_on_stack(
     }
     // The per-element derived stack is composed folded (U15): the same opinions, a layer stack
     // the composer answers in constant time.
+    let fold_started = std::time::Instant::now();
     let fold = if fold {
         crate::sublayer_fold::Fold::plan(&request, &assets, &parsed, &graph, control)?
     } else {
         crate::sublayer_fold::Fold::default()
     };
+    s1probe(&format!("PHASE fold_ms={}", fold_started.elapsed().as_millis()));
+    let stage_started = std::time::Instant::now();
     control.check()?;
     let resolver = Resolver {
         identity: request.manifest.to_string(),
@@ -1060,6 +1063,11 @@ fn open_on_stack(
             )
         })?;
     let mut paths = Vec::new();
+    s1probe(&format!(
+        "PHASE stage_ms={}",
+        stage_started.elapsed().as_millis()
+    ));
+    let traverse_started = std::time::Instant::now();
     let mut excess = false;
     stage
         .traverse(usd::PrimPredicate::ALL, |p| {
@@ -1085,6 +1093,10 @@ fn open_on_stack(
     }
     // The delta is computed after the stage composes: a refusal above is a full open that
     // never reached the prim loop.
+    s1probe(&format!(
+        "PHASE traverse_ms={}",
+        traverse_started.elapsed().as_millis()
+    ));
     s1probe(&format!("PHASE parse_ms={}", parse_started.elapsed().as_millis()));
     let delta_started = std::time::Instant::now();
     let delta = memo.delta(&request, &assets, &parsed, &graph, b, control);
