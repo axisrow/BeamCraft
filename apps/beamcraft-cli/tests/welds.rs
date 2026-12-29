@@ -2,10 +2,10 @@
 // SPDX-FileCopyrightText: 2026 Apibim
 // Contributor-original synthetic plates, beams and welds, MPL-2.0.
 
-//! A06 end to end: `create-weld` and `welds` through the real CLI binary and committed revisions.
+//! Welds end to end: `create-weld`, `update-weld` and `welds` through the real CLI binary and committed revisions.
 //! A weld is a `connection` element with its own identity, explicitly authored properties
-//! (type, size, workshop or site, side) and one `connects` record towards two distinct parts; it
-//! has no body. Wrong parts and properties are refused with nothing written; a welded part cannot
+//! (type, size, workshop or site, side) and one `connects` record towards two distinct parts. With
+//! a line (A15) it has a solid, which follows the parts when the line is their contact. Wrong parts and properties are refused with nothing written; a welded part cannot
 //! be deleted while the weld connects it, and a weld cannot be copied. The F04 weld assembly
 //! amendment: a workshop weld under the default `assemble = auto` also joins its two parts into
 //! one assembly in the same revision — a new assembly named after the main part, or the second
@@ -349,7 +349,8 @@ fn wrong_parts_and_properties_are_refused_with_nothing_written() {
     assert_eq!(with("--size", Some("0")), "INVALID_ARGUMENT");
     assert_eq!(with("--size", Some("1000.5")), "INVALID_ARGUMENT");
     assert_eq!(with("--size", Some("NaN")), "NON_FINITE_NUMBER");
-    assert_eq!(with("--type", Some("butt")), "UNSUPPORTED_GEOMETRY");
+    assert_eq!(with("--type", Some("plug")), "UNSUPPORTED_GEOMETRY");
+    assert_eq!(with("--size", Some("full")), "INVALID_ARGUMENT");
     assert_eq!(with("--colour", Some("red")), "INVALID_ARGUMENT");
     assert_eq!(f.welds().len(), 1);
 }
@@ -504,7 +505,7 @@ fn a_path_weld_keeps_its_symbol_data_and_reports_the_analytic_volume() {
     let welds = f.welds();
     assert_eq!(welds.len(), 2);
     let plain = welds.iter().find(|w| text(w, "id") == SECOND).unwrap();
-    assert_eq!(at(plain, &["path_mm"]), &Json::Null);
+    assert_eq!(at(plain, &["path_source"]), &Json::Null);
 }
 
 #[test]
@@ -766,4 +767,422 @@ fn a_replay_of_an_older_operation_never_adds_the_amendment_assembly() {
 
 fn as_strs(v: &[String]) -> Vec<&str> {
     v.iter().map(String::as_str).collect()
+}
+
+/// A base plate, 200 by 400 by 20, and a rib standing on it: 10 thick, 200 long, 80 high.
+struct Joint {
+    f: Fixture,
+    base: String,
+    rib: String,
+}
+
+impl Joint {
+    fn new() -> Self {
+        let f = Fixture::new();
+        let base = f.ok(
+            "create-plate",
+            &[
+                "--name",
+                "Base",
+                "--width",
+                "200",
+                "--length",
+                "400",
+                "--thickness",
+                "20",
+            ],
+        );
+        let rib = f.ok(
+            "create-plate",
+            &[
+                "--name",
+                "Rib",
+                "--width",
+                "200",
+                "--length",
+                "80",
+                "--thickness",
+                "10",
+                "--plane",
+                "95,100,20,0,1,0,0,0,1",
+            ],
+        );
+        let id = |body: &Json| text(at(body, &["plate"]), "element_id");
+        let (base, rib) = (id(&base), id(&rib));
+        Self { f, base, rib }
+    }
+
+    /// `create-weld` along the contact, with `extra` options.
+    fn weld(&self, extra: &[&str]) -> (i32, Json) {
+        let mut args = Fixture::weld_args(WELD, &self.base, &self.rib);
+        args.extend_from_slice(&["--path", "contact"]);
+        args.extend_from_slice(extra);
+        self.f.run("create-weld", &args)
+    }
+
+    fn welded(extra: &[&str]) -> Self {
+        let joint = Self::new();
+        let (code, body) = joint.weld(extra);
+        assert_eq!(code, 0, "{body:?}");
+        joint
+    }
+
+    fn update(&self, extra: &[&str]) -> Json {
+        self.f.ok("update-weld", &Self::target(extra))
+    }
+
+    fn refused(&self, extra: &[&str]) -> String {
+        self.f.rejected("update-weld", &Self::target(extra))
+    }
+
+    fn target<'a>(extra: &[&'a str]) -> Vec<&'a str> {
+        let mut args = vec!["--target", WELD];
+        args.extend_from_slice(extra);
+        args
+    }
+
+    /// The one weld of the head.
+    fn read(&self) -> Json {
+        let welds = self.f.welds();
+        assert_eq!(welds.len(), 1);
+        welds[0].clone()
+    }
+
+    fn measure(&self, key: &str) -> f64 {
+        text(&self.read(), key).parse().unwrap()
+    }
+
+    /// Whether the weld has a line with this length and volume.
+    #[track_caller]
+    fn assert_solid(&self, runs: usize, length: f64, volume: f64) {
+        assert_eq!(list(&self.read(), "runs_mm").len(), runs);
+        for (key, expected) in [("length_mm", length), ("volume_mm3", volume)] {
+            let found = self.measure(key);
+            assert!((found - expected).abs() < 1e-3, "{key}: {found}");
+        }
+    }
+
+    fn move_part(&self, id: &str, from: &str, to: &str) -> Json {
+        self.f.ok(
+            "update-element",
+            &["--id", id, "--move-from", from, "--move-to", to],
+        )
+    }
+}
+
+#[test]
+fn a_contact_weld_finds_its_line_on_the_asked_side() {
+    for (extra, runs, length) in [
+        (&["--all-around", "false"][..], 2, 400.0),
+        (&["--all-around", "true"], 1, 420.0),
+    ] {
+        let joint = Joint::welded(extra);
+        joint.assert_solid(runs, length, 18.0 * length);
+        assert_eq!(text(&joint.read(), "path_source"), "contact");
+    }
+    // The verified layers hold the solid like any other body.
+    let joint = Joint::welded(&[]);
+    joint.update(&["--side", "arrow"]);
+    joint.assert_solid(1, 200.0, 18.0 * 200.0);
+    let arrow = joint.read();
+    joint.update(&["--side", "other"]);
+    joint.assert_solid(1, 200.0, 18.0 * 200.0);
+    assert_ne!(at(&arrow, &["runs_mm"]), at(&joint.read(), &["runs_mm"]));
+}
+
+#[test]
+fn a_second_weld_on_the_same_line_is_refused_with_nothing_written() {
+    let joint = Joint::welded(&[]);
+    joint.update(&["--side", "arrow"]);
+    let second = |main: &str, secondary: &str, extra: &[&str]| {
+        let mut args = Fixture::weld_args(SECOND, main, secondary);
+        args.extend_from_slice(&["--path", "contact"]);
+        for pair in extra.chunks(2) {
+            // An option of the fixture takes the new value.
+            match args.iter().position(|arg| *arg == pair[0]) {
+                Some(at) => args[at + 1] = pair[1],
+                None => args.extend_from_slice(pair),
+            }
+        }
+        joint.f.run("create-weld", &args)
+    };
+    let refused = |(code, body): (i32, Json)| {
+        assert_ne!(code, 0);
+        assert_eq!(text(&body, "code"), "DEPENDENCY_CONFLICT");
+    };
+    let head = joint.f.head();
+    // Another size, a line that only starts there, or the parts the other way round.
+    refused(second(
+        &joint.base,
+        &joint.rib,
+        &["--side", "arrow", "--size", "8"],
+    ));
+    refused(second(&joint.base, &joint.rib, &["--all-around", "true"]));
+    refused(second(&joint.rib, &joint.base, &["--all-around", "true"]));
+    assert_eq!(joint.f.head(), head);
+    // The other side of the rib is another line, and neither weld can then take both.
+    let (code, body) = second(&joint.base, &joint.rib, &["--side", "other"]);
+    assert_eq!(code, 0, "{body:?}");
+    assert_eq!(joint.refused(&["--side", "both"]), "DEPENDENCY_CONFLICT");
+    joint.update(&["--size", "8"]);
+}
+
+#[test]
+fn a_joint_without_a_line_for_the_weld_is_refused_with_nothing_written() {
+    let joint = Joint::new();
+    // The rib stands away from the base.
+    joint.move_part(&joint.rib, "0,0,0", "0,0,30");
+    let mut args = Fixture::weld_args(WELD, &joint.base, &joint.rib);
+    args.extend_from_slice(&["--path", "contact"]);
+    assert_eq!(
+        joint.f.rejected("create-weld", &args),
+        "UNSUPPORTED_GEOMETRY"
+    );
+    // Two plates end to end are flush: a fillet weld has no corner there, a groove weld fits.
+    let second = joint.f.ok(
+        "create-plate",
+        &[
+            "--width",
+            "200",
+            "--length",
+            "400",
+            "--thickness",
+            "20",
+            "--translation",
+            "200,0,0",
+        ],
+    );
+    let second = text(at(&second, &["plate"]), "element_id");
+    let mut args = Fixture::weld_args(WELD, &joint.base, &second);
+    args.extend_from_slice(&["--path", "contact"]);
+    assert_eq!(
+        joint.f.rejected("create-weld", &args),
+        "UNSUPPORTED_GEOMETRY"
+    );
+    args.extend_from_slice(&["--type", "square", "--gap", "0"]);
+    assert_eq!(joint.f.rejected("create-weld", &args), "INVALID_ARGUMENT");
+    args.pop();
+    args.push("4");
+    joint.f.ok("create-weld", &args);
+    joint.assert_solid(2, 800.0, 4.0 * 6.0 * 800.0);
+    // Full penetration of the 20 mm plates: half from each side, all of it from one.
+    joint.update(&["--type", "v", "--size", "full"]);
+    let slope = 30.0_f64.to_radians().tan();
+    joint.assert_solid(2, 800.0, 2.0 * 100.0 * slope * 400.0);
+    let weld = joint.read();
+    assert_eq!(text(&weld, "penetration"), "full");
+    assert_eq!(at(&weld, &["size_mm"]), &Json::Null);
+    joint.update(&["--side", "arrow", "--root-face", "2"]);
+    joint.assert_solid(1, 400.0, 18.0 * 18.0 * slope * 400.0);
+    joint.update(&["--size", "8"]);
+    joint.assert_solid(1, 400.0, 64.0 * slope * 400.0);
+    assert_eq!(text(&joint.read(), "penetration"), "partial");
+}
+
+#[test]
+fn an_edit_changes_every_field_as_one_revision_and_one_undo_unit() {
+    let joint = Joint::welded(&[]);
+    let before = joint.read();
+    let updated = joint.update(&[
+        "--name",
+        "W9",
+        "--type",
+        "square",
+        "--size",
+        "5",
+        "--gap",
+        "3",
+        "--location",
+        "site",
+        "--side",
+        "arrow",
+        "--contour",
+        "flush",
+        "--all-around",
+        "true",
+    ]);
+    assert_eq!(text(&updated, "outcome"), "weld_updated");
+    // Only the weld is written, and the parts whose edges it cuts to the new groove.
+    let cut: Vec<String> = strings(&joint.read(), "cut_parts");
+    assert!(!cut.is_empty());
+    assert!(
+        groups(&updated, "writes")
+            .iter()
+            .all(|(target, _)| target == WELD || cut.contains(target))
+    );
+    let after = joint.read();
+    for (key, value) in [
+        ("name", "W9"),
+        ("type", "square"),
+        ("size_mm", "5"),
+        ("penetration", "partial"),
+        ("location", "site"),
+        ("side", "arrow"),
+        ("contour", "flush"),
+    ] {
+        assert_eq!(text(&after, key), value);
+    }
+    // Along both sides of the rib; the ends of the strip are filled by them.
+    joint.assert_solid(2, 400.0, 15.0 * 400.0);
+    joint.f.ok("undo-revision", &[]);
+    assert_eq!(joint.read(), before);
+    joint.f.ok("redo-revision", &[]);
+    assert_eq!(joint.read(), after);
+    // Back to a fillet weld: the groove goes with the type.
+    joint.update(&["--type", "fillet"]);
+    assert_eq!(at(&joint.read(), &["groove"]), &Json::Null);
+    // The line can be given by points or taken away.
+    joint.update(&["--path", "95,150,20;95,250,20"]);
+    assert_eq!(text(&joint.read(), "path_source"), "manual");
+    joint.assert_solid(1, 100.0, 12.5 * 100.0);
+    joint.update(&["--path", "none"]);
+    assert_eq!(at(&joint.read(), &["path_source"]), &Json::Null);
+}
+
+#[test]
+fn a_wrong_edit_is_refused_and_a_repeated_one_replays() {
+    let joint = Joint::welded(&[]);
+    assert_eq!(joint.refused(&[]), "INVALID_ARGUMENT");
+    assert_eq!(joint.refused(&["--size", "6"]), "INVALID_ARGUMENT");
+    assert_eq!(joint.refused(&["--size", "0"]), "INVALID_ARGUMENT");
+    assert_eq!(joint.refused(&["--gap", "4"]), "INVALID_ARGUMENT");
+    assert_eq!(joint.refused(&["--size", "full"]), "INVALID_ARGUMENT");
+    assert_eq!(joint.refused(&["--type", "plug"]), "UNSUPPORTED_GEOMETRY");
+    let args = ["--target", &joint.base, "--size", "8"];
+    assert_eq!(joint.f.rejected("update-weld", &args), "NOT_FOUND");
+    let op = "019a7bf0-0000-7000-8000-0000006000e1";
+    joint.update(&["--size", "8", "--op-id", op]);
+    // The retry is decided from its own revision, whatever the head holds now.
+    joint.update(&["--size", "10"]);
+    let head = joint.f.head();
+    let again = joint.update(&["--size", "8", "--op-id", op]);
+    assert_eq!(text(&again, "outcome"), "weld_updated_replayed");
+    assert_eq!(joint.f.head(), head);
+    assert_eq!(
+        joint.refused(&["--size", "9", "--op-id", op]),
+        "OP_ID_REUSE"
+    );
+    // So is the same groove with the other answer to whether the parts are cut.
+    let op = "019a7bf0-0000-7000-8000-0000006000e2";
+    joint.update(&["--type", "bevel", "--prepare", "auto", "--op-id", op]);
+    assert_eq!(
+        joint.refused(&["--type", "bevel", "--prepare", "none", "--op-id", op]),
+        "OP_ID_REUSE"
+    );
+}
+
+#[test]
+fn a_contact_weld_follows_its_parts_and_survives_their_separation() {
+    let joint = Joint::welded(&[]);
+    let before = at(&joint.read(), &["runs_mm"]).clone();
+    // Along the base the line moves with the rib, in the same revision as the move.
+    let moved = joint.move_part(&joint.rib, "0,0,0", "0,50,0");
+    assert!(
+        groups(&moved, "writes")
+            .iter()
+            .any(|(target, _)| target == WELD)
+    );
+    joint.assert_solid(2, 400.0, 7200.0);
+    assert_ne!(at(&joint.read(), &["runs_mm"]), &before);
+    joint.f.ok("undo-revision", &[]);
+    assert_eq!(at(&joint.read(), &["runs_mm"]), &before);
+    // Over the edge only the part of the rib on the base is welded.
+    joint.move_part(&joint.rib, "0,0,0", "0,150,0");
+    joint.assert_solid(2, 300.0, 18.0 * 300.0);
+    // Apart: the link stays, the line and the solid go, and the move is not blocked.
+    joint.move_part(&joint.rib, "0,0,0", "0,0,200");
+    joint.assert_solid(0, 0.0, 0.0);
+    assert_eq!(text(&joint.read(), "secondary"), joint.rib);
+    assert_eq!(text(&joint.read(), "length_mm"), "0");
+    // Such a weld can be renamed; an edit of its size has no line to work on.
+    joint.update(&["--name", "Loose"]);
+    assert_eq!(joint.refused(&["--size", "8"]), "UNSUPPORTED_GEOMETRY");
+    // Together again: the solid is back.
+    joint.move_part(&joint.rib, "0,150,200", "0,0,0");
+    joint.assert_solid(2, 400.0, 7200.0);
+    assert_eq!(at(&joint.read(), &["runs_mm"]), &before);
+    // A thicker base lifts its top face into the rib; the line follows the shape.
+    joint.f.ok(
+        "update-element",
+        &["--id", &joint.base, "--thickness", "30"],
+    );
+    assert!(joint.measure("length_mm") > 0.0);
+    assert_ne!(at(&joint.read(), &["runs_mm"]), &before);
+}
+
+#[test]
+fn a_weld_by_points_travels_with_its_main_part_only() {
+    let joint = Joint::new();
+    let mut args = Fixture::weld_args(WELD, &joint.base, &joint.rib);
+    args.extend_from_slice(&["--path", "95,150,20;95,250,20"]);
+    joint.f.ok("create-weld", &args);
+    let first = |joint: &Joint| {
+        let weld = joint.read();
+        let run = list(&weld, "runs_mm")[0].clone();
+        let Json::Array(points) = run else {
+            panic!("{run:?}")
+        };
+        let Json::Array(point) = points[0].clone() else {
+            panic!("{points:?}")
+        };
+        point
+            .iter()
+            .map(|v| v.string().unwrap().parse::<f64>().unwrap())
+            .collect::<Vec<_>>()
+    };
+    joint.move_part(&joint.rib, "0,0,0", "0,30,0");
+    assert_eq!(first(&joint), [95.0, 150.0, 20.0]);
+    joint.move_part(&joint.base, "0,0,0", "0,30,0");
+    assert_eq!(first(&joint), [95.0, 180.0, 20.0]);
+    joint.assert_solid(1, 100.0, 1800.0);
+    // A mirror cannot carry the points, and says so.
+    let mirror = [
+        "--id",
+        &joint.base,
+        "--mirror-point",
+        "0,0,0",
+        "--mirror-normal",
+        "1,0,0",
+    ];
+    assert_eq!(
+        joint.f.rejected("update-element", &mirror),
+        "DEPENDENCY_CONFLICT"
+    );
+}
+
+#[test]
+fn a_line_through_points_welds_three_sides_of_four() {
+    let f = Fixture::new();
+    let block = |contour: &str, thickness: &str, at_mm: &str| {
+        let args = [
+            "--contour",
+            contour,
+            "--thickness",
+            thickness,
+            "--translation",
+            at_mm,
+        ];
+        text(at(&f.ok("create-plate", &args), &["plate"]), "element_id")
+    };
+    let base = block("0,0;300,0;300,300;0,300", "10", "0,0,0");
+    let post = block("0,0;100,0;100,60;0,60", "200", "100,120,10");
+    let weld = |side: &str, path: &str| {
+        let mut args = vec!["--name", "W", "--main", &base, "--secondary", &post];
+        args.extend(["--size", "6", "--location", "site", "--side", side]);
+        args.extend(["--path", path]);
+        f.run("create-weld", &args)
+    };
+    // Around the foot of the post from its first corner; the side at x = 100 stays unwelded.
+    let path = "100,120,10;200,120,10;200,180,10;100,180,10";
+    assert_eq!(weld("arrow", path).0, 0);
+    let made = f.welds().remove(0);
+    let number = |key: &str| text(&made, key).parse::<f64>().unwrap();
+    assert!((number("length_mm") - 260.0).abs() < 1e-6, "{made:?}");
+    assert!((number("volume_mm3") - 18.0 * 260.0).abs() < 1.0);
+    // The line opens as the contact does: a weld all around would lie on it, and one along the
+    // fourth side does not.
+    let (code, body) = weld("both", "contact");
+    assert_eq!(code, 2);
+    assert_eq!(text(&body, "code"), "DEPENDENCY_CONFLICT");
+    assert_eq!(weld("arrow", "100,180,10;100,120,10").0, 0);
 }

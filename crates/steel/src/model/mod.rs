@@ -11,6 +11,7 @@
 
 pub mod command;
 pub mod definition;
+pub mod edge_cut;
 pub mod fastener;
 pub mod instance;
 pub mod section;

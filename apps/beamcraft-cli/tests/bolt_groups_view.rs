@@ -292,3 +292,69 @@ fn a_group_whose_fastener_definition_is_missing_refuses_the_export() {
     assert_ne!(text(&refused, "code"), "view_exported");
     let _ = fs::remove_dir_all(&root);
 }
+
+/// A groove weld with a line is drawn with its own mesh, its face and ends a hair out of the plates; the same
+/// weld without a line is not in the picture.
+#[test]
+fn a_weld_with_a_line_is_drawn_and_one_without_is_not() {
+    let (root, store) = store_with_group("weld");
+    let weld = "019a7bf0-0000-7000-8000-0000009100f1";
+    ok(&[
+        "create-weld",
+        "--store",
+        &store,
+        "--name",
+        "W",
+        "--new-id",
+        weld,
+        "--main",
+        PLATE_LOW,
+        "--secondary",
+        PLATE_HIGH,
+        "--type",
+        "square",
+        "--size",
+        "4",
+        "--gap",
+        "6",
+        "--location",
+        "site",
+        "--side",
+        "both",
+        "--path",
+        "0,100,20;0,300,20",
+    ]);
+    let id = ElementId::parse(weld).unwrap();
+    let snapshot = |name: &str| {
+        let file = root.join(name);
+        ok(&[
+            "export-view",
+            "--store",
+            &store,
+            "--out",
+            file.to_str().unwrap(),
+        ]);
+        ViewSnapshot::from_bundle(&fs::read(file).unwrap(), &Limits::default()).unwrap()
+    };
+    let drawn = snapshot("with.bundle");
+    assert_eq!(drawn.element(&id).unwrap().kind, ElementKind::Connection);
+    let bounds = drawn.element_bounds(&id).unwrap();
+    for (got, want) in bounds
+        .min
+        .iter()
+        .chain(&bounds.max)
+        .zip([-3.0, 99.95, 16.05, 3.0, 300.05, 20.05])
+    {
+        assert!((got - want).abs() <= 1e-4, "{got} != {want}");
+    }
+    ok(&[
+        "update-weld",
+        "--store",
+        &store,
+        "--target",
+        weld,
+        "--path",
+        "none",
+    ]);
+    assert!(snapshot("without.bundle").element(&id).is_none());
+}

@@ -210,6 +210,8 @@ pub struct App {
     pub(crate) snap_cycle: usize,
     /// Tab over a resting pointer on the Select bench: what a click takes (Apibim-com/BeamCraft#851).
     pick_cycle: Option<pick_cycle::PickCycle>,
+    /// The part Tab offered, while the armed tool handles the click that took it.
+    tool_offer: Option<beamcraft_engine::ElementId>,
     /// A part id the next selection reads instead of picking (from the Tab cycle or a mark).
     forced_pick: Option<String>,
     /// The selected cut or hole record: part, record family, ordinal.
@@ -639,6 +641,13 @@ fn definition_choice_label(choice: &Choice, choices: &[Choice]) -> String {
     }
 }
 
+/// The level choices from the highest down, as the Levels panel lists them.
+fn highest_first(levels: &[(String, String, f64)]) -> Vec<&(String, String, f64)> {
+    let mut listed: Vec<_> = levels.iter().collect();
+    listed.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.1.cmp(&b.1)));
+    listed
+}
+
 fn level_choice_label(id: &str, levels: &[(String, String, f64)]) -> String {
     let Some((_, name, elevation)) = levels.iter().find(|(known, _, _)| known == id) else {
         return "Level unavailable".into();
@@ -648,7 +657,7 @@ fn level_choice_label(id: &str, levels: &[(String, String, f64)]) -> String {
         .filter(|(_, n, e)| n == name && e == elevation)
         .map(|(known, _, _)| known.as_str())
         .collect::<Vec<_>>();
-    let label = format!("{name} · {elevation} mm");
+    let label = format!("{name} · {} mm", crate::edit::mm_text(*elevation));
     if duplicates.iter().any(|known| *known != id) {
         format!("{label} · {}", unique_suffix(id, &duplicates))
     } else {
@@ -799,6 +808,27 @@ fn draw_selection(
     edges: &[[[f64; 3]; 2]],
     clip: Option<&beamcraft_engine::view_clipping::Clipping>,
 ) {
+    draw_outline(
+        painter,
+        rect,
+        view,
+        origin,
+        edges,
+        clip,
+        crate::theme::BRAND,
+    );
+}
+
+/// [`draw_selection`] in another colour, for a part that is only offered.
+fn draw_outline(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    view: &View,
+    origin: [f64; 3],
+    edges: &[[[f64; 3]; 2]],
+    clip: Option<&beamcraft_engine::view_clipping::Clipping>,
+    colour: egui::Color32,
+) {
     let project = |point: [f64; 3]| {
         let local = std::array::from_fn(|i| {
             (point.get(i).copied().unwrap_or(0.0) - origin.get(i).copied().unwrap_or(0.0)) as f32
@@ -822,7 +852,7 @@ fn draw_selection(
             a[2] + (b[2] - a[2]) * t,
         ]
     };
-    let stroke = egui::Stroke::new(2.0, crate::theme::BRAND);
+    let stroke = egui::Stroke::new(2.0, colour);
     'edge: for edge in edges {
         let (mut a, mut b) = (edge[0], edge[1]);
         for plane in &planes {
@@ -1354,7 +1384,7 @@ impl App {
             grid_note: None,
             grid_fit_after: false,
             annotation: annotation_panel::Panel::empty(),
-            weld: weld_panel::Panel::empty(),
+            weld: weld_panel::Panel::default(),
             fit: fit_panel::Panel::empty(),
             pass: pass_panel::Panel::empty(),
             bolt_catalog: Default::default(),
@@ -1399,6 +1429,7 @@ impl App {
             ctrl_reference: None,
             snap_cycle: 0,
             pick_cycle: None,
+            tool_offer: None,
             forced_pick: None,
             picked_record: None,
             record_form: Default::default(),
@@ -1895,6 +1926,7 @@ impl App {
             self.assembly_load();
             if self.source.store.is_dir() {
                 self.bolt_load();
+                self.weld_load();
             }
         }
         if std::mem::take(&mut self.reload_queued) {
@@ -1987,18 +2019,20 @@ impl App {
         }
         let selection = if self.selection.assembly_select_mode() {
             self.selection
-                .filter()
+                .object_filter()
                 .with(beamcraft_engine::query::pick::SelectionClass::Parts, true)
         } else {
-            self.selection.filter()
+            self.selection.object_filter()
         };
         // With an active model view only what it shows can be picked (V12).
         let view = self.views.active_view().cloned();
         // What its filter overrides hide cannot be picked either.
-        let overlay = view
+        let mut hidden = view
             .as_ref()
             .and_then(|v| self.views.overlays.get(&v.id))
-            .map(|o| Arc::clone(&o.overlay));
+            .map(|o| o.overlay.hidden().clone())
+            .unwrap_or_default();
+        hidden.extend(self.unselectable(&snapshot));
         // The display cut hides in the picture, so it hides from the pick too (issue 569 item 2).
         let cut = self.cut.clone();
         if self.source.ifc_source.is_some() {
@@ -2016,7 +2050,7 @@ impl App {
                         &ray,
                         selection,
                         view.as_ref(),
-                        overlay.as_ref().map(|o| o.hidden()),
+                        Some(&hidden),
                         cut.as_ref(),
                         true,
                     );
@@ -2075,7 +2109,7 @@ impl App {
                         &cancel,
                         selection,
                         view.as_ref(),
-                        overlay.as_ref().map(|o| o.hidden()),
+                        Some(&hidden),
                         cut.as_ref(),
                     )
                 });
@@ -2213,6 +2247,7 @@ impl App {
                             }
                             if unnamed {
                                 self.bolt_load();
+                                self.weld_load();
                             }
                         }
                         None => {
@@ -2713,6 +2748,7 @@ impl App {
         let pressed = ctx.input(|input| self.shortcuts.pressed(input));
         if let Some(mode) = pressed {
             self.set_active_mode(mode);
+            self.save_display_switch();
         }
     }
 
@@ -2819,7 +2855,7 @@ impl App {
             // holds no lane, so opening a store never makes the tools refuse.
             || self.colour_job.as_ref().is_some_and(|job| !job.auto)
             || self.annotation.commit_job.is_some()
-            || self.weld.commit_job.is_some()
+            || self.weld.busy()
             || self.fit.commit_job.is_some()
             || self.pass.commit_job.is_some()
             || self.bolt.commit_job.is_some()
@@ -3041,11 +3077,14 @@ impl App {
     }
 
     /// The display kind and name of a selected element the properties editor has no details
-    /// for, when the loaded snapshot knows it as such a kind: a bolt group is a connection
-    /// element, named from the bolt listing when it is loaded. `None` for anything else, whose
+    /// for, when the loaded snapshot knows it as such a kind: a weld or a bolt group is a
+    /// connection element, named from its listing when that is loaded. `None` for anything else, whose
     /// unreadable details stay an error.
     fn unreadable_kind(&self, id: &str) -> Option<(&'static str, String)> {
         let wanted = beamcraft_model::id::ElementId::parse(id).ok()?;
+        if let Some(weld) = self.weld.weld(wanted) {
+            return Some(("weld", weld.name.clone()));
+        }
         if let Some(group) = self.bolt.groups.iter().find(|group| group.id == wanted) {
             return Some(("bolt group", group.name.clone()));
         }
@@ -3061,20 +3100,50 @@ impl App {
         }
     }
 
+    /// The bolt groups and welds of `snapshot` whose own switch is off. Only the listings tell
+    /// the two apart, so a connection no listing names yet counts as a bolt group, as in
+    /// [`Self::unreadable_kind`].
+    pub(super) fn unselectable(
+        &self,
+        snapshot: &beamcraft_engine::ViewSnapshot,
+    ) -> Vec<beamcraft_engine::ElementId> {
+        use beamcraft_engine::query::pick::SelectionClass;
+        let bolts = self.selection.is_on(SelectionClass::Bolts);
+        let welds = self.selection.is_on(SelectionClass::Welds);
+        if bolts && welds {
+            return Vec::new();
+        }
+        snapshot
+            .elements()
+            .iter()
+            .filter(|entry| entry.kind == beamcraft_engine::ElementKind::Connection)
+            .filter(|entry| match self.weld.weld(entry.id) {
+                Some(_) => !welds,
+                None => !bolts,
+            })
+            .map(|entry| entry.id)
+            .collect()
+    }
+
     /// Selects a placed bolt or hole group directly and opens its properties on the Select bench.
     pub(super) fn select_bolt_group(&mut self, id: &str, name: &str) {
+        self.select_connection(id, "bolt group", name);
+    }
+
+    /// Selects a weld or a bolt group, whose properties come from its own listing.
+    fn select_connection(&mut self, id: &str, kind: &'static str, name: &str) {
         self.clear_contour_corner();
         self.selected_many.clear();
         self.reset_part_properties();
         self.editor
-            .select_kind(id.to_owned(), "bolt group", name.to_owned());
+            .select_kind(id.to_owned(), kind, name.to_owned());
         self.edit_note = None;
         self.props_note = None;
         self.props.load(
             id,
             Err(ToolError::local(
                 "NOT_A_PART",
-                "bolt group properties are read from the bolt listing",
+                "the properties of a connection are read from its listing",
             )),
         );
     }
@@ -3203,7 +3272,9 @@ impl App {
     /// reads nothing from, or `None` when the selection is not such a kind.
     fn unsupported_kind_note(&self) -> Option<String> {
         let info = self.editor.selected()?;
-        if self.props.selected() != Some(info.id.as_str()) || info.kind != "bolt group" {
+        if self.props.selected() != Some(info.id.as_str())
+            || !matches!(info.kind.as_str(), "bolt group" | "weld")
+        {
             return None;
         }
         Some(unsupported_kind_text(&info.kind, &info.name))
@@ -3225,22 +3296,18 @@ impl App {
                     .is_some_and(|(kind, _)| kind == "bolt group")
             }) {
                 self.multiple_bolt_properties(ui, &ids);
+            } else if ids.iter().all(|id| {
+                self.unreadable_kind(id)
+                    .is_some_and(|(kind, _)| kind == "weld")
+            }) {
+                let count = ids.len().to_string();
+                crate::kit::prop_info(ui, "Selected welds", Some(&count), "");
             } else {
                 self.multiple_part_properties(ui, &ids);
             }
             return;
         }
         let Some(_id) = self.props.selected().map(str::to_owned) else {
-            let palette = crate::theme::Palette::current(ui);
-            ui.add_space(crate::kit::SPACE_S);
-            ui.label(
-                egui::RichText::new(
-                    "Click an element to see its properties, or a view in the browser or empty \
-                     space in the model to see the view's.",
-                )
-                .size(12.0)
-                .color(palette.muted),
-            );
             if let Some(loaded) = &self.loaded {
                 ui.add_space(crate::kit::SPACE_S);
                 crate::kit::section(ui, "model", "Model overview", true, |ui| {
@@ -3259,11 +3326,13 @@ impl App {
         }
         let state = self.props.state();
         if let Some(id) = self.props.selected().map(str::to_owned)
-            && self
-                .unreadable_kind(&id)
-                .is_some_and(|(kind, _)| kind == "bolt group")
+            && let Some((kind, _)) = self.unreadable_kind(&id)
         {
-            self.bolt_group_properties(ui, &id);
+            if kind == "weld" {
+                self.weld_properties(ui, &id);
+            } else {
+                self.bolt_group_properties(ui, &id);
+            }
             return;
         }
         if let (Some(State::Unknown { .. }), Some(note)) = (&state, self.unsupported_kind_note()) {
@@ -3483,6 +3552,27 @@ impl App {
                     });
                     if let Some((gid, gname)) = pick_group {
                         self.select_bolt_group(&gid, &gname);
+                        return;
+                    }
+                }
+                let welds: Vec<(String, String)> = self
+                    .weld
+                    .list
+                    .iter()
+                    .filter(|weld| weld.main == part_id || weld.secondary == part_id)
+                    .map(|weld| (weld.id.to_string(), weld.name.clone()))
+                    .collect();
+                if !welds.is_empty() {
+                    let mut pick = None;
+                    crate::kit::section(ui, "part", "Welds", true, |ui| {
+                        for weld in &welds {
+                            if crate::kit::prop_button(ui, "Weld", &weld.1) {
+                                pick = Some(weld.clone());
+                            }
+                        }
+                    });
+                    if let Some((id, name)) = pick {
+                        self.select_weld(&id, &name);
                         return;
                     }
                 }
@@ -4016,7 +4106,7 @@ impl App {
     fn writing_to_model(&self) -> bool {
         self.other_command_running_pre_colour()
             || self.annotation.commit_job.is_some()
-            || self.weld.commit_job.is_some()
+            || self.weld.busy()
             || self.fit.commit_job.is_some()
             || self.pass.commit_job.is_some()
             || self.bolt.commit_job.is_some()
@@ -4088,7 +4178,10 @@ impl App {
         let Some(mut loaded) = self.loaded.take() else {
             return;
         };
-        let overlay = self.colour.as_ref().map(|(_, overlay)| Arc::clone(overlay));
+        let overlay = crate::colour_sets::Overlay::with_faults(
+            self.colour.as_ref().map(|(_, overlay)| &**overlay),
+            self.grid_scene.bolt_faults.keys().copied(),
+        );
         // The active view hides its kinds and chooses its geometry representation (V12 / U12).
         let shown = self.views.active_hidden();
         let representation = self.views.active_representation();
@@ -4159,6 +4252,18 @@ impl App {
         }
     }
 
+    /// What Move, Copy and Delete wait for next, for the status bar.
+    pub(crate) fn edit_prompt(&self) -> Option<&'static str> {
+        match &self.two_point {
+            Some(two) if two.from.is_some() => Some(
+                "Pick the destination point, or aim, type a length and press Enter. Esc cancels.",
+            ),
+            Some(_) => Some("Pick the origin point. Esc cancels."),
+            None if self.editor.selected().is_none() => Some("Click the element."),
+            None => None,
+        }
+    }
+
     fn edit_panel(&mut self, ui: &mut egui::Ui) {
         let (icon, kind) = match self.bench {
             workbench::Bench::Copy => (crate::theme::Icon::Copy, "Copy"),
@@ -4166,30 +4271,17 @@ impl App {
             _ => (crate::theme::Icon::Move, "Move"),
         };
         crate::kit::type_box(ui, icon, kind);
-        ui.label("Click an element in the view to select it. Esc clears the selection.");
-        match self.editor.selected() {
-            Some(info) => {
-                ui.label(format!("Selected: {} {}", info.kind, info.name));
-            }
-            None => {
-                ui.label("Nothing selected.");
-            }
-        }
+        let chosen = self
+            .editor
+            .selected()
+            .map(|info| format!("{} {}", info.kind, info.name));
+        crate::kit::prop_info(ui, "Element", chosen.as_deref(), "—");
         let selected = self.editor.selected().is_some();
         let action = self.editor.action();
         ui.add_enabled_ui(selected, |ui| match action {
             EditKind::Move => {
-                if let Some(two) = self.two_point.as_ref().filter(|t| t.kind == EditKind::Move) {
-                    ui.label(if let Some(from) = two.from {
-                        format!(
-                            "Origin: {} — pick destination point in 3D view (snap, O, or distance + Enter).",
-                            PointText(from)
-                        )
-                    } else {
-                        "Pick origin point in 3D view (snap & Ctrl+click active, or enter position below)."
-                            .into()
-                    });
-                } else if ui.button("Pick two points in view").clicked() {
+                let pick = egui::Button::new("Pick two points in view");
+                if ui.add_enabled(self.two_point.is_none(), pick).clicked() {
                     self.arm_two_point(EditKind::Move);
                 }
                 match self.editor.axis_point() {
@@ -4201,17 +4293,8 @@ impl App {
                 point_fields(ui, &mut self.editor.move_to);
             }
             EditKind::Copy => {
-                if let Some(two) = self.two_point.as_ref().filter(|t| t.kind == EditKind::Copy) {
-                    ui.label(if let Some(from) = two.from {
-                        format!(
-                            "Origin: {} — pick destination point in 3D view (snap, O, or distance + Enter).",
-                            PointText(from)
-                        )
-                    } else {
-                        "Pick origin point in 3D view (snap & Ctrl+click active, or enter offset below)."
-                            .into()
-                    });
-                } else if ui.button("Pick two points in view").clicked() {
+                let pick = egui::Button::new("Pick two points in view");
+                if ui.add_enabled(self.two_point.is_none(), pick).clicked() {
                     self.arm_two_point(EditKind::Copy);
                 }
                 ui.checkbox(
@@ -4221,9 +4304,7 @@ impl App {
                 ui.label("Offset of the copy in mm:");
                 point_fields(ui, &mut self.editor.copy_offset);
             }
-            _ => {
-                ui.label("Deletes the element (refused while another element links to it).");
-            }
+            _ => {}
         });
         let busy = self.editor.busy() || self.other_command_running();
         if busy {
@@ -7790,7 +7871,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_weld_ribbon_button_picks_two_parts_and_commits_through_the_model_worker() {
+    fn the_weld_tool_makes_and_edits_the_welds_the_commands_make() {
         let mut app =
             headless().expect("a native/software adapter is required for modelling acceptance");
         let cli = workspace_cli();
@@ -7825,43 +7906,33 @@ pub(crate) mod tests {
             );
             beamcraft_json::decode(&output.stdout, &beamcraft_json::Limits::DEFAULT).unwrap()
         };
-        let plate = |store: &std::path::Path, width: &str, name: &str, x: &str| {
-            run(
-                store,
-                &[
-                    "create-plate",
-                    "--width",
-                    width,
-                    "--length",
-                    "500",
-                    "--thickness",
-                    "10",
-                    "--name",
-                    name,
-                    "--translation",
-                    &format!("{x},0,0"),
-                ],
-            );
-            let listing = run(store, &["inspect-elements"]);
-            listing
-                .get("plates")
-                .and_then(|j| j.array())
-                .unwrap()
-                .iter()
-                .find(|p| p.get("name").ok().and_then(|j| j.string().ok()) == Some(name))
-                .and_then(|p| p.get("element_id").ok())
-                .and_then(|j| j.string().ok())
-                .map(str::to_owned)
-                .unwrap_or_else(|| panic!("{name} is not listed"))
-        };
-        let (a, b) = (
-            plate(&store, "1000", "Plate A", "0"),
-            plate(&store, "2000", "Plate B", "3000"),
-        );
-        let (hand_a, hand_b) = (
-            plate(&hand, "1000", "Plate A", "0"),
-            plate(&hand, "2000", "Plate B", "3000"),
-        );
+        // A base plate and a rib standing across its middle, with the same identities in both.
+        let a = "019a7bf0-0000-7000-8000-0000008430a1";
+        let b = "019a7bf0-0000-7000-8000-0000008430b1";
+        for folder in [&store, &hand] {
+            for (id, width, thickness, at) in
+                [(a, "1000", "10", "0,0,0"), (b, "10", "200", "495,0,10")]
+            {
+                run(
+                    folder,
+                    &[
+                        "create-plate",
+                        "--name",
+                        "P",
+                        "--new-id",
+                        id,
+                        "--width",
+                        width,
+                        "--length",
+                        "500",
+                        "--thickness",
+                        thickness,
+                        "--translation",
+                        at,
+                    ],
+                );
+            }
+        }
         // The window shows the accepted revision, as a reload delivers it.
         let snapshot = Arc::new(crate::source::load_store(&store).unwrap());
         let scene = Scene::from_snapshot(&snapshot, Representation::Full).unwrap();
@@ -7938,129 +8009,243 @@ pub(crate) mod tests {
             .expect("the ribbon shows the Weld button");
         frame(&mut app, click(weld_button));
         assert_eq!(app.bench, super::workbench::Bench::Weld);
-        // The picks resolve on the snapshot on screen: the two plates, in order.
-        let ray = |x, y| crate::edit::Ray {
-            origin: [x, y, 5000.0],
+        let ray = |x| crate::edit::Ray {
+            origin: [x, 250.0, 5000.0],
             direction: [0.0, 0.0, -1.0],
         };
-        app.weld_click(ray(500.0, 250.0));
-        assert_eq!(app.weld.main.as_deref(), Some(a.as_str()));
-        app.weld_click(ray(4000.0, 250.0));
-        assert_eq!(app.weld.secondary.as_deref(), Some(b.as_str()));
-        app.weld.name = "Weld 1".into();
-        app.weld.size = "6".into();
-        app.weld.location = super::weld_panel::Location::Workshop;
-        app.weld.side = super::weld_panel::Side::Both;
-        // The panel's Create weld button starts the same `weld create-weld` a user types.
-        let labels = frame(&mut app, vec![]);
-        let create = labels
-            .iter()
-            .find(|(text, _)| text == "Create weld")
-            .map(|(_, pos)| *pos)
-            .expect("the Weld bench shows Create weld");
-        frame(&mut app, click(create));
-        assert!(app.weld.commit_job.is_some(), "the click starts the commit");
-        let wait = |app: &mut App| {
+        // Polls as the window does until the command, the reload and the listing are done.
+        let settle = |app: &mut App| {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-            while app.weld.commit_job.is_some() && std::time::Instant::now() < deadline {
+            loop {
                 app.poll_weld();
+                app.poll_reload();
+                app.poll_select();
+                if !app.weld.busy()
+                    && app.job.is_none()
+                    && app.select_job.is_none()
+                    && app.welds_current()
+                {
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline, "the window timed out");
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            assert!(app.weld.commit_job.is_none(), "the weld commit timed out");
         };
-        wait(&mut app);
+        let welds = |store: &std::path::Path| {
+            let reply = run(store, &["welds"]);
+            reply.get("welds").and_then(|j| j.array()).unwrap().to_vec()
+        };
+        // Everything but the identity, which every weld draws anew.
+        let same = |ours: &beamcraft_json::Json, theirs: &beamcraft_json::Json| {
+            for key in [
+                "name",
+                "main",
+                "secondary",
+                "type",
+                "size_mm",
+                "penetration",
+                "groove",
+                "depths_mm",
+                "location",
+                "side",
+                "path_source",
+                "runs_mm",
+                "all_around",
+                "contour",
+                "length_mm",
+                "volume_mm3",
+            ] {
+                let (ours, theirs) = (ours.get(key).unwrap(), theirs.get(key).unwrap());
+                assert_eq!(ours, theirs, "{key}");
+            }
+        };
+
+        // Two clicks make a weld along every line where the parts meet.
+        app.weld_click(ray(100.0));
+        assert_eq!(app.weld.main.as_deref(), Some(a));
+        app.weld_click(ray(500.0));
+        assert!(app.weld.busy(), "the second part starts the command");
+        settle(&mut app);
         assert!(matches!(app.weld.note, Some(Ok(_))), "{:?}", app.weld.note);
         assert!(app.weld.main.is_none() && app.weld.secondary.is_none());
-        let listing = |store: &std::path::Path| {
-            let reply = run(store, &["welds"]);
-            let welds = reply.get("welds").and_then(|j| j.array()).unwrap();
-            assert_eq!(welds.len(), 1);
-            welds[0].clone()
-        };
-        let made = listing(&store);
-        let expected = [
-            ("name", "Weld 1"),
-            ("main", a.as_str()),
-            ("secondary", b.as_str()),
-            ("type", "fillet"),
-            ("size_mm", "6"),
-            ("location", "workshop"),
-            ("side", "both"),
+        let common = [
+            "create-weld",
+            "--name",
+            "Weld",
+            "--main",
+            a,
+            "--secondary",
+            b,
+            "--size",
+            "6",
+            "--location",
+            "workshop",
         ];
-        for (key, value) in expected {
-            assert_eq!(
-                made.get(key).ok().and_then(|j| j.string().ok()),
-                Some(value),
-                "{key}"
-            );
-        }
-        // The same command by hand saves the same weld: every user-visible field agrees.
-        let _ = run(
+        run(
             &hand,
             &[
-                "create-weld",
-                "--name",
-                "Weld 1",
-                "--main",
-                hand_a.as_str(),
-                "--secondary",
-                hand_b.as_str(),
+                &common[..],
+                &["--side", "both", "--path", "contact"],
+                &["--all-around", "true"],
+            ]
+            .concat(),
+        );
+        let made = welds(&store);
+        assert_eq!(made.len(), 1);
+        same(&made[0], &welds(&hand)[0]);
+
+        // Tab reaches a part under another one in the tool as well: here the base under the rib.
+        app.cycle_pick(egui::Pos2::ZERO, ray(500.0), false);
+        assert!(app.cycle_label().unwrap().starts_with("2/2  Plate"));
+        app.offer_to_tool(egui::Pos2::ZERO);
+        app.weld_click(ray(500.0));
+        app.tool_offer = None;
+        assert_eq!(app.weld.main.as_deref(), Some(a));
+        app.weld.clear_placement();
+
+        // The same two parts again make no second weld on the first one.
+        app.weld_click(ray(100.0));
+        app.weld_click(ray(500.0));
+        settle(&mut app);
+        assert!(
+            matches!(&app.weld.note, Some(Err(m)) if m.contains("already welded along this line")),
+            "{:?}",
+            app.weld.note
+        );
+        assert_eq!(welds(&store).len(), 1);
+        app.weld.clear_placement();
+
+        // The engine's refusal reaches the status bar and publishes nothing.
+        app.weld.form.size = "0".into();
+        app.weld_click(ray(100.0));
+        app.weld_click(ray(500.0));
+        settle(&mut app);
+        assert!(
+            matches!(&app.weld.note, Some(Err(m)) if m.contains("must be greater than 0")),
+            "{:?}",
+            app.weld.note
+        );
+        assert_eq!(welds(&store).len(), 1);
+
+        // A click on the drawn weld selects it, and Apply edits its type and size at once.
+        app.set_bench(super::workbench::Bench::Select);
+        // With Select welds off a click and Tab reach the plate under the weld; the switches of
+        // bolts and assemblies do not hold a weld back.
+        use beamcraft_engine::query::pick::SelectionClass;
+        app.selection.set(SelectionClass::Welds, false);
+        app.start_select_with_modifier(ray(508.0), false);
+        settle(&mut app);
+        assert_eq!(app.editor.selected().unwrap().id, a);
+        app.cycle_pick(egui::Pos2::ZERO, ray(508.0), false);
+        assert_eq!(app.pick_cycle.take().unwrap().candidates.len(), 1);
+        app.selection.set(SelectionClass::Welds, true);
+        // With it on Tab names each thing under the pointer in turn, and Shift+Tab steps back.
+        let mut offered = |back| {
+            app.cycle_pick(egui::Pos2::ZERO, ray(508.0), back);
+            app.cycle_label().unwrap()
+        };
+        assert!(offered(false).starts_with("2/2  Plate"));
+        assert_eq!(offered(false), "1/2  weld Weld, 6 mm, z 10");
+        assert!(offered(true).starts_with("2/2  Plate"));
+        app.pick_cycle = None;
+        app.selection.set(SelectionClass::Bolts, false);
+        app.selection.set(SelectionClass::Assemblies, false);
+        app.start_select_with_modifier(ray(508.0), false);
+        settle(&mut app);
+        app.selection.set(SelectionClass::Bolts, true);
+        app.selection.set(SelectionClass::Assemblies, true);
+        let id = app.editor.selected().unwrap().id.clone();
+        assert_eq!(app.editor.selected().unwrap().kind, "weld");
+        assert_eq!(made[0].get("id").and_then(|j| j.string()).unwrap(), id);
+        frame(&mut app, vec![]);
+        let form = &mut app.weld.edit.as_mut().unwrap().form;
+        assert_eq!(form.size, "6");
+        form.weld_type = steel::model::command::WeldType::Square;
+        form.size = "8".into();
+        form.full = false;
+        form.gap = "4".into();
+        frame(&mut app, vec![]);
+        let apply = frame(&mut app, vec![])
+            .into_iter()
+            .find(|(text, _)| text == "Apply")
+            .expect("a changed weld can be applied")
+            .1;
+        frame(&mut app, click(apply));
+        assert!(app.weld.busy(), "Apply starts the edit");
+        settle(&mut app);
+        let by_hand = welds(&hand)[0]
+            .get("id")
+            .and_then(|j| j.string())
+            .unwrap()
+            .to_owned();
+        run(
+            &hand,
+            &[
+                "update-weld",
+                "--target",
+                &by_hand,
                 "--type",
-                "fillet",
+                "square",
                 "--size",
-                "6",
-                "--location",
-                "workshop",
-                "--side",
-                "both",
+                "8",
+                "--gap",
+                "4",
             ],
         );
-        let by_hand = listing(&hand);
-        for (key, _) in expected {
-            let user_visible = !matches!(key, "main" | "secondary");
-            let left = made.get(key).ok().and_then(|j| j.string().ok());
-            let right = by_hand.get(key).ok().and_then(|j| j.string().ok());
-            if user_visible {
-                assert_eq!(left, right, "{key}");
-            } else {
-                assert_ne!(left, right, "{key} names each store's own part");
-            }
-        }
-        assert_eq!(
-            by_hand.get("main").ok().and_then(|j| j.string().ok()),
-            Some(hand_a.as_str())
+        let edited = welds(&store);
+        same(&edited[0], &welds(&hand)[0]);
+
+        // One Apply is one undo unit.
+        run(&store, &["undo-revision"]);
+        same(&welds(&store)[0], &made[0]);
+        run(&store, &["redo-revision"]);
+
+        // By points: the two parts, then the points of the line until it is ended.
+        app.reload();
+        app.weld_load();
+        settle(&mut app);
+        app.weld.use_line(true);
+        app.set_bench(super::workbench::Bench::Weld);
+        app.weld.form.size = "6".into();
+        assert_eq!(app.weld.form.side, steel::model::command::WeldSide::Arrow);
+        assert!(!app.weld.form.all_around);
+        app.weld_click(ray(100.0));
+        app.weld_click(ray(500.0));
+        assert!(!app.weld.busy() && app.weld_picking_point());
+        app.accept_weld_point([505.0, 100.0, 10.0]).unwrap();
+        assert!(app.accept_weld_point([505.0, 100.0, 10.0]).is_err());
+        // One point is no line yet: the refusal keeps it.
+        assert!(app.finish_weld_line() && !app.weld.busy());
+        assert!(matches!(app.weld.note, Some(Err(_))));
+        app.accept_weld_point([505.0, 300.0, 10.0]).unwrap();
+        app.accept_weld_point([705.0, 300.0, 10.0]).unwrap();
+        assert!(!app.weld.busy() && app.weld.points.len() == 3);
+        assert!(app.finish_weld_line());
+        settle(&mut app);
+        assert!(app.weld.points.is_empty() && app.weld.main.is_none());
+        assert!(matches!(app.weld.note, Some(Ok(_))), "{:?}", app.weld.note);
+        run(
+            &hand,
+            &[
+                &common[..],
+                &[
+                    "--side",
+                    "arrow",
+                    "--path",
+                    "505,100,10;505,300,10;705,300,10",
+                ],
+            ]
+            .concat(),
         );
-        // A non-positive size is the engine's refusal through the real command path: it
-        // reaches the panel and publishes nothing.
-        app.weld.size = "0".into();
-        app.weld_click(ray(500.0, 250.0));
-        app.weld_click(ray(4000.0, 250.0));
-        // The panel's layout moved with the note and the new picks; click where it is now.
-        let create_now = frame(&mut app, vec![])
-            .iter()
-            .find(|(text, _)| text == "Create weld")
-            .map(|(_, pos)| *pos)
-            .expect("the Weld bench still shows Create weld");
-        frame(&mut app, click(create_now));
-        assert!(
-            app.weld.commit_job.is_some(),
-            "the click starts the refused commit"
-        );
-        wait(&mut app);
-        let refused = match &app.weld.note {
-            Some(Err(message)) => message.clone(),
-            other => panic!("a zero size must be refused, got {other:?}"),
+        let by_points = |store: &std::path::Path| {
+            welds(store)
+                .into_iter()
+                .find(|weld| {
+                    weld.get("path_source").and_then(|j| j.string()).ok() == Some("manual")
+                })
+                .unwrap()
         };
-        assert!(refused.contains("size must be greater than 0"), "{refused}");
-        assert_eq!(
-            run(&store, &["welds"])
-                .get("welds")
-                .and_then(|j| j.array())
-                .map(|w| w.len())
-                .ok(),
-            Some(1),
-            "the refusal published nothing"
-        );
+        same(&by_points(&store), &by_points(&hand));
         drop(app);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -9495,8 +9680,8 @@ pub(crate) mod tests {
         assert!((portion.centre_mm[1] - 100.0).abs() <= 1e-6, "{portion:?}");
         let centre = format!(
             "{}, {}",
-            crate::edit::coordinate_text(portion.centre_mm[0]),
-            crate::edit::coordinate_text(portion.centre_mm[1])
+            crate::edit::mm_text(portion.centre_mm[0]),
+            crate::edit::mm_text(portion.centre_mm[1])
         );
         // The result section paints the portion row with its record identity and its
         // developed centre on their own rows.
@@ -10136,18 +10321,12 @@ pub(crate) mod tests {
                             "reference={reference} geometry={geometry} grids={grids} nearest={nearest}"
                         );
                         app.grid_line.click = Some(false);
-                        app.place_grid_line(crate::edit::Ray {
-                            origin: [1., 611., 1000.],
-                            direction: [0., 0., -1.],
-                        });
-                        assert_eq!(
-                            app.grid_line.points[0],
-                            if reference && grids && nearest {
-                                ["0".to_owned(), "611".to_owned()]
-                            } else {
-                                ["1".to_owned(), "611".to_owned()]
-                            }
-                        );
+                        // A grid line takes the very point the other tools take.
+                        let near = ray_at(&app, [0., 611., 0.], 3.0);
+                        let ([x, y, _], _) = app.creation_hit(near, false).unwrap();
+                        app.place_grid_line(near);
+                        assert_eq!(app.grid_line.points[0], [x.to_string(), y.to_string()]);
+                        assert_eq!(x == 0.0, reference && grids && nearest, "{x}");
                     }
                 }
             }
@@ -10367,7 +10546,12 @@ pub(crate) mod tests {
         app.beam.click([0.0; 3]);
         app.beam_hover = Some([1.0; 3]);
         app.ghost_end = Some([1; 3]);
-        app.update_ghost(&view, [0.0; 2]);
+        // A level look over the top of the model meets neither it nor any plane.
+        let mut level = crate::camera::Camera::new([0.0; 3], 100_000.0, 1.0).unwrap();
+        level.navigate([0.0, -0.85], [0.0; 2], 0.0).unwrap();
+        app.selection.snapping_enabled = false;
+        app.update_ghost(&level.view(1.0).unwrap(), [0.0, 0.9]);
+        app.selection.snapping_enabled = true;
         assert!(app.beam_hover.is_none() && app.ghost_end.is_none());
         for button in [egui::PointerButton::Secondary, egui::PointerButton::Middle] {
             app.set_bench(super::workbench::Bench::Beam);
@@ -10380,6 +10564,25 @@ pub(crate) mod tests {
         }
         drop(app);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn level_choices_go_by_height_with_rounded_elevations() {
+        let levels: Vec<(String, String, f64)> = [
+            ("a", "Level 1", 0.0),
+            ("b", "Level 3", 3000.0),
+            ("c", "Level 2", 1_500.000_04),
+        ]
+        .map(|(id, name, z)| (id.to_owned(), name.to_owned(), z))
+        .to_vec();
+        let labels: Vec<String> = super::highest_first(&levels)
+            .into_iter()
+            .map(|(id, _, _)| super::level_choice_label(id, &levels))
+            .collect();
+        assert_eq!(
+            labels,
+            ["Level 3 · 3000 mm", "Level 2 · 1500 mm", "Level 1 · 0 mm"]
+        );
     }
 
     #[test]
@@ -10473,6 +10676,19 @@ pub(crate) mod tests {
             app.selection
                 .set_snap(kind, kind == SnapKind::GridIntersection);
         }
+        let origin = app.view_origin();
+        app.views.active_pane_mut().unwrap().camera = crate::camera::Camera::aligned_to(
+            beamcraft_engine::work_plane::WorkPlane::new(
+                [1500.0, 2000.0, 0.0],
+                [1., 0., 0.],
+                [0., 1., 0.],
+            )
+            .unwrap(),
+            origin,
+            1000.0,
+            8000.0,
+        )
+        .unwrap();
         let ray = crate::edit::Ray {
             origin: [1503.0, 2002.0, 1000.0],
             direction: [0.0, 0.0, -1.0],
@@ -12119,6 +12335,41 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_render_mode_switch_survives_every_reload_and_is_saved() {
+        use beamcraft_engine::RenderMode;
+        let Some(mut app) = headless() else { return };
+        let dir = std::env::temp_dir().join(format!("beamcraft-mode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        app.source.store = dir.clone();
+        deliver(&mut app, refreshed(2));
+        app.persist_views();
+        let id = app.default_view_id().unwrap();
+        app.activate_view(Some(id));
+
+        // Another process changes the same view; the window has switched the mode and written
+        // nothing. A new revision reloads the scene: both changes are there.
+        let mut theirs = crate::views::load(&dir).unwrap();
+        let read = theirs.clone();
+        theirs.get_mut(&id).unwrap().favorite = true;
+        crate::views::persist(&dir, &theirs, &read).unwrap();
+        app.set_active_mode(RenderMode::Transparent);
+        for elements in [3, 4] {
+            deliver(&mut app, refreshed(elements));
+            assert_eq!(app.active_mode(), RenderMode::Transparent);
+            let view = app.views.book.get(&id).unwrap();
+            assert_eq!(view.render_mode, RenderMode::Transparent);
+            assert!(view.favorite);
+        }
+
+        // A switch the user makes is written, so the next start opens the same way.
+        app.save_display_switch();
+        let saved = crate::views::load(&dir).unwrap();
+        assert_eq!(saved.get(&id).unwrap().render_mode, RenderMode::Transparent);
+        assert!(saved.get(&id).unwrap().favorite);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn the_status_bar_carries_the_publish_and_cut_outcomes() {
         use super::workbench::Bench;
         let Some(mut app) = headless() else { return };
@@ -12535,6 +12786,80 @@ pub(crate) mod tests {
         // A second call changes nothing.
         app.ensure_default_view();
         assert_eq!(app.views.book.len(), 2);
+    }
+
+    #[test]
+    fn a_tool_prompts_in_the_status_bar_and_not_in_the_properties() {
+        use super::workbench::Bench;
+        use crate::views::Construction;
+        let Some(mut app) = headless() else { return };
+        let ctx = egui::Context::default();
+        super::inter(&ctx);
+        crate::theme::install(&ctx);
+        let shown = |app: &mut App| {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1400.0, 900.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| app.inspector(ui),
+            );
+            let texts: Vec<String> = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect();
+            output.drop_without_applying_deltas();
+            texts
+        };
+        let check = |app: &mut App, what: &str| {
+            shown(app);
+            let texts = shown(app);
+            assert!(!texts.is_empty(), "{what}: the panel is drawn");
+            for text in &texts {
+                assert!(
+                    !text.contains("Click ")
+                        && !text.contains("picked")
+                        && !text.contains("picking")
+                        && (!text.starts_with("Pick ") || text == "Pick two points in view"),
+                    "{what}: {text}"
+                );
+            }
+            let prompt = app.status_note().expect(what).expect(what).to_owned();
+            assert!(
+                prompt.starts_with("Click ") || prompt.starts_with("Pick "),
+                "{what}: {prompt}"
+            );
+        };
+        for construction in [
+            Construction::TwoPoints,
+            Construction::ThreePoints,
+            Construction::Surface,
+            Construction::SurfaceEdge,
+        ] {
+            app.begin_view(construction);
+            check(&mut app, construction.label());
+        }
+        for (bench, name) in [
+            (Bench::Weld, "weld"),
+            (Bench::Bolt, "bolt"),
+            (Bench::Pass, "pass"),
+            (Bench::Assembly, "assembly"),
+            (Bench::Array, "array"),
+            (Bench::Move, "move"),
+            (Bench::Copy, "copy"),
+            (Bench::Delete, "delete"),
+        ] {
+            app.set_bench(bench);
+            app.edit_note = None;
+            check(&mut app, name);
+        }
     }
 
     #[test]
@@ -14899,6 +15224,70 @@ mod navigation_tests {
             );
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_turned_plan_snaps_to_every_corner_it_shows() {
+        // A plan installs its plane as the work plane. Orbited, it used to snap only to points
+        // lying on that plane, so copy, bolts and view picks found no corner of the model.
+        use beamcraft_engine::query::pick::SnapKind;
+        let Some(mut app) = headless() else { return };
+        let cli = super::tests::workspace_cli();
+        let root = app
+            .source
+            .config_dir
+            .as_ref()
+            .unwrap()
+            .join("turned-plan-snap");
+        std::fs::create_dir(&root).unwrap();
+        let store = root.to_str().unwrap().to_owned();
+        let out = std::process::Command::new(&cli)
+            .args([
+                "create-plate",
+                "--store",
+                &store,
+                "--contour",
+                "0,0;2000,0;2000,1000;0,1000",
+                "--thickness",
+                "20",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let reloaded = crate::source::refresh_store(&root, &crate::source::Known::default(), None);
+        deliver(&mut app, reloaded);
+        let plane = beamcraft_engine::work_plane::WorkPlane::parallel("xy", 1500.0).unwrap();
+        let id = beamcraft_model::id::Uuid7::parse("019a7bf0-0000-7000-8000-000000000001").unwrap();
+        let plan = beamcraft_engine::views::ModelView::new(id, "View 1500+", plane, 8000.0);
+        app.views.book.insert(plan.clone()).unwrap();
+        app.views.active_pane_mut().unwrap().set_view(Some(&plan));
+        app.tools.plane = Some(plane);
+        let origin = app.view_origin();
+        for (orthographic, turn) in [(true, 0.0), (false, 0.0), (false, 1.4), (false, -1.4)] {
+            let mut camera = crate::camera::Camera::new([1000.0, 500.0, 0.0], 6000.0, 1.6).unwrap();
+            camera.navigate([0.0, turn], [0.0; 2], 0.0).unwrap();
+            camera.set_projection(orthographic);
+            let pane = app.views.active_pane_mut().unwrap();
+            pane.camera = camera;
+            assert_eq!(app.flat_pick_plane(), None);
+            let view = camera.view(app.aspect()).unwrap();
+            let ray_to = |target: [f64; 3]| {
+                let local = std::array::from_fn(|i| (target[i] - origin[i]) as f32);
+                let [x, y, _] = view.project(local);
+                crate::edit::ray_through(&view, [x, y], origin).unwrap()
+            };
+            let corner = [2000.0, 0.0, 20.0];
+            let (point, kind) = app.creation_hit(ray_to(corner), false).unwrap();
+            assert_eq!(kind, Some(SnapKind::Vertex), "{orthographic} {turn}");
+            assert!(
+                point.iter().zip(corner).all(|(a, b)| (a - b).abs() < 1e-6),
+                "{point:?}"
+            );
+        }
     }
 
     #[test]

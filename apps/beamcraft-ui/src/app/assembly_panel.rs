@@ -175,6 +175,7 @@ impl App {
             return;
         };
         let picked = match self.views.active_view() {
+            _ if let Some((id, _)) = self.offered_part(ray) => Ok(Some(id)),
             Some(view) => beamcraft_engine::views::pick_visible(
                 &loaded.snapshot,
                 view,
@@ -252,6 +253,15 @@ impl App {
             Err(_) => {
                 self.assembly.note = Some(Err("The assembly command could not be started.".into()));
             }
+        }
+    }
+
+    /// What the assembly tool waits for next, for the status bar.
+    pub(crate) fn assembly_prompt(&self) -> &'static str {
+        if self.assembly.main_part.is_none() {
+            "Click the main part of the assembly."
+        } else {
+            "Click secondary parts to add, or press Create assembly."
         }
     }
 

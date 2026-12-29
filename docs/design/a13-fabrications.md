@@ -21,6 +21,11 @@ beamcraft cut-by-polygon  --id --operation-id --polygon "X,Y;..."
 beamcraft cut-by-part     --id --operation-id --tool
 beamcraft fit-end-to-part --id --operation-id --tool
 beamcraft chamfer-part    --id --operation-id --vertex-index --first-distance --second-distance
+beamcraft chamfer-edge    --id --operation-id --from --to --distance-x [--distance-y] [--face]
+                          [--shape straight|round|hollow|square]
+                          [--from-end|--to-end full|straight|bevelled]
+                          [--from-end-length|--to-end-length MM]
+beamcraft update-chamfer  (the same options; --operation-id names the chamfer)
 beamcraft split-part      --id --new-id --new-name --operation-id --point --normal --keep
 beamcraft combine-parts   --survivor --consumed --operation-id
   model::CutByLine | FitEndToLine | CutByPolygon | CutByPart | FitEndToPart | ChamferPart
@@ -39,6 +44,7 @@ beamcraft combine-parts   --survivor --consumed --operation-id
 | fit | `plane_cut` from the tool face nearest the target's extent midpoint | kernel `plane_cut` |
 | line fit | `plane_cut` through the line and the axis, kept on the extent midpoint's side | kernel `plane_cut` |
 | chamfer | `plane_cut` through two edge distances at a contour vertex | kernel `plane_cut` |
+| edge chamfer | a cut record with an edge part | kernel `convex_subtract` of the closed profile |
 | split | a `plane_cut` record on each half; the second element is created in the transaction | `plane_cut` twice |
 | combine | the survivor's extended axis; the consumed member is deleted | member re-evaluation |
 
@@ -52,7 +58,45 @@ became eleven, pre-alpha stores are not migrated, the standing rule), and joins 
 per-member counter and `cut:f.h<ordinal>` wall ids. A combine refuses a parallel axis offset
 across the survivor's line.
 
-## The member polygon cut (#556 slice 1)
+## Edge cuts
+
+`chamfer-edge` takes the edge of a plate, beam or column off between two points on it. The points
+lie within 0.5 mm of one straight outer edge, in the coordinates of the part. The two distances
+reach from the edge along its two faces. The first face is the one that looks most along the part's
+Z, then Y, then X, or the one `--face` names by its outward normal. The faces need not be square to
+each other.
+
+| Shape | What goes |
+|---|---|
+| `straight` | the corner under a flat bevel |
+| `round` | the corner outside an arc, so the edge is rounded |
+| `hollow` | a cove around the edge |
+| `square` | a rebate |
+
+Each end is `full` (on to the end of the edge, whatever the point), `straight` (square at the point)
+or `bevelled` (runs out to nothing at the point over a length).
+
+The record is an ordinary cut record in the same list and ordinal counter as plane cuts, with the
+fields of an edge cut beside it (`steel:cut:edge*`, `steel:cut:profile*`): the shape, the end point,
+the second direction, the profile of the new surface as distances along the two faces, and the ends.
+The groove a weld needs is the same record with the shape `groove` and the weld in
+`steel:cut:generatedBy` ([A15](a15-weld-geometry.md)). `remove-cut` removes a chamfer, and only the
+weld changes or removes a groove.
+
+On replay `steel::engine::edge_cut` closes the profile 0.1 mm outside both faces and subtracts it as
+overlapping convex prisms. Only the profile then touches the part, never a side of the cutter. The
+new faces are `cut:f.e<ordinal>...`. A flat face a cut has touched is triangulated again from its
+outline, so repeated cuts leave no slivers.
+
+In the window the **Chamfer edge** tool takes a part, then two points on an edge, and makes the
+chamfer at once; a part selected before is taken as it is. The shape, the distances and the ends are
+in the panel. A click on the mark of a chamfer shows the same fields with its values and Remove. The
+mark of a groove names its weld and selects it.
+
+Limits: one straight edge at a time, no chain of edges and no arcs; the edge moves neither with the
+contour nor with the length of the part.
+
+## The member polygon cut (axisrow/BeamCraft#556 slice 1)
 
 `cut-by-polygon` grows the member form: `--axis-point "U,V,W" --axis-direction "X,Y,Z"` plus
 the polygon, in the A04.2 member-hole frame (the origin is the first axis point, `u` along
@@ -218,7 +262,9 @@ cut edge's nearest point and midpoint exactly like a plate cut edge. The Limits:
   or grid-bound member, or a plane that misses the axis keeps the old form: two full-length
   copies, each cut.
 * **Step hints live in the status bar.** The panels show the picks and the settings; what the
-  tool waits for next is told in the bottom-left corner of the window. A tool acts as soon as
+  tool waits for next is told in the bottom-left corner of the window. This holds for every tool,
+  the new view and Move and Copy included: no panel shows a prompt, a count of picks or a button
+  that restarts them. Esc leaves the tool and Backspace takes a view point back. A tool acts as soon as
   its last pick is in: a hole on the clicked part, a weld on its second part, a bolt group on
   its second point and a drawn grid line on its end point, as the fit, cut and split tools do.
 * **One record per part.** The line is applied to each picked part separately, each as its own
@@ -317,7 +363,7 @@ cut edge's nearest point and midpoint exactly like a plate cut edge. The Limits:
 * Member-tool fits, polygon cuts on polybeams, A12 arc-contour acceptance rows.
 * Changing a through record from the window; plate corner chamfers from the window. The cut
   geometry itself is always drawn; the marks are what the view setting hides.
-* Edge chamfers along a member, and a cutter that leaves the body in two pieces (a cut right
+* A cutter that leaves the body in two pieces (a cut right
   through a beam is a split, not a cut).
 * A plate combine that keeps the consumed plate's holes or cuts, or a combine of plates
   facing opposite ways.

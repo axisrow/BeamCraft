@@ -457,8 +457,19 @@ pub fn prop_text_edit(ui: &mut Ui, label: &str, edit: egui::TextEdit<'_>) -> Res
 
 /// A yes/no property in a table row.
 pub fn prop_check(ui: &mut Ui, label: &str, value: &mut bool) -> Response {
-    prop_row(ui, label, |ui| ui.checkbox(value, ""))
+    prop_row(ui, label, |ui| {
+        // The flat cell hides frames, and an empty box without its frame cannot be seen.
+        let frame = Stroke::new(1.0, Palette::current(ui).muted);
+        ui.visuals_mut().widgets.inactive.bg_stroke = frame;
+        ui.checkbox(value, "")
+    })
 }
+
+/// Draws the picture of a choice into the given rectangle.
+pub type Picture<T> = fn(&egui::Painter, Rect, T);
+
+/// The size of the picture beside a choice.
+const PICTURE_SIZE: egui::Vec2 = vec2(24.0, 17.0);
 
 /// A property chosen from a short fixed list, in a table row.
 pub fn prop_choice<T: PartialEq + Copy>(
@@ -468,18 +479,70 @@ pub fn prop_choice<T: PartialEq + Copy>(
     value: &mut T,
     choices: &[(T, &str)],
 ) -> Response {
+    choice_row(ui, id, label, value, choices, None)
+}
+
+/// Like [`prop_choice`], with a picture before the name of every choice and of the chosen one.
+/// The first word of a name must tell it from the others: a narrow panel shows only that.
+pub fn prop_choice_pictured<T: PartialEq + Copy>(
+    ui: &mut Ui,
+    id: &str,
+    label: &str,
+    value: &mut T,
+    choices: &[(T, &str)],
+    picture: Picture<T>,
+) -> Response {
+    choice_row(ui, id, label, value, choices, Some(picture))
+}
+
+fn choice_row<T: PartialEq + Copy>(
+    ui: &mut Ui,
+    id: &str,
+    label: &str,
+    value: &mut T,
+    choices: &[(T, &str)],
+    picture: Option<Picture<T>>,
+) -> Response {
+    let atoms = |choice: T, name: &str| {
+        let mut atoms = egui::Atoms::default();
+        if let Some(picture) = picture {
+            atoms.push_right(egui::Atom::paint(PICTURE_SIZE, move |ui, args| {
+                picture(ui.painter(), args.rect, choice);
+            }));
+        }
+        atoms.push_right(name.to_owned());
+        atoms
+    };
     prop_row(ui, label, |ui| {
         let shown = choices
             .iter()
             .find(|(c, _)| c == value)
             .map_or("", |(_, name)| name);
+        // Beside a picture a long name would be cut in a narrow panel, so its first word stands
+        // for it there.
+        let spacing = ui.spacing();
+        let taken = PICTURE_SIZE.x
+            + spacing.icon_width
+            + 2.0 * (spacing.button_padding.x + spacing.icon_spacing);
+        let font = egui::TextStyle::Button.resolve(ui.style());
+        let color = ui.visuals().text_color();
+        let named = ui
+            .painter()
+            .layout_no_wrap(shown.to_owned(), font, color)
+            .size()
+            .x;
+        let shown = if picture.is_some() && named + taken > ui.available_width() {
+            shown.split(' ').next().unwrap_or(shown)
+        } else {
+            shown
+        };
         egui::ComboBox::from_id_salt(id)
             .width(ui.available_width())
-            .selected_text(shown)
+            .selected_text(atoms(*value, shown))
             .truncate()
             .show_ui(ui, |ui| {
                 for (choice, name) in choices {
-                    ui.selectable_value(value, *choice, *name);
+                    ui.selectable_value(value, *choice, atoms(*choice, name));
                 }
             })
             .response

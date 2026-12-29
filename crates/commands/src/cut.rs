@@ -27,12 +27,14 @@
 //! consulting the live target. Later edits, record removal or target deletion cannot make
 //! the original command mutate again.
 
-use crate::definition::{material_lookup, profile_lookup};
+use crate::CommandContext;
+use crate::definition::{DefinitionRecord, material_lookup, profile_lookup};
 use crate::plate::{
     check_footprint, decode, evaluate_decoded, part_mesh_change, prior_op_with, replay_summary,
 };
 use crate::publication::{PublishRequest, changed_layers, publish_revision};
 use beamcraft_engine::footprint::Footprint;
+use beamcraft_engine::solid::SolidMesh;
 use beamcraft_host::revision::{CommitHook, CommitOutcome, RevisionStore, Uuid7};
 use beamcraft_layer_engine::Reader;
 use beamcraft_layer_engine::authored::{Change, Element, Placement, Prepare, schema_identity};
@@ -56,8 +58,9 @@ use steel::layer as steel_layer;
 use steel::layer::{MemberKind, MemberShape, PlateShape};
 use steel::model::command::{
     ChamferPart, CombineParts, CutByLine, CutByPart, CutByPlane, CutByPolygon, CutRecord,
-    FitEndToLine, FitEndToPart, SplitPart,
+    FitEndToLine, FitEndToPart, RemoveCut, SplitPart, UpdateCut,
 };
+use steel::model::edge_cut::ChamferEdge;
 
 fn not_found() -> Refusal {
     Refusal::from(CommandError::new(
@@ -100,6 +103,18 @@ pub struct CutRequest {
     pub command: CutByPlane,
 }
 
+impl CutRequest {
+    fn context(&self) -> CommandContext {
+        CommandContext {
+            op_id: self.op_id,
+            revision_id: self.revision_id,
+            actor: self.actor.clone(),
+            project: self.project,
+            workspace: self.workspace,
+        }
+    }
+}
+
 /// The cut element as it is after the command.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CutElement {
@@ -139,7 +154,12 @@ pub fn cut_by_plane_record(
     request: &CutRequest,
     hook: &mut dyn CommitHook,
 ) -> Result<Cut, Refusal> {
-    apply_cut(store, request, hook, Action::Create)
+    apply_cut(
+        store,
+        &request.context(),
+        hook,
+        Action::Create(&request.command),
+    )
 }
 /// Replace an existing cut with immutable retry evidence and one atomic linked-group update.
 pub fn update_cut_record(
@@ -147,7 +167,21 @@ pub fn update_cut_record(
     request: &CutRequest,
     hook: &mut dyn CommitHook,
 ) -> Result<Cut, Refusal> {
-    apply_cut(store, request, hook, Action::Update)
+    let update = UpdateCut {
+        cut: request.command,
+    };
+    apply_cut(store, &request.context(), hook, Action::Update(update))
+}
+/// Chamfers an edge of one part, or with `update` changes an existing chamfer, and publishes the
+/// next revision, or replays the operation.
+pub fn chamfer_edge_record(
+    store: &RevisionStore,
+    context: &CommandContext,
+    command: &ChamferEdge,
+    update: bool,
+    hook: &mut dyn CommitHook,
+) -> Result<Cut, Refusal> {
+    apply_cut(store, context, hook, Action::Chamfer(command, update))
 }
 /// Context and typed arguments for removal of one existing cut record.
 #[derive(Debug, Clone)]
@@ -185,21 +219,14 @@ pub fn remove_cut_record(
     request: &RemoveCutRequest,
     hook: &mut dyn CommitHook,
 ) -> Result<RemovedCut, Refusal> {
-    let context = CutRequest {
+    let context = CommandContext {
         op_id: request.op_id,
         revision_id: request.revision_id,
         actor: request.actor.clone(),
         project: request.project,
         workspace: request.workspace,
-        command: CutByPlane {
-            target_id: request.command.target_id,
-            operation_id: request.command.operation_id,
-            point_mm: [0.0; 3],
-            normal: [1.0, 0.0, 0.0],
-            keep: steel::model::command::KeepSide::Negative,
-        },
     };
-    let r = apply_cut(store, &context, hook, Action::Remove)?;
+    let r = apply_cut(store, &context, hook, Action::Remove(&request.command))?;
     Ok(RemovedCut {
         replayed: r.replayed,
         element: r.element,
@@ -208,19 +235,49 @@ pub fn remove_cut_record(
         changed_layers: r.changed_layers,
     })
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Action {
-    Create,
-    Update,
-    Remove,
+/// What one call does to the cut records of its target.
+#[derive(Clone, Copy)]
+enum Action<'a> {
+    Create(&'a CutByPlane),
+    Update(UpdateCut),
+    Remove(&'a RemoveCut),
+    /// A chamfer; `true` changes an existing one.
+    Chamfer(&'a ChamferEdge, bool),
+}
+impl Action<'_> {
+    fn target_id(&self) -> ElementId {
+        match self {
+            Self::Create(c) => c.target_id,
+            Self::Update(c) => c.cut.target_id,
+            Self::Remove(c) => c.target_id,
+            Self::Chamfer(c, _) => c.target_id,
+        }
+    }
+    fn operation_id(&self) -> OpId {
+        match self {
+            Self::Create(c) => c.operation_id,
+            Self::Update(c) => c.cut.operation_id,
+            Self::Remove(c) => c.operation_id,
+            Self::Chamfer(c, _) => c.operation_id,
+        }
+    }
+    /// The digest of the admitted arguments.
+    fn fingerprint(&self) -> Result<ContentDigest, CommandError> {
+        match self {
+            Self::Create(c) => c.content_fingerprint(),
+            Self::Update(c) => c.content_fingerprint(),
+            Self::Remove(c) => c.content_fingerprint(),
+            Self::Chamfer(c, update) => c.content_fingerprint(*update),
+        }
+    }
 }
 fn replay_cut(
     store: &RevisionStore,
-    request: &CutRequest,
+    context: &CommandContext,
+    action: &Action<'_>,
     fingerprint: ContentDigest,
-    remove: bool,
 ) -> Result<Option<Cut>, Refusal> {
-    let op = host_uuid(&request.op_id.to_string())?;
+    let op = host_uuid(&context.op_id.to_string())?;
     let Some((evidence, revision)) = crate::command_evidence::accepted(store, &op)? else {
         return Ok(None);
     };
@@ -231,26 +288,26 @@ fn replay_cut(
     let element = if let Some(p) = old
         .plates
         .iter()
-        .find(|p| p.authored.id == request.command.target_id)
+        .find(|p| p.authored.id == action.target_id())
     {
         CutElement::Plate(Box::new(p.clone()))
     } else if let Some(m) = old
         .members
         .iter()
-        .find(|m| m.authored.id == request.command.target_id)
+        .find(|m| m.authored.id == action.target_id())
     {
         CutElement::Member(Box::new(m.clone()))
     } else {
         return Err(integrity("accepted cut target missing from its revision"));
     };
     // Removal exposes no ordinal; its public response only names the retired UUID.
-    let ordinal = if remove {
+    let ordinal = if matches!(action, Action::Remove(_)) {
         0
     } else {
         element
             .cuts()
             .iter()
-            .find(|r| r.operation_id == request.command.operation_id)
+            .find(|r| r.operation_id == action.operation_id())
             .ok_or_else(|| integrity("accepted cut record missing from its revision"))?
             .ordinal
     };
@@ -338,32 +395,18 @@ pub(crate) fn polygon_cut_command(
 
 fn apply_cut(
     store: &RevisionStore,
-    request: &CutRequest,
+    context: &CommandContext,
     hook: &mut dyn CommitHook,
-    action: Action,
+    action: Action<'_>,
 ) -> Result<Cut, Refusal> {
-    let update = action == Action::Update;
-    let remove = action == Action::Remove;
-    let command = &request.command;
-    command.validate_arguments()?;
-    let updated = steel::model::command::UpdateCut { cut: *command };
-    let removal = steel::model::command::RemoveCut {
-        target_id: command.target_id,
-        operation_id: command.operation_id,
-    };
-    let fingerprint = if remove {
-        removal.content_fingerprint()?
-    } else if update {
-        updated.content_fingerprint()?
-    } else {
-        command.content_fingerprint()?
-    };
-    if let Some(replayed) = replay_cut(store, request, fingerprint, remove)? {
+    let fingerprint = action.fingerprint()?;
+    let target_id = action.target_id();
+    if let Some(replayed) = replay_cut(store, context, &action, fingerprint)? {
         return Ok(replayed);
     }
     let control = control();
-    let (head, base) = load_base(store, &request.project, &request.workspace)?;
-    if let Some(replayed) = replay_cut(store, request, fingerprint, remove)? {
+    let (head, base) = load_base(store, &context.project, &context.workspace)?;
+    if let Some(replayed) = replay_cut(store, context, &action, fingerprint)? {
         return Ok(replayed);
     }
     if !has_head(&head) {
@@ -389,12 +432,9 @@ fn apply_cut(
         let (plates, members) = evaluate_decoded(&decoded)?;
         // A stored element the evaluator refused is a known, unsupported target, not a
         // missing one (as `edit` orders it).
-        if decoded
-            .plates
-            .iter()
-            .any(|(p, _)| p.id == command.target_id)
-            && plates.iter().all(|p| p.authored.id != command.target_id)
-            && members.iter().all(|m| m.authored.id != command.target_id)
+        if decoded.plates.iter().any(|(p, _)| p.id == target_id)
+            && plates.iter().all(|p| p.authored.id != target_id)
+            && members.iter().all(|m| m.authored.id != target_id)
         {
             return Err(unsupported_target());
         }
@@ -409,8 +449,8 @@ fn apply_cut(
         )
     };
     let _ = &member_hole_history;
-    let head_plate = plates.iter().find(|r| r.authored.id == command.target_id);
-    let head_member = members.iter().find(|r| r.authored.id == command.target_id);
+    let head_plate = plates.iter().find(|r| r.authored.id == target_id);
+    let head_member = members.iter().find(|r| r.authored.id == target_id);
     let head_element = match (head_plate, head_member) {
         (Some(record), _) => CutElement::Plate(Box::new(record.clone())),
         (None, Some(record)) => CutElement::Member(Box::new(record.clone())),
@@ -433,63 +473,59 @@ fn apply_cut(
         )
         .chain(history.values().flat_map(|h| h.retired.iter().copied()))
         .collect();
-    let op_host = host_uuid(&request.op_id.to_string())?;
+    let op_host = host_uuid(&context.op_id.to_string())?;
 
     let (plate, member) = match &head_element {
         CutElement::Plate(record) => (Some(&record.authored), None),
         CutElement::Member(record) => (None, Some(&record.authored)),
     };
-    let outcome: CutByPlaneOutcome = if remove {
-        steel::engine::cut::remove_cut(&removal, plate, member)?
-    } else if update {
-        steel::engine::cut::update_cut(&updated, plate, member)?
-    } else {
-        steel::engine::cut::cut_by_plane_after(
+    let next_ordinal = history.get(&target_id).map_or(0, |h| h.next_ordinal);
+    let is_used = |id: &OpId| used.contains(id);
+    let outcome: CutByPlaneOutcome = match action {
+        Action::Remove(removal) => steel::engine::cut::remove_cut(removal, plate, member)?,
+        Action::Update(update) => steel::engine::cut::update_cut(&update, plate, member)?,
+        Action::Create(command) => {
+            steel::engine::cut::cut_by_plane_after(command, plate, member, &is_used, next_ordinal)?
+        }
+        Action::Chamfer(command, false) => steel::engine::edge_cut::chamfer_edge(
             command,
+            head_element.solid(),
             plate,
             member,
-            &|id: &OpId| used.contains(id),
-            history
-                .get(&command.target_id)
-                .map_or(0, |h| h.next_ordinal),
-        )?
+            &is_used,
+            next_ordinal,
+        )?,
+        Action::Chamfer(command, true) => {
+            let target = match (plate, member) {
+                (Some(plate), _) => CutTarget::Plate(plate.clone()),
+                (None, Some(member)) => CutTarget::Member(member.clone()),
+                (None, None) => return Err(not_found()),
+            };
+            // The edge is looked for on the part as it was before this chamfer.
+            let cuts = target.cuts();
+            let earlier = cuts
+                .iter()
+                .position(|c| c.operation_id == command.operation_id)
+                .and_then(|at| cuts.get(..at))
+                .map(<[CutRecord]>::to_vec);
+            let base = match earlier {
+                Some(cuts) => evaluated(&target.clone().with_cuts(cuts), &definitions)?,
+                None => head_element.clone(),
+            };
+            steel::engine::edge_cut::update_chamfer(command, base.solid(), target)?
+        }
     };
     // The element after the replay, with fresh quantities from the same evaluation.
-    let materials = material_lookup(&definitions);
-    let element = match &outcome.target {
-        CutTarget::Plate(authored) => {
-            let body = evaluate_plate(authored)?;
-            let quantities =
-                body.quantities_for(authored.material.as_ref().map(&materials).transpose()?)?;
-            CutElement::Plate(Box::new(PlateRecord {
-                authored: authored.clone(),
-                body,
-                quantities,
-            }))
-        }
-        CutTarget::Member(authored) => {
-            let profile = profile_lookup(&definitions)(&authored.profile)?;
-            let body = evaluate_member(authored, profile)?;
-            let quantities = member_quantities(
-                &body,
-                authored.material.as_ref().map(&materials).transpose()?,
-            )?;
-            CutElement::Member(Box::new(MemberRecord {
-                authored: authored.clone(),
-                body,
-                quantities,
-            }))
-        }
-    };
+    let element = evaluated(&outcome.target, &definitions)?;
 
-    let canonical = instances.definition(command.target_id)?;
+    let canonical = instances.definition(target_id)?;
     let mut footprint = outcome
         .footprint
         .clone()
-        .union(instances.dependencies(command.target_id)?)?;
+        .union(instances.dependencies(target_id)?)?;
     let mut others = Vec::new();
-    for id in instances.group(command.target_id)? {
-        if id == command.target_id {
+    for id in instances.group(target_id)? {
+        if id == target_id {
             continue;
         }
         footprint = footprint.union(Footprint::for_update(id, false, false, true, false, None)?)?;
@@ -543,8 +579,8 @@ fn apply_cut(
     let prepared = author.prepare(
         Prepare {
             context: opened.context.clone(),
-            op_id: request.op_id.to_string(),
-            actor: request.actor.to_string(),
+            op_id: context.op_id.to_string(),
+            actor: context.actor.to_string(),
             schema,
             resources: Vec::new(),
             changes,
@@ -562,7 +598,7 @@ fn apply_cut(
             schema,
             project: &project,
             workspace: &workspace,
-            revision_id: &request.revision_id,
+            revision_id: &context.revision_id,
             op: op_host,
             base_generation,
             expected: &expected,
@@ -582,7 +618,48 @@ fn apply_cut(
     })
 }
 
+/// The part of a cut target with its body and quantities.
+fn evaluated(
+    target: &CutTarget,
+    definitions: &BTreeMap<ContentDigest, DefinitionRecord>,
+) -> Result<CutElement, Refusal> {
+    let materials = material_lookup(definitions);
+    Ok(match target {
+        CutTarget::Plate(authored) => {
+            let body = evaluate_plate(authored)?;
+            let quantities =
+                body.quantities_for(authored.material.as_ref().map(&materials).transpose()?)?;
+            CutElement::Plate(Box::new(PlateRecord {
+                authored: authored.clone(),
+                body,
+                quantities,
+            }))
+        }
+        CutTarget::Member(authored) => {
+            let profile = profile_lookup(definitions)(&authored.profile)?;
+            let body = evaluate_member(authored, profile)?;
+            let quantities = member_quantities(
+                &body,
+                authored.material.as_ref().map(&materials).transpose()?,
+            )?;
+            CutElement::Member(Box::new(MemberRecord {
+                authored: authored.clone(),
+                body,
+                quantities,
+            }))
+        }
+    })
+}
+
 impl CutElement {
+    /// The body of the element.
+    pub fn solid(&self) -> &SolidMesh {
+        match self {
+            Self::Plate(r) => &r.body.solid,
+            Self::Member(r) => &r.body.solid,
+        }
+    }
+
     /// The plane-cut records of the element.
     pub fn cuts(&self) -> &[CutRecord] {
         match self {

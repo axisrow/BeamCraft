@@ -8,7 +8,7 @@
 //! `Shape` and `Change` from these hooks.
 
 use super::read::cut_values;
-use super::write::{CUT_FIELDS, MEMBER_PLACEMENT};
+use super::write::{MEMBER_PLACEMENT, cut_fields};
 use crate::model::command::{CutRecord, SectionPlacement};
 use beamcraft_layer_engine::Diagnostic;
 use beamcraft_layer_engine::authored::seam::author::{attr, attribute, points, relationship};
@@ -180,7 +180,7 @@ impl ShapeHook for MemberShape {
         }
         out.push(("bim:profile", "rel"));
         if !self.cuts.is_empty() {
-            out.extend_from_slice(CUT_FIELDS);
+            out.extend(cut_fields(&self.cuts));
         }
         out
     }
@@ -231,11 +231,7 @@ impl ShapeHook for MemberShape {
                         p.end_offset_mm,
                     ]
                 }))
-                .chain(
-                    self.cuts
-                        .iter()
-                        .flat_map(|c| c.point_mm.into_iter().chain(c.normal)),
-                ),
+                .chain(self.cuts.iter().flat_map(CutRecord::numbers)),
         )
     }
 }

@@ -2,7 +2,7 @@
 
 Contributor-original BeamCraft code and documentation, MPL-2.0.
 
-Date 2026-12-18. Status: **experimental slice 1** of [#858](https://github.com/axisrow/BeamCraft/issues/858)
+Date 2026-12-18. Status: **experimental slice 1** of [fork issue axisrow/BeamCraft#858](https://github.com/axisrow/BeamCraft/issues/858)
 (fork issue). Branch `feat/dimension-calculator`, from `origin/master` `9fc350bb`. Amended
 2026-12-19 by its next slice, the recorded derived size and `check-model` against it: branch
 `feat/858-derived-requirement`, from `origin/master` `bb4e5ce1`. Amended the same day by the

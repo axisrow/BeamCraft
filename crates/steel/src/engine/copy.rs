@@ -126,7 +126,8 @@ pub(crate) fn copied_hole(
     })
 }
 
-/// The copy's records: fresh operation ids, the same ordinals and the same plane parameters.
+/// The copy's records: fresh operation ids, the same ordinals and the same parameters. The grooves
+/// of welds stay behind, as the welds themselves do.
 pub(crate) fn copied_records(
     records: &[CutRecord],
     new_id: &ElementId,
@@ -134,10 +135,11 @@ pub(crate) fn copied_records(
     records
         .iter()
         .enumerate()
+        .filter(|(_, record)| record.edge.as_ref().is_none_or(|e| e.owner.is_none()))
         .map(|(ordinal, record)| {
             Ok(CutRecord {
                 operation_id: copied_operation_id(record, ordinal, new_id)?,
-                ..*record
+                ..record.clone()
             })
         })
         .collect()
@@ -403,6 +405,7 @@ mod tests {
             point_mm: point,
             normal: [1.0, 0.0, 0.0],
             keep: KeepSide::Negative,
+            edge: None,
         };
         let mut source = plate();
         source.cuts = vec![record(4, [250.0, 0.0, 0.0]), record(9, [150.0, 0.0, 0.0])];

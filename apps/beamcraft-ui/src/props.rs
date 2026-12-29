@@ -15,6 +15,7 @@
 //! assignment through the existing update command. Levels are read from the pinned inspection.
 //! Plate contour editing and member profile/axis editing remain separate tools.
 
+use crate::edit::mm_text;
 #[cfg(test)]
 use crate::edit::sequence_of;
 use crate::tools::{FormError, MAX_TEXT, ToolError};
@@ -496,7 +497,9 @@ impl Details {
     pub fn read_only_rows(&self) -> Vec<(String, String)> {
         let mut rows = Vec::new();
         let size = |v: Option<[f64; 2]>| {
-            v.map_or_else(unknown, |[a, b]| format!("{} x {} mm", show(a), show(b)))
+            v.map_or_else(unknown, |[a, b]| {
+                format!("{} x {} mm", mm_text(a), mm_text(b))
+            })
         };
         if self.is_plate() {
             rows.push(("Width x length".into(), size(self.plate_size_mm)));
@@ -512,12 +515,12 @@ impl Details {
                     .map_or_else(unknown, |[[ax, ay, az], [bx, by, bz]]| {
                         format!(
                             "{},{},{} to {},{},{} mm",
-                            show(ax),
-                            show(ay),
-                            show(az),
-                            show(bx),
-                            show(by),
-                            show(bz)
+                            mm_text(ax),
+                            mm_text(ay),
+                            mm_text(az),
+                            mm_text(bx),
+                            mm_text(by),
+                            mm_text(bz)
                         )
                     }),
             ));
@@ -656,7 +659,9 @@ pub struct Form {
 }
 
 impl Form {
-    /// The form as the engine reports the element: nothing is guessed or rounded.
+    /// The form as the engine reports the element: nothing is guessed. Lengths and
+    /// angles show at most three decimals; [`Properties::prepare`] sends the stored value for a
+    /// field the user left alone.
     pub fn of(details: &Details) -> Self {
         Self {
             level: details.level.clone(),
@@ -664,18 +669,18 @@ impl Form {
             name: details.name.clone(),
             material: details.material.clone(),
             profile: details.profile.clone(),
-            thickness: details.thickness_mm.map(show).unwrap_or_default(),
+            thickness: details.thickness_mm.map(mm_text).unwrap_or_default(),
             thickness_side: details
                 .thickness_side
                 .clone()
                 .unwrap_or_else(|| "top".to_owned()),
-            translation: details.translation_mm.map(show),
-            roll_deg: show(details.roll_rad.unwrap_or(0.0).to_degrees()),
+            translation: details.translation_mm.map(mm_text),
+            roll_deg: mm_text(details.roll_rad.unwrap_or(0.0).to_degrees()),
             plane: details
                 .section_placement
                 .as_ref()
                 .map_or_else(|| "centre".to_owned(), |p| p.plane.clone()),
-            plane_offset: show(
+            plane_offset: mm_text(
                 details
                     .section_placement
                     .as_ref()
@@ -685,19 +690,19 @@ impl Form {
                 .section_placement
                 .as_ref()
                 .map_or_else(|| "centre".to_owned(), |p| p.depth.clone()),
-            depth_offset: show(
+            depth_offset: mm_text(
                 details
                     .section_placement
                     .as_ref()
                     .map_or(0.0, |p| p.depth_offset_mm),
             ),
-            start_offset: show(
+            start_offset: mm_text(
                 details
                     .section_placement
                     .as_ref()
                     .map_or(0.0, |p| p.start_offset_mm),
             ),
-            end_offset: show(
+            end_offset: mm_text(
                 details
                     .section_placement
                     .as_ref()
@@ -1124,13 +1129,18 @@ impl Properties {
             changed.push("thickness side");
         }
         if self.form.translation != self.baseline.translation {
-            let position = |value| bounded("Position", value, COORDINATE_CAP_MM);
-            let [x, y, z] = &self.form.translation;
-            properties.translation_mm = Some([
-                position(x.as_str())?,
-                position(y.as_str())?,
-                position(z.as_str())?,
-            ]);
+            // An untouched coordinate keeps the stored value, which its text only rounds.
+            let mut to = details.translation_mm;
+            for ((value, typed), before) in to
+                .iter_mut()
+                .zip(&self.form.translation)
+                .zip(&self.baseline.translation)
+            {
+                if typed != before {
+                    *value = bounded("Position", typed, COORDINATE_CAP_MM)?;
+                }
+            }
+            properties.translation_mm = Some(to);
             changed.push("position");
         }
         if !details.is_plate() && self.form.roll_deg != self.baseline.roll_deg {
@@ -1145,14 +1155,42 @@ impl Properties {
             || self.form.start_offset != self.baseline.start_offset
             || self.form.end_offset != self.baseline.end_offset;
         if !details.is_plate() && section_changed {
-            let offset = |label, value| bounded(label, value, DIMENSION_CAP_MM);
+            let stored = details.section_placement.as_ref();
+            // An untouched offset keeps the stored value, which its text only rounds.
+            let offset = |label, typed: &String, before: &String, stored: Option<f64>| {
+                if typed == before {
+                    Ok(stored.unwrap_or(0.0))
+                } else {
+                    bounded(label, typed, DIMENSION_CAP_MM)
+                }
+            };
             properties.section = Some(SectionPosition {
                 plane: self.form.plane.clone(),
-                plane_offset_mm: offset("On plane offset", &self.form.plane_offset)?,
+                plane_offset_mm: offset(
+                    "On plane offset",
+                    &self.form.plane_offset,
+                    &self.baseline.plane_offset,
+                    stored.map(|p| p.plane_offset_mm),
+                )?,
                 depth: self.form.depth.clone(),
-                depth_offset_mm: offset("At depth offset", &self.form.depth_offset)?,
-                start_offset_mm: offset("Start offset", &self.form.start_offset)?,
-                end_offset_mm: offset("End offset", &self.form.end_offset)?,
+                depth_offset_mm: offset(
+                    "At depth offset",
+                    &self.form.depth_offset,
+                    &self.baseline.depth_offset,
+                    stored.map(|p| p.depth_offset_mm),
+                )?,
+                start_offset_mm: offset(
+                    "Start offset",
+                    &self.form.start_offset,
+                    &self.baseline.start_offset,
+                    stored.map(|p| p.start_offset_mm),
+                )?,
+                end_offset_mm: offset(
+                    "End offset",
+                    &self.form.end_offset,
+                    &self.baseline.end_offset,
+                    stored.map(|p| p.end_offset_mm),
+                )?,
             });
             changed.push("position on the axis");
         }

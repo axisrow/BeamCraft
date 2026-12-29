@@ -1383,6 +1383,9 @@ pub struct SnapContext<'a> {
     pub construction: &'a [beamcraft_model::construction::ConstructionObject],
     /// Restrict candidates to this working plane, preserving their exact coordinates.
     pub plane: Option<crate::work_plane::WorkPlane>,
+    /// Where vertical grid guides are met when `plane` restricts nothing: a guide has no height
+    /// of its own. Bodies and axes ignore it and snap at any depth.
+    pub guide_plane: Option<crate::work_plane::WorkPlane>,
     /// In a face-on view, consider physical edges, member axes and their points (vertices,
     /// midpoints, axis ends) at any depth. The perpendicular is measured in this plane, but
     /// hits retain their world coordinates.
@@ -1404,6 +1407,7 @@ impl Default for SnapContext<'_> {
             member_axes: &[],
             construction: &[],
             plane: None,
+            guide_plane: None,
             line_projection: None,
             cursor: None,
             sources: SnapSources::default(),
@@ -2063,7 +2067,7 @@ pub fn snap_with_context(
             let [x, y] = local_to_world(grid, point);
             // Grid guides are vertical: intersect their world XY coordinate with the working
             // plane instead of assigning the cursor height (wrong on an inclined plane).
-            let point = match context.plane {
+            let point = match context.plane.or(context.guide_plane) {
                 Some(plane) => plane
                     .ray_point([x, y, 0.0], [0.0, 0.0, 1.0])
                     .or_else(|| plane.ray_point([x, y, 0.0], [0.0, 0.0, -1.0])),

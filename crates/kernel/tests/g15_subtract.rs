@@ -9,7 +9,7 @@
 use crate::common::p;
 use crate::common_ops::{assert_sealed, cuboid};
 
-use beamcraft_kernel::ops::{Body, CutPlane, OpCode, OpDefect, OpKind, convex_subtract};
+use beamcraft_kernel::ops::{Body, CapFamily, CutPlane, OpCode, OpDefect, OpKind, convex_subtract};
 use beamcraft_kernel::profile::extrude;
 
 const BIG: f64 = 1.0e6;
@@ -35,7 +35,7 @@ fn boxed(lo: [f64; 3], hi: [f64; 3]) -> Vec<CutPlane> {
 }
 
 fn volume_after(body: &Body, planes: &[CutPlane]) -> f64 {
-    let result = convex_subtract(body, planes, 0, 0).unwrap();
+    let result = convex_subtract(body, planes, CapFamily::Through, 0, 0).unwrap();
     assert_eq!(result.kind(), OpKind::ConvexSubtract);
     assert_sealed(&result).volume
 }
@@ -66,7 +66,14 @@ fn a_blind_pocket_gets_a_floor() {
 #[test]
 fn a_cutter_flush_with_a_face_removes_that_face() {
     let body = cuboid([0.0; 3], [4.0; 3]);
-    let result = convex_subtract(&body, &boxed([1.0, 1.0, 2.0], [3.0, 3.0, 4.0]), 3, 0).unwrap();
+    let result = convex_subtract(
+        &body,
+        &boxed([1.0, 1.0, 2.0], [3.0, 3.0, 4.0]),
+        CapFamily::Through,
+        3,
+        0,
+    )
+    .unwrap();
     assert_eq!(assert_sealed(&result).volume, 56.0);
     assert!(
         result
@@ -79,15 +86,28 @@ fn a_cutter_flush_with_a_face_removes_that_face() {
 #[test]
 fn a_cutter_that_only_touches_removes_nothing() {
     let body = cuboid([0.0; 3], [4.0; 3]);
-    let error = convex_subtract(&body, &boxed([1.0, 1.0, 4.0], [3.0, 3.0, 6.0]), 0, 0).unwrap_err();
+    let error = convex_subtract(
+        &body,
+        &boxed([1.0, 1.0, 4.0], [3.0, 3.0, 6.0]),
+        CapFamily::Through,
+        0,
+        0,
+    )
+    .unwrap_err();
     assert_eq!(error.code, OpCode::OpNoEffect);
 }
 
 #[test]
 fn a_cut_through_the_whole_body_is_refused_as_two_shells() {
     let body = cuboid([0.0; 3], [4.0; 3]);
-    let error =
-        convex_subtract(&body, &boxed([1.0, -BIG, -BIG], [3.0, BIG, BIG]), 0, 0).unwrap_err();
+    let error = convex_subtract(
+        &body,
+        &boxed([1.0, -BIG, -BIG], [3.0, BIG, BIG]),
+        CapFamily::Through,
+        0,
+        0,
+    )
+    .unwrap_err();
     assert_eq!(error.defect, OpDefect::ResultShells);
 }
 
@@ -147,10 +167,18 @@ fn a_flange_notch_beside_the_web_crosses_one_flange_only() {
 #[test]
 fn cuts_compose_one_after_another() {
     let body = cuboid([0.0; 3], [4.0; 3]);
-    let first = convex_subtract(&body, &boxed([3.0, -BIG, 3.0], [BIG, BIG, BIG]), 0, 0).unwrap();
+    let first = convex_subtract(
+        &body,
+        &boxed([3.0, -BIG, 3.0], [BIG, BIG, BIG]),
+        CapFamily::Through,
+        0,
+        0,
+    )
+    .unwrap();
     let second = convex_subtract(
         first.body(),
         &[CutPlane::new([0.0, 0.0, 1.0], [1.0, 0.0, 1.0])],
+        CapFamily::Through,
         1,
         0,
     )

@@ -856,6 +856,43 @@ fn a_bolt_group_shows_its_fasteners_in_the_viewport() {
     let (corner, _, lit) = render(&gpu, &scene);
     assert!(is_background(corner), "background {corner:?}");
     assert!(lit > 200, "the joined model with its bolts is visible");
+    // Bolts whose pack became thicker than they reach turn red, and back when it is mended.
+    let shown = |thickness: &str| {
+        run(
+            &cli,
+            &[
+                "update-element",
+                "--store",
+                &store,
+                "--id",
+                high,
+                "--thickness",
+                thickness,
+            ],
+        );
+        let read = support::refresh_store(
+            &root.join("store"),
+            &beamcraft_ui::source::Known::default(),
+            None,
+        );
+        let beamcraft_ui::source::Refreshed::New(loaded) = read.scene.unwrap() else {
+            panic!("another thickness is another snapshot");
+        };
+        // Large enough that the bolts cover many pixels on a software renderer too.
+        let red = render_pixels_at(&gpu, &loaded.1, &ClipGpu::none(), 1024)
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[0] > 80 && u16::from(p[0]) > 3 * u16::from(p[1].max(p[2])))
+            .count();
+        (read.grids.unwrap().bolt_faults, red)
+    };
+    let (faults, red) = shown("35");
+    let ids: Vec<String> = faults.keys().map(ToString::to_string).collect();
+    assert_eq!(ids, [group]);
+    assert!(faults.values().all(|text| text.contains("50 mm long")));
+    assert!(red > 5, "the short bolts are red: {red} pixels");
+    assert_eq!(shown("12"), (std::collections::BTreeMap::new(), 0));
     let _ = std::fs::remove_dir_all(&root);
 }
 

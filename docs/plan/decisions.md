@@ -4,6 +4,19 @@ Decisions that shape the plan, newest first. Each names its date and, where one 
 document that records it in detail. A later decision overrides an earlier one where they differ.
 Open questions are at the end.
 
+## 2026-12-27
+
+- **Weld types with penetration (A15, [#843](https://github.com/Apibim-com/BeamCraft/issues/843)).**
+  Beside the fillet weld the engine has the groove welds square, V, bevel, U and J, single or double,
+  with full or partial penetration, and the window lets the user choose them. They are named by the
+  shape of the edges, which ISO 2553 and AWS A2.4 share, so one model serves Europe and the USA. The
+  rules are in the [weld note](../design/a15-weld-geometry.md).
+- **Groove welds cut the edges of their parts, and edges have a chamfer tool (A13, A15).** A groove
+  weld cuts its groove into the parts, and the cuts change and go with the weld. A chamfer along any
+  straight edge is a tool of its own. The rules are in the
+  [weld note](../design/a15-weld-geometry.md) and the
+  [fabrication note](../design/a13-fabrications.md#edge-cuts).
+
 ## 2026-12-26
 
 - **No bound of one authored batch moves in the fork; the contract goes upstream.** Owner

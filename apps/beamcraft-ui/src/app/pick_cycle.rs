@@ -3,8 +3,10 @@
 
 //! Choosing what a click selects, and the cut records of parts (Apibim-com/BeamCraft#851):
 //! - Tab over a resting pointer steps through everything under it, nearest first: the cut
-//!   or hole whose face is hit, the part, then the parts behind. A click selects the one
-//!   offered; moving the pointer starts again from the nearest.
+//!   or hole whose face is hit, the part, then the parts behind; Shift+Tab steps back. The one
+//!   offered is outlined in the view and named beside the pointer. A click selects it; moving
+//!   the pointer starts again from the nearest. The tools whose click takes a part (welds,
+//!   bolts, assemblies, cuts, fits, passes) offer parts the same way.
 //! - Every cut, fitting, chamfer and hole of a part has a small mark on its face, like the
 //!   centre marks of hole groups. Clicking a mark selects that record. The marks are a view
 //!   setting that can be turned off; they never change the model.
@@ -28,7 +30,7 @@ use std::sync::mpsc::channel;
 use steel::model::command::KeepSide;
 
 /// How far the pointer may drift before a Tab cycle starts over, in points.
-const STILL: f32 = 3.0;
+const STILL: f32 = 8.0;
 /// Pointer distance that hits a record mark, in points.
 const MARK_RADIUS: f32 = 7.0;
 
@@ -55,8 +57,10 @@ struct CutGrip {
 /// The candidates under a resting pointer and the one Tab offers now.
 pub(crate) struct PickCycle {
     pos: egui::Pos2,
-    candidates: Vec<PickCandidate>,
+    pub(super) candidates: Vec<PickCandidate>,
     index: usize,
+    /// The outline of the offered part, in model millimetres.
+    edges: Vec<[[f64; 3]; 2]>,
 }
 
 /// The record marks of one loaded snapshot, computed once per snapshot.
@@ -74,6 +78,8 @@ pub(crate) struct RecordForm {
     point: [String; 3],
     normal: [String; 3],
     keep_positive: bool,
+    /// The fields of a chamfer along an edge.
+    edge: super::fit_panel::EdgeForm,
 }
 
 impl Default for RecordForm {
@@ -83,6 +89,7 @@ impl Default for RecordForm {
             point: Default::default(),
             normal: Default::default(),
             keep_positive: true,
+            edge: Default::default(),
         }
     }
 }
@@ -94,6 +101,8 @@ fn record_label(kind: &str) -> &'static str {
         "hole" => "Hole",
         "polygon_cut" => "Polygon cut",
         "part_cut" => "Part cut",
+        "chamfer" => "Chamfer",
+        "groove" => "Weld groove",
         _ => "Cut",
     }
 }
@@ -376,53 +385,220 @@ impl App {
         self.run_record_edit(edit, "Cut moved.");
     }
 
-    /// Tab over a resting pointer: offers the next candidate under it.
-    pub(super) fn cycle_pick(&mut self, pos: egui::Pos2, ray: Ray) {
+    /// Whether a click of the armed tool takes a part, so Tab offers the parts under the pointer.
+    /// A chamfer reads the face the click lands on, not only the part.
+    fn tool_takes_part(&self) -> bool {
+        use super::fit_panel::CutMode;
+        use super::workbench::Bench;
+        match self.bench {
+            Bench::Weld => !self.weld_picking_point(),
+            Bench::Bolt => !self.bolt.parts_done && self.bolt.edit_target.is_none(),
+            Bench::Assembly | Bench::Pass => true,
+            Bench::Fit | Bench::Cut if self.line_tool().is_some() => self.fit_picking_parts(),
+            Bench::Fit => true,
+            Bench::Cut => self.fit.cut_mode != CutMode::Chamfer,
+            _ => false,
+        }
+    }
+
+    /// Whether Tab offers what a click would take: a part for the armed tool, or a selection.
+    pub(super) fn tab_offers(&self) -> bool {
+        use super::workbench::Bench;
+        let selects = matches!(
+            self.bench,
+            Bench::Select
+                | Bench::View
+                | Bench::Levels
+                | Bench::Move
+                | Bench::Copy
+                | Bench::Delete
+                | Bench::Array
+                | Bench::CutPlane
+                | Bench::Colour
+                | Bench::Numbering
+                | Bench::Reference
+        );
+        (selects || self.tool_takes_part())
+            && !self.plane_pick
+            && self.views.picking.is_none()
+            && self.grid_line.click.is_none()
+            && self.two_point.is_none()
+    }
+
+    /// The window's switches with every class but the parts off.
+    pub(super) fn parts_filter(&self) -> beamcraft_engine::query::pick::SelectionFilter {
+        use beamcraft_engine::query::pick::SelectionClass;
+        SelectionClass::ALL
+            .into_iter()
+            .filter(|class| *class != SelectionClass::Parts)
+            .fold(self.selection.filter(), |filter, class| {
+                filter.with(class, false)
+            })
+    }
+
+    /// Hands the part Tab offered at `pos` to the tool that handles this click.
+    pub(super) fn offer_to_tool(&mut self, pos: egui::Pos2) {
+        self.tool_offer = None;
+        if self.tool_takes_part() {
+            self.tool_offer = self.take_cycled(pos).map(|offered| offered.part());
+        }
+    }
+
+    /// The part Tab offered to the armed tool and where `ray` meets it, whatever lies over it.
+    pub(super) fn offered_part(&self, ray: Ray) -> Option<(String, [f64; 3])> {
+        use beamcraft_engine::query::pick::SelectionFilter;
+        let id = self.tool_offer?;
+        let snapshot = &self.loaded.as_ref()?.snapshot;
+        let others = snapshot
+            .elements()
+            .iter()
+            .map(|element| element.id)
+            .filter(|other| *other != id)
+            .collect();
+        let hit = match self.views.active_view() {
+            Some(view) => beamcraft_engine::views::pick_visible_except(
+                snapshot,
+                view,
+                ray.origin,
+                ray.direction,
+                SelectionFilter::ALL,
+                &others,
+                self.cut.as_ref(),
+                false,
+            ),
+            None => beamcraft_engine::views::pick_kept(
+                snapshot,
+                ray.origin,
+                ray.direction,
+                SelectionFilter::ALL,
+                &others,
+                self.cut.as_ref(),
+                false,
+            ),
+        }
+        .ok()??;
+        Some((id.to_string(), hit.point_world_mm))
+    }
+
+    /// Tab over a resting pointer: offers the next candidate under it, or the one before.
+    pub(super) fn cycle_pick(&mut self, pos: egui::Pos2, ray: Ray, back: bool) {
         let still = self
             .pick_cycle
             .as_ref()
             .is_some_and(|c| c.pos.distance(pos) <= STILL && !c.candidates.is_empty());
         if still {
             if let Some(cycle) = &mut self.pick_cycle {
-                cycle.index = (cycle.index + 1) % cycle.candidates.len();
+                let count = cycle.candidates.len();
+                let step = if back { count - 1 } else { 1 };
+                cycle.index = (cycle.index + step) % count;
             }
         } else {
             let Some(loaded) = &self.loaded else {
                 return;
             };
             let view = self.views.active_view();
-            let hidden = view
+            let mut hidden = view
                 .and_then(|v| self.views.overlays.get(&v.id))
                 .map(|o| o.overlay.hidden().clone())
                 .unwrap_or_default();
+            hidden.extend(self.unselectable(&loaded.snapshot));
+            // A tool takes whole parts; a selection also takes connections and cut records.
+            let for_tool = self.tool_takes_part();
+            let filter = if for_tool {
+                self.parts_filter()
+            } else {
+                self.selection.object_filter()
+            };
             let candidates = beamcraft_engine::views::pick_candidates(
                 &loaded.snapshot,
                 view,
                 ray.origin,
                 ray.direction,
-                self.selection.filter(),
+                filter,
                 &hidden,
                 self.cut.as_ref(),
-                self.show_cuts,
+                self.show_cuts && !for_tool,
             )
             .unwrap_or_default();
             // The first Tab moves past what a plain click would take.
-            let index = usize::from(candidates.len() > 1);
+            let index = match candidates.len() {
+                0 | 1 => 0,
+                count if back => count - 1,
+                _ => 1,
+            };
             self.pick_cycle = Some(PickCycle {
                 pos,
                 candidates,
                 index,
+                edges: Vec::new(),
             });
         }
-        self.props_note = self.pick_cycle.as_ref().and_then(|cycle| {
-            let offered = cycle.candidates.get(cycle.index)?;
-            Some(Ok(format!(
-                "Tab {} of {}: {}. Click to select it.",
-                cycle.index + 1,
-                cycle.candidates.len(),
-                self.candidate_name(offered),
-            )))
-        });
+        if let (Some(cycle), Some(loaded)) = (&mut self.pick_cycle, &self.loaded) {
+            cycle.edges = cycle
+                .candidates
+                .get(cycle.index)
+                .map(|offered| {
+                    super::work_area::selection_edges(&loaded.snapshot, &offered.part().to_string())
+                })
+                .unwrap_or_default();
+        }
+    }
+
+    /// The place of the offered candidate in the cycle and its name.
+    pub(super) fn cycle_label(&self) -> Option<String> {
+        let cycle = self.pick_cycle.as_ref()?;
+        let offered = cycle.candidates.get(cycle.index)?;
+        // Equal parts lie right under each other in a plan; the height tells them apart.
+        let bottom = self
+            .loaded
+            .as_ref()
+            .and_then(|l| l.snapshot.element_bounds(&offered.part()).ok())
+            .map_or_else(String::new, |bounds| format!(", z {:.0}", bounds.min[2]));
+        Some(format!(
+            "{}/{}  {}{bottom}",
+            cycle.index + 1,
+            cycle.candidates.len(),
+            self.candidate_name(offered),
+        ))
+    }
+
+    /// Outlines what Tab offers and names it beside the pointer.
+    pub(super) fn paint_cycle(
+        &self,
+        ui: &egui::Ui,
+        rect: egui::Rect,
+        view: &crate::camera::View,
+        clip: Option<&beamcraft_engine::view_clipping::Clipping>,
+    ) {
+        let (Some(cycle), Some(label)) = (&self.pick_cycle, self.cycle_label()) else {
+            return;
+        };
+        let painter = ui.painter_at(rect);
+        let palette = crate::theme::Palette::current(ui);
+        // Not the colour of the selection: the selected part may lie right over the offered one.
+        super::draw_outline(
+            &painter,
+            rect,
+            view,
+            self.view_origin(),
+            &cycle.edges,
+            clip,
+            palette.text,
+        );
+        let text = painter.layout_no_wrap(label, egui::FontId::proportional(12.0), palette.text);
+        let size = text.size() + egui::vec2(12.0, 6.0);
+        // Kept inside the pane, beside the pointer rather than under it.
+        let room = (rect.max - size).max(rect.min);
+        let at = (cycle.pos + egui::vec2(16.0, 16.0)).clamp(rect.min, room);
+        let plate = egui::Rect::from_min_size(at, size);
+        painter.rect_filled(plate, 3, palette.head);
+        painter.rect_stroke(
+            plate,
+            3,
+            egui::Stroke::new(1.0, crate::theme::BRAND),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(at + egui::vec2(6.0, 3.0), text, palette.text);
     }
 
     /// Forgets the Tab cycle when the pointer has moved away from where it started.
@@ -437,11 +613,23 @@ impl App {
     }
 
     fn candidate_name(&self, candidate: &PickCandidate) -> String {
-        let part_name = |id: &ElementId| {
-            self.loaded
+        // The engine has one kind for welds and bolts; the weld listing tells them apart.
+        let part_name = |id: &ElementId| match self.weld.weld(*id) {
+            Some(weld) => match weld.size_mm {
+                Some(size) => format!("weld {}, {size} mm", weld.name),
+                None => format!("weld {}, full penetration", weld.name),
+            },
+            None => self
+                .loaded
                 .as_ref()
                 .and_then(|l| l.snapshot.element(id))
-                .map_or_else(|| "part".to_owned(), |e| e.kind.as_token().to_owned())
+                .map_or_else(
+                    || "part".to_owned(),
+                    |e| match e.kind {
+                        beamcraft_engine::ElementKind::Connection => "bolt group".to_owned(),
+                        _ => self.part_label(&id.to_string()),
+                    },
+                ),
         };
         match candidate {
             PickCandidate::Part(id) => part_name(id),
@@ -491,7 +679,7 @@ impl App {
             .fabrication
             .iter()
             .find(|record| {
-                record.ordinal == ordinal && record.is_plane() == (kind == RecordKind::Plane)
+                record.ordinal == ordinal && record.is_cut() == (kind == RecordKind::Plane)
             })
             .cloned()
     }
@@ -515,9 +703,13 @@ impl App {
                 self.record_form.normal = normal.map(|v| format!("{v:.4}"));
                 self.record_form.keep_positive = keep_positive;
             }
+            if let Some(chamfer) = &record.chamfer {
+                self.record_form.edge = chamfer.into();
+            }
         }
         let busy = self.fit.busy() || self.other_command_running();
         let title = record_label(&record.kind);
+        let mut weld = None;
         kit::section(ui, "record", title, true, |ui| {
             kit::prop_info(ui, "Record", Some(&record.operation_id), "");
             if record.plane.is_some() {
@@ -543,8 +735,22 @@ impl App {
                     ui.radio_value(&mut self.record_form.keep_positive, false, "Negative");
                 });
             }
+            if record.chamfer.is_some() {
+                self.record_form.edge.rows(ui);
+            }
+            // A groove answers to its weld alone.
+            if let Some(owner) = &record.weld {
+                let name = ElementId::parse(owner)
+                    .ok()
+                    .and_then(|id| self.weld.weld(id))
+                    .map_or_else(|| "Weld".to_owned(), |weld| weld.name.clone());
+                if kit::prop_button(ui, "Made by", &name) {
+                    weld = Some((owner.clone(), name));
+                }
+                return;
+            }
             kit::prop_row(ui, "", |ui| {
-                if record.plane.is_some()
+                if (record.plane.is_some() || record.chamfer.is_some())
                     && crate::theme::button(ui, crate::theme::Kind::Primary, "Apply", !busy)
                         .clicked()
                 {
@@ -557,11 +763,29 @@ impl App {
                 }
             });
         });
+        if let Some((id, name)) = weld {
+            self.picked_record = None;
+            self.select_weld(&id, &name);
+        }
         true
     }
 
     fn update_picked_record(&mut self, record: &Fabrication) {
         let form = &self.record_form;
+        if let Some(chamfer) = &record.chamfer {
+            let edit = form
+                .edge
+                .read(chamfer.points_mm, chamfer.first_face)
+                .and_then(|chamfer| {
+                    Ok(FabricationEdit::UpdateChamfer {
+                        operation_id: OpId::parse(&record.operation_id)
+                            .map_err(|error| error.to_string())?,
+                        chamfer,
+                    })
+                });
+            self.run_record_edit(edit, "Chamfer changed.");
+            return;
+        }
         let read = |values: &[String; 3], label: &str| -> Result<[f64; 3], String> {
             let mut out = [0.0; 3];
             for (slot, text) in out.iter_mut().zip(values) {
@@ -591,7 +815,7 @@ impl App {
         let edit = OpId::parse(&record.operation_id)
             .map_err(|error| error.to_string())
             .map(|id| {
-                if record.is_plane() {
+                if record.is_cut() {
                     FabricationEdit::RemoveCut(id)
                 } else {
                     FabricationEdit::RemoveHole(id)
@@ -659,6 +883,7 @@ mod tests {
                 pos: egui::pos2(100.0, 100.0),
                 candidates: vec![record, PickCandidate::Part(part)],
                 index: 1,
+                edges: Vec::new(),
             });
         };
         offer(&mut app);

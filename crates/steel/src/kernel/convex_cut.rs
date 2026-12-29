@@ -11,7 +11,7 @@
 //! footprint is split into convex pieces (ear clipping, then neighbouring triangles merged while
 //! the union stays convex) and each piece's prism is subtracted in turn.
 
-use beamcraft_kernel::ops::{Body, CutPlane, OpFailure, OpResult, convex_subtract};
+use beamcraft_kernel::ops::{Body, CapFamily, CutPlane, OpFailure, OpResult, convex_subtract};
 
 /// Where a footprint lives: the footprint point `(a, b)` at height zero is
 /// `origin + a * u + b * v`, the prism runs along `axis`, and the height `h(p) = height . p`
@@ -72,13 +72,27 @@ pub fn subtract_prism(
     ordinal: u16,
 ) -> Option<Result<OpResult, OpFailure>> {
     let pieces = convex_pieces(polygon)?;
+    subtract_pieces(body, &pieces, frame, &[], CapFamily::Through, ordinal)
+}
+
+/// Subtracts the prisms of convex polygons, which may overlap, one after another. `ends` are more
+/// planes that bound each of them, normals pointing out; `family` and `ordinal` name the caps.
+pub fn subtract_pieces(
+    body: &Body,
+    pieces: &[Vec<[f64; 2]>],
+    frame: &PrismFrame,
+    ends: &[CutPlane],
+    family: CapFamily,
+    ordinal: u16,
+) -> Option<Result<OpResult, OpFailure>> {
     let mut current: Option<OpResult> = None;
     let mut missed: Option<OpFailure> = None;
     for (index, piece) in pieces.iter().enumerate() {
-        let planes = prism_planes(piece, frame)?;
+        let mut planes = prism_planes(piece, frame)?;
+        planes.extend_from_slice(ends);
         let piece_index = u16::try_from(index).ok()?;
         let base = current.as_ref().map_or(body, OpResult::body);
-        match convex_subtract(base, &planes, ordinal, piece_index) {
+        match convex_subtract(base, &planes, family, ordinal, piece_index) {
             Ok(result) => current = Some(result),
             // A piece that misses the body (its part of the footprint lies outside) is fine as
             // long as some piece cuts.

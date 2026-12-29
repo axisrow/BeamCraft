@@ -1037,7 +1037,7 @@ fn fabrication_through_the_worker_matches_the_cli_and_keeps_refused_edits_atomic
             &control,
         )
         .unwrap();
-        let record = part.fabrication.iter().find(|r| r.is_plane()).unwrap();
+        let record = part.fabrication.iter().find(|r| r.is_cut()).unwrap();
         assert_eq!(record.ordinal, ordinal);
         let id = OpId::parse(&record.operation_id).unwrap();
         apply(FabricationEdit::UpdateCut {
@@ -1082,6 +1082,83 @@ fn fabrication_through_the_worker_matches_the_cli_and_keeps_refused_edits_atomic
             ],
         );
         assert_eq!(state(&cli, &native), state(&cli, &hand));
+        assert_eq!(state(&cli, &native), original);
+    }
+
+    // A chamfer along an edge, picked in the world and changed in the frame of the part.
+    {
+        use beamcraft_commands::worker::EdgeChamfer;
+        const RECORD: &str = "019a7bf0-0000-7000-8000-00000000b004";
+        let on_edge = |x: &str| format!("{x},0,10");
+        let chamfer = EdgeChamfer {
+            points_mm: [[100.0, 0.0, 10.0], [400.0, 0.0, 10.0]],
+            first_face: None,
+            shape: "straight".into(),
+            distances_mm: [6.0, 4.0],
+            ends: [("full".into(), 0.0), ("straight".into(), 0.0)],
+        };
+        apply(FabricationEdit::ChamferEdge(chamfer.clone())).unwrap();
+        let (from, to) = (on_edge("100"), on_edge("400"));
+        let mut by_cli = vec!["--store", s(&hand), "--id", A, "--operation-id", RECORD];
+        by_cli.extend(["--from", &from, "--to", &to]);
+        let first = ["--distance-x", "6", "--distance-y", "4"];
+        let with = |command, more: &[&str]| {
+            let mut args = vec![command];
+            args.extend(&by_cli);
+            args.extend(more);
+            ok(&cli, &args);
+        };
+        let ends = ["--to-end", "straight"];
+        with("chamfer-edge", &[&first[..], &ends[..]].concat());
+        assert_eq!(state(&cli, &native), state(&cli, &hand));
+        let store = native.to_string_lossy();
+        let target = ElementId::parse(A).unwrap();
+        let read = || {
+            let part =
+                beamcraft_commands::worker::part_details_at(&worker, &store, target, &control);
+            part.unwrap().fabrication.into_iter().next().unwrap()
+        };
+        let record = read();
+        assert!(record.kind == "chamfer" && record.is_cut() && record.plane.is_none());
+        let shown = record.chamfer.unwrap();
+        assert_eq!(shown.distances_mm, chamfer.distances_mm);
+        assert_eq!(shown.ends, chamfer.ends);
+        // What the panel shows, sent back with another shape and size, changes only those.
+        let id = OpId::parse(&record.operation_id).unwrap();
+        apply(FabricationEdit::UpdateChamfer {
+            operation_id: id,
+            chamfer: EdgeChamfer {
+                shape: "round".into(),
+                distances_mm: [5.0, 5.0],
+                ..shown
+            },
+        })
+        .unwrap();
+        let round = ["--distance-x", "5", "--shape", "round"];
+        with("update-chamfer", &[&round[..], &ends[..]].concat());
+        assert_eq!(state(&cli, &native), state(&cli, &hand));
+        assert_eq!(read().chamfer.unwrap().shape, "round");
+        // A point off every edge is refused and nothing is written.
+        let before = head(&cli, &native);
+        let off = EdgeChamfer {
+            points_mm: [[100.0, 50.0, 10.0], [400.0, 50.0, 10.0]],
+            ..chamfer
+        };
+        assert!(apply(FabricationEdit::ChamferEdge(off)).is_err());
+        assert_eq!(head(&cli, &native), before);
+        apply(FabricationEdit::RemoveCut(id)).unwrap();
+        ok(
+            &cli,
+            &[
+                "remove-cut",
+                "--store",
+                s(&hand),
+                "--id",
+                A,
+                "--operation-id",
+                RECORD,
+            ],
+        );
         assert_eq!(state(&cli, &native), original);
     }
 

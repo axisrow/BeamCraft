@@ -41,7 +41,7 @@ use steel::engine::transform::placement_to_local;
 type Run<T> = Result<T, Refusal>;
 
 /// The supported rule tokens of this slice, in report order.
-pub const RULES: [&str; 10] = [
+pub const RULES: [&str; 11] = [
     "PART_CLASH",
     "PART_UNCONNECTED",
     "WELD_WITHOUT_CONTACT",
@@ -52,6 +52,7 @@ pub const RULES: [&str; 10] = [
     "PART_WITHOUT_MATERIAL",
     "PART_DEGENERATE",
     "QUANTITY_STALE",
+    "BOLT_TOO_SHORT",
 ];
 
 /// The rule tokens of the audit of the recorded calculations, in report order.
@@ -345,7 +346,8 @@ fn limitations_text(inputs: &check::RecordedInputs) -> String {
         ),
     };
     format!(
-        "the supported set covers the geometric clash rule, the completeness rules, the \
+        "the supported set covers the geometric clash rule, the completeness rules, the bolt \
+         length rule over the placed bolt groups whose parts can be measured, the \
          connectivity rules under recorded joint intent, the corner-cut rules under recorded \
          requirements and the derived rule under recorded derived requirements; \
          {connectivity}; {corner}; {derived}; weld adequacy is not validated, \
@@ -703,6 +705,33 @@ pub fn check_model(
             basis: "existing quantity assessment (P04), reused (contract 2.1)".into(),
             measured_mm: None,
             required_mm: None,
+            tolerance_mm: None,
+            bounds: Vec::new(),
+            mesh_bound_mm: None,
+            effective_tolerance_mm: None,
+            missing_inputs: Vec::new(),
+            fix: None,
+        });
+    }
+
+    // BOLT_TOO_SHORT: the length each placed group has against the pack it clamps now.
+    for short in &inspection.short_bolts {
+        if !in_scope(&short.id) || meta.get(&short.id).is_some_and(|m| m.deactivated) {
+            continue;
+        }
+        push(Finding {
+            rule: "BOLT_TOO_SHORT",
+            status: "fail",
+            elements: vec![(short.id, short.name.clone())],
+            message: format!(
+                "the bolts are {:.1} mm long and the pack they clamp needs {:.1} mm, so the nut \
+                 does not reach the thread; choose a longer bolt",
+                short.length_mm, short.required_mm
+            ),
+            basis: "geometric identity: head, washers, clamped pack, nut and thread protrusion"
+                .into(),
+            measured_mm: Some(short.length_mm),
+            required_mm: Some(short.required_mm),
             tolerance_mm: None,
             bounds: Vec::new(),
             mesh_bound_mm: None,
@@ -1174,7 +1203,7 @@ mod tests {
 
     #[test]
     fn the_supported_rules_are_the_slice_scope() {
-        assert_eq!(RULES.len(), 10);
+        assert_eq!(RULES.len(), 11);
         assert_eq!(RULES[0], "PART_CLASH");
         assert_eq!(RULES[1], "PART_UNCONNECTED");
         assert_eq!(RULES[2], "WELD_WITHOUT_CONTACT");
