@@ -10,11 +10,14 @@ set -euo pipefail
 
 profile="${1:?usage: driver.sh PROFILE ELEMENTS}"
 elements="${2:?usage: driver.sh PROFILE ELEMENTS}"
-bin="target/$profile/beamcraft"
+# S1_BIN overrides the binary under test and S1_VARIANT tags the outputs, so
+# two variants can be measured back to back on one host (the A/B workflow).
+bin="${S1_BIN:-target/$profile/beamcraft}"
+variant="${S1_VARIANT:+-$S1_VARIANT}"
 T="$RUNNER_TEMP"
-OUT="$T/replies-$profile-$elements"
-WALLS="$T/walls-$profile-$elements.txt"
-LOG="$T/bench-$profile-$elements.log"
+OUT="$T/replies-$profile-$elements$variant"
+WALLS="$T/walls-$profile-$elements$variant.txt"
+LOG="$T/bench-$profile-$elements$variant.log"
 mkdir -p "$OUT"
 : > "$WALLS"
 : > "$LOG"
