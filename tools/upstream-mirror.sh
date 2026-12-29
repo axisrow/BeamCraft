@@ -110,11 +110,22 @@ resolve_or_stop() {
         echo "  git cherry-pick --abort   # then replay manually" >&2
         exit $EXIT_CONFLICT
     fi
-    # shellcheck disable=SC2086  # newline-separated paths as separate args
-    git checkout --ours -- $conflicted
-    # shellcheck disable=SC2086
-    git add -A -- $conflicted
+    # The upstream side of a stripe path is its absence: upstream carries no
+    # stripe path, so a replayed stripe conflict is a modify/delete with no
+    # stage 2 and checkout --ours would fail on it. Where the replay tree
+    # holds the path, its upstream-side state is HEAD's; where it does not,
+    # git rm is the upstream side.
+    for path in $conflicted; do
+        if git cat-file -e "HEAD:$path" 2>/dev/null; then
+            git checkout --ours -- "$path"
+        else
+            git rm -f --quiet -- "$path"
+        fi
+    done
     git -c core.editor=true cherry-pick --continue >/dev/null
+    # The sibling stripe paths of the same commit applied cleanly and would
+    # ride into the replay without this.
+    strip_stripe_paths "$commit"
 }
 
 # Every path of the commit is a stripe path: the commit has no upstream form.

@@ -193,15 +193,67 @@ make_pr_repo() {
 	printf '%s %s\n' "$(git -C "$dir" rev-parse master)" "$(git -C "$dir" rev-parse upstream-side)"
 }
 
-# make_fake_gh <repo-root> <merge-oid>: canned answers for the mirror run.
+# make_pr_conflict_repo <scenario-root>: like make_pr_repo, but the PR's last
+# commit is a mixed commit whose stripe path is modified after it was created,
+# so replaying it onto upstream/master conflicts on a modify/delete of a
+# stripe path while its shared hunks apply cleanly. Prints
+# "<merge-oid> <upstream-sha>".
+make_pr_conflict_repo() {
+	local root=$1 dir
+	dir=$root/repo
+	mkdir -p "$dir/tools" "$dir/docs"
+	git_init_config "$dir"
+	printf 'shared base\n' >"$dir/shared.txt"
+	printf 'clean base\n' >"$dir/clean.txt"
+	git -C "$dir" add -A
+	git -C "$dir" commit -qm base
+	git -C "$dir" clone -q --bare . "$root/origin.git"
+	git -C "$dir" clone -q --bare . "$root/upstream.git"
+	git -C "$dir" remote add origin "$root/origin.git"
+	git -C "$dir" remote add upstream "$root/upstream.git"
+	git -C "$dir" push -q origin master
+
+	git -C "$dir" checkout -qb upstream-side
+	printf 'clean base\nclean upstream line\n' >"$dir/clean.txt"
+	git -C "$dir" add -A
+	git -C "$dir" commit -qm upstream-work
+	git -C "$dir" push -q upstream upstream-side:master
+
+	git -C "$dir" checkout -q master
+	git -C "$dir" checkout -qb pr-branch
+	# A commit made only of stripe paths; it brings the stripe list itself.
+	write_stripes "$dir" ""
+	printf 'fork-only fork\n' >"$dir/docs/fork-only.md"
+	git -C "$dir" add -A
+	git -C "$dir" commit -qm fork-only-commit
+	# A mixed commit: one shared path, one stripe path.
+	printf 'shared base\nshared fork line\n' >"$dir/shared.txt"
+	mkdir -p "$dir/tools"
+	printf 'tool\n' >"$dir/tools/fork-only-tool.sh"
+	git -C "$dir" add -A
+	git -C "$dir" commit -qm mixed-commit
+	# A mixed commit whose stripe path conflicts on the replay: fork-only.md
+	# is modified here and exists nowhere on the upstream side.
+	printf 'shared base\nshared fork line\nshared fork line 2\n' >"$dir/shared.txt"
+	printf 'fork-only fork edited\n' >"$dir/docs/fork-only.md"
+	git -C "$dir" add -A
+	git -C "$dir" commit -qm conflicted-mixed-commit
+	git -C "$dir" checkout -q master
+	git -C "$dir" merge -q --no-ff pr-branch -m "Merge pull request #43 from fork/pr-branch"
+	git -C "$dir" push -q origin master
+	printf '%s %s\n' "$(git -C "$dir" rev-parse master)" "$(git -C "$dir" rev-parse upstream-side)"
+}
+
+# make_fake_gh <repo-root> <merge-oid> <pr-number>: canned answers for one
+# mirror run against one merged PR.
 make_fake_gh() {
-	local oid=$2
+	local oid=$2 number=$3
 	cat >"$TMP/bin/gh" <<GHSHIM
 #!/usr/bin/env bash
 case " \$* " in
 *" pr view "*)
 	cat <<JSON
-{"number":42,"title":"Test PR","state":"MERGED","baseRefName":"master","mergeCommit":{"oid":"$oid"}}
+{"number":$number,"title":"Test PR","state":"MERGED","baseRefName":"master","mergeCommit":{"oid":"$oid"}}
 JSON
 	exit 0 ;;
 *" pr list "*) echo "[]"; exit 0 ;;
@@ -210,7 +262,7 @@ JSON
 		if [ "\$1" = "--body-file" ]; then cat "\$2" >/dev/null; fi
 		shift
 	done
-	echo "https://upstream.example.invalid/pull/42"
+	echo "https://upstream.example.invalid/pull/$number"
 	exit 0 ;;
 esac
 	echo "fake gh: unexpected call: \$*" >&2
@@ -362,7 +414,7 @@ assert_contains "$edelta" "M	shared.txt" \
 	"E: delta keeps the shared content path"
 assert_contains "$edelta" "excluded stripe paths (tools/fork-stripes.txt): 3" \
 	"E: delta excludes the stripe count"
-make_fake_gh "$TMP/E" "$pr_merge_oid"
+make_fake_gh "$TMP/E" "$pr_merge_oid" 42
 run_mirror "$TMP/E/repo" 42 "$TMP/E.log"
 assert_rc 0 "$(cat "$TMP/E.log.rc")" "E: mirror exits 0"
 assert_contains "$(cat "$TMP/E.log")" "fork-only commit skipped: fork-only-commit" \
@@ -395,13 +447,51 @@ else
 	fi
 fi
 
+note "== scenario G: a stripe conflict inside a mixed pick resolves and strips =="
+mkdir -p "$TMP/G"
+make_pr_conflict_repo "$TMP/G" >"$TMP/G/pr.shape"
+pr_merge_oid=$(cut -d' ' -f1 "$TMP/G/pr.shape")
+upstream_sha=$(cut -d' ' -f2 "$TMP/G/pr.shape")
+make_fake_gh "$TMP/G" "$pr_merge_oid" 43
+run_mirror "$TMP/G/repo" 43 "$TMP/G.log"
+assert_rc 0 "$(cat "$TMP/G.log.rc")" "G: mirror exits 0"
+assert_contains "$(cat "$TMP/G.log")" "mirror PR for #43 opened as upstream-sync/pr-43-test-pr" \
+	"G: the mirror PR is reported"
+branch=refs/heads/upstream-sync/pr-43-test-pr
+if ! git --git-dir="$TMP/G/origin.git" show-ref --verify --quiet "$branch"; then
+	echo "FAIL G: the replay branch is missing on origin"
+	FAILED=1
+else
+	tree_has_g() {
+		git --git-dir="$TMP/G/origin.git" ls-tree -r --name-only "$branch" | grep -qxF "$1"
+	}
+	if tree_has_g "docs/fork-only.md"; then
+		echo "FAIL G: the conflicted stripe path stayed in the replay"
+		FAILED=1
+	fi
+	if tree_has_g "tools/fork-only-tool.sh"; then
+		echo "FAIL G: the cleanly applied stripe path stayed in the replay"
+		FAILED=1
+	fi
+	shared_in_replay=$(git --git-dir="$TMP/G/origin.git" show "$branch:shared.txt")
+	assert_contains "$shared_in_replay" "shared fork line 2" \
+		"G: the shared changes of the conflicted commit are on the replay branch"
+	replay_count=$(git --git-dir="$TMP/G/origin.git" rev-list --count "$upstream_sha..$branch")
+	if [ "$replay_count" != "2" ]; then
+		echo "FAIL G: the replay carries $replay_count commit(s), want 2"
+		FAILED=1
+	fi
+fi
+
 note "== scenario F: a malformed list dies loudly =="
-for bad in "docs/fork-only.md" "/abs/path" "two words"; do
-	dir="$TMP/F/repo"
+# check_bad_list <kind> <bad-entry>: the entry goes first in the list, so the
+# duplicate case collides with the shared list below it.
+check_bad_list() {
+	local kind=$1 entry=$2 dir="$TMP/F/repo"
 	rm -rf "$TMP/F"
 	mkdir -p "$dir/tools" "$dir/docs"
 	git_init_config "$dir"
-	write_stripes "$dir" "$bad"
+	write_stripes "$dir" "$entry"
 	printf 'x\n' >"$dir/docs/fork-only.md"
 	printf 'y\n' >"$dir/clean.txt"
 	git -C "$dir" add -A
@@ -413,9 +503,15 @@ for bad in "docs/fork-only.md" "/abs/path" "two words"; do
 	git -C "$dir" push -q origin master
 	git -C "$dir" push -q upstream master:master
 	run_delta "$dir" "$TMP/F.log"
-	assert_rc 1 "$(cat "$TMP/F.log.rc")" "F: delta exits 1 on a malformed list ($bad)"
-	assert_contains "$(cat "$TMP/F.log")" "fork-stripes:" "F: the diagnosis is printed ($bad)"
-done
+	assert_rc 1 "$(cat "$TMP/F.log.rc")" "F: delta exits 1 on $kind"
+	assert_contains "$(cat "$TMP/F.log")" "fork-stripes:" "F: the diagnosis is printed ($kind)"
+}
+check_bad_list duplicate "docs/fork-only.md"
+check_bad_list tab "$(printf 'with\ttab')"
+check_bad_list cr "$(printf 'with\rcr')"
+check_bad_list glob "docs/*"
+check_bad_list absolute "/abs/path"
+check_bad_list words "two words"
 
 if [ "$FAILED" -eq 0 ]; then
 	note "all fork-sync tests passed"

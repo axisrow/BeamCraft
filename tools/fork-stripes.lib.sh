@@ -30,9 +30,22 @@ fork_stripes_read() {
         case $line in
             '#'*) continue ;;
             '') continue ;;
-            *' '*) echo "fork-stripes: whitespace in list entry: $line" >&2; return 1 ;;
-            / | /*) echo "fork-stripes: absolute list entry: $line" >&2; return 1 ;;
-            */) echo "fork-stripes: trailing slash on list entry: $line" >&2; return 1 ;;
+            *[[:space:]]*)
+                echo "fork-stripes: whitespace in list entry: $line" >&2
+                return 1
+                ;;
+            / | /*)
+                echo "fork-stripes: absolute list entry: $line" >&2
+                return 1
+                ;;
+            */)
+                echo "fork-stripes: trailing slash on list entry: $line" >&2
+                return 1
+                ;;
+            *'*'* | *'?'* | *'['*)
+                echo "fork-stripes: glob metacharacter in list entry: $line" >&2
+                return 1
+                ;;
         esac
         case $seen in
             *"$line"$'\n'*)
