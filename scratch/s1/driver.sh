@@ -140,7 +140,7 @@ build_store() {
   fi
   for count in "${counts[@]}"; do
     cli "$T/a$j.json" array-linear --store "$dest" --id "$sources" \
-      --count "$count" --direction "${DIRS[$j]}" --spacing 6000 \
+      --distances "$count*6000" --direction "${DIRS[$j]}" \
       --op-id "$(uuid $((id0 + 200 + j)))" --revision-id "$(uuid $((id0 + 300 + j)))" --actor-id "$(uuid 100)"
     j=$((j + 1))
   done
@@ -205,7 +205,7 @@ timed_session batch3 "$store" "$T/batch3.txt"
 
 # --- array-linear, 100 copies of each of the five sources, on the element store ---
 timed array100 "$store" array-linear --id "$(uuid 11),$(uuid 12),$(uuid 13),$(uuid 14),$(uuid 15)" \
-  --count 100 --direction "0,-1,0" --spacing 6000 \
+  --distances "100*6000" --direction "0,-1,0" \
   --op-id "$(uuid 810)" --revision-id "$(uuid 811)" --actor-id "$(uuid 100)"
 
 # --- the read commands ---
