@@ -561,10 +561,13 @@ fn fields_differ(
             continue;
         }
         let root = sdf::Path::abs_root();
-        if field == "subLayers"
+        let tracked = field == "subLayers"
             && *path == root
-            && sublayer_change_is_tracked(left.as_deref(), right.as_deref(), added, removed)
-        {
+            && sublayer_change_is_tracked(left.as_deref(), right.as_deref(), added, removed);
+        eprintln!(
+            "S1DEBUG field-diff path={path} field={field} tracked={tracked} left={left:?} right={right:?}"
+        );
+        if tracked {
             continue;
         }
         return true;
@@ -586,16 +589,21 @@ fn sublayer_change_is_tracked(
     };
     let old_names: Vec<&str> = old.iter().map(String::as_str).collect();
     let new_names: Vec<&str> = new.iter().map(String::as_str).collect();
+    eprintln!(
+        "S1DEBUG tracked old={old_names:?} new={new_names:?} added={added:?} removed={removed:?}"
+    );
     if old_names
         .iter()
         .any(|name| !new_names.contains(name) && !removed.contains(name))
     {
+        eprintln!("S1DEBUG tracked=false old-only");
         return false;
     }
     if new_names
         .iter()
         .any(|name| !old_names.contains(name) && !added.contains(name))
     {
+        eprintln!("S1DEBUG tracked=false new-only");
         return false;
     }
     let common_old: Vec<&str> = old_names
@@ -2447,12 +2455,12 @@ mod memo_tests {
 
     /// R7c: an unchanged displayed layer whose inert arc starts naming an added layer
     /// composes again; the delta never runs over such a remapping. The layer is sublayered,
-    /// so its prim composes and the pulled opinion is observable.
+    /// so its prim composes, and the arc is a sublayer of the displayed layer.
     #[test]
     fn r7c_a_displayed_arc_into_an_added_layer_composes_again() {
         const ROOT_WATCHER: &str = "#usda 1.0\n(\n    metersPerUnit=0.001\n    upAxis=\"Z\"\n    subLayers=[@a.usda@, @external/watcher.usda@]\n)\n";
-        let watcher = "#usda 1.0\n(metersPerUnit=0.001\nupAxis=\"Z\")\ndef Xform \"Watcher\"\n{\n    def \"Mark\" (references = @added.usda@</World>)\n    {\n    }\n}\n";
-        let pulled = "#usda 1.0\n(metersPerUnit=0.001\nupAxis=\"Z\")\ndef Xform \"World\"\n{\n    token bim:tag = \"pulled\"\n}\n";
+        let watcher = "#usda 1.0\n(metersPerUnit=0.001\nupAxis=\"Z\"\nsubLayers=[@added.usda@])\ndef Xform \"Watcher\"\n{\n    def \"Mark\"\n    {\n    }\n}\n";
+        let pulled = "#usda 1.0\n(metersPerUnit=0.001\nupAxis=\"Z\")\nover \"Watcher\"\n{\n    token bim:tag = \"pulled\"\n}\n";
         let shown = |added: bool, tag: &str| {
             let mut assets = vec![
                 asset("root.usda", ROOT_WATCHER),
