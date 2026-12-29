@@ -16,6 +16,7 @@ use openusd::sdf;
 pub const FIELDS: &[(&str, &str)] = &[
     ("bim:discipline", "token"),
     ("bim:record:type", "token"),
+    ("bim:record:reviewV1", "string[]"),
     ("bim:record:scope", "string[]"),
     ("bim:record:weldConnections", "string[]"),
     ("bim:record:contactConnections", "string[]"),
@@ -62,6 +63,7 @@ pub(super) fn author(data: &mut sdf::Data, path: &str, r: &Record) -> Result<(),
     )?;
     let pair = |c: &DeclaredConnection| format!("{}|{}|{}", c.a, c.b, c.kind.token());
     match &r.payload {
+        RecordPayload::Review(r) => strings(data, path, "bim:record:reviewV1", &r.fields())?,
         RecordPayload::JointIntent(intent) => {
             strings(data, path, "bim:record:scope", &intent.scope)?;
             let welds = intent
@@ -355,6 +357,13 @@ pub fn read(p: &Prim) -> Result<Record, Diagnostic> {
         return Err(limit());
     }
     let payload = match text(p, "bim:record:type", "token")? {
+        kind @ ("review_note" | "missing_input" | "review_status") => RecordPayload::Review(
+            beamcraft_model::record::review::Review::decode(
+                kind,
+                &strings_of(p, "bim:record:reviewV1")?,
+            )
+            .ok_or_else(invalid)?,
+        ),
         "joint_intent" => {
             let scope = strings_of(p, "bim:record:scope")?;
             if scope.len() < 2 || scope.len() > MAX_SCOPE {
