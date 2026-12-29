@@ -14,6 +14,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
+mod end_plate;
+
 use crate::support::{StoreFixture, at, list, text};
 
 use beamcraft_json::{Json, Limits};
@@ -1136,7 +1138,6 @@ fn check_joint(snapshot: &JointSnapshot, op: &str, stations: &[f64]) {
         plate,
         member,
     } = snapshot;
-    let op = beamcraft_model::id::OpId::parse(op).unwrap();
     assert_eq!(text(group, "id"), GROUP);
     assert_eq!(
         strings(group, "parts"),
@@ -1145,38 +1146,46 @@ fn check_joint(snapshot: &JointSnapshot, op: &str, stations: &[f64]) {
     assert_eq!(text(group, "count"), stations.len().to_string());
     assert_eq!(text(group, "hole_mode"), "generate");
     assert_eq!(text(group, "length_mm"), "60");
+    let centres: Vec<_> = stations.iter().map(|&x| [x, 250.0]).collect();
+    check_holes(plate, member, GROUP, op, &centres);
+    check_removed_volume(member, 2_000_000.0, 20.0, stations.len());
+}
+
+/// The first two arguments are in serial order, regardless of the order in --parts.
+fn check_holes(plate: &Json, member: &Json, group: &str, op: &str, centres: &[[f64; 2]]) {
+    let op = beamcraft_model::id::OpId::parse(op).unwrap();
     let plate_holes = list(plate, "hole_records");
     let member_holes = list(member, "hole_records");
-    assert_eq!(plate_holes.len(), stations.len());
-    assert_eq!(member_holes.len(), stations.len());
+    assert_eq!(plate_holes.len(), centres.len());
+    assert_eq!(member_holes.len(), centres.len());
     assert!(member_holes.iter().all(|h| text(h, "extent") == "range"));
     for (serial, hole) in plate_holes.iter().chain(member_holes).enumerate() {
-        assert_eq!(text(hole, "generated_by"), GROUP);
+        assert_eq!(text(hole, "generated_by"), group);
         let expected = steel::model::command::derived_op_id(op, serial).unwrap();
         assert_eq!(text(hole, "operation_id"), expected.to_string());
     }
     // The synthetic 12 mm bolt has 1.5 mm clearance. Check the actual polygons in the
     // fixed plate frame, independently of the group's reported positions.
     let polygons = list(plate, "holes_mm");
-    assert_eq!(polygons.len(), stations.len());
-    for (polygon, x) in polygons.iter().zip(stations) {
+    assert_eq!(polygons.len(), centres.len());
+    for (polygon, [x, y]) in polygons.iter().zip(centres) {
         let points = polygon.array().unwrap();
         assert!(points.len() >= 3);
         for point in points {
             let xy = point.array().unwrap();
-            let radius = (xy[0].float().unwrap() - x).hypot(xy[1].float().unwrap() - 250.0);
+            let radius = (xy[0].float().unwrap() - x).hypot(xy[1].float().unwrap() - y);
             assert!(
                 (radius - 6.75).abs() < 1e-8,
-                "wrong hole at x={x}: {point:?}"
+                "wrong hole at ({x}, {y}): {point:?}"
             );
         }
     }
-    // The member is a 1000 x 100 x 20 bar. Allow 1% for the inscribed polygon.
-    let removed = 2_000_000.0
-        - at(member, &["quantities", "volume", "mm3"])
-            .float()
-            .unwrap();
-    let exact = stations.len() as f64 * std::f64::consts::PI * 6.75_f64.powi(2) * 20.0;
+}
+
+/// The synthetic 13.5 mm holes are inscribed polygons. Allow 1% for faceting.
+fn check_removed_volume(part: &Json, solid: f64, thickness: f64, count: usize) {
+    let removed = solid - at(part, &["quantities", "volume", "mm3"]).float().unwrap();
+    let exact = count as f64 * std::f64::consts::PI * 6.75_f64.powi(2) * thickness;
     assert!(
         (0.99 * exact..=exact).contains(&removed),
         "{removed} vs {exact}"
