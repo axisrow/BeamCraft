@@ -127,6 +127,11 @@ fn on_parser_stack<T: Send>(
 /// open, and only the last composition is kept.
 static MEMO: Memo = Memo::new();
 
+// scratch probe (bench branch only): per-open trace of delta engagement on stderr.
+fn s1probe(what: &str) {
+    eprintln!("S1PROBE {what}");
+}
+
 /// The bytes of one kept layer and the digest they verify against.
 type KeptLayer = (ContentDigest, Arc<[u8]>);
 /// The kept composition's layers by name.
@@ -168,6 +173,10 @@ impl Memo {
                 .filter(|kept| kept.key == *key)
                 .map(|kept| Arc::clone(&kept.candidate))
         };
+        if kept.is_some() {
+            let key_text = key.to_string();
+            s1probe(&format!("R full-reuse hit key={}", &key_text[..16]));
+        }
         kept.map(|candidate| Candidate {
             identity: identity.clone(),
             ..candidate.as_ref().clone()
@@ -176,6 +185,12 @@ impl Memo {
 
     fn remember(&self, key: ContentDigest, candidate: &Candidate, root: &str, assets: Vec<Asset>) {
         self.built.fetch_add(1, Ordering::Relaxed);
+        let key_text = key.to_string();
+        s1probe(&format!(
+            "K remember key={} assets={}",
+            &key_text[..16],
+            assets.len()
+        ));
         let layers = assets
             .into_iter()
             .map(|asset| {
@@ -222,8 +237,56 @@ impl Memo {
                 candidate: Arc::clone(&kept.candidate),
                 layers: Arc::clone(&kept.layers),
             })
-        }?;
+        };
+        let kept = match kept {
+            Some(kept) => kept,
+            None => {
+                s1probe("D drop P0 no kept composition");
+                return None;
+            }
+        };
         if kept.root != request.root || !budgets_equal(&request.budgets, &kept.candidate.budgets) {
+            if kept.root != request.root {
+                s1probe("D drop P1 root mismatch");
+            } else {
+                let l = &request.budgets;
+                let r = &kept.candidate.budgets;
+                let mut diff = String::new();
+                if l.layer_bytes != r.layer_bytes {
+                    diff.push_str(" layer_bytes");
+                }
+                if l.total_bytes != r.total_bytes {
+                    diff.push_str(" total_bytes");
+                }
+                if l.layers != r.layers {
+                    diff.push_str(" layers");
+                }
+                if l.depth != r.depth {
+                    diff.push_str(" depth");
+                }
+                if l.prims != r.prims {
+                    diff.push_str(" prims");
+                }
+                if l.values != r.values {
+                    diff.push_str(" values");
+                }
+                if l.array_items != r.array_items {
+                    diff.push_str(" array_items");
+                }
+                if l.text_bytes != r.text_bytes {
+                    diff.push_str(" text_bytes");
+                }
+                if l.decoded_bytes != r.decoded_bytes {
+                    diff.push_str(" decoded_bytes");
+                }
+                if l.snapshot_bytes != r.snapshot_bytes {
+                    diff.push_str(" snapshot_bytes");
+                }
+                if l.page_items != r.page_items {
+                    diff.push_str(" page_items");
+                }
+                s1probe(&format!("D drop P1 budgets differ:{diff}"));
+            }
             return None;
         }
         let mut unchanged = Vec::new();
@@ -234,6 +297,9 @@ impl Memo {
             match assets.get(name) {
                 Some(asset) if asset.digest == *digest => {
                     if request.owned_layers.contains(name) != kept_owned {
+                        s1probe(&format!(
+                            "D drop P2 owned-status changed on unchanged layer {name}"
+                        ));
                         return None;
                     }
                     unchanged.push(name.as_str());
@@ -244,6 +310,7 @@ impl Memo {
                     if request.owned_layers.contains(name) != kept_owned
                         || displayed(name, &request.owned_layers)
                     {
+                        s1probe(&format!("D drop P3 changed layer {name} owned/displayed"));
                         return None;
                     }
                     changed.push((name.as_str(), *digest, bytes));
@@ -251,6 +318,7 @@ impl Memo {
                 None => {
                     if displayed(name, &request.owned_layers) || (!kept_owned && is_external(name))
                     {
+                        s1probe(&format!("D drop P4 removed layer {name} displayed/external"));
                         return None;
                     }
                     removed.push((name.as_str(), *digest, bytes));
@@ -266,6 +334,7 @@ impl Memo {
         let removed_set: BTreeSet<&str> = removed.iter().map(|(name, _, _)| *name).collect();
         for name in &added {
             if displayed(name, &request.owned_layers) {
+                s1probe(&format!("D drop P5 added layer {name} displayed"));
                 return None;
             }
         }
@@ -278,6 +347,15 @@ impl Memo {
                     .flatten()
                     .any(|dependency| absent.contains(dependency.as_str()))
             {
+                let dependency = graph
+                    .get(*name)
+                    .into_iter()
+                    .flatten()
+                    .find(|dependency| absent.contains(dependency.as_str()));
+                s1probe(&format!(
+                    "D drop P6 unchanged displayed layer {name} names absent {:?}",
+                    dependency
+                ));
                 return None;
             }
         }
@@ -307,6 +385,10 @@ impl Memo {
                 &mut Counters::default(),
                 false,
             )
+            .map_err(|error| {
+                s1probe(&format!("D drop P9 old bytes of {name} refuse"));
+                error
+            })
             .ok()?;
             let new = parsed.get(*name);
             let mut changes = match new {
@@ -366,6 +448,15 @@ impl Memo {
         for (position, prim) in kept.candidate.prims.iter().enumerate() {
             index.insert(prim.path.clone(), position);
         }
+        s1probe(&format!(
+            "D ok unchanged={} changed={} added={} removed={} sites={} deep={}",
+            unchanged.len(),
+            changed.len(),
+            added.len(),
+            removed.len(),
+            sites.len(),
+            deep.len()
+        ));
         Some(Delta {
             kept: Arc::clone(&kept.candidate),
             index,
@@ -859,11 +950,22 @@ fn open_on_stack(
     }
     // The bytes are verified: a stage composed from the same ones is this one.
     let key = composition_key(&request)?;
+    {
+        let key_text = key.to_string();
+        s1probe(&format!(
+            "OPEN key={} assets={} owned={} gen={}",
+            &key_text[..16],
+            request.assets.len(),
+            request.owned_layers.len(),
+            request.identity.generation
+        ));
+    }
     if let Some(candidate) = memo.reused(&key, &request.identity) {
         control.check()?;
         return Ok(candidate);
     }
     let mut parsed = BTreeMap::new();
+    let parse_started = std::time::Instant::now();
     let mut graph = BTreeMap::new();
     let mut counters = Counters::default();
     for (name, asset) in &assets {
@@ -983,7 +1085,15 @@ fn open_on_stack(
     }
     // The delta is computed after the stage composes: a refusal above is a full open that
     // never reached the prim loop.
+    s1probe(&format!("PHASE parse_ms={}", parse_started.elapsed().as_millis()));
+    let delta_started = std::time::Instant::now();
     let delta = memo.delta(&request, &assets, &parsed, &graph, b, control);
+    s1probe(&format!(
+        "PHASE delta_ms={} engaged={}",
+        delta_started.elapsed().as_millis(),
+        delta.is_some()
+    ));
+    let loop_started = std::time::Instant::now();
     paths.sort();
     let mut prims = Vec::new();
     let mut output_bytes = metadata_bytes;
@@ -1273,6 +1383,11 @@ fn open_on_stack(
             .collect(),
     };
     memo.reused_prims.fetch_add(reused, Ordering::Relaxed);
+    s1probe(&format!(
+        "PHASE loop_ms={} reused={reused} total={}",
+        loop_started.elapsed().as_millis(),
+        prims.len()
+    ));
     memo.remember(key, &candidate, &request.root, request.assets);
     Ok(candidate)
 }
