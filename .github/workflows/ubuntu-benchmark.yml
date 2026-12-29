@@ -1,9 +1,9 @@
-name: Ubuntu S1 delta benchmark (scratch, issue 851 slice S1)
+name: Ubuntu S1 A/B benchmark (scratch, issue 851 slice S1)
 
-# scratch: this file is replaced on the ao/s1-delta-bench/* branches only, so that a
-# workflow_dispatch on those refs runs the S1 benchmark rig instead of the benchmark suite;
-# it is never merged. Dispatch: gh workflow run ubuntu-benchmark.yml --ref <branch>
-# --repo axisrow/BeamCraft.
+# scratch: measures the base and S1 variants back to back ON ONE HOST, so the
+# relative deltas are same-hardware. The base sources come from the
+# ao/s1-delta-bench/base branch; the S1 sources are this branch. Never merged.
+# Dispatch: gh workflow run s1-ab-benchmark.yml --ref <branch> --repo axisrow/BeamCraft.
 
 on:
   workflow_dispatch:
@@ -13,22 +13,22 @@ env:
   RUST_BACKTRACE: 1
 
 concurrency:
-  group: s1-delta-bench-${{ github.ref }}
+  group: s1-ab-bench-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
-  measure:
-    name: S1 bench (${{ matrix.profile }}, ${{ matrix.elements }})
+  ab:
+    name: S1 A/B (${{ matrix.profile }}, ${{ matrix.elements }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        profile: [dist]
-        elements: ['1000', '5000']
-    timeout-minutes: 100
+        profile: [release, dist]
+        elements: ['5000']
+    timeout-minutes: 110
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -38,22 +38,39 @@ jobs:
 
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          prefix-key: s1-delta-bench
+          prefix-key: s1-ab-bench
           key: ${{ matrix.profile }}-${{ matrix.elements }}
 
-      - name: Build the beamcraft CLI
-        run: cargo build --locked --profile ${{ matrix.profile }} -p beamcraft-cli
+      - name: Check out the base variant's sources
+        run: |
+          git fetch --depth=1 origin ao/s1-delta-bench/base
+          git worktree add "$RUNNER_TEMP/base-src" FETCH_HEAD
 
-      - name: Run the S1 command matrix on a fresh store
-        run: bash scratch/s1/driver.sh ${{ matrix.profile }} ${{ matrix.elements }}
+      - name: Build the base variant
+        run: |
+          cp -a "$RUNNER_TEMP/base-src/." .
+          cargo build --locked --profile ${{ matrix.profile }} -p beamcraft-cli
+          cp "target/${{ matrix.profile }}/beamcraft" "$RUNNER_TEMP/beamcraft-base"
+
+      - name: Restore this branch's sources and build the S1 variant
+        run: |
+          git checkout -- .
+          cargo build --locked --profile ${{ matrix.profile }} -p beamcraft-cli
+          cp "target/${{ matrix.profile }}/beamcraft" "$RUNNER_TEMP/beamcraft-s1"
+
+      - name: Benchmark the base variant
+        run: S1_BIN="$RUNNER_TEMP/beamcraft-base" S1_VARIANT=base bash scratch/s1/driver.sh ${{ matrix.profile }} ${{ matrix.elements }}
+
+      - name: Benchmark the S1 variant
+        run: S1_BIN="$RUNNER_TEMP/beamcraft-s1" S1_VARIANT=s1 bash scratch/s1/driver.sh ${{ matrix.profile }} ${{ matrix.elements }}
 
       - name: Upload benchmark evidence
-        if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: s1-bench-${{ matrix.profile }}-${{ matrix.elements }}
+          name: ab-bench-${{ matrix.profile }}-${{ matrix.elements }}
           path: |
             ${{ runner.temp }}/bench-*.log
             ${{ runner.temp }}/walls-*.txt
             ${{ runner.temp }}/replies-*/
-          if-no-files-found: warn
+          if-no-files-found: error
+          retention-days: 7
