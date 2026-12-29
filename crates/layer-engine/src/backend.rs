@@ -212,6 +212,23 @@ fn composition_key(request: &OpenRequest) -> Result<ContentDigest, Diagnostic> {
     Ok(h.finalize())
 }
 
+// scratch: Step 0 phase timing for issue 851 slice S1 (go/no-go); never merge.
+static S1_PHASE_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+// scratch: one stderr line per `open_on_stack` phase when BEAMCRAFT_S1_PHASE_TIMING=on; never merge.
+fn s1_phase(call: u64, phase: &str, mark: &mut std::time::Instant, layers: usize, prims: usize) {
+    if matches!(
+        std::env::var("BEAMCRAFT_S1_PHASE_TIMING").as_deref(),
+        Ok("on")
+    ) {
+        eprintln!(
+            "S1_PHASE call={call} phase={phase} seconds={:.6} layers={layers} prims={prims}",
+            mark.elapsed().as_secs_f64()
+        );
+        *mark = std::time::Instant::now();
+    }
+}
+
 pub(crate) fn open(request: OpenRequest, control: &Control) -> Result<Candidate, Diagnostic> {
     on_parser_stack(|| open_on_stack(request, control, true, &MEMO))
 }
@@ -239,6 +256,8 @@ fn open_on_stack(
     fold: bool,
     memo: &Memo,
 ) -> Result<Candidate, Diagnostic> {
+    let s1_call = S1_PHASE_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut s1_mark = std::time::Instant::now();
     let b = request.budgets;
     b.validate()?;
     if request.backend != BACKEND {
@@ -287,6 +306,7 @@ fn open_on_stack(
     let key = composition_key(&request)?;
     if let Some(candidate) = memo.reused(&key, &request.identity) {
         control.check()?;
+        s1_phase(s1_call, "memo_hit", &mut s1_mark, assets.len(), 0);
         return Ok(candidate);
     }
     let mut parsed = BTreeMap::new();
@@ -302,6 +322,7 @@ fn open_on_stack(
         graph.insert((*name).clone(), dependencies);
         parsed.insert((*name).clone(), data);
     }
+    s1_phase(s1_call, "P1_sha_parse", &mut s1_mark, assets.len(), 0);
     let mut work = 0usize;
     for name in graph.keys() {
         walk(name, &graph, &mut BTreeSet::new(), b, &mut work, control)?;
@@ -353,6 +374,13 @@ fn open_on_stack(
         value_size(&value, &mut metadata_bytes, b.snapshot_bytes)?;
         metadata.insert(key, value);
     }
+    s1_phase(
+        s1_call,
+        "P2P3_walk_root_meta",
+        &mut s1_mark,
+        assets.len(),
+        0,
+    );
     // The per-element derived stack is composed folded (U15): the same opinions, a layer stack
     // the composer answers in constant time.
     let fold = if fold {
@@ -374,6 +402,7 @@ fn open_on_stack(
             })
             .collect(),
     };
+    s1_phase(s1_call, "P4_fold_resolver", &mut s1_mark, assets.len(), 0);
     let stage = usd::Stage::builder()
         .resolver(resolver)
         .open(&request.root)
@@ -383,6 +412,7 @@ fn open_on_stack(
                 "backend could not compose read view",
             )
         })?;
+    s1_phase(s1_call, "P5_stage_open", &mut s1_mark, assets.len(), 0);
     let mut paths = Vec::new();
     let mut excess = false;
     stage
@@ -407,6 +437,7 @@ fn open_on_stack(
             "composition dependency is unavailable",
         ));
     }
+    s1_phase(s1_call, "P6_traverse", &mut s1_mark, assets.len(), 0);
     paths.sort();
     let mut prims = Vec::new();
     let mut output_bytes = metadata_bytes;
@@ -678,6 +709,13 @@ fn open_on_stack(
             .map(|n| (n.clone(), request.owned_layers.contains(n)))
             .collect(),
     };
+    s1_phase(
+        s1_call,
+        "P7_prim_queries",
+        &mut s1_mark,
+        assets.len(),
+        prims.len(),
+    );
     memo.remember(key, &candidate);
     Ok(candidate)
 }
