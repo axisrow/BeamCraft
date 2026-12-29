@@ -192,21 +192,26 @@ impl Panel {
                     .map(|s| s.trim().to_owned())
                     .filter(|s| !s.is_empty())
                     .collect();
-                // What is blocked now; everything not named here can proceed.
+                // What is blocked now, each stage and element once as the listing reports
+                // it; everything not named here can proceed.
                 if self.listed && !self.saving {
-                    let stages: Vec<&str> = self
+                    let stages: std::collections::BTreeSet<&str> = self
                         .rows
                         .iter()
                         .filter_map(|r| r.blocked_scope.as_deref())
                         .collect();
-                    let blocked: usize = self.rows.iter().map(|r| r.blocked_elements.len()).sum();
+                    let blocked: std::collections::BTreeSet<&str> = self
+                        .rows
+                        .iter()
+                        .flat_map(|r| r.blocked_elements.iter().map(String::as_str))
+                        .collect();
                     let stages = if stages.is_empty() {
                         "none".to_owned()
                     } else {
-                        stages.join(", ")
+                        stages.into_iter().collect::<Vec<_>>().join(", ")
                     };
                     ui.label(format!("Blocked stages: {stages}"));
-                    ui.label(format!("Blocked elements: {blocked}"));
+                    ui.label(format!("Blocked elements: {}", blocked.len()));
                 }
                 field(ui, "Missing", &mut self.missing);
                 field(ui, "Source", &mut self.source);
@@ -744,13 +749,75 @@ mod tests {
                 .len(),
             1
         );
+        // A second open blocker names the same element: the listing and the inspector
+        // count the element once.
+        let primer = cli(
+            store,
+            &[
+                "record-create",
+                "--kind",
+                "missing_input",
+                "--name",
+                "Primer",
+                "--elements",
+                &target,
+                "--missing",
+                "primer",
+                "--source",
+                "Schedule A",
+                "--reason",
+                "not delivered",
+            ],
+        );
+        let primer = primer
+            .get("element_id")
+            .unwrap()
+            .string()
+            .unwrap()
+            .to_owned();
+        let twice = cli(store, &["record-list", "--elements", &target]);
+        assert_eq!(
+            twice
+                .get("elements")
+                .unwrap()
+                .get("blocked")
+                .unwrap()
+                .array()
+                .unwrap()
+                .len(),
+            1
+        );
         let mut win = Window::open(store);
         win.press("Missing inputs");
+        win.label("Blocked elements: 1");
         win.enter("Evidence", "Schedule B");
         win.press("Resolve");
+        // One of the two is resolved; the other still blocks the element. The resolved
+        // blocker still names the element it affected.
         win.label("Elements · resolved");
-        // The resolved blocker still names the elements it affected.
         win.label(&format!("Elements {target}"));
+        win.label("Blocked elements: 1");
+        drop(win);
+        cli(
+            store,
+            &[
+                "record-create",
+                "--kind",
+                "review_status",
+                "--name",
+                "Decision",
+                "--thread",
+                &primer,
+                "--previous",
+                &primer,
+                "--status",
+                "resolved",
+                "--evidence",
+                "Schedule C",
+            ],
+        );
+        let mut win = Window::open(store);
+        win.press("Missing inputs");
         win.label("Blocked elements: 0");
     }
 }

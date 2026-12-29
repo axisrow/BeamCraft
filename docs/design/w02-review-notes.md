@@ -56,8 +56,8 @@ same before and after blockers are opened.
 Manage → Annotations carries three tabs: Markup, Review notes, Missing inputs. A note needs a
 face hit; the point and the camera of the displayed revision are captured together. A blocker
 names a stage, elements as comma-separated ids, or both. The tab lists the blocked stages and
-elements, and each thread with its history; Approve, Reject, Reopen and Resolve (with
-evidence) append through the same record pipeline as the CLI.
+elements, each once as the listing reports them, and each thread with its history; Approve,
+Reject, Reopen and Resolve (with evidence) append through the same record pipeline as the CLI.
 
 ## Limits
 
@@ -68,3 +68,6 @@ evidence) append through the same record pipeline as the CLI.
   exact and case-sensitive.
 - A note carries no author or comment field of its own; the creator of the record and the
   revision that holds it are its provenance.
+- A program built before a blocker could name elements refuses to list a store that holds
+  such a blocker. As everywhere before the alpha, a store is not migrated across a change
+  of its stored form.
