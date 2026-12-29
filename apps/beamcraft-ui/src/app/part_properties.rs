@@ -3,7 +3,9 @@
 
 //! The editable part fields shown for both individual parts and multi-selections.
 
-use super::{App, choice_combo, class_field_with_hint, level_choice_label, profile_row};
+use super::{
+    App, choice_combo, class_field_with_hint, highest_first, level_choice_label, profile_row,
+};
 use crate::props::{Details, Form, MIXED_VALUE, MultiProperties};
 use crate::tools::{Definitions, MAX_TEXT};
 use beamcraft_host::control::Cancellation;
@@ -373,7 +375,7 @@ pub(super) fn draw(
                 .selected_text(shown)
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut form.level, None, super::LEVEL_NONE);
-                    for (id, _, _) in levels {
+                    for (id, _, _) in highest_first(levels) {
                         ui.selectable_value(
                             &mut form.level,
                             Some(id.clone()),

@@ -1102,8 +1102,12 @@ pub(crate) fn map_cut(failure: &OpFailure) -> CommandError {
 }
 
 /// The certified result of one plane-cut record over `body`: it keeps the record's half-space and
-/// names the cap face `cut:f.p<ordinal>`.
+/// names the cap face `cut:f.p<ordinal>`, or it takes the profile of an edge cut off, whose faces
+/// are named `cut:f.e<ordinal>...`.
 pub(crate) fn apply_cut(body: &Body, cut: &CutRecord) -> Result<OpResult, CommandError> {
+    if let Some(edge) = &cut.edge {
+        return crate::engine::edge_cut::apply(body, cut, edge);
+    }
     let plane = CutPlane::new(cut.point_mm, cut.normal);
     let keep = match cut.keep {
         crate::model::command::KeepSide::Positive => Keep::Positive,
@@ -1749,6 +1753,7 @@ mod tests {
             point_mm: point,
             normal: [1.0, 0.0, 0.0],
             keep,
+            edge: None,
         }
     }
 
@@ -2044,6 +2049,7 @@ mod tests {
             point_mm: point,
             normal: [0.0, 0.0, 1.0],
             keep,
+            edge: None,
         };
         // The same record at z = +5 keeps z <= 5: a top plate loses its upper half.
         let top = evaluate_plate(&AuthoredPlate {

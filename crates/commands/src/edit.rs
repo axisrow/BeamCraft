@@ -364,6 +364,20 @@ fn update_element_pinned(
         if let Some(level) = command.patch.level {
             footprint = footprint.union(levels.assign(command.target_id, level)?.footprint)?;
         }
+        // An edit that gives the plate a body again also gives its welds their line (A15).
+        if let UpdatedPart::Evaluated(record) = &element {
+            let followed = crate::weld::follow_edited_parts(
+                &base_request,
+                &control,
+                &[record],
+                command.target_id,
+                [&authored.placement, &next.placement],
+                patch_effect.mirror,
+                request.op_id,
+            )?;
+            changes.extend(followed.changes);
+            footprint = footprint.union(followed.footprint)?;
+        }
         let schema = schema_identity()?;
         let (mut author, opened) =
             crate::scope::open_author(store, base_request, false, schema, &control)?;
@@ -434,7 +448,7 @@ fn update_element_pinned(
             "the element shares an instance definition; a mirror is per element",
         )));
     }
-    let next = head_element.patched(
+    let mut next = head_element.patched(
         &command.patch,
         patch_effect.shape,
         &materials,
@@ -556,12 +570,13 @@ fn update_element_pinned(
     // group of a moved main part travels with it, every group over the part is re-placed and
     // its generated holes regenerated, or the whole edit refuses.
     let mut bolt_changes = Vec::new();
+    let mut drilled = Vec::new();
     if patch_effect.placement || patch_effect.orientation || patch_effect.mirror {
         let moved_plate = match &next {
             PartRecord::Plate(plate) => Some(&plate.authored),
             PartRecord::Member(_) => None,
         };
-        let (changes, bolt_footprint) = crate::bolt::follow_moved_part(
+        let followed = crate::bolt::follow_moved_part(
             &base_request,
             &control,
             request.op_id,
@@ -572,8 +587,42 @@ fn update_element_pinned(
             patch_effect.material || patch_effect.shape,
             moved_plate,
         )?;
-        bolt_changes = changes;
-        footprint = footprint.union(bolt_footprint)?;
+        bolt_changes = followed.changes;
+        drilled = followed.parts;
+        footprint = footprint.union(followed.footprint)?;
+    }
+    // The welds over the edited parts follow them in the same transaction (A15).
+    let mut weld_changes = Vec::new();
+    let mut grooved = Vec::new();
+    if patch_effect.placement
+        || patch_effect.orientation
+        || patch_effect.mirror
+        || patch_effect.shape
+    {
+        // A part whose bolt holes were written again is taken with them.
+        let edited: Vec<&PartRecord> = drilled
+            .iter()
+            .chain(
+                std::iter::once(&next)
+                    .chain(&shared_records)
+                    .filter(|part| !drilled.iter().any(|drilled| drilled.id() == part.id())),
+            )
+            .collect();
+        let followed = crate::weld::follow_edited_parts(
+            &base_request,
+            &control,
+            &edited,
+            command.target_id,
+            [&head_element.placement(), &next.placement()],
+            patch_effect.mirror,
+            request.op_id,
+        )?;
+        weld_changes = followed.changes;
+        grooved = followed.parts;
+        footprint = footprint.union(followed.footprint)?;
+    }
+    if let Some(part) = grooved.iter().find(|part| part.id() == command.target_id) {
+        next = part.clone();
     }
     let schema = schema_identity()?;
     let (mut author, opened) =
@@ -631,6 +680,12 @@ fn update_element_pinned(
         changes.push(part_mesh_change(record)?);
     }
     changes.extend(bolt_changes);
+    // The grooves are cut last, so a part they changed has its final body there.
+    changes.retain(|change| {
+        !matches!(change, Change::Mesh(mesh)
+            if grooved.iter().any(|part| part.id().to_string() == mesh.id))
+    });
+    changes.extend(weld_changes);
     let (committed, changed_layers) = prepare_and_publish(
         &mut author,
         &opened,

@@ -462,7 +462,8 @@ These steps are for maintainers of a fork or mirror, not for a contributor sendi
 
 1. Keep the fork aligned with upstream: `bash tools/fork-sync.sh status` inspects the
    divergence, `bash tools/fork-sync.sh sync` merges `upstream/master`, gates it on the local
-   recorded full gate and pushes `master`. A conflict on a fork-only path keeps the fork
+   recorded full gate and pushes `master`. A conflict on a fork-only path (the list:
+   `tools/fork-stripes.txt`) keeps the fork
    version (including fork deletions); other files merge normally. Any other conflict aborts
    the merge and exits 2 with the file list: it needs manual integration in a separate branch,
    because auto-keeping the fork side would silently drop upstream work. After a green sync it
@@ -480,8 +481,11 @@ These steps are for maintainers of a fork or mirror, not for a contributor sendi
    replays the PR's reviewed commits (the merge commit's second parent) on a fresh
    `upstream/master` and opens a mirror PR in `Apibim-com/BeamCraft` whose head is the replay
    branch. Commits already upstream drop out as empty cherry-picks; a PR touching only
-   fork-only paths (the sync tooling, the fork icon pipeline) is skipped; any other conflict
-   stops the run for manual resolution — the mirror never auto-merges. The same workflow runs
+   fork-only paths (the list: `tools/fork-stripes.txt`) is skipped, and the stripe paths of a
+   mixed PR are stripped from the replay; any other conflict
+   stops the run for manual resolution — the mirror never auto-merges. `bash
+   tools/upstream-mirror.sh delta` prints the batch candidate: the diff of the two masters
+   minus the stripe paths. The same workflow runs
    automatically when a PR merges into fork `master` and on `workflow_dispatch` with a PR
    number. Direct pushes to fork `master` bypass the PR trigger: mirror those by hand.
 3. Gate a branch before it becomes an upstream PR: `bash tools/upstream-pr-gate.sh <head-branch>`

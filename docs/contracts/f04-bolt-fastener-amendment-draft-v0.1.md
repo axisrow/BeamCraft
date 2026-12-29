@@ -106,10 +106,11 @@ part. One part is a group placed in a single part, as anchor or erection holes a
 crossed by the axis of at least one fastener, else `INVALID_ARGUMENT` (`GEO_OP_NO_EFFECT`).
 
 **Length.** `length_mode` is `auto` (default) or `fixed` with a value from the definition's list.
-`auto` is the smallest standard length that covers the grip (the length of the axis inside the
-listed parts) plus the washers, the nut and `thread_protrusion`; when the grip differs between
+`auto` is the smallest standard length that covers the grip (from the bearing plane to the far
+face of the clamped parts, any air between them included) plus the washers, the nut and `thread_protrusion`; when the grip differs between
 fasteners the largest one decides, so every fastener in the group is identical. No standard length
-long enough is `UNSUPPORTED_GEOMETRY`.
+long enough is `UNSUPPORTED_GEOMETRY`. A later edit of a part keeps the stored length; when the pack
+then needs more, the group is shown in red and the model check reports `BOLT_TOO_SHORT`.
 
 **Washers.** `washer_under_head` and `washer_under_nut` are `true` or `false`, defaulting from the
 definition. A definition without a washer refuses `true`. A `screw` has no nut, so no washer

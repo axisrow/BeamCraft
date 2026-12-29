@@ -272,8 +272,12 @@ Every created element has its own id: a document that names one twice is refused
 names the part it goes into, as the cleat's does above). Members are not an entry (`import-ifc` is their road). A plate takes either `contour_mm` (its
 points in the plate's own plane, z = 0: a contour out of it is refused, so turn the plate with
 `orientation_xyzw`) or `width_mm` with `length_mm`; the other fields of each kind are those of
-`create-plate`, `add-hole`, `create-bolt-group` and `create-weld`
-(`beamcraft import-elements --help` lists them). Inside a session batch the command is refused.
+`create-plate`, `add-hole`, `create-bolt-group` and `create-weld`, with two shapes of their own:
+`length` is `"auto"` or `{"fixed": {"mm": N}}`, and `hole_type` is `"round"` or
+`{"slotted": {"length_mm": N, "axis": "x"}}` (`beamcraft import-elements --help` lists every
+field). A plate keeps the winding of its contour, as `create-plate` does by default: a clockwise
+contour is refused, and `"normalize_winding": true` has it reversed first. Inside a session
+batch the command is refused.
 
 ## Apply it to the request
 

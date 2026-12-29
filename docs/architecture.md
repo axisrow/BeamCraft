@@ -290,8 +290,9 @@ protect existing references.
 Linear and polar arrays use the same copy allocation and transformation operations in both
 front ends. The copy count is admitted before either adapter allocates identities.
 
-The Weld bench submits selected part identities and fillet properties to the same weld
-validation and publication used by the CLI.
+The Weld bench and the properties of a selected weld submit typed `create-weld` and `update-weld`
+requests to the same weld validation and publication used by the CLI. The engine finds the line;
+the window only picks parts and points.
 
 Fitting, cutting, splitting, combining and through-hole edits go through the same fabrication
 operations as the CLI. The worker submits typed part identities, millimetres and directions.
@@ -637,8 +638,9 @@ readable without registering a schema.
 | Plate | `steel:plate:contourPointsMm`, `steel:plate:thicknessMm`, holes `steel:plate:holePointsMm` + `steel:plate:holeVertexCounts`, `bim:material` → definition |
 | Beam, column | `bim:axisPointsMm` (start, end), `steel:member:rollRad`, `bim:profile` → definition, `bim:material` → definition |
 | Plate cut (plate, beam, column) | `steel:cut:pointMm`, `steel:cut:normal`; the side the normal points to is removed |
+| Edge cut (a chamfer, or the groove of a weld) | the same record with `steel:cut:edgeShape`, `:edgeEndMm`, `:edgeAcross`, `:edgeEnds`, `:edgeRunOutMm`, `:profileCounts`, `:profileMm` and, for a groove, `:generatedBy` (the weld) |
 | Assembly | no body; parts point to it |
-| Weld | `steel:weld:type`, `:sizeMm`, `:location`, `:side`; `bim:connects` → [main part, secondary part] |
+| Weld | `steel:weld:type`, `:sizeMm`, `:location`, `:side`, the groove (`:penetration`, `:gapMm`, `:rootFaceMm`, `:grooveAngleRad`, `:grooveRadiusMm`, `:preparation`), the line (`:pathSource`, `:pathMm`, `:pathCounts`, `:legsMm`, `:groovesMm`) and symbol (`:allAround`, `:contour`); `bim:connects` → [main part, secondary part] |
 | Bolt group | `steel:bolt:diameterMm`, `:count`, `:pitchMm`, `:originMm`, `:directionMm`; `bim:connects` → [main, secondary] |
 | Level | `bim:elevationMm` |
 | Reference | wrapper placement and source pin; the foreign model is composed below it, read-only |

@@ -9,7 +9,10 @@ use crate::bolt::{
 use crate::definition::DefinitionRecord;
 use crate::library::{open_fastener_lookup, project_library_chain};
 use crate::project::creation::fresh_id;
-use beamcraft_host::{control::Control, revision::NoFault};
+use beamcraft_host::{
+    control::Control,
+    revision::{NoFault, RevisionError, RevisionStore},
+};
 use beamcraft_model::{ErrorCode, id::ElementId};
 use serde::{Deserialize, Serialize};
 use session::Refusal;
@@ -232,10 +235,12 @@ pub(super) fn read_fastener(query: &LibraryFastener) -> Result<(Reply, Vec<u8>),
     Ok((Reply::PinnedFastener(Box::new(fastener)), Vec::new()))
 }
 
-pub(super) fn list_groups(store: &Path) -> Result<(Reply, Vec<u8>), Refusal> {
-    steel::layer::install();
-    let store = crate::view::open_store(store)?;
-    let stamp = |store: &beamcraft_host::revision::RevisionStore| match store.open() {
+/// Reads a listing and the revision that supplied it; refuses when the head moved in between.
+pub(super) fn at_one_revision<T>(
+    store: &RevisionStore,
+    read: impl FnOnce(&RevisionStore) -> Result<T, Refusal>,
+) -> Result<(T, Option<crate::catalog::Revision>), Refusal> {
+    let stamp = || match store.open() {
         Ok(revision) => {
             let info = revision.info();
             Ok(Some(crate::catalog::Revision {
@@ -244,32 +249,42 @@ pub(super) fn list_groups(store: &Path) -> Result<(Reply, Vec<u8>), Refusal> {
                 sequence: info.sequence(),
             }))
         }
-        Err(beamcraft_host::revision::RevisionError::NoRevision) => Ok(None),
+        Err(RevisionError::NoRevision) => Ok(None),
         Err(error) => Err(Refusal::from(error)),
     };
-    let revision = stamp(&store)?;
-    let mut groups = bolt_groups(&store)?;
-    groups.truncate(LIST_LIMIT);
-    if groups.iter().any(|group| group.spec.fastener.is_some()) {
-        let definitions = crate::definition::head_definitions(&store)?;
-        for group in &mut groups {
-            group.pinned = group
-                .spec
-                .fastener
-                .and_then(|digest| definitions.get(&digest))
-                .map(PinnedFastener::from_record)
-                .transpose()?;
-        }
-    }
+    let revision = stamp()?;
+    let listed = read(store)?;
     let key = |revision: &Option<crate::catalog::Revision>| {
         revision.as_ref().map(|r| (r.manifest.clone(), r.sequence))
     };
-    if key(&revision) != key(&stamp(&store)?) {
+    if key(&revision) != key(&stamp()?) {
         return Err(Refusal::new(
             ErrorCode::BaseRevisionMismatch,
             "the model changed; reload the properties",
         ));
     }
+    Ok((listed, revision))
+}
+
+pub(super) fn list_groups(store: &Path) -> Result<(Reply, Vec<u8>), Refusal> {
+    steel::layer::install();
+    let store = crate::view::open_store(store)?;
+    let (groups, revision) = at_one_revision(&store, |store| {
+        let mut groups = bolt_groups(store)?;
+        groups.truncate(LIST_LIMIT);
+        if groups.iter().any(|group| group.spec.fastener.is_some()) {
+            let definitions = crate::definition::head_definitions(store)?;
+            for group in &mut groups {
+                group.pinned = group
+                    .spec
+                    .fastener
+                    .and_then(|digest| definitions.get(&digest))
+                    .map(PinnedFastener::from_record)
+                    .transpose()?;
+            }
+        }
+        Ok(groups)
+    })?;
     Ok((
         Reply::BoltGroups(BoltGroupListing { groups, revision }),
         Vec::new(),

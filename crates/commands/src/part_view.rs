@@ -5,6 +5,7 @@
 
 use crate::catalog::{Level, Revision, level_choices};
 use crate::plate::Inspection;
+use crate::worker::EdgeChamfer;
 use beamcraft_model::{ErrorCode, digest::ContentDigest, id::ElementId};
 use serde::{Deserialize, Serialize};
 use session::Refusal;
@@ -157,32 +158,50 @@ pub struct Quantities {
 pub struct Fabrication {
     /// Record identity: the `--operation-id` of `update-cut`, `remove-cut` and `remove-hole`.
     pub operation_id: String,
-    /// `plane` for plane records (cuts by plane or line, fittings, chamfers, split ends);
+    /// `plane` for plane records (cuts by plane or line, fittings, end chamfers, split ends),
+    /// `chamfer` for a chamfer along an edge and `groove` for the groove of a weld;
     /// `hole`, `polygon_cut` or `part_cut` for through records.
     pub kind: String,
-    /// The ordinal its faces carry (`cut:f.p<n>` for a plane record, `cut:f.h<n>` else).
+    /// The ordinal its faces carry (`cut:f.p<n>` for a plane record, `cut:f.e<n>` for a
+    /// chamfer or groove, `cut:f.h<n>` else).
     pub ordinal: u16,
     /// A plane record's point, normal and kept side, in the part's own frame.
     pub plane: Option<([f64; 3], [f64; 3], bool)>,
+    /// A chamfer along an edge, in the part's own frame.
+    pub chamfer: Option<EdgeChamfer>,
+    /// The weld that made and alone changes a groove.
+    pub weld: Option<String>,
 }
 
 impl Fabrication {
-    /// Whether this is a plane record rather than a through record.
-    pub fn is_plane(&self) -> bool {
-        self.kind == "plane"
+    /// Whether this is a cut record of the part (a plane, a chamfer or a groove) rather than a
+    /// through record.
+    pub fn is_cut(&self) -> bool {
+        matches!(self.kind.as_str(), "plane" | "chamfer" | "groove")
     }
 }
 
-fn plane_records(cuts: &[steel::model::command::CutRecord]) -> impl Iterator<Item = Fabrication> {
+fn cut_records(cuts: &[steel::model::command::CutRecord]) -> impl Iterator<Item = Fabrication> {
     cuts.iter().map(|cut| Fabrication {
         operation_id: cut.operation_id.to_string(),
-        kind: "plane".into(),
+        kind: match &cut.edge {
+            None => "plane",
+            Some(edge) if edge.owner.is_none() => "chamfer",
+            Some(_) => "groove",
+        }
+        .into(),
         ordinal: cut.ordinal,
-        plane: Some((
+        plane: cut.edge.is_none().then_some((
             cut.point_mm,
             cut.normal,
             cut.keep == steel::model::command::KeepSide::Positive,
         )),
+        chamfer: EdgeChamfer::of(cut),
+        weld: cut
+            .edge
+            .as_ref()
+            .and_then(|edge| edge.owner)
+            .map(|weld| weld.to_string()),
     })
 }
 
@@ -192,6 +211,8 @@ fn through_record(operation_id: String, kind: &str, ordinal: usize) -> Fabricati
         kind: kind.into(),
         ordinal: u16::try_from(ordinal).unwrap_or(u16::MAX),
         plane: None,
+        chamfer: None,
+        weld: None,
     }
 }
 
@@ -320,7 +341,7 @@ pub fn read(inspection: &Inspection, id: ElementId) -> Result<Part, Refusal> {
                 contour,
             },
             &plate.quantities,
-            plane_records(&authored.cuts)
+            cut_records(&authored.cuts)
                 .chain(authored.hole_records.iter().map(|record| {
                     through_record(
                         record.operation_id.to_string(),
@@ -350,7 +371,7 @@ pub fn read(inspection: &Inspection, id: ElementId) -> Result<Part, Refusal> {
                 section_placement: authored.section_placement.map(SectionPosition::from),
             },
             &member.quantities,
-            plane_records(&authored.cuts)
+            cut_records(&authored.cuts)
                 .chain(authored.hole_records.iter().map(|record| {
                     through_record(
                         record.operation_id.to_string(),

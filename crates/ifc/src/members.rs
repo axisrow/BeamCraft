@@ -192,7 +192,7 @@ pub struct Members {
     /// The declared project length unit in metres per file unit, as the study scan
     /// resolves it. Without it no member is read: the millimetre contract cannot be honoured.
     pub length_unit: Option<UnitsReading>,
-    /// `IfcBeam` and `IfcColumn` products seen, whatever became of them.
+    /// Beam and column products seen. [`read_for_import`] also counts skipped plates.
     pub product_count: u64,
     /// The member candidates read, capped at [`MAX_MEMBERS`].
     pub members: Vec<MemberCandidate>,
@@ -226,6 +226,16 @@ struct Scan<'a> {
 /// and inventory facts are the study scan's ([`read::inspect`]), so every command answers
 /// identically about the same bytes.
 pub fn read(bytes: &[u8]) -> Result<Members, ReadError> {
+    read_members(bytes, false)
+}
+
+/// Reads the same candidates as [`read()`], also accounting for products and features
+/// omitted by the editable import. Skipped plates do not change member ordinals.
+pub fn read_for_import(bytes: &[u8]) -> Result<Members, ReadError> {
+    read_members(bytes, true)
+}
+
+fn read_members(bytes: &[u8], for_import: bool) -> Result<Members, ReadError> {
     let study = read::inspect(bytes)?;
     // The study scan accepted the bytes as UTF-8 text, so this conversion cannot fail;
     // the unreachable empty fallback would only skip the (already refused) scan.
@@ -253,7 +263,7 @@ pub fn read(bytes: &[u8]) -> Result<Members, ReadError> {
     for (code, detail) in indexed {
         scan.loss(code, detail);
     }
-    scan.resolve();
+    scan.resolve(for_import);
     Ok(scan.out)
 }
 
@@ -274,7 +284,7 @@ impl<'a> Scan<'a> {
         }
     }
 
-    fn resolve(&mut self) {
+    fn resolve(&mut self, for_import: bool) {
         if !self.resolver.unique() {
             self.loss(
                 "REFERENCE_RESOLUTION_DISABLED",
@@ -295,7 +305,7 @@ impl<'a> Scan<'a> {
         };
         let scale = unit.meters_per_unit * 1000.0;
         let indexed: Vec<(u64, String, &'a str)> = self.resolver.instances().to_vec();
-        for (id, name, body) in indexed {
+        for &(id, ref name, body) in &indexed {
             let kind = match name.as_str() {
                 "IFCBEAM" => MemberKind::Beam,
                 "IFCCOLUMN" => MemberKind::Column,
@@ -316,6 +326,66 @@ impl<'a> Scan<'a> {
             match self.member(id, kind, body, scale) {
                 Ok(member) => self.out.members.push(member),
                 Err(why) => self.loss(why.code, why.detail),
+            }
+        }
+        if for_import {
+            self.import_losses(&indexed);
+        }
+    }
+
+    /// Plates are skipped products. A material assignment or a fabrication loss does
+    /// not skip a product. List each affected member once, even with multiple openings.
+    fn import_losses(&mut self, indexed: &[(u64, String, &str)]) {
+        let mut pending: BTreeSet<_> = self.out.members.iter().map(|m| m.instance).collect();
+        let sets = operation_sets(indexed);
+        for (id, name, body) in indexed {
+            let targets = match name.as_str() {
+                "IFCPLATE" => {
+                    self.out.product_count += 1;
+                    self.loss(
+                        "PLATE_NOT_IMPORTED",
+                        format!("#{id} (IFCPLATE) and any holes in it are not imported"),
+                    );
+                    continue;
+                }
+                "IFCRELASSOCIATESMATERIAL" => {
+                    self.loss(
+                        "MATERIAL_NOT_IMPORTED",
+                        format!(
+                            "material assignment #{id} (IFCRELASSOCIATESMATERIAL) is not imported"
+                        ),
+                    );
+                    continue;
+                }
+                "IFCRELVOIDSELEMENT" => arg_spans(body).and_then(|args| {
+                    let host = ref_of(span_text(body, &args, 4))?;
+                    let opening = ref_of(span_text(body, &args, 5))?;
+                    let (kind, _) = self.resolver.lookup(opening)?;
+                    match kind.as_str() {
+                        "IFCOPENINGELEMENT" | "IFCOPENINGSTANDARDCASE" | "IFCVOIDINGFEATURE" => {
+                            Some(vec![host])
+                        }
+                        _ => None,
+                    }
+                }),
+                "IFCRELDEFINESBYPROPERTIES" if !sets.is_empty() => {
+                    arg_spans(body).and_then(|args| {
+                        let set = ref_of(span_text(body, &args, 5))?;
+                        if !sets.contains(&set) {
+                            return None;
+                        }
+                        ref_list(span_text(body, &args, 4))
+                    })
+                }
+                _ => continue,
+            };
+            for id in targets.into_iter().flatten() {
+                if pending.remove(&id) {
+                    self.loss(
+                        "MEMBER_FABRICATION_NOT_IMPORTED",
+                        format!("holes or cuts on member #{id} are not imported with the section"),
+                    );
+                }
             }
         }
     }
@@ -1110,6 +1180,49 @@ impl<'a> Scan<'a> {
     }
 }
 
+/// In BeamCraft exports only plates have HoleCount. A current member quantity computed
+/// with the cut algorithm identifies holes or cuts, without distinguishing the two.
+/// Match the writer's known v2 marker only. Join by STEP references in passes so forward
+/// references and shared sets cost one scan per entity kind. Intact members also have a
+/// tessellation alongside their section.
+fn operation_sets(indexed: &[(u64, String, &str)]) -> BTreeSet<u64> {
+    let mut current = BTreeSet::new();
+    let mut operated = BTreeSet::new();
+    for (id, name, body) in indexed {
+        if name != "IFCPROPERTYSINGLEVALUE" {
+            continue;
+        }
+        let Some(args) = arg_spans(body) else {
+            continue;
+        };
+        let key = span_text(body, &args, 0).trim();
+        let value = span_text(body, &args, 2).trim();
+        if key == "'VolumeStatus'" && value == "IFCLABEL('current')" {
+            current.insert(*id);
+        } else if key == "'QuantityAlgorithm'"
+            && value == "IFCTEXT('kernel-a03-plane-cut-volume/2;ops-signed;tolerance-policy-4')"
+        {
+            operated.insert(*id);
+        }
+    }
+    let mut sets = BTreeSet::new();
+    if operated.is_empty() {
+        return sets;
+    }
+    for (id, name, body) in indexed {
+        if name == "IFCPROPERTYSET"
+            && let Some(args) = arg_spans(body)
+            && span_text(body, &args, 2).trim() == "'BeamCraft_Element'"
+            && let Some(properties) = ref_list(span_text(body, &args, 4))
+            && properties.iter().any(|p| current.contains(p))
+            && properties.iter().any(|p| operated.contains(p))
+        {
+            sets.insert(*id);
+        }
+    }
+    sets
+}
+
 /// Scales a resolved frame into millimetres: the translation follows the unit scale, the
 /// direction columns are unitless.
 fn placed_mm(frame: &Frame, scale: f64) -> MemberFrame {
@@ -1482,6 +1595,77 @@ mod tests {
         assert_eq!(out.members.len(), 1);
         assert_eq!(out.entity_names.get("IFCPLATE"), Some(&1));
         assert!(out.losses.is_empty(), "{:?}", out.losses);
+    }
+
+    #[test]
+    fn import_counts_plates_even_when_the_loss_list_is_full() {
+        for count in [MAX_LOSSES, MAX_LOSSES + 1] {
+            let plates = (100..100 + count)
+                .map(|id| format!("#{id}=IFCPLATE($,$,$,$,$,$,$,$,$);\n"))
+                .collect::<String>();
+            let file = icolumn().replace("DATA;\n", &format!("DATA;\n{plates}"));
+            let out = read_for_import(file.as_bytes()).unwrap();
+            assert_eq!(out.product_count, 1 + count as u64);
+            assert_eq!(out.members.len(), 1);
+            assert_eq!(out.losses.len(), MAX_LOSSES);
+            assert_eq!(out.losses_truncated, count > MAX_LOSSES);
+            assert!(out.losses.iter().all(|l| l.code == "PLATE_NOT_IMPORTED"));
+        }
+    }
+
+    #[test]
+    fn openings_are_one_loss_on_their_member_and_do_not_skip_it() {
+        let file = icolumn().replace(
+            "DATA;\n",
+            "DATA;\n\
+             #70=IFCRELVOIDSELEMENT($,$,$,$,#20,#72);\n\
+             #71=IFCRELVOIDSELEMENT($,$,$,$,#20,#73);\n\
+             #72=IFCOPENINGELEMENT($,$,$,$,$,$,$,$,$);\n\
+             #73=IFCOPENINGELEMENT($,$,$,$,$,$,$,$,$);\n",
+        );
+        let out = read_for_import(file.as_bytes()).unwrap();
+        assert_eq!((out.product_count, out.members.len()), (1, 1));
+        assert_eq!(out.losses.len(), 1);
+        let loss = out.losses.first().unwrap();
+        assert_eq!(loss.code, "MEMBER_FABRICATION_NOT_IMPORTED");
+        assert!(loss.detail.contains("#20"));
+        let broken = file
+            .replace("#20,#72", "#20,#999")
+            .replace("#20,#73", "#20,#21");
+        assert!(
+            read_for_import(broken.as_bytes())
+                .unwrap()
+                .losses
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn unused_material_and_stale_or_unrelated_properties_are_not_member_losses() {
+        let file = icolumn().replace(
+            "DATA;\n",
+            "DATA;\n\
+             #60=IFCMATERIAL('S355',$,$);\n\
+             #61=IFCRELDEFINESBYPROPERTIES($,$,$,$,(#20),#62);\n\
+             #62=IFCPROPERTYSET($,$,'BeamCraft_Element',$,(#63,#64));\n\
+             #63=IFCPROPERTYSINGLEVALUE('VolumeStatus',$,IFCLABEL('stale'),$);\n\
+             #64=IFCPROPERTYSINGLEVALUE('QuantityAlgorithm',$,\
+             IFCTEXT('kernel-a03-plane-cut-volume/2;ops-signed;tolerance-policy-4'),$);\n",
+        );
+        let current = file.replace("'stale'", "'current'");
+        for text in [
+            file,
+            current.replace("(#20),#62", "(#60),#62"),
+            current.replace("BeamCraft_Element", "Other"),
+        ] {
+            assert!(read_for_import(text.as_bytes()).unwrap().losses.is_empty());
+        }
+        let out = read_for_import(current.as_bytes()).unwrap();
+        assert_eq!(out.losses.len(), 1);
+        assert_eq!(
+            out.losses.first().unwrap().code,
+            "MEMBER_FABRICATION_NOT_IMPORTED"
+        );
     }
 
     #[test]

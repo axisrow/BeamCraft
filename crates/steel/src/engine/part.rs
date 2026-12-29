@@ -61,6 +61,13 @@ pub enum PartRecord {
     Member(Box<MemberRecord>),
 }
 
+/// Takes the grooves of welds out of the cuts; whether there were any.
+fn drop_grooves(cuts: &mut Vec<CutRecord>) -> bool {
+    let before = cuts.len();
+    cuts.retain(|cut| !crate::engine::edge_cut::is_owned(cut));
+    cuts.len() != before
+}
+
 impl PartRecord {
     /// The part `id` among the evaluated plates and members, if it is one of them.
     pub fn find(plates: &[PlateRecord], members: &[MemberRecord], id: ElementId) -> Option<Self> {
@@ -185,8 +192,8 @@ impl PartRecord {
         }
     }
 
-    /// The copy of this part (P05), or its instance copy (P11). When bolt-group-owned holes are
-    /// stripped from an independent copy, the body and quantities are re-evaluated without them.
+    /// The copy of this part (P05), or its instance copy (P11). When the holes of bolt groups or
+    /// the grooves of welds are stripped from an independent copy, the body and quantities are re-evaluated without them.
     ///
     /// # Errors
     ///
@@ -205,7 +212,8 @@ impl PartRecord {
                     copy_plate(&source.authored, command)?
                 };
                 let (body, quantities) = if !instance
-                    && authored.hole_records.len() != source.authored.hole_records.len()
+                    && (authored.hole_records.len() != source.authored.hole_records.len()
+                        || authored.cuts.len() != source.authored.cuts.len())
                 {
                     let info = authored.material.as_ref().map(&material).transpose()?;
                     let body = evaluate_plate(&authored)?;
@@ -227,7 +235,8 @@ impl PartRecord {
                     copy_member(&source.authored, command)?
                 };
                 let (body, quantities) = if !instance
-                    && authored.hole_records.len() != source.authored.hole_records.len()
+                    && (authored.hole_records.len() != source.authored.hole_records.len()
+                        || authored.cuts.len() != source.authored.cuts.len())
                 {
                     let info = authored.material.as_ref().map(&material).transpose()?;
                     let body = evaluate_member(&authored, source.body.profile.clone())?;
@@ -236,6 +245,43 @@ impl PartRecord {
                 } else {
                     (source.body.clone(), source.quantities)
                 };
+                Self::Member(Box::new(MemberRecord {
+                    authored,
+                    body,
+                    quantities,
+                }))
+            }
+        })
+    }
+
+    /// This part with other cut records and its body and quantities taken again.
+    ///
+    /// # Errors
+    ///
+    /// The refusal of a cut, of the evaluation or of the material lookup.
+    pub fn with_cuts(
+        &self,
+        cuts: Vec<CutRecord>,
+        material: impl Fn(&ContentDigest) -> Result<MaterialInfo, CommandError>,
+    ) -> Result<Self, CommandError> {
+        let info = self.material().as_ref().map(material).transpose()?;
+        Ok(match self {
+            Self::Plate(head) => {
+                let mut authored = head.authored.clone();
+                authored.cuts = cuts;
+                let body = evaluate_plate(&authored)?;
+                let quantities = body.quantities_for(info)?;
+                Self::Plate(Box::new(PlateRecord {
+                    authored,
+                    body,
+                    quantities,
+                }))
+            }
+            Self::Member(head) => {
+                let mut authored = head.authored.clone();
+                authored.cuts = cuts;
+                let body = evaluate_member(&authored, head.body.profile.clone())?;
+                let quantities = member_quantities(&body, info)?;
                 Self::Member(Box::new(MemberRecord {
                     authored,
                     body,
@@ -261,7 +307,8 @@ impl PartRecord {
                 let copies = array_plate_copies(&source.authored, command)?;
                 let (body, quantities) = match copies.first() {
                     Some(first)
-                        if first.hole_records.len() != source.authored.hole_records.len() =>
+                        if first.hole_records.len() != source.authored.hole_records.len()
+                            || first.cuts.len() != source.authored.cuts.len() =>
                     {
                         let info = first.material.as_ref().map(&material).transpose()?;
                         let body = evaluate_plate(first)?;
@@ -285,7 +332,8 @@ impl PartRecord {
                 let copies = array_member_copies(&source.authored, command)?;
                 let (body, quantities) = match copies.first() {
                     Some(first)
-                        if first.hole_records.len() != source.authored.hole_records.len() =>
+                        if first.hole_records.len() != source.authored.hole_records.len()
+                            || first.cuts.len() != source.authored.cuts.len() =>
                     {
                         let info = first.material.as_ref().map(&material).transpose()?;
                         let body = evaluate_member(first, source.body.profile.clone())?;
@@ -311,6 +359,8 @@ impl PartRecord {
     /// This part after `patch` (P04), with its body re-evaluated when `shape` says the patch
     /// changes the local shape and its quantities taken for the patched material.
     ///
+    /// The groove of a weld that no longer fits the new shape is dropped: the weld cuts it anew.
+    ///
     /// A member keeps its standing profile unless the patch names a new one.
     ///
     /// # Errors
@@ -326,10 +376,15 @@ impl PartRecord {
     ) -> Result<Self, CommandError> {
         Ok(match self {
             Self::Plate(head) => {
-                let authored = patch_plate(&head.authored, patch)?;
+                let mut authored = patch_plate(&head.authored, patch)?;
                 let info = authored.material.as_ref().map(&material).transpose()?;
                 let body = if shape {
-                    evaluate_plate(&authored)?
+                    let body = evaluate_plate(&authored);
+                    if body.is_err() && drop_grooves(&mut authored.cuts) {
+                        evaluate_plate(&authored)?
+                    } else {
+                        body?
+                    }
                 } else {
                     head.body.clone()
                 };
@@ -352,13 +407,18 @@ impl PartRecord {
                     head.body.profile.clone()
                 };
                 refuse_omega_mirror(patch, &standing)?;
-                let authored = patch_member(&head.authored, patch)?;
+                let mut authored = patch_member(&head.authored, patch)?;
                 let info = authored.material.as_ref().map(&material).transpose()?;
                 // A path patch (P12) is the supported member shape edit: the body is
                 // re-evaluated from the resolved profile. The other supported member edits
                 // change metadata, placement or material, never local shape.
                 let body = if shape {
-                    evaluate_member(&authored, standing)?
+                    let body = evaluate_member(&authored, standing.clone());
+                    if body.is_err() && drop_grooves(&mut authored.cuts) {
+                        evaluate_member(&authored, standing)?
+                    } else {
+                        body?
+                    }
                 } else {
                     head.body.clone()
                 };

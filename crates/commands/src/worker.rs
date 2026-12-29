@@ -55,8 +55,8 @@ pub use element::{
     copy_part_at, copy_selection_at, delete_element_at, delete_selection_at,
 };
 pub use fabrication::{
-    CuttingLine, CuttingPlane, CuttingPolygon, FabricatePart, FabricationEdit, FittingLine,
-    HoleInput, PartFabrication, fabricate_part_at,
+    CuttingLine, CuttingPlane, CuttingPolygon, EdgeChamfer, FabricatePart, FabricationEdit,
+    FittingLine, HoleInput, PartFabrication, fabricate_part_at,
 };
 pub use filters::matching_elements_at;
 pub use grid::{
@@ -77,7 +77,10 @@ pub use reference::{
     references_at,
 };
 pub use update::{Properties, Replace, UpdatePart, update_part_at};
-pub use weld::{NewWeld, create_weld_at};
+pub use weld::{
+    NewWeld, WeldGrooveValues, WeldListing, WeldPatch, WeldPath, WeldRow, WeldSize, create_weld_at,
+    update_weld_at, welds_at,
+};
 
 const MAGIC: [u8; 8] = *b"BCWORK26";
 const MAX_REQUEST: usize = 32 * 1024;
@@ -118,7 +121,11 @@ enum Request {
     CopyPart(CopyPart),
     CopySelection(CopySelection),
     ArrayParts(ArrayParts),
-    CreateWeld(NewWeld),
+    CreateWeld(Box<NewWeld>),
+    UpdateWeld(Box<WeldPatch>),
+    ListWelds {
+        store: PathBuf,
+    },
     FabricatePart(Box<FabricatePart>),
     StepHistory(HistoryStep),
     ExportIfc(IfcExport),
@@ -203,7 +210,8 @@ enum Reply {
     WorkspacePublished(WorkspacePublished),
     CreatedProject(PathBuf),
     CreatedPart(crate::part_creation::CreatedPart),
-    WeldCreated(ChangedElement),
+    WeldChanged(ChangedElement),
+    Welds(WeldListing),
     PartFabricated(ChangedElement),
     Annotations(crate::annotation::View),
     CreatedAnnotation,
@@ -435,6 +443,7 @@ fn exchange(
             | Request::CopySelection(_)
             | Request::ArrayParts(_)
             | Request::CreateWeld(_)
+            | Request::UpdateWeld(_)
             | Request::FabricatePart(_)
             | Request::StepHistory(_)
             | Request::ExportIfc(_)
@@ -948,7 +957,9 @@ pub fn serve(input: impl Read, mut output: impl Write) -> io::Result<()> {
         Request::CopyPart(request) => element::copy_part(&request),
         Request::CopySelection(request) => element::copy_selection(&request),
         Request::ArrayParts(request) => array::commit(request),
-        Request::CreateWeld(request) => weld::commit(request),
+        Request::CreateWeld(request) => weld::commit(*request),
+        Request::UpdateWeld(request) => weld::update(*request),
+        Request::ListWelds { store } => weld::list(&store),
         Request::FabricatePart(request) => fabrication::commit(*request),
         Request::StepHistory(request) => history::run(&request),
         Request::ExportIfc(request) => ifc_export::export(&request),

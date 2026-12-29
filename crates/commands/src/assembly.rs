@@ -186,11 +186,24 @@ pub(crate) enum Removal {
     Element(ElementId),
 }
 
-/// Plans the assembly adjustments that precede deletion of selected elements.
-/// Dissolve assemblies with at most one remaining part and replace any main part that will go.
-pub(crate) fn plan_removal(assemblies: &[AssemblyView], ids: &[ElementId]) -> Vec<Removal> {
+/// Plans the removals and assembly adjustments that delete the selected elements.
+/// A weld or bolt group (`connections`, each with its parts) goes first, with any part it joins:
+/// it cannot outlive one. Dissolve assemblies with at most one remaining part and replace any
+/// main part that will go.
+pub(crate) fn plan_removal(
+    assemblies: &[AssemblyView],
+    connections: &[(ElementId, Vec<ElementId>)],
+    ids: &[ElementId],
+) -> Vec<Removal> {
     let selected: BTreeSet<_> = ids.iter().copied().collect();
-    let mut steps = Vec::new();
+    let gone: BTreeSet<_> = connections
+        .iter()
+        .filter(|(id, parts)| {
+            selected.contains(id) || parts.iter().any(|part| selected.contains(part))
+        })
+        .map(|(id, _)| *id)
+        .collect();
+    let mut steps: Vec<_> = gone.iter().copied().map(Removal::Element).collect();
     let mut dissolved = BTreeSet::new();
     for assembly in assemblies {
         let selected_assembly = selected.contains(&assembly.id);
@@ -212,9 +225,10 @@ pub(crate) fn plan_removal(assemblies: &[AssemblyView], ids: &[ElementId]) -> Ve
             }));
         }
     }
+    let mut planned = BTreeSet::new();
     steps.extend(
         ids.iter()
-            .filter(|id| !dissolved.contains(*id))
+            .filter(|id| !dissolved.contains(*id) && !gone.contains(*id) && planned.insert(**id))
             .copied()
             .map(Removal::Element),
     );

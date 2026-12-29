@@ -8,7 +8,7 @@
 
 use super::App;
 use crate::command;
-use crate::edit::{Ray, coordinate_text};
+use crate::edit::{Ray, coordinate_text, mm_text};
 use crate::tools::ToolError;
 use beamcraft_commands::worker::{CutPassEdit, PassCut, cut_by_pass_at};
 use beamcraft_engine::solid::rotate_vector;
@@ -169,6 +169,7 @@ impl App {
             return;
         };
         let picked = match self.views.active_view() {
+            _ if let Some(offered) = self.offered_part(ray) => Ok(Some(offered)),
             Some(view) => beamcraft_engine::views::pick_visible(
                 &loaded.snapshot,
                 view,
@@ -330,6 +331,15 @@ impl App {
         }
     }
 
+    /// What the directional pass tool waits for next, for the status bar.
+    pub(crate) fn pass_prompt(&self) -> &'static str {
+        if self.pass.part.is_none() {
+            "Click the bent plate to drill: the pass starts where you click."
+        } else {
+            "Set the direction, depth and diameter, then create the pass."
+        }
+    }
+
     /// The inspector panel of the directional pass bench (`Bench::Pass`).
     pub(crate) fn pass_panel(&mut self, ui: &mut egui::Ui) {
         use crate::kit;
@@ -337,16 +347,7 @@ impl App {
         ui.set_max_width(ui.available_width());
         kit::type_box(ui, crate::theme::Icon::Hole, "Directional pass");
         kit::section(ui, "pass", "Part", true, |ui| {
-            kit::prop_info(ui, "Bent plate", self.pass.part.as_deref(), "Click a part");
-            kit::prop_row(ui, "", |ui| {
-                ui.label(
-                    egui::RichText::new(
-                        "Click the bent plate to drill; the click also sets where the pass starts.",
-                    )
-                    .size(11.0)
-                    .color(palette.muted),
-                );
-            });
+            kit::prop_info(ui, "Bent plate", self.pass.part.as_deref(), "—");
         });
         kit::section(ui, "pass", "Pass", true, |ui| {
             kit::prop_text(ui, "Point X, mm", &mut self.pass.point[0]);
@@ -390,8 +391,8 @@ impl App {
                             "Centre, mm",
                             &format!(
                                 "{}, {}",
-                                coordinate_text(portion.centre_mm[0]),
-                                coordinate_text(portion.centre_mm[1])
+                                mm_text(portion.centre_mm[0]),
+                                mm_text(portion.centre_mm[1])
                             ),
                             Some("developed blank"),
                         );

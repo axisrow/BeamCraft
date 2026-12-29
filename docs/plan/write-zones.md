@@ -3,9 +3,9 @@
 A zone is a directory and a domain name. The private paths of two zones never overlap, so pull
 requests that stay in two different zones bring no textual conflict into a merge of `master`.
 This note is the zone map of the tree. It comes from the structure plan for parallel work
-([axisrow/BeamCraft#737](https://github.com/axisrow/BeamCraft/issues/737), measure B2) and records
-no owner decision: the decisions stay in [decisions.md](decisions.md), and nothing enforces the
-map yet (see "What reads the map").
+([axisrow/BeamCraft#737](https://github.com/axisrow/BeamCraft/issues/737), measures B2, B3 and E4)
+and records no owner decision: the decisions stay in [decisions.md](decisions.md), and nothing
+enforces the map yet (see "What reads the map").
 
 ## Two rules
 
@@ -70,6 +70,22 @@ data and tools, `skills/`, `apps/boundaries`, `apps/beamcraft-usd-worker`, and w
 README, the examples and `tests/` of `crates/steel`, `apps/beamcraft-ui/build.rs` and
 `apps/beamcraft-ui/tests/support/`.
 
+## The lower layers are a platform lane
+
+A pull request that writes in `core`, `platform`, the `store format` or the `worker protocol` is
+cross-zone, whatever its issue says: those zones underlie every other zone, so a change in one of
+them can reach every zone that builds on it. The orchestrator runs one such pull request at a
+time in each crate of `core` and `platform`, and one at all in the `store format` and the
+`worker protocol`, as the last column of the map says, and lands a lower-layer pull request
+before the feature pull requests that depend on it.
+
+The P0 item of the structure plan on `SCHEMA_DESCRIPTOR` needs no work here. The text of the
+authored descriptor is spelled once, in
+[`crates/layer-engine/src/authored.rs`](../../crates/layer-engine/src/authored.rs); the 0.2
+additions of `authored/coordination.rs` compose it by reference, the views descriptor of
+`authored/views.rs` and the three drawing descriptors of `crates/commands/src/drawing/` are
+constants of their own, and the tests read the constants instead of embedding their values.
+
 ## What reads the map
 
 The recorded gate's path classifier is the first place the map is code. `zone` in
@@ -91,3 +107,18 @@ and stay.
 The last column is a scheduling input: at most that many open pull requests write in a zone at
 once. Before a worker starts, [`tools/pr-overlap.sh`](../../tools/pr-overlap.sh) names the open
 pull requests that write in the planned write set.
+
+## Zone labels
+
+A pull request that writes in a zone carries that zone's label: `zone/`, then the zone's name in
+lower case with the spaces as hyphens, `zone/gate-and-ci` for `gate and CI`; one that writes in
+several zones carries one label per zone. A pull request whose paths no row names carries no
+zone label, and `tools/pr-overlap.sh` stays the check on its write set, including when an open
+pull request carries no label. The worker adds the labels when it opens the pull request, as it
+adds `in progress` to the issue it works on. The Agent Orchestrator opens no second pull
+request under a zone label that an open pull request already carries, unless the zone's column
+in the map above allows more writers at once and the two write sets share no path; dependent
+work is stacked on the open pull request or waits for its landing. The columns that allow a
+second writer are those of the form "one per crate, domain, module, document, region or
+sub-layer", and `append only` for appends to different entries; the bare `one` allows no
+second pull request.

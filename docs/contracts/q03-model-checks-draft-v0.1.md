@@ -59,6 +59,7 @@ Each planned check is classified by what kind of basis it may consume:
 | `PART_WITHOUT_MATERIAL` | geometric (completeness) | a part lacks a material and its mass is unknown |
 | `PART_DEGENERATE` | geometric (completeness) | established degenerate geometry state, reported with its existing `geometry_reason`; unsupported geometry is not relabelled degenerate |
 | `QUANTITY_STALE` | geometric (completeness) | the existing quantity assessment reports stale stored volume or mass; the existing status and cause are reused, accepted stale snapshots distinguished from integrity failures |
+| `BOLT_TOO_SHORT` | geometric | the length of a placed bolt group is less than its head, washers, thickest clamped pack, nut and thread protrusion need, measured as the placement measures them (F04 bolt amendment, Length); `measured_mm` is the length the bolts have and `required_mm` the length they need; a group whose parts cannot be measured gives no finding |
 | `PART_UNCONNECTED` | owner constraint + geometric | a required connection declared in joint intent is absent for an element in the declared scope; no declared scope ⇒ not applicable |
 | `WELD_WITHOUT_CONTACT` | owner constraint or normative | gap at the validated local joint outside the permitted range; v0.1 checks it only against an explicit owner gap requirement — no normative permitted-gap rule is supported yet (section 3.3): a declared weld connection with neither a recorded gap requirement nor a supported rule is `unknown` (`no_supported_rule`), and with no declared connection to judge the check is `not_applicable`; unvalidated local attachment is `unknown` too |
 | `CONTACT_WITHOUT_CONNECTION` | owner constraint + geometric | a contact that declared joint intent requires to be connected has no such connection; contact alone never proves a weld is needed |
@@ -221,7 +222,7 @@ certifies the weld.
 **Which weld counts.** Among the model's welds connecting the two recorded neighbours, the
 judged weld is one whose local attachment is validated (section 5.1) and whose authored path
 passes the derived corner: the corner lies within the product tolerance of one of its runs. Only a
-fillet weld is judged: the identity below is that of a fillet, so a butt weld counts as no
+fillet weld is judged: the identity below is that of a fillet, so a groove weld counts as no
 qualifying weld.
 A validated path that misses the corner is a weld elsewhere between the same parts (section
 4.3): it produces no corner finding. With no qualifying weld and no unvalidated weld between

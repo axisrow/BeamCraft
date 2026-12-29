@@ -596,8 +596,38 @@ impl MemberAxis {
     }
 }
 
-/// The form's coordinate text: the plain form the properties panel uses too, unless it runs
-/// long, where the debug exponent form stays short and round-trips for every finite value.
+/// A length or an angle as every form shows it: at most three decimals, no trailing zeros and no
+/// minus on a zero. A form sends the exact stored value for a text the user left alone, see
+/// [`exact_point`], so the rounding is on the screen only.
+pub(crate) fn mm_text(value: f64) -> String {
+    // Beyond this size the plain digits outgrow a field, and there are no decimals to round.
+    if value.abs() >= 1e15 {
+        return format!("{value:?}");
+    }
+    let text = format!("{value:.3}");
+    let text = text.trim_end_matches('0').trim_end_matches('.');
+    if text == "-0" { "0" } else { text }.to_owned()
+}
+
+/// The point three fields name, where a field that still shows `stored` as [`mm_text`] wrote it
+/// keeps the exact stored coordinate: moving X never rounds Y.
+fn exact_point(
+    field: &'static str,
+    parts: &[String; 3],
+    stored: Option<[f64; 3]>,
+) -> Result<[f64; 3], FormError> {
+    let mut to = point(field, parts)?;
+    for ((value, text), stored) in to.iter_mut().zip(parts).zip(stored.into_iter().flatten()) {
+        if *text == mm_text(stored) {
+            *value = stored;
+        }
+    }
+    Ok(to)
+}
+
+/// A picked point's text with every digit, for a field whose value is used as it stands: the
+/// plain form, unless it runs long, where the debug exponent form stays short and round-trips
+/// for every finite value.
 pub(crate) fn coordinate_text(value: f64) -> String {
     let plain = format!("{value}");
     if plain.chars().count() <= 16 {
@@ -633,11 +663,9 @@ impl Editor {
     /// dropped: it was for another selection, or the selection was made again.
     pub fn select(&mut self, info: ElementInfo) {
         if self.selected.as_ref() != Some(&info) {
-            // The same plain form the properties panel shows the translation in ("4000", not
-            // the debug "4000.0"): one coordinate, one format. A value whose plain form runs
-            // long keeps the debug exponent form, which stays short and round-trips for
-            // every finite value.
-            self.move_to = info.translation_mm.map(coordinate_text);
+            // The same text the properties panel shows the translation in: one coordinate, one
+            // format.
+            self.move_to = info.translation_mm.map(mm_text);
             self.axis_point = None;
         }
         if self.copy_offset.iter().all(String::is_empty) {
@@ -695,7 +723,7 @@ impl Editor {
 
     /// Selects one end of the selected member: the Move form now names that point.
     pub fn select_axis_point(&mut self, axis: MemberAxis, end: AxisEnd) {
-        self.move_to = axis.world(end).map(|v| format!("{v:?}"));
+        self.move_to = axis.world(end).map(mm_text);
         self.staged = None;
         self.axis_point = Some((axis, end));
     }
@@ -705,7 +733,7 @@ impl Editor {
         if self.axis_point.take().is_some() {
             self.staged = None;
             if let Some(selected) = &self.selected {
-                self.move_to = selected.translation_mm.map(|v| format!("{v:?}"));
+                self.move_to = selected.translation_mm.map(mm_text);
             }
         }
     }
@@ -836,7 +864,11 @@ impl Editor {
         Ok(match kind {
             EditKind::Move => {
                 let id = self.selected_id()?;
-                let to = point("Position", &self.move_to)?;
+                let stored = match &self.axis_point {
+                    Some((axis, end)) => Some(axis.world(*end)),
+                    None => self.selected.as_ref().map(|info| info.translation_mm),
+                };
+                let to = exact_point("Position", &self.move_to, stored)?;
                 match self.axis_point {
                     Some((axis, end)) => self.move_endpoint(id, target, &axis, end, to),
                     None => self.update(
@@ -1350,19 +1382,37 @@ mod tests {
     }
 
     #[test]
-    fn a_selection_pre_fills_in_round_trip_form_and_a_reclick_keeps_the_typing() {
+    fn a_length_shows_at_most_three_decimals() {
+        for (value, text) in [
+            (0.000_000_000_000_666, "0"),
+            (-0.000_01, "0"),
+            (-0.0, "0"),
+            (4500.0, "4500"),
+            (0.1 + 0.2, "0.3"),
+            (-12.345_6, "-12.346"),
+            (0.5, "0.5"),
+        ] {
+            assert_eq!(mm_text(value), text);
+        }
+    }
+
+    #[test]
+    fn a_selection_pre_fills_rounded_text_and_a_reclick_keeps_the_typing() {
         let mut editor = Editor::default();
-        // A placement with float noise still fits the number length cap and parses back,
-        // because it is written in the shortest round-trip (Debug) form.
+        // Float noise and digits past the third are not shown, but an untouched field keeps the
+        // stored coordinate to the last bit.
         let noisy = ElementInfo {
-            translation_mm: [5.551115123125783e-17, 1.5e20, 0.0],
+            translation_mm: [5.551115123125783e-17, 1.5e20, 12.345_678_9],
             ..info()
         };
         editor.select(noisy.clone());
-        // Long plain forms keep the exponent form; the plain-looking zero stays plain.
-        assert_eq!(editor.move_to, ["5.551115123125783e-17", "1.5e20", "0"]);
-        assert!(editor.move_to.iter().all(|v| v.len() <= 32));
-        assert!(editor.prepare(EditKind::Move, target()).is_ok());
+        assert_eq!(editor.move_to, ["0", "1.5e20", "12.346"]);
+        editor.move_to[0] = "7".into();
+        let moved = editor.prepare(EditKind::Move, target()).unwrap();
+        assert_eq!(
+            moved_properties(&moved).translation_mm,
+            Some([7.0, 1.5e20, 12.345_678_9])
+        );
         // Selecting the already selected element again keeps the typed coordinates.
         editor.move_to[0] = "250".into();
         editor.select(noisy);

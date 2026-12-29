@@ -111,6 +111,25 @@ base requires another local gate and publication. A PR edit no longer retriggers
 check; `scope_reason`, `cli_tested` and `ui_tested` distinguish testing a suite from merely
 building a binary. The verdict also checks that the live PR still selects the same scope.
 
+One command runs the landing instead of the hand order (issue #737, measure D5): `land` runs
+gate, push, open and publish back to back, so the receipt reaches the description inside the
+two-minute grace window of the CI run that the push itself started, and the first run stays green
+without a rerun.
+
+```sh
+cargo run --locked -p beamcraft-test-gate -- land --report target/test-gate/RUN/report.json --pr NUMBER
+```
+
+Without `--report` the command runs the ordinary `check` first — scope, base, reason and queue
+options carry over, and the queue's supervision re-executes `land` with its ticket, so the gated
+child finishes the landing itself. With `--report`, the file must bind the current committed clean
+HEAD, commit and tree, with its base an ancestor of HEAD, so a report recorded earlier on this or
+another gate machine can land inside the window. The push is a plain `git push origin HEAD`, never
+force. A detached HEAD, the base branch itself, a stale report, a moved live base and more than one
+open pull request for the branch are refused loudly. Without `--pr NUMBER` the branch's one open
+pull request is pinned, or created as a draft with `gh pr create --draft --fill` when none exists
+(headless; refine the description afterwards with the machine block carried verbatim).
+
 CI selects the quality lanes of `ci.yml`: in **axisrow/BeamCraft** they are Linux and
 Windows for every valid receipt, including one from a Mac; other repositories select the
 two systems other than the one tested locally. Ubuntu runs format and documentation

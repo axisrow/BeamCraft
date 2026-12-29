@@ -77,10 +77,19 @@ fn a_display_cut_hides_the_pick_like_the_picture() {
         .unwrap()
         .is_some()
     };
+    let none = std::collections::BTreeSet::new();
     let kept = |cut: Option<&Clipping>| {
-        views::pick_kept(&snapshot, ray, down, SelectionFilter::ALL, cut, false)
-            .unwrap()
-            .is_some()
+        views::pick_kept(
+            &snapshot,
+            ray,
+            down,
+            SelectionFilter::ALL,
+            &none,
+            cut,
+            false,
+        )
+        .unwrap()
+        .is_some()
     };
     // The top-face hit sits above the mid plane. Keeping the upper half keeps the hit.
     // Keeping the lower half hides the top face but leaves the plate's section on the plane,
@@ -107,6 +116,7 @@ fn a_display_cut_hides_the_pick_like_the_picture() {
         ray,
         down,
         SelectionFilter::ALL,
+        &none,
         Some(&keep_below),
         false,
     )
@@ -118,6 +128,21 @@ fn a_display_cut_hides_the_pick_like_the_picture() {
     );
     assert!(!visible(Some(&above_all)) && !kept(Some(&above_all)));
     assert!(kept(None) && kept(Some(&keep_above)));
+    // A hidden element is passed over without a view too.
+    let hidden = snapshot.elements().iter().map(|e| e.id).collect();
+    assert!(
+        views::pick_kept(
+            &snapshot,
+            ray,
+            down,
+            SelectionFilter::ALL,
+            &hidden,
+            None,
+            false
+        )
+        .unwrap()
+        .is_none()
+    );
 }
 
 #[test]
@@ -159,6 +184,23 @@ fn a_visible_pick_obeys_depth_and_hidden_kinds() {
         .unwrap()
         .expect("the cut section is picked");
     assert!((hit.point_world_mm[2] - (mid + 0.5)).abs() < 1e-6);
+    // Tab offers what that click takes: the part the slab opens is a candidate, not skipped.
+    let under = |hidden: &_| {
+        views::pick_candidates(
+            &snapshot,
+            Some(&v),
+            ray,
+            down,
+            SelectionFilter::ALL,
+            hidden,
+            None,
+            true,
+        )
+        .unwrap()
+    };
+    let part = views::PickCandidate::Part(hit.element_id);
+    assert_eq!(under(&Default::default()), vec![part]);
+    assert!(under(&[hit.element_id].into()).is_empty());
     assert_eq!(snapshot.token(), token, "views never change the snapshot");
 }
 

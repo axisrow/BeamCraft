@@ -321,65 +321,13 @@ impl App {
             })
     }
 
-    /// Where a grid-line pick lands: the ground point under `ray`, snapped like placement, and
-    /// the snap kind it took. `Err` names why there is no point.
+    /// Where a grid-line pick lands: the same snapped point every other tool takes, of which the
+    /// line keeps XY. `Err` names why there is no point.
     pub(super) fn grid_line_hit(
         &self,
         ray: crate::edit::Ray,
     ) -> Result<([f64; 3], Option<beamcraft_engine::query::pick::SnapKind>), String> {
-        use beamcraft_engine::query::pick::SnapKind;
-        let point = super::ground_point(&ray).ok_or("Aim at the horizontal grid plane.")?;
-        let kinds = self.selection.snap_kinds();
-        let from = self.grid_line_start_point().map(|p| [p[0], p[1], point[2]]);
-        let Some(loaded) = self.loaded.as_ref().filter(|_| !kinds.is_empty()) else {
-            return self
-                .constrain_creation(point, None, ray, false)
-                .map_err(|e| e.to_string());
-        };
-        let grids = if self.grids_shown() {
-            self.grid_scene.query_grids.as_slice()
-        } else {
-            &[]
-        };
-        let context = beamcraft_engine::query::pick::SnapContext {
-            grids,
-            member_axes: &self.grid_scene.member_axes,
-            sources: self.selection.snap_sources(),
-            nearest: self.selection.snap_nearest,
-            from,
-            ..Default::default()
-        };
-        for discrete in [true, false] {
-            let kinds = kinds
-                .iter()
-                .copied()
-                .filter(|kind| {
-                    matches!(kind, SnapKind::Axis | SnapKind::Edge | SnapKind::GridLine) != discrete
-                })
-                .collect::<Vec<_>>();
-            if kinds.is_empty() {
-                continue;
-            }
-            let query = beamcraft_engine::query::pick::SnapQuery {
-                point_mm: point,
-                radius_mm: 100.0,
-                kinds,
-                max_hits: 1,
-            };
-            let result = beamcraft_engine::query::pick::snap_with_context(
-                &loaded.snapshot,
-                &query,
-                &context,
-            )
-            .map_err(|error| error.to_string())?;
-            if let Some(hit) = result.candidates.first() {
-                return self
-                    .constrain_creation(hit.point_world_mm, Some(hit.kind), ray, false)
-                    .map_err(|e| e.to_string());
-            }
-        }
-        self.constrain_creation(point, None, ray, false)
-            .map_err(|e| e.to_string())
+        self.creation_hit(ray, false).map_err(|e| e.to_string())
     }
 
     pub(super) fn accept_grid_point(&mut self, point: [f64; 3]) {

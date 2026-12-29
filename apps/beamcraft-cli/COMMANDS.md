@@ -460,6 +460,30 @@ chamfer-part --store ROOT --id UUID --operation-id UUID --vertex-index N --first
     [--workspace-id UUID] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
+### chamfer-edge
+
+write.
+
+```text
+chamfer-edge --store ROOT --id UUID --operation-id UUID --from X,Y,Z --to X,Y,Z --distance-x MM
+    [--distance-y MM] [--shape straight|round|hollow|square] [--face X,Y,Z]
+    [--from-end full|straight|bevelled] [--from-end-length MM] [--to-end full|straight|bevelled]
+    [--to-end-length MM] [--op-id UUID] [--revision-id UUID] [--actor-id UUID] [--project-id UUID]
+    [--workspace-id UUID] [--timeout-ms MS] [--cancel-after-ms MS]
+```
+
+### update-chamfer
+
+write.
+
+```text
+update-chamfer --store ROOT --id UUID --operation-id UUID --from X,Y,Z --to X,Y,Z --distance-x MM
+    [--distance-y MM] [--shape straight|round|hollow|square] [--face X,Y,Z]
+    [--from-end full|straight|bevelled] [--from-end-length MM] [--to-end full|straight|bevelled]
+    [--to-end-length MM] [--op-id UUID] [--revision-id UUID] [--actor-id UUID] [--project-id UUID]
+    [--workspace-id UUID] [--timeout-ms MS] [--cancel-after-ms MS]
+```
+
 ### split-part
 
 write.
@@ -788,11 +812,26 @@ assemblies --store ROOT [--offset N] [--limit N] [--timeout-ms MS] [--cancel-aft
 write.
 
 ```text
-create-weld --store ROOT --name TEXT --main UUID --secondary UUID --size MM
-    --location workshop|site --side arrow|other|both [--assemble auto|off] [--type fillet]
-    [--path X,Y,Z;X,Y,Z;...] [--all-around true|false] [--contour none|flush|concave|convex]
-    [--new-id UUID] [--op-id UUID] [--revision-id UUID] [--actor-id UUID] [--project-id UUID]
-    [--workspace-id UUID] [--timeout-ms MS] [--cancel-after-ms MS]
+create-weld --store ROOT --name TEXT --main UUID --secondary UUID --size MM|full
+    --location workshop|site --side arrow|other|both [--assemble auto|off]
+    [--type fillet|square|v|bevel|u|j] [--gap MM] [--root-face MM] [--angle-rad RAD] [--radius MM]
+    [--prepare auto|none] [--path contact|X,Y,Z;X,Y,Z;...] [--all-around true|false]
+    [--contour none|flush|concave|convex] [--new-id UUID] [--op-id UUID] [--revision-id UUID]
+    [--actor-id UUID] [--project-id UUID] [--workspace-id UUID] [--timeout-ms MS]
+    [--cancel-after-ms MS]
+```
+
+### update-weld
+
+write.
+
+```text
+update-weld --store ROOT --target UUID [--name TEXT] [--type fillet|square|v|bevel|u|j]
+    [--size MM|full] [--gap MM] [--root-face MM] [--angle-rad RAD] [--radius MM]
+    [--prepare auto|none] [--location workshop|site] [--side arrow|other|both]
+    [--path contact|none|X,Y,Z;X,Y,Z;...] [--all-around true|false]
+    [--contour none|flush|concave|convex] [--op-id UUID] [--revision-id UUID] [--actor-id UUID]
+    [--project-id UUID] [--workspace-id UUID] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### welds

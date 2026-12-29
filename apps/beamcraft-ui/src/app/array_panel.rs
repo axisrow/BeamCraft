@@ -277,12 +277,7 @@ impl App {
             .map(|info| format!("{} {}", info.kind, info.name));
 
         kit::section(ui, "array", "Pattern", true, |ui| {
-            kit::prop_info(
-                ui,
-                "Source part",
-                selected_label.as_deref(),
-                "Select a part in view",
-            );
+            kit::prop_info(ui, "Source part", selected_label.as_deref(), "—");
             kit::prop_row(ui, "Mode", |ui| {
                 egui::ComboBox::from_id_salt("array-mode")
                     .width((ui.available_width() - kit::FIT).max(80.0))
