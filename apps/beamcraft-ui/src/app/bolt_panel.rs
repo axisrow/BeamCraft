@@ -2775,7 +2775,9 @@ impl App {
     }
 
     fn bolt_form_dirty(&self, id: &str) -> bool {
-        if self.bolt.grip_drag.is_some() {
+        // A repin is an edit even with unchanged placement. Apply must still
+        // validate the requested fastener, including an incomplete choice.
+        if self.bolt.grip_drag.is_some() || (self.bolt.repin && self.bolt.holes != Holes::Only) {
             return true;
         }
         let Some(listed) = self.bolt.group(id) else {
