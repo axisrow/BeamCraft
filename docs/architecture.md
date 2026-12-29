@@ -411,6 +411,10 @@ Planned:
 └─ external/<sha256>.usda          foreign models, read-only
 ```
 
+Delivered otherwise: saved views (W01) are a session layer beside the store, and review notes
+and missing-input blockers (W02) are records of the authored layer
+([design note](design/w02-review-notes.md)); neither is a layer of its own.
+
 ## Project organization and layer names
 
 The approved foundation distinguishes a **section** (team deliverable such as `KM` or `KMD`)
