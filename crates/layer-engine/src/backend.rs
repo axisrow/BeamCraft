@@ -348,6 +348,16 @@ impl Memo {
         for (position, prim) in kept.candidate.prims.iter().enumerate() {
             index.insert(prim.path.clone(), position);
         }
+        eprintln!(
+            "S1DEBUG delta=Some changed={:?} added={:?} removed={:?} per_layer={:?} sites={:?} deep={:?} stored_prims={}",
+            changed.iter().map(|(n, _, _)| *n).collect::<Vec<_>>(),
+            added,
+            removed.iter().map(|(n, _, _)| *n).collect::<Vec<_>>(),
+            per_layer,
+            sites,
+            deep,
+            kept.candidate.prims.len(),
+        );
         Some(Delta {
             kept: Arc::clone(&kept.candidate),
             index,
@@ -1286,6 +1296,15 @@ fn clone_unaffected(
             .iter()
             .all(|source| assets.contains_key(&source.layer))
     {
+        eprintln!(
+            "S1DEBUG no-clone path={path} stored-match={} affected={} sources-known={}",
+            stored.path.as_str() == path,
+            delta.affected(path),
+            stored
+                .sources
+                .iter()
+                .all(|source| assets.contains_key(&source.layer)),
+        );
         return None;
     }
     let mut prim = stored.clone();
