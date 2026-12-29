@@ -1287,13 +1287,18 @@ fn axis_control(
         _ => format!("The group limit is {MAX_BOLT_GROUP_SIZE} bolts."),
     };
     crate::kit::prop_row(ui, label, |ui| {
+        // The inspector can grow to the left as catalogue fields arrive. Keep both
+        // targets at the same distance from the window edge while the list loads.
+        let width = 32.0;
+        let value_width = 40.0;
+        ui.add_space((ui.available_width() - 2.0 * width - value_width).max(0.0));
         let button = |ui: &mut egui::Ui, symbol: &str, tip: &str, text: Option<String>| {
             let palette = Palette::current(ui);
             let enabled = text.is_some() && ui.is_enabled();
             let response = ui.add_enabled(
                 enabled,
                 egui::Button::new(symbol)
-                    .min_size(egui::vec2(26.0, 22.0))
+                    .min_size(egui::vec2(width, 22.0))
                     .fill(palette.head)
                     .stroke(egui::Stroke::new(1.0, palette.rule)),
             );
@@ -1308,7 +1313,7 @@ fn axis_control(
         };
         let minus = button(ui, "−", "Remove one", less);
         let value = count.map_or_else(|| "—".into(), |n| n.to_string());
-        ui.add_sized([40.0, 22.0], egui::Label::new(value));
+        ui.add_sized([value_width, 22.0], egui::Label::new(value));
         let plus = button(ui, "+", "Repeat the spacing", more);
         minus.or(plus)
     })
@@ -2626,8 +2631,7 @@ impl App {
             .and_then(|_| self.bolt_draft())
             .and_then(|draft| draft.warning);
         let busy = self.bolt.busy() || self.other_command_running();
-        // This footer has its own UI. A nested layout here widens the inspector and
-        // moves the viewport when a group is selected.
+        // The footer has its own UI. Disable both actions until the listing is current.
         if !ready {
             ui.disable();
         }
@@ -4184,12 +4188,12 @@ mod tests {
         panel.spacings = "120".into();
         panel.row_spacings = "80".into();
         let context = egui::Context::default();
-        let frame = |panel: &mut Panel, events| {
+        let frame = |panel: &mut Panel, width, events| {
             let out = context.run_ui(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
-                        egui::vec2(265., 210.),
+                        egui::vec2(width, 210.),
                     )),
                     events,
                     ..Default::default()
@@ -4209,7 +4213,13 @@ mod tests {
             out.drop_without_applying_deltas();
             labels
         };
-        let labels = frame(&mut panel, vec![]);
+        let wide = frame(&mut panel, 284., vec![]);
+        let labels = frame(&mut panel, 265., vec![]);
+        for (text, pos) in labels.iter().filter(|(s, _)| s == "+" || s == "−") {
+            assert!(wide.iter().any(|(label, p)| {
+                label == text && p.y == pos.y && (p.x - pos.x - 19.0).abs() < 0.1
+            }));
+        }
         let buttons: Vec<_> = labels.iter().filter(|(text, _)| text == "+").collect();
         assert_eq!(buttons.len(), 2);
         for &(_, pos) in buttons {
@@ -4222,11 +4232,12 @@ mod tests {
             };
             frame(
                 &mut panel,
+                265.,
                 vec![egui::Event::PointerMoved(pos), press(true), press(false)],
             );
         }
         assert!(
-            frame(&mut panel, vec![])
+            frame(&mut panel, 265., vec![])
                 .iter()
                 .any(|(v, _)| v == "3 × 3 = 9")
         );
