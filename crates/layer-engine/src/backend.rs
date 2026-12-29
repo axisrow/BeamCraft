@@ -13,6 +13,7 @@ use openusd::{
 };
 use std::sync::PoisonError;
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     io,
     sync::{
@@ -362,27 +363,21 @@ impl Memo {
                 deep.extend(changes.iter().cloned());
             }
         }
-        let mut index: BTreeMap<String, usize> = BTreeMap::new();
-        for (position, prim) in kept.candidate.prims.iter().enumerate() {
-            index.insert(prim.path.clone(), position);
-        }
         Some(Delta {
             kept: Arc::clone(&kept.candidate),
-            index,
             sites,
             deep,
             per_layer,
+            walked: RefCell::new(BTreeMap::new()),
         })
     }
 }
 
-/// What a delta open reuses: the kept composition, an index of its prims, the prim paths an
-/// added or removed layer authors on, the paths whose change pulls their subtree in, and the
-/// changed paths of every changed or removed layer for the provenance check.
+/// What a delta open reuses: the kept composition, the prim paths an added or removed layer
+/// authors on, the paths whose change pulls their subtree in, and the changed paths of every
+/// changed or removed layer for the provenance check.
 struct Delta {
     kept: Arc<Candidate>,
-    /// Stored prim path to its position in `kept.prims`, which is sorted by path.
-    index: BTreeMap<String, usize>,
     /// A prim at such a path gains or loses a contributing site of an added or removed layer.
     sites: BTreeSet<String>,
     /// A change on such a path or an ancestor recomputes the prim and its subtree: the
@@ -392,6 +387,10 @@ struct Delta {
     /// Per changed or removed layer: the paths its change touches, checked against the paths
     /// of the provenance sites that name the layer.
     per_layer: BTreeMap<String, BTreeSet<String>>,
+    /// Whether a walked node pulls a recompute through its own provenance (the `deep` and
+    /// provenance judgements are the same for every prim that walks the node, and sibling
+    /// walks share the whole ancestor chain), so each node is judged once per delta.
+    walked: RefCell<BTreeMap<String, bool>>,
 }
 
 impl Delta {
@@ -399,38 +398,62 @@ impl Delta {
     /// of an added or removed layer, a change touches its path or an ancestor, or one of its
     /// or an ancestor's sources lies on or under a change of its own layer.
     fn affected(&self, path: &str) -> bool {
+        // A site marks only the prim at its own path: an ancestor gaining or losing a site
+        // changes nothing for the prim under it.
         if self.sites.contains(path) {
             return true;
         }
         let mut cur = path;
         loop {
-            if self.deep.contains(cur) {
+            if self.walked_affected(cur) {
                 return true;
-            }
-            if let Some(position) = self.index.get(cur)
-                && let Some(prim) = self.kept.prims.get(*position)
-            {
-                for source in &prim.sources {
-                    if let Some(changes) = self.per_layer.get(&source.layer) {
-                        let mut site: &str = &source.path;
-                        loop {
-                            if changes.contains(site) {
-                                return true;
-                            }
-                            let parent = parent_of(site);
-                            if parent == site {
-                                break;
-                            }
-                            site = parent;
-                        }
-                    }
-                }
             }
             let parent = parent_of(cur);
             if parent == cur {
                 break;
             }
             cur = parent;
+        }
+        false
+    }
+
+    /// Whether a change on `node` or a change of the provenance of the kept prim at `node`
+    /// recomputes a prim at or under it. The same for every prim that walks the node.
+    fn walked_affected(&self, node: &str) -> bool {
+        if let Some(hit) = self.walked.borrow().get(node) {
+            return *hit;
+        }
+        let verdict = self.deep.contains(node) || self.provenance(node);
+        self.walked
+            .borrow_mut()
+            .insert(node.to_owned(), verdict);
+        verdict
+    }
+
+    /// Whether one of the kept prim's sources at `node` lies on or under a change of its own
+    /// layer. The kept prims are sorted by path, so the prim is found by binary search.
+    fn provenance(&self, node: &str) -> bool {
+        let Ok(position) = self
+            .kept
+            .prims
+            .binary_search_by(|prim| prim.path.as_str().cmp(node))
+        else {
+            return false;
+        };
+        for source in &self.kept.prims[position].sources {
+            if let Some(changes) = self.per_layer.get(source.layer.as_str()) {
+                let mut site: &str = &source.path;
+                loop {
+                    if changes.contains(site) {
+                        return true;
+                    }
+                    let parent = parent_of(site);
+                    if parent == site {
+                        break;
+                    }
+                    site = parent;
+                }
+            }
         }
         false
     }
