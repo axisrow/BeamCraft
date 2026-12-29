@@ -313,12 +313,29 @@ pub struct WeldFact {
     pub main: ElementId,
     /// The part welded to the main part.
     pub secondary: ElementId,
-    /// The recorded weld leg in millimetres (the authored size).
+    /// Whether the weld is a fillet weld: only its size is a leg the corner
+    /// clearance can judge (contract section 4.4).
+    pub fillet: bool,
+    /// The recorded weld size in millimetres: the leg of a fillet weld.
     pub size_mm: f64,
-    /// The ordered world path the weld runs along, when authored. A weld
-    /// with no path has no placed solid at the joint, so it is never locally
-    /// attached (contract section 5.1).
-    pub path_mm: Option<Vec<[f64; 3]>>,
+    /// The world runs of the weld's line, each an ordered polyline; nothing
+    /// lies between two runs. A weld without runs has no placed solid at the
+    /// joint, so it is never locally attached (contract section 5.1).
+    pub runs_mm: Vec<Vec<[f64; 3]>>,
+}
+
+impl WeldFact {
+    /// Every point of every run.
+    fn points(&self) -> impl Iterator<Item = &[f64; 3]> {
+        self.runs_mm.iter().flatten()
+    }
+
+    /// Every segment of every run.
+    fn segments(&self) -> impl Iterator<Item = (&[f64; 3], &[f64; 3])> {
+        self.runs_mm
+            .iter()
+            .flat_map(|run| run.iter().zip(run.iter().skip(1)))
+    }
 }
 
 /// One named bound of a comparison, for findings where one measurement is
@@ -465,11 +482,11 @@ pub fn attachment_verdict(
     b: &ElementBody,
     tolerance_mm: f64,
 ) -> Result<Attachment, ContactError> {
-    let Some(path) = weld.path_mm.as_ref().filter(|p| !p.is_empty()) else {
+    if weld.points().next().is_none() {
         return Ok(Attachment::NotAttached);
-    };
+    }
     let mut verdict = Attachment::Attached;
-    for point in path {
+    for point in weld.points() {
         match path_point_contact(*point, a, b, tolerance_mm)? {
             PointContact::On => {}
             PointContact::Off => return Ok(Attachment::NotAttached),
@@ -604,11 +621,12 @@ fn exact_contact_at(
     a: &ElementBody,
     b: &ElementBody,
 ) -> Result<bool, ContactError> {
-    let Some(path) = weld.path_mm.as_ref().filter(|p| !p.is_empty()) else {
+    let count = weld.points().count();
+    if count == 0 {
         return Ok(false);
-    };
+    }
     // Share one weld's proof budget across both bodies and all path segments.
-    let queries = u64::try_from(path.len())
+    let queries = u64::try_from(count)
         .unwrap_or(u64::MAX)
         .saturating_mul(2)
         .max(1);
@@ -617,7 +635,7 @@ fn exact_contact_at(
         max_exact_predicates: CONTACT_LIMITS.max_exact_predicates / queries,
         ..CONTACT_LIMITS
     };
-    let Some(first) = path.first() else {
+    let Some(first) = weld.points().next() else {
         return Ok(false);
     };
     for body in [a, b] {
@@ -625,8 +643,7 @@ fn exact_contact_at(
             return Ok(false);
         }
     }
-    for segment in path.windows(2) {
-        let [from, to] = segment else { continue };
+    for (from, to) in weld.segments() {
         for body in [a, b] {
             if !contact::segment_on_surface(*from, *to, &body.mesh, limits)? {
                 return Ok(false);
@@ -646,11 +663,8 @@ pub fn weld_gap_mm(
     a: &ElementBody,
     b: &ElementBody,
 ) -> Result<Option<f64>, ContactError> {
-    let Some(path) = weld.path_mm.as_ref().filter(|p| !p.is_empty()) else {
-        return Ok(None);
-    };
     let mut best: Option<f64> = None;
-    for point in path {
+    for point in weld.points() {
         let gap = contact::point_gap(*point, &a.mesh)? + contact::point_gap(*point, &b.mesh)?;
         best = Some(match best {
             Some(current) if current >= gap => current,
@@ -669,7 +683,6 @@ fn whole_weld_gap(
     requirement: &GapRequirement,
     tolerance_mm: f64,
 ) -> Result<(ClashState, f64, &'static str), ContactError> {
-    let path = weld.path_mm.as_ref().ok_or(ContactError::Range)?;
     let delta = a.mesh_bound_mm.max(b.mesh_bound_mm).max(tolerance_mm / 2.0);
     let lo = requirement.permitted_min_mm - requirement.tolerance_mm;
     let hi = requirement.permitted_max_mm + requirement.tolerance_mm;
@@ -699,10 +712,10 @@ fn whole_weld_gap(
     let sample_limit = 4096usize
         .min(usize::try_from(CONTACT_LIMITS.max_candidate_pairs).unwrap_or(0) / triangles / 16);
     let mut spent = 0usize;
-    if path.is_empty() || sample_limit == 0 {
+    if weld.points().next().is_none() || sample_limit == 0 {
         return Err(ContactError::Budget);
     }
-    for point in path {
+    for point in weld.points() {
         if spent >= sample_limit {
             return Ok((ClashState::Indeterminate, witness, reason));
         }
@@ -715,8 +728,7 @@ fn whole_weld_gap(
             ClashState::Clear => {}
         }
     }
-    for segment in path.windows(2) {
-        let [from, to] = segment else { continue };
+    for (from, to) in weld.segments() {
         let g0 = measure(*from)?;
         let g1 = measure(*to)?;
         let mut pending = vec![(*from, *to, g0, g1, 0u8)];
@@ -2565,7 +2577,7 @@ pub fn corner_cut_findings(
         let mut qualified: Vec<&WeldFact> = Vec::new();
         let mut unvalidated: Vec<&WeldFact> = Vec::new();
         let mut straddling: Vec<&WeldFact> = Vec::new();
-        for weld in inputs.welds.iter().filter(|w| neighbours(w)) {
+        for weld in inputs.welds.iter().filter(|w| w.fillet && neighbours(w)) {
             let attached = match attachment_verdict(weld, a, b, tolerance_mm) {
                 Ok(attached) => attached,
                 Err(_) => Attachment::Indeterminate,
@@ -2574,11 +2586,11 @@ pub fn corner_cut_findings(
                 unvalidated.push(weld);
                 continue;
             }
-            let Some(path) = weld.path_mm.as_ref() else {
-                unvalidated.push(weld);
-                continue;
-            };
-            let corner_gap = polyline_distance(corner, path);
+            let corner_gap = weld
+                .runs_mm
+                .iter()
+                .map(|run| polyline_distance(corner, run))
+                .fold(f64::INFINITY, f64::min);
             match touch_state(corner_gap, tolerance_mm, delta) {
                 Touch::On => qualified.push(weld),
                 Touch::Off => {}
@@ -3197,7 +3209,8 @@ mod tests {
             main: id(1),
             secondary: id(2),
             size_mm: 6.0,
-            path_mm: path,
+            fillet: true,
+            runs_mm: path.into_iter().collect(),
         }
     }
 
@@ -4254,6 +4267,7 @@ mod tests {
             point_mm: point,
             normal,
             keep: KeepSide::Negative,
+            edge: None,
         }
     }
 
@@ -5201,7 +5215,8 @@ mod tests {
                 main: id(1),
                 secondary: id(2),
                 size_mm: size,
-                path_mm: path,
+                fillet: true,
+                runs_mm: path.into_iter().collect(),
             }
         }
 
@@ -5620,6 +5635,7 @@ mod tests {
                     point_mm: [keep_x, 0.0, 0.0],
                     normal: [1.0, 0.0, 0.0],
                     keep: KeepSide::Negative,
+                    edge: None,
                 }],
                 bends: Vec::new(),
             })
@@ -5670,6 +5686,7 @@ mod tests {
                     point_mm: [0.0, 0.0, 5.0],
                     normal: [0.0, 0.0, 1.0],
                     keep: KeepSide::Positive,
+                    edge: None,
                 }],
                 bends: Vec::new(),
             })

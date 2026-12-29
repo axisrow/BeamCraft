@@ -27,12 +27,13 @@ command, so their rules, caps and refusals hold unchanged:
 | `plate` | `admit_create_plate` (`CreatePlate`) |
 | `hole` | `add_hole_after` (`AddHole`) |
 | `bolt_group` | `create_bolt_group_with_members`, then `generate_holes` and `generate_member_holes` |
-| `weld` | `Parts::plan` (`CreateWeld`) |
+| `weld` | `Parts::plan` (`CreateWeld`), then the line of `path_mm` on the two parts and the overlap rule |
 
 The model an entry reads is the head extended with what the document staged:
 
-- `weld::parts_of` answers the kinds, labels and membership of the head; a staged plate, group,
-  weld or assembly is added to them as it is authored.
+- `weld::parts_and_welds_of` answers the kinds, labels, membership and welds of the head; a staged
+  plate, group, weld or assembly is added to them as it is authored. The line of a weld is found on
+  the two parts as the entries before it left them.
 - `bolt::Geometry` is the world geometry of the head; `Geometry::extend` adds the plates staged
   so far, once, at the first bolt group. A staged plate keeps the mesh it was created with, so a
   later group measures it before the holes it gained, as it measures a member.
@@ -108,19 +109,40 @@ they are until upstream defines the contract.
 ```
 
 - `plate`: `id` and either `contour_mm` or `width_mm` with `length_mm`; `thickness_mm`; optional
-  `name`, `class`, `thickness_side`, `translation_mm`, `orientation_xyzw` and `material` (a digest
-  of the head). Every point of `contour_mm` lies in the plate's own plane, `z = 0`: a contour out
-  of it is refused, where `create-plate` would create a framed plate. Turn the plate with
-  `orientation_xyzw` instead. A contour of fewer than 3 or more than 1,024 points is refused by
-  the engine, as `create-plate` refuses it.
-- `hole`: `element`, and `hole` as `round`, `rectangle` or `polygon`, for a plate of the head or
-  of the document. A member hole is not an entry: `add-hole` remains its road.
+  `name`, `class`, `thickness_side`, `translation_mm`, `orientation_xyzw`, `material` (a digest
+  of the head) and `normalize_winding` (`true` or `false`, `false` by default). Every point of
+  `contour_mm` lies in the plate's own plane, `z = 0`: a contour out of it is refused, where
+  `create-plate` would create a framed plate. Turn the plate with `orientation_xyzw` instead. A
+  contour of fewer than 3 or more than 1,024 points is refused by the engine, as `create-plate`
+  refuses it.
+- `hole`: `element`, and `hole` as `round` with `centre_mm` and `diameter_mm`, `rectangle` with
+  `corner_mm`, `width_mm` and `height_mm`, or `polygon` with `points_mm`, a clockwise polygon as
+  `add-hole` takes it (a counter-clockwise one is refused), for a plate of the head or of the
+  document. A member hole is not an entry: `add-hole` remains its road.
 - `bolt_group`: `id`, `name`, `parts` (the main part first), `fastener` (the digest of a
   definition of the head; absent for a hole group, which needs `hole_diameter_mm`),
-  `point1_mm`, `point2_mm`, `plane_normal_mm` and `spacing`; the other inputs of
-  `create-bolt-group` under their own names.
-- `weld`: `id`, `main`, `secondary`, `size_mm`, `location`, `side`; optional `name`, `assemble`,
-  `path_mm`, `all_around`, `contour`.
+  `point1_mm`, `point2_mm`, `plane_normal_mm` and `spacing`, one of three objects:
+  `{"pitch": {"count": N, "pitch_mm": X}}`, `{"offset_end": {"count": N, "offset_end_mm": X}}`
+  or `{"spacings": {"spacings_mm": [X, ...]}}`. The other inputs of `create-bolt-group` follow
+  under their own names: `rotation_rad`, `on_plane_mm`, `depth_mm`, `offset_start_mm`,
+  `row_spacings_mm` (a list; one row when absent), `washer_under_head` and `washer_under_nut`
+  (`true` or `false`), `hole_mode` (`generate`, `none` or `only`), `hole_clearance_mm` and
+  `cut_depth_mm`. Two take a shape of their own, which is not the wire of the single command:
+  `length` is `"auto"` or `{"fixed": {"mm": X}}`, and `hole_type` is `"round"` or
+  `{"slotted": {"length_mm": X, "axis": "x"}}`, the axis `x` along the row and `y` across it.
+- `weld`: `id`, `main`, `secondary`, `size_mm`, `location` (`workshop` or `site`) and `side`
+  (`arrow`, `other` or `both`); optional `name`, `assemble` (`"auto"` or `"off"`), and `path_mm`
+  (a world-space polyline) with `all_around` (`true` or `false`) and `contour` (`none`, `flush`,
+  `concave` or `convex`). The weld is a fillet.
+
+One test of the engine authors each of these optional inputs in one document and reads back
+what it mapped to (`one_document_authors_every_optional_input` in `import_elements.rs`).
+
+**The winding of a plate.** A plate keeps the winding of its `contour_mm`, as `create-plate`
+keeps it by default (decision D-7 of amendment A-2). A clockwise contour is decided by the
+engine and refused with its reason, `contour winding is clockwise`: the entry is skipped, and
+the import saves no degenerate plate. `normalize_winding: true` reverses a well-sized clockwise
+contour first, keeping its first vertex, as `--normalize-winding true` does.
 
 The document is capped at 8 MiB and at 65,536 entries. Both caps are refused before anything is
 kept for an entry.

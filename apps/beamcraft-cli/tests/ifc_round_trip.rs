@@ -601,3 +601,87 @@ fn what_the_round_trip_does_not_carry_is_listed_on_both_sides() {
         [[0.0, 0.0, 0.0], [6000.0, 0.0, 0.0]]
     ));
 }
+
+#[test]
+fn a_mixed_delivery_reports_the_plate_member_hole_and_material() {
+    let p = Project::with_environment("ifc-mixed-losses", "russia");
+    let run = |command: &str, args: &[&str]| {
+        let (code, body) = StoreFixture::run_in(&p.store, command, args);
+        assert_eq!(code, 0, "{command}: {body:?}");
+        body
+    };
+    let material = run("define-material", &["--density", "7850", "--grade", "S355"]);
+    let digest = text(at(&material, &["definition"]), "digest");
+    let rectangle = run("define-profile", &["--width", "200", "--height", "300"]);
+    let beam = run(
+        "create-member",
+        &[
+            "--name",
+            "HoleBeam",
+            "--profile-digest",
+            &text(at(&rectangle, &["definition"]), "digest"),
+            "--material-digest",
+            &digest,
+            "--start",
+            "0,0,0",
+            "--end",
+            "6000,0,0",
+        ],
+    );
+    let id = text(at(&beam, &["member"]), "element_id");
+    run(
+        "add-hole",
+        &[
+            "--id",
+            &id,
+            "--operation-id",
+            "019a7bf0-0000-7000-8000-0000000000d2",
+            "--axis-point",
+            "0,0,3000",
+            "--axis-direction",
+            "1,0,0",
+            "--diameter",
+            "100",
+        ],
+    );
+    run(
+        "create-plate",
+        &[
+            "--width",
+            "120",
+            "--length",
+            "80",
+            "--thickness",
+            "10",
+            "--hole-round",
+            "60,40,18",
+            "--translation",
+            "0,1100,0",
+            "--material-digest",
+            &digest,
+        ],
+    );
+    let file = p.path("mixed.ifc");
+    let (report, _) = export(&p.store, &file);
+    assert!(omits(&report, &id, "fabrication"));
+    let imported = import(&file, &p.fixture.root, "back", Some(RUSSIA));
+    let losses = list(&imported, "losses");
+    let mut codes: Vec<_> = losses.iter().map(|loss| text(loss, "code")).collect();
+    codes.sort();
+    assert_eq!(
+        codes,
+        [
+            "MATERIAL_NOT_IMPORTED",
+            "MEMBER_FABRICATION_NOT_IMPORTED",
+            "PLATE_NOT_IMPORTED"
+        ],
+        "{imported:?}"
+    );
+    assert_eq!(number(&imported, &["counts", "products"]), "2");
+    assert_eq!(number(&imported, &["counts", "imported"]), "1");
+    assert_eq!(number(&imported, &["counts", "skipped"]), "1");
+    let back = inspected(&p.path("back"));
+    assert_eq!(back.len(), 1);
+    assert!(list(&back[0], "hole_records").is_empty());
+    assert_eq!(at(&back[0], &["material_digest"]), &Json::Null);
+}

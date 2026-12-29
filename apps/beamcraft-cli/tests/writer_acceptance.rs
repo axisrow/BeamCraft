@@ -904,6 +904,9 @@ const RECIPES: &[Recipe] = &[
     r("fit-end-to-line", "create-plate --new-id 019a7bf0-0000-7000-8000-00000000080a --name Web --width 1000 --length 500 --thickness 10 --translation 0,30000,0 --material-digest {steel} ;; \
          fit-end-to-line --id 019a7bf0-0000-7000-8000-00000000080a --operation-id 019a7bf0-0000-7000-8000-00000000080d --point-a 700,29900,0 --point-b 700,30600,0 --axis 0,0,1", Bound),
     r("chamfer-part", "chamfer-part --id {spare} --operation-id 019a7bf0-0000-7000-8000-000000000710 --vertex-index 0 --first-distance 20 --second-distance 20", Bound),
+    r("chamfer-edge", "chamfer-edge --id {spare2} --operation-id 019a7bf0-0000-7000-8000-000000000716 --from 200,0,10 --to 800,0,10 --distance-x 3", Bound),
+    r("update-chamfer", "chamfer-edge --id {spare2} --operation-id 019a7bf0-0000-7000-8000-000000000716 --from 200,0,10 --to 800,0,10 --distance-x 3 ;; \
+         update-chamfer --id {spare2} --operation-id 019a7bf0-0000-7000-8000-000000000716 --from 200,0,10 --to 800,0,10 --distance-x 5", Bound),
     r("split-part", "split-part --id {spare2} --new-id 019a7bf0-0000-7000-8000-000000000711 --new-name Half --operation-id 019a7bf0-0000-7000-8000-000000000712 --point 500,250,10010 --normal 1,0,0 --keep positive", Bound),
     r("combine-parts", "combine-parts --survivor {bar_a} --consumed {bar_b} --operation-id 019a7bf0-0000-7000-8000-000000000713", Bound),
     // A bolt group pins its plates against folding, so the fold gets a blank of its own,
@@ -960,6 +963,8 @@ const RECIPES: &[Recipe] = &[
     r("set-main-part", "set-main-part --id {base} --assembly-id {assembly}", Bound),
     r("explode-assembly", "explode-assembly --id {assembly}", Bound),
     r("create-weld", "create-weld --name W1 --main {base} --secondary {column} --size 6 --location workshop --side both --new-id 019a7bf0-0000-7000-8000-00000000030a", Bound),
+    r("update-weld", "create-weld --name W1 --main {base} --secondary {column} --size 6 --location workshop --side both --new-id 019a7bf0-0000-7000-8000-00000000030a ;; \
+         update-weld --target 019a7bf0-0000-7000-8000-00000000030a --size 8", Bound),
     // A second row of bolts, clear of the seeded one.
     r("create-bolt-group", "create-bolt-group --name G2 --new-id 019a7bf0-0000-7000-8000-00000000030c --parts {spare},{spare2} \
          --fastener-library {lib} --designation SYN-BOLT-12x50 --point1 0,50,10000 --point2 600,50,10000 \
@@ -1595,6 +1600,8 @@ const NO_CASE: &[(&str, &str)] = &[
     ("cut-by-line", "a cut of a spare plate; no case is exercised against a part of the sample"),
     ("cut-by-polygon", "a cut of a spare plate; no case is exercised against a part of the sample"),
     ("cut-by-part", "a cut of a spare plate; no case is exercised against a part of the sample"),
+    ("chamfer-edge", "an edge of a spare plate; no case is exercised against a part of the sample"),
+    ("update-chamfer", "an edge of a spare plate; no case is exercised against a part of the sample"),
     ("fit-end-to-part", "the end of a web plate; no case is exercised against a part of the sample"),
     ("fit-end-to-line", "the end of a web plate; no case is exercised against a part of the sample"),
     ("combine-parts", "two abutting members; no two required parts abut"),
@@ -1612,6 +1619,7 @@ const NO_CASE: &[(&str, &str)] = &[
     ("create-assembly", "an assembly beside the one the task names"),
     ("attach-to-assembly", "a member of an assembly; the memberships the task requires stay"),
     ("set-main-part", "the main part of an assembly; the task names no main part"),
+    ("update-weld", "a weld that is there already; the task names no weld"),
     ("create-bolt-group", "a bolt group over the spare plates; nothing required depends on bolts"),
     ("update-bolt-group", "a bolt group over the spare plates; nothing required depends on bolts"),
     ("create-level", "a level, which is not a part of the task"),

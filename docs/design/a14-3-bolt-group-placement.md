@@ -68,7 +68,15 @@ beamcraft bolts --store ROOT        # A05 groups as annotations, A14.3 groups wi
   part whose box the axes cross but whose bearing ring no fastener ever finds material in (an
   opening wider than the washer, or a box overlap past the part's outline) is refused with
   `INVALID_ARGUMENT`, field `parts`: the group would not clamp it, and it is never silently
-  dropped from the grip.
+  dropped from the grip. The grip runs to the far face of the pack: air between separated
+  walls counts, because the shank has to bridge it.
+- **Bolts that became too short are an error on the screen.** Thickening a part keeps the group's
+  stored length. Moving a part chooses an `auto` length again; when no listed length covers the
+  pack, or the length is fixed, the stored one stays and the move is not refused. Every read measures the pack again with the placement's own
+  rule (`missing_length_mm`); a group whose length no longer covers it is listed in
+  `Inspection::short_bolts`. The window draws it red over any colour set and view filter, and the
+  status bar gives both lengths when it is selected; headless, `check-model` reports
+  `BOLT_TOO_SHORT`. The Grey mode shows no colours, so no red either.
   The length rule reads "plus the washers" as every washer the shank passes through, and the
   length requirement adds the head height (EN 15048-1 / EN 1993-1-8 3.6 clamp length): the
   bearing plane is the joint face, the head washer and the head stack outside the joint below

@@ -1,0 +1,55 @@
+# SPDX-License-Identifier: MPL-2.0
+# The one list of the fork-only stripe paths: what the fork keeps out of every
+# upstream delivery. One path per line; the line matches the path itself and
+# everything below it, a file or a directory, and no glob is honoured.
+# tools/fork-sync.sh reads this file from HEAD, tools/upstream-mirror.sh reads
+# it from origin/master for the mirror and its delta mode (the batch candidate
+# is the diff of the two masters minus these paths). The readers die loudly on
+# a malformed entry: keep the format exact. Dated rows change when their paths
+# do: a pull request that adds fork-only paths appends its rows here in the
+# same pull request. Undelivered content is not a stripe: it stays in the
+# delta until its delivery (for example docs/plan/k8-acceptance-evidence.md
+# and skills/beamcraft-model/reference/calc.md).
+
+# Fork CI: the workflows and the composite action upstream does not carry.
+.github/actions/test-macos-shard
+.github/workflows/attribution.yml
+.github/workflows/ci-platform.yml
+.github/workflows/fork-sync-test.yml
+.github/workflows/fork-sync.yml
+.github/workflows/fork-tools-test.yml
+.github/workflows/no-python.yml
+.github/workflows/recorded-gate.yml
+.github/workflows/upstream-mirror.yml
+
+# Fork process documents and private evidence directories.
+docs/plan/ci-convergence.md
+docs/plan/m5-cli-delivery.md
+docs/plan/tasks.md
+docs/plan/test-gate.md
+docs/plan/write-zones.md
+docs/store-sweep-evidence-2026-12-26
+docs/visual-bug-evidence-2026-11-04
+
+# Fork sync, mirror and delivery tooling.
+tools/fork-stripes.lib.sh
+tools/fork-stripes.txt
+tools/fork-sync.sh
+tools/test-fork-sync.sh
+tools/upstream-mirror.sh
+tools/upstream-pr-gate.sh
+tools/pr-overlap.sh
+tools/test-pr-overlap.sh
+tools/test-attribution-merge.sh
+
+# Fork-only gate modules and their topic files, inside a shared package.
+tools/test-gate/src/queue.rs
+tools/test-gate/src/timing.rs
+tools/test-gate/src/mac_recheck
+tools/test-gate/tests/queue.rs
+tools/test-gate/tests/mac_recheck.rs
+tools/test-gate/queue.md
+tools/test-gate/admission.md
+tools/test-gate/mac-recheck.md
+tools/test-gate/hosted-run.md
+tools/test-gate/timing.md

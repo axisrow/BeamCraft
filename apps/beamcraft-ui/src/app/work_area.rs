@@ -159,6 +159,7 @@ pub(super) fn model_point(
             ray.origin,
             ray.direction,
             filter,
+            &std::collections::BTreeSet::new(),
             cut,
             false,
         )
@@ -391,6 +392,21 @@ impl App {
         }
         for pane in self.views.panes.iter_mut().filter(|p| p.view == Some(id)) {
             pane.mode = mode;
+        }
+    }
+
+    /// Writes a display switch the user made (render mode, grid guides) to the views file, as
+    /// Apply in the view's properties does, so it is there when the model is opened again. A
+    /// received IFC file and a temporary view keep theirs for the session.
+    pub(super) fn save_display_switch(&mut self) {
+        let saved = self
+            .views
+            .active_pane()
+            .and_then(|pane| pane.view)
+            .and_then(|id| self.views.book.get(&id))
+            .is_some_and(|view| !view.temporary);
+        if saved && !self.source.read_only() {
+            self.persist_views();
         }
     }
 
@@ -1215,6 +1231,10 @@ impl App {
                         .as_ref()
                         .map(|(_, o)| std::sync::Arc::clone(o))
                         .or_else(|| self.colour.as_ref().map(|(_, o)| std::sync::Arc::clone(o)));
+                    let overlay = crate::colour_sets::Overlay::with_faults(
+                        overlay.as_deref(),
+                        self.grid_scene.bolt_faults.keys().copied(),
+                    );
                     let built = crate::scene::Scene::from_snapshot_showing(
                         &l.snapshot,
                         representation,
@@ -1572,6 +1592,9 @@ impl App {
                     palette,
                 );
                 self.paint_cut_grip(&painter, response.rect, &view, palette);
+                if self.views.active_pane().map(|p| p.key) == Some(key) {
+                    self.paint_cycle(ui, response.rect, &view, cut.as_ref());
+                }
             }
             // Draw the assembly MAIN badge last (after all selection edges and grips) offset
             // cleanly with a leader line so wireframe lines never cross through the label.
@@ -1661,9 +1684,16 @@ impl App {
             let pointer = response.hover_pos();
             self.drop_moved_cycle(pointer);
             if !placing
-                && self.focus_click_selects()
+                && self.tab_offers()
                 && let Some(pos) = pointer
-                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab))
+                && let Some(back) = ui.input_mut(|i| {
+                    if i.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab) {
+                        Some(true)
+                    } else {
+                        i.consume_key(egui::Modifiers::NONE, egui::Key::Tab)
+                            .then_some(false)
+                    }
+                })
                 && let Some(ndc) = ndc_of(
                     [pos.x, pos.y],
                     [response.rect.min.x, response.rect.min.y],
@@ -1671,7 +1701,15 @@ impl App {
                 )
                 && let Some(ray) = ray_through(view, ndc, self.view_origin())
             {
-                self.cycle_pick(pos, ray);
+                self.cycle_pick(pos, ray, back);
+                // The same key moves the keyboard focus into a field of a panel, and typing and
+                // shortcuts would go there.
+                ui.memory_mut(|memory| {
+                    memory.move_focus(egui::FocusDirection::None);
+                    if let Some(focused) = memory.focused() {
+                        memory.surrender_focus(focused);
+                    }
+                });
             }
         }
         let finished_creation = !grip_hold && self.finish_creation_gesture(response, view);
@@ -1801,6 +1839,9 @@ impl App {
         if self.bench == workbench::Bench::Bolt && !self.bolt.parts.is_empty() {
             self.paint_bolt_parts(ui, response.rect, view);
         }
+        if self.bench == workbench::Bench::Weld {
+            self.paint_weld_parts(ui, response.rect, view);
+        }
         if matches!(
             self.bench,
             workbench::Bench::Fit | workbench::Bench::Cut | workbench::Bench::Hole
@@ -1852,6 +1893,11 @@ impl App {
                 .or_else(|| {
                     self.bolt_picking_point()
                         .then_some(self.bolt.point1)
+                        .flatten()
+                })
+                .or_else(|| {
+                    self.weld_picking_point()
+                        .then(|| self.weld.points.last().copied())
                         .flatten()
                 })
                 .or_else(|| {
@@ -1927,6 +1973,19 @@ impl App {
                         red.color,
                     );
                 }
+            }
+            if self.weld_picking_point() {
+                let painter = ui.painter_at(response.rect);
+                let picked: Vec<_> = self
+                    .weld
+                    .points
+                    .iter()
+                    .filter_map(|p| crate::grid::project(*p, response.rect, view, origin_mm))
+                    .collect();
+                for p in &picked {
+                    painter.circle_filled(*p, 4.0, theme::BRAND);
+                }
+                painter.add(egui::Shape::line(picked, Stroke::new(3.0, theme::BRAND)));
             }
             if let Some(from) = band_from
                 && let Some(start) = crate::grid::project(from, response.rect, view, origin_mm)
@@ -2038,6 +2097,7 @@ impl App {
             self.paint_view_picking(ui, response.rect, view, hover);
         }
         if let Some((pos, ray)) = picked {
+            self.offer_to_tool(pos);
             if self.views.picking.is_some() {
                 self.view_click(ray);
             } else if self.two_point.is_some() {
@@ -2088,7 +2148,11 @@ impl App {
             } else if self.bench == workbench::Bench::Annotations {
                 self.annotation_click(ray);
             } else if self.bench == workbench::Bench::Weld {
-                self.weld_click(ray);
+                if ctrl && self.weld_picking_point() {
+                    self.set_ctrl_reference(ray, false);
+                } else {
+                    self.weld_click(ray);
+                }
             } else if matches!(
                 self.bench,
                 workbench::Bench::Fit | workbench::Bench::Cut | workbench::Bench::Hole
@@ -2121,6 +2185,7 @@ impl App {
             {
                 self.select_in_pane(draw, pos, ray, ctrl);
             }
+            self.tool_offer = None;
         }
     }
 

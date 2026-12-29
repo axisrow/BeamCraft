@@ -324,20 +324,27 @@ fn refresh(
             &store.to_string_lossy(),
             &control,
         ) {
-            Ok(Some(refresh)) => (
-                refresh
-                    .snapshot
-                    .map_err(worker_error)
-                    .and_then(|snapshot| reload_parts(snapshot, known, overlay)),
-                refresh
-                    .catalog
-                    .map(Definitions::from_catalog)
-                    .map_err(ToolError::from),
-                refresh
+            Ok(Some(refresh)) => {
+                let grids = refresh
                     .guides
                     .map_err(ToolError::from)
-                    .and_then(crate::grid::GridScene::from_guides),
-            ),
+                    .and_then(crate::grid::GridScene::from_guides);
+                let overlay = crate::colour_sets::Overlay::with_faults(
+                    overlay,
+                    grids.iter().flat_map(|g| g.bolt_faults.keys().copied()),
+                );
+                (
+                    refresh
+                        .snapshot
+                        .map_err(worker_error)
+                        .and_then(|snapshot| reload_parts(snapshot, known, overlay.as_deref())),
+                    refresh
+                        .catalog
+                        .map(Definitions::from_catalog)
+                        .map_err(ToolError::from),
+                    grids,
+                )
+            }
             Ok(None) => (
                 Err(Error::NoRevision),
                 Err(ToolError::local(

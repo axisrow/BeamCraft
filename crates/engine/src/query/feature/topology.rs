@@ -202,6 +202,16 @@ pub(super) fn parse_role(body: BodyKind, token: &str) -> Option<FeatureKind> {
         if let Some(p) = face.strip_prefix('p') {
             return decimal(p, 999).map(|_| FeatureKind::Face);
         }
+        // The faces of a convex cutter: `cut:f.g<ordinal>.<piece>-<k>`, or `cut:f.e...` for a cut
+        // along an edge.
+        if let Some(cap) = face.strip_prefix(['g', 'e']) {
+            let (n, cap) = cap.split_once('.')?;
+            let (piece, k) = cap.split_once('-')?;
+            return (decimal(n, 999).is_some()
+                && decimal(piece, 999).is_some()
+                && decimal(k, 1023).is_some())
+            .then_some(FeatureKind::Face);
+        }
         // The hole walls: `cut:f.h<ordinal>` (one curved wall), the F06 amendment's
         // `cut:f.h<ordinal>.s<side>` (the plate cutter) and the G14.2 member cutter's
         // `cut:f.h<ordinal>.w<crossing>.s<side>` with a `.p<run>` suffix past the first

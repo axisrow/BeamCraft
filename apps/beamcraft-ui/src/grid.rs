@@ -812,6 +812,8 @@ pub struct GridScene {
     pub member_axes: Vec<beamcraft_engine::query::pick::MemberSnapAxis>,
     /// Authored part class (`steel:class`) per classed element from the same inspection.
     pub part_classes: std::collections::BTreeMap<ElementId, i32>,
+    /// What is wrong with each bolt group whose bolts are too short for their pack.
+    pub bolt_faults: std::collections::BTreeMap<ElementId, String>,
 }
 
 pub(crate) struct GridDisplay {
@@ -876,6 +878,17 @@ impl GridScene {
                 .classes
                 .into_iter()
                 .map(|part| (part.id, part.class))
+                .collect(),
+            bolt_faults: guides
+                .short_bolts
+                .into_iter()
+                .map(|short| {
+                    let text = format!(
+                        "Bolts too short: {:.0} mm long, the pack needs {:.1} mm. Choose a longer bolt.",
+                        short.length_mm, short.required_mm
+                    );
+                    (short.id, text)
+                })
                 .collect(),
             ..Self::default()
         };

@@ -321,6 +321,13 @@ pub fn delete_element(
             )?)?;
         }
     }
+    // A groove weld takes the grooves it cut in its parts with it (A15).
+    if kind == DeletedKind::Weld {
+        let grooved =
+            crate::weld::without_weld(&base_request, &control, request.op_id, command.target_id)?;
+        changes.extend(grooved.changes);
+        footprint = footprint.union(grooved.footprint)?;
+    }
     let (mut author, opened) =
         crate::scope::open_author(store, base_request, shared, schema, &control)?;
     let index = author.element_index(&opened.context, &control)?;

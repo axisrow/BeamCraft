@@ -5,7 +5,7 @@
 //! - `Bench::Fit`: trim a part's end at a line picked in the view (`fit-end-to-line`) or flush
 //!   with another part (`fit-end-to-part`, A13).
 //! - `Bench::Cut`: cut a part by another part (`cut-by-part`), cut by a plane (`cut-by-plane`),
-//!   split a part (`split-part`) or combine two parts (`combine-parts`).
+//!   chamfer an edge between two points on it (`chamfer-edge`), split a part (`split-part`) or combine two parts (`combine-parts`).
 //! - `Bench::Hole`: create a round or rectangular through-hole (`add-hole`) or remove one
 //!   (`remove-hole`).
 
@@ -14,13 +14,14 @@ use crate::command;
 use crate::edit::{Ray, pick_point_in};
 use crate::tools::ToolError;
 use beamcraft_commands::worker::{
-    CuttingLine, CuttingPlane, CuttingPolygon, FabricatePart, FabricationEdit, FittingLine,
-    HoleInput, PartFabrication, fabricate_part_at,
+    CuttingLine, CuttingPlane, CuttingPolygon, EdgeChamfer, FabricatePart, FabricationEdit,
+    FittingLine, HoleInput, PartFabrication, fabricate_part_at,
 };
 use beamcraft_host::control::Cancellation;
 use beamcraft_model::id::{ElementId, OpId};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use steel::model::command::KeepSide;
+use steel::model::edge_cut::EdgeShape;
 
 /// One Detailing tool of the ribbon: each opens its bench in one sub-mode, so the operation is
 /// one click away instead of behind a mode list.
@@ -38,6 +39,8 @@ pub(crate) enum Detail {
     CutPlane,
     /// Cut parts with the prism of a polygon picked in the view.
     CutPolygon,
+    /// Chamfer an edge of a part between two picked points.
+    ChamferEdge,
     /// Chamfer the corner of a part end at the edge clicked.
     ChamferEnd,
     /// Split parts in two at a line of two points.
@@ -48,13 +51,14 @@ pub(crate) enum Detail {
 
 impl Detail {
     /// Every tool in ribbon order.
-    pub(crate) const ALL: [Self; 9] = [
+    pub(crate) const ALL: [Self; 10] = [
         Self::FitLine,
         Self::FitPart,
         Self::CutLine,
         Self::CutPart,
         Self::CutPlane,
         Self::CutPolygon,
+        Self::ChamferEdge,
         Self::ChamferEnd,
         Self::Split,
         Self::Combine,
@@ -69,6 +73,7 @@ impl Detail {
             Self::CutPart => "Cut by part",
             Self::CutPlane => "Cut by plane",
             Self::CutPolygon => "Cut by polygon",
+            Self::ChamferEdge => "Chamfer edge",
             Self::ChamferEnd => "Chamfer end",
             Self::Split => "Split",
             Self::Combine => "Combine",
@@ -91,6 +96,9 @@ impl Detail {
                 "Cut one or more parts by the plane of a face you point at; click the side to \
                  remove"
             }
+            Self::ChamferEdge => {
+                "Chamfer an edge of a plate, beam or column between two points on it"
+            }
             Self::ChamferEnd => {
                 "Chamfer the corner of a beam or column end: click a side face near the end"
             }
@@ -111,7 +119,7 @@ impl Detail {
         match self {
             Self::FitLine | Self::FitPart => Icon::End,
             Self::CutLine | Self::CutPart | Self::CutPolygon => Icon::Cut,
-            Self::CutPlane | Self::ChamferEnd => Icon::CutPlane,
+            Self::CutPlane | Self::ChamferEdge | Self::ChamferEnd => Icon::CutPlane,
             Self::Split => Icon::Middle,
             Self::Combine => Icon::Plus,
         }
@@ -131,7 +139,12 @@ impl Detail {
     pub(crate) const fn is_line(self) -> bool {
         matches!(
             self,
-            Self::FitLine | Self::CutLine | Self::CutPlane | Self::CutPolygon | Self::Split
+            Self::FitLine
+                | Self::CutLine
+                | Self::CutPlane
+                | Self::CutPolygon
+                | Self::ChamferEdge
+                | Self::Split
         )
     }
 }
@@ -160,6 +173,8 @@ pub(crate) enum CutMode {
     ByPlane,
     /// `cut-by-polygon`: the prism of a polygon picked in the view.
     ByPolygon,
+    /// `chamfer-edge`: an edge of one part between two points picked on it.
+    Edge,
     /// An end chamfer: a `cut-by-plane` through two legs at the clicked end edge.
     Chamfer,
     /// `split-part`: split one part across a plane into two parts.
@@ -234,6 +249,8 @@ pub(crate) struct Panel {
     pub(crate) split_name: String,
     /// The end chamfer's two legs in mm: along the part, and into the end face.
     pub(crate) chamfer: [String; 2],
+    /// The next edge chamfer.
+    pub(crate) edge: EdgeForm,
     /// Points picked so far for a line cut, world millimetres.
     pub(crate) line: Vec<[f64; 3]>,
     /// The sight direction of the second line point.
@@ -271,6 +288,7 @@ impl Panel {
             keep: "positive".into(),
             split_name: "Split part".into(),
             chamfer: ["20".into(), "20".into()],
+            edge: EdgeForm::default(),
             line: Vec::new(),
             line_axis: [0.0, 0.0, 1.0],
             hole_kind: HoleKind::default(),
@@ -443,6 +461,108 @@ impl Panel {
     }
 }
 
+/// The shapes of an edge chamfer and what the window calls them.
+const SHAPES: &[(EdgeShape, &str)] = &[
+    (EdgeShape::Straight, "Straight"),
+    (EdgeShape::Round, "Round"),
+    (EdgeShape::Hollow, "Hollow"),
+    (EdgeShape::Square, "Square"),
+];
+/// How a chamfer may end: the wire tokens and what the window calls them.
+const ENDS: &[(&str, &str)] = &[
+    ("full", "Whole edge"),
+    ("straight", "Square at the point"),
+    ("bevelled", "Runs out"),
+];
+
+/// The typed fields of an edge chamfer.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct EdgeForm {
+    pub(crate) shape: EdgeShape,
+    /// How far it reaches from the edge along the first and the second face, as typed.
+    pub(crate) distances: [String; 2],
+    /// How it ends at the start and at the end, and the length it runs out over, as typed.
+    pub(crate) ends: [(&'static str, String); 2],
+}
+
+impl Default for EdgeForm {
+    fn default() -> Self {
+        Self {
+            shape: EdgeShape::Straight,
+            distances: ["10".into(), "10".into()],
+            ends: [("full", "10".into()), ("full", "10".into())],
+        }
+    }
+}
+
+impl From<&EdgeChamfer> for EdgeForm {
+    fn from(chamfer: &EdgeChamfer) -> Self {
+        let end = |(kind, length): &(String, f64)| {
+            let known = ENDS.iter().find(|(token, _)| token == kind);
+            let (kind, _) = known.copied().unwrap_or(("full", ""));
+            let length = if *length > 0.0 { *length } else { 10.0 };
+            (kind, crate::edit::mm_text(length))
+        };
+        let [start, stop] = &chamfer.ends;
+        Self {
+            shape: EdgeShape::parse(&chamfer.shape).unwrap_or(EdgeShape::Straight),
+            distances: chamfer.distances_mm.map(crate::edit::mm_text),
+            ends: [end(start), end(stop)],
+        }
+    }
+}
+
+impl EdgeForm {
+    /// The chamfer between `points_mm`; `first_face` names the face of the first distance.
+    pub(super) fn read(
+        &self,
+        points_mm: [[f64; 3]; 2],
+        first_face: Option<[f64; 3]>,
+    ) -> Result<EdgeChamfer, String> {
+        let end = |label: &str, (kind, length): &(&'static str, String)| {
+            let length = if *kind == "bevelled" {
+                positive_num(label, length)?
+            } else {
+                0.0
+            };
+            Ok::<_, String>(((*kind).to_owned(), length))
+        };
+        let [x, y] = &self.distances;
+        let [start, stop] = &self.ends;
+        Ok(EdgeChamfer {
+            points_mm,
+            first_face,
+            shape: self.shape.as_str().into(),
+            distances_mm: [
+                positive_num("Distance X", x)?,
+                positive_num("Distance Y", y)?,
+            ],
+            ends: [end("Start length", start)?, end("End length", stop)?],
+        })
+    }
+
+    pub(super) fn rows(&mut self, ui: &mut egui::Ui) {
+        use crate::kit;
+        kit::prop_choice(ui, "chamfer-shape", "Type", &mut self.shape, SHAPES);
+        let [x, y] = &mut self.distances;
+        kit::mark_next_tooltip(ui, "From the edge along the first of its two faces.");
+        kit::prop_text(ui, "Distance X, mm", x);
+        kit::mark_next_tooltip(ui, "From the edge along the second of its two faces.");
+        kit::prop_text(ui, "Distance Y, mm", y);
+        let [start, stop] = &mut self.ends;
+        for (id, label, length_label, (kind, length)) in [
+            ("chamfer-start", "Start", "Start length, mm", start),
+            ("chamfer-end", "End", "End length, mm", stop),
+        ] {
+            kit::prop_choice(ui, id, label, kind, ENDS);
+            if *kind == "bevelled" {
+                kit::mark_next_tooltip(ui, "The length the chamfer runs out to nothing over.");
+                kit::prop_text(ui, length_label, length);
+            }
+        }
+    }
+}
+
 /// Which point-picking tool is active: it acts on every picked part once its points are in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LineTool {
@@ -454,6 +574,8 @@ pub(crate) enum LineTool {
     Plane,
     /// `split-part` at a line of two points on every picked part.
     Split,
+    /// `chamfer-edge` between two points on an edge of the one picked part.
+    Edge,
     /// `cut-by-polygon` with a polygon of three or more points on every picked part.
     Polygon,
 }
@@ -616,6 +738,7 @@ impl App {
             Bench::Fit if self.fit.fit_mode == FitMode::ByLine => Some(LineTool::Fit),
             Bench::Cut if self.fit.cut_mode == CutMode::ByLine => Some(LineTool::Cut),
             Bench::Cut if self.fit.cut_mode == CutMode::ByPlane => Some(LineTool::Plane),
+            Bench::Cut if self.fit.cut_mode == CutMode::Edge => Some(LineTool::Edge),
             Bench::Cut if self.fit.cut_mode == CutMode::Split => Some(LineTool::Split),
             Bench::Cut if self.fit.cut_mode == CutMode::ByPolygon => Some(LineTool::Polygon),
             _ => None,
@@ -639,6 +762,7 @@ impl App {
             Detail::CutPolygon => {
                 self.bench == Bench::Cut && self.fit.cut_mode == CutMode::ByPolygon
             }
+            Detail::ChamferEdge => self.bench == Bench::Cut && self.fit.cut_mode == CutMode::Edge,
             Detail::ChamferEnd => self.bench == Bench::Cut && self.fit.cut_mode == CutMode::Chamfer,
             Detail::Split => self.bench == Bench::Cut && self.fit.cut_mode == CutMode::Split,
             Detail::Combine => self.bench == Bench::Cut && self.fit.cut_mode == CutMode::Combine,
@@ -665,14 +789,18 @@ impl App {
             Detail::CutPart => self.fit.cut_mode = CutMode::ByPart,
             Detail::CutPlane => self.fit.cut_mode = CutMode::ByPlane,
             Detail::CutPolygon => self.fit.cut_mode = CutMode::ByPolygon,
+            Detail::ChamferEdge => self.fit.cut_mode = CutMode::Edge,
             Detail::ChamferEnd => self.fit.cut_mode = CutMode::Chamfer,
             Detail::Split => self.fit.cut_mode = CutMode::Split,
             Detail::Combine => self.fit.cut_mode = CutMode::Combine,
         }
         self.fit.note = None;
         if detail.is_line() {
-            self.fit.parts_done = !selected.is_empty();
             self.fit.parts = selected;
+            if detail == Detail::ChamferEdge && self.fit.parts.len() > 1 {
+                self.fit.parts.clear();
+            }
+            self.fit.parts_done = !self.fit.parts.is_empty();
         } else {
             self.fit.part = selected.first().cloned();
         }
@@ -729,6 +857,11 @@ impl App {
             }
         }
         self.fit.note = None;
+        if self.line_tool() == Some(LineTool::Edge) {
+            // An edge belongs to one part.
+            self.fit.parts.truncate(1);
+            self.fit.parts_done = !self.fit.parts.is_empty();
+        }
     }
 
     /// Outlines the picked parts of the Fit, Cut and Hole benches, as the Bolt bench does, and
@@ -862,6 +995,7 @@ impl App {
             return;
         };
         let picked = match self.views.active_view() {
+            _ if let Some(offered) = self.offered_part(ray) => Ok(Some(offered)),
             Some(view) => beamcraft_engine::views::pick_visible(
                 &loaded.snapshot,
                 view,
@@ -888,6 +1022,9 @@ impl App {
                         }
                         None => self.fit.parts.push(id),
                     }
+                    // An edge belongs to one part: the next clicks are its points.
+                    self.fit.parts_done =
+                        self.line_tool() == Some(LineTool::Edge) && !self.fit.parts.is_empty();
                     self.fit.note = None;
                 }
                 Ok(None) => {
@@ -1032,6 +1169,7 @@ impl App {
                 ray.origin,
                 ray.direction,
                 filter,
+                &std::collections::BTreeSet::new(),
                 self.cut.as_ref(),
                 false,
             ),
@@ -1099,6 +1237,14 @@ impl App {
                 point_b_mm: *b,
                 axis: self.fit.line_axis,
             }),
+            (LineTool::Edge, [a, b]) => match self.fit.edge.read([*a, *b], None) {
+                Ok(chamfer) => FabricationEdit::ChamferEdge(chamfer),
+                Err(message) => {
+                    self.fit.line.pop();
+                    self.fit.note = Some(Err(message));
+                    return;
+                }
+            },
             // The plane holds the sight lines, so any point ahead on this ray names the side.
             (LineTool::Cut, [a, b]) => FabricationEdit::CutLine(CuttingLine {
                 point_a_mm: *a,
@@ -1192,6 +1338,7 @@ impl App {
             LineTool::Fit => "Fitted",
             LineTool::Cut | LineTool::Plane | LineTool::Polygon => "Cut",
             LineTool::Split => "Split",
+            LineTool::Edge => "Chamfered",
         };
         self.run_fit_batch(jobs, verb);
     }
@@ -1317,7 +1464,7 @@ impl App {
         let fit = &self.fit;
         let (request, message) = match fit.cut_mode {
             // Commits on its third click, not from the action bar.
-            CutMode::ByLine | CutMode::ByPolygon | CutMode::Chamfer => return,
+            CutMode::ByLine | CutMode::ByPolygon | CutMode::Edge | CutMode::Chamfer => return,
             CutMode::ByPart => (
                 fit.with_tool(
                     "Pick the part to cut, then the cutting part.",
@@ -1380,6 +1527,7 @@ impl App {
                         | CutMode::ByLine
                         | CutMode::ByPlane
                         | CutMode::ByPolygon
+                        | CutMode::Edge
                         | CutMode::Split
                 ))
         {
@@ -1443,6 +1591,7 @@ impl App {
             let label = match self.line_tool() {
                 Some(LineTool::Plane) => "Pick the plane",
                 Some(LineTool::Polygon) => "Pick the polygon",
+                Some(LineTool::Edge) => "Pick the edge",
                 _ => "Pick the line",
             };
             (label, !busy && picking && !self.fit.parts.is_empty())
@@ -1466,6 +1615,11 @@ impl App {
         use super::workbench::Bench;
         if let Some(tool) = self.line_tool() {
             return Some(match (self.fit.parts_done, self.fit.line.len(), tool) {
+                (false, _, LineTool::Edge) => "Click the part whose edge is chamfered.",
+                (true, 0, LineTool::Edge) => "Click the start of the chamfer on an edge.",
+                (true, _, LineTool::Edge) => {
+                    "Click the end of the chamfer on the same edge: the chamfer is made at once."
+                }
                 (false, _, _) => {
                     "Click parts or drag a box around them (Shift takes them out), then \
                      middle-click or press Enter."
@@ -1563,7 +1717,7 @@ impl App {
             }
             CutMode::Split => "Split part",
             CutMode::Combine => "Combine",
-            CutMode::Chamfer => "Chamfer",
+            CutMode::Edge | CutMode::Chamfer => "Chamfer",
         };
         let can_apply = !busy && self.fit.part.is_some();
         let done = crate::kit::actions(ui, primary, can_apply, "Cancel", busy);
@@ -1628,6 +1782,7 @@ impl App {
             CutMode::ByPart => Detail::CutPart,
             CutMode::ByPlane => Detail::CutPlane,
             CutMode::ByPolygon => Detail::CutPolygon,
+            CutMode::Edge => Detail::ChamferEdge,
             CutMode::Chamfer => Detail::ChamferEnd,
             CutMode::Split => Detail::Split,
             CutMode::Combine => Detail::Combine,
@@ -1648,6 +1803,13 @@ impl App {
             Detail::CutPlane => {
                 self.line_tool_section(ui);
                 self.typed_plane_section(ui);
+                return;
+            }
+            Detail::ChamferEdge => {
+                self.line_tool_section(ui);
+                kit::section(ui, "chamfer-edge", "Chamfer", true, |ui| {
+                    self.fit.edge.rows(ui);
+                });
                 return;
             }
             Detail::ChamferEnd => {
@@ -1683,6 +1845,7 @@ impl App {
                 | CutMode::ByPlane
                 | CutMode::ByPolygon
                 | CutMode::Split
+                | CutMode::Edge
                 | CutMode::Chamfer => {}
                 CutMode::ByPart | CutMode::Combine => {
                     kit::prop_info(
@@ -1883,7 +2046,21 @@ mod tests {
         assert!(app.finish_fit_parts());
         assert!(!app.fit_picking_parts());
         assert!(app.picking_point());
+        // An edge belongs to one part, so its tool goes on to the points by itself.
+        app.open_detail(Detail::ChamferEdge);
+        assert!(app.fit_picking_parts());
+        app.fit.parts = vec![A.to_owned(), B.to_owned()];
+        app.fit_area_pick(Vec::new(), false);
+        assert_eq!(app.fit.parts, [A]);
+        assert!(!app.fit_picking_parts() && app.picking_point());
+        // It finds edges with the switch for the nearest point off; the other tools do not.
+        app.selection.snap_nearest = false;
+        let edge = beamcraft_engine::query::pick::SnapKind::Edge;
+        let (kinds, nearest) = app.placement_snaps();
+        assert!(kinds.contains(&edge) && nearest);
         app.open_detail(Detail::CutPlane);
+        let (kinds, nearest) = app.placement_snaps();
+        assert!(!kinds.contains(&edge) && !nearest);
         assert_eq!(app.line_tool(), Some(LineTool::Plane));
         assert_eq!(LineTool::Plane.points(), 1);
         assert!(LineTool::Plane.picks_side() && !LineTool::Split.picks_side());
@@ -1948,6 +2125,30 @@ mod tests {
         assert!(
             end_chamfer_plane(&vertices, [1000.0, 0.0, 0.0], [1.0, 0.0, 0.0], 20.0, 30.0).is_err()
         );
+    }
+
+    #[test]
+    fn an_edge_chamfer_reads_its_form_and_shows_it_again() {
+        let mut form = EdgeForm {
+            shape: EdgeShape::Round,
+            distances: ["12".into(), "8.5".into()],
+            ends: [("bevelled", "30".into()), ("straight", "x".into())],
+        };
+        let points = [[0.0; 3], [100.0, 0.0, 0.0]];
+        let chamfer = form.read(points, None).unwrap();
+        assert_eq!(chamfer.shape, "round");
+        assert_eq!(chamfer.distances_mm, [12.0, 8.5]);
+        // Only an end that runs out has a length.
+        assert_eq!(
+            chamfer.ends,
+            [("bevelled".into(), 30.0), ("straight".into(), 0.0)]
+        );
+        assert_eq!(
+            EdgeForm::from(&chamfer).read(points, None).unwrap(),
+            chamfer
+        );
+        form.distances[0] = "0".into();
+        assert!(form.read(points, None).unwrap_err().contains("Distance X"));
     }
 
     #[test]

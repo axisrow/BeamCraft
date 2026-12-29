@@ -44,6 +44,20 @@ impl CutTarget {
         }
     }
 
+    /// The element with these records instead.
+    #[must_use]
+    pub fn with_cuts(mut self, cuts: Vec<CutRecord>) -> Self {
+        *self.cuts_mut() = cuts;
+        self
+    }
+
+    pub(crate) fn cuts_mut(&mut self) -> &mut Vec<CutRecord> {
+        match self {
+            Self::Plate(authored) => &mut authored.cuts,
+            Self::Member(authored) => &mut authored.cuts,
+        }
+    }
+
     /// The plane-cut records of the element in ascending ordinal order.
     pub fn cuts(&self) -> &[CutRecord] {
         match self {
@@ -168,6 +182,7 @@ pub fn cut_by_plane(
         point_mm: command.point_mm,
         normal: command.normal,
         keep: command.keep,
+        edge: None,
     };
     Ok(CutByPlaneOutcome {
         target: found.appended(record),
@@ -259,6 +274,17 @@ pub fn update_cut(
                 "cut record not found on target",
             )
         })?;
+    match &r.edge {
+        None => {}
+        Some(edge) if edge.owner.is_some() => return Err(crate::engine::edge_cut::owned()),
+        Some(_) => {
+            return Err(CommandError::new(
+                ErrorCode::InvalidArgument,
+                "operation_id",
+                "the record is a chamfer; change it with update-chamfer",
+            ));
+        }
+    }
     r.point_mm = c.point_mm;
     r.normal = c.normal;
     r.keep = c.keep;
@@ -293,7 +319,7 @@ pub fn remove_cut(
         CutTarget::Plate(p) => &mut p.cuts,
         CutTarget::Member(m) => &mut m.cuts,
     };
-    let ordinal = cuts
+    let record = cuts
         .iter()
         .find(|r| r.operation_id == command.operation_id)
         .ok_or_else(|| {
@@ -302,8 +328,11 @@ pub fn remove_cut(
                 "operation_id",
                 "cut record not found on target",
             )
-        })?
-        .ordinal;
+        })?;
+    if record.edge.as_ref().is_some_and(|e| e.owner.is_some()) {
+        return Err(crate::engine::edge_cut::owned());
+    }
+    let ordinal = record.ordinal;
     cuts.retain(|r| r.operation_id != command.operation_id);
     Ok(CutByPlaneOutcome {
         target,
@@ -422,6 +451,7 @@ mod tests {
                 point_mm: [250.0, 0.0, 0.0],
                 normal: [1.0, 0.0, 0.0],
                 keep: KeepSide::Negative,
+                edge: None,
             })
             .collect();
         let refused = cut_by_plane(&command(id(5)), Some(&full), None, &none).unwrap_err();

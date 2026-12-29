@@ -9,6 +9,7 @@
 use super::BoltGroup;
 use crate::model::command::{BendRecord, CutRecord, PlateCorner};
 use crate::model::definition::SectionProperties;
+use crate::model::edge_cut::EdgeEnd;
 use crate::model::section::AreaConvention;
 use beamcraft_layer_engine::authored::seam::author::{
     attr, attribute, author_record_history, points,
@@ -283,6 +284,72 @@ pub(super) fn author_cuts(
     ] {
         attr(data, p, name, ty, v)?;
     }
+    // The edge columns are there only while some record is a cut along an edge. A part that had
+    // them keeps them empty, which masks a weaker opinion.
+    let written = source.is_some_and(|p| {
+        p.properties
+            .iter()
+            .any(|property| property.name == "steel:cut:edgeShape")
+    });
+    if cuts.iter().any(|c| c.edge.is_some()) {
+        author_edges(data, p, cuts)
+    } else if written {
+        author_edges(data, p, &[])
+    } else {
+        Ok(())
+    }
+}
+
+/// Writes the eight parallel columns of the cuts along an edge, one entry per record of the
+/// element; a plane cut among them has the shape `plane` and zeroes.
+fn author_edges(data: &mut sdf::Data, p: &str, cuts: &[CutRecord]) -> Result<(), Diagnostic> {
+    let edge = |c: &CutRecord| c.edge.clone();
+    let ends = |c: &CutRecord| c.edge.as_ref().map_or([EdgeEnd::Full; 2], |e| e.ends);
+    let shapes: Vec<&str> = cuts
+        .iter()
+        .map(|c| c.edge.as_ref().map_or("plane", |e| e.shape.as_str()))
+        .collect();
+    let end_points: Vec<[f64; 3]> = cuts
+        .iter()
+        .map(|c| edge(c).map_or([0.0; 3], |e| e.end_mm))
+        .collect();
+    let across: Vec<[f64; 3]> = cuts
+        .iter()
+        .map(|c| edge(c).map_or([0.0; 3], |e| e.across))
+        .collect();
+    let end_kinds: Vec<&str> = cuts.iter().flat_map(ends).map(EdgeEnd::as_str).collect();
+    let run_outs: Vec<f64> = cuts
+        .iter()
+        .flat_map(ends)
+        .map(EdgeEnd::run_out_mm)
+        .collect();
+    let mut counts = Vec::with_capacity(cuts.len());
+    let mut profile = Vec::new();
+    for cut in cuts {
+        let points = cut.edge.as_ref().map_or(&[][..], |e| &e.profile_mm);
+        counts.push(i32::try_from(points.len()).map_err(|_| limit())?);
+        profile.extend(points.iter().map(|[x, y]| [*x, *y, 0.0]));
+    }
+    let owners: Vec<String> = cuts
+        .iter()
+        .map(|c| {
+            let owner = c.edge.as_ref().and_then(|e| e.owner);
+            owner.map_or_else(String::new, |id| id.to_string())
+        })
+        .collect();
+    let values = [
+        sdf::Value::token_vec(shapes),
+        points(&end_points),
+        points(&across),
+        sdf::Value::token_vec(end_kinds),
+        sdf::Value::DoubleVec(run_outs),
+        sdf::Value::IntVec(counts),
+        points(&profile),
+        sdf::Value::StringVec(owners),
+    ];
+    for ((name, ty), value) in CUT_EDGE_FIELDS.iter().zip(values) {
+        attr(data, p, name, ty, value)?;
+    }
     Ok(())
 }
 
@@ -464,6 +531,25 @@ pub(super) const CUT_FIELDS: &[(&str, &str)] = &[
     (cut_history::NEXT, "int"),
     (cut_history::RETIRED, "string[]"),
 ];
+/// The columns of the cuts along an edge, in the order they are written.
+pub(super) const CUT_EDGE_FIELDS: &[(&str, &str)] = &[
+    ("steel:cut:edgeShape", "token[]"),
+    ("steel:cut:edgeEndMm", "double3[]"),
+    ("steel:cut:edgeAcross", "double3[]"),
+    ("steel:cut:edgeEnds", "token[]"),
+    ("steel:cut:edgeRunOutMm", "double[]"),
+    ("steel:cut:profileCounts", "int[]"),
+    ("steel:cut:profileMm", "double3[]"),
+    ("steel:cut:generatedBy", "string[]"),
+];
+/// The attributes a list of cuts writes on a part that had none.
+pub(super) fn cut_fields(cuts: &[CutRecord]) -> Vec<(&'static str, &'static str)> {
+    let mut fields = CUT_FIELDS.to_vec();
+    if cuts.iter().any(|c| c.edge.is_some()) {
+        fields.extend_from_slice(CUT_EDGE_FIELDS);
+    }
+    fields
+}
 pub(super) const MEMBER_PLACEMENT: &[(&str, &str)] = &[
     ("steel:member:planePosition", "token"),
     ("steel:member:planeOffsetMm", "double"),

@@ -73,6 +73,16 @@ impl Selection {
         self.switches = self.switches.with(class, on);
     }
 
+    /// The filter of a pick that also passes over `App::unselectable`. The engine has one kind for bolts and welds, under its assemblies switch; here each has its own
+    /// switch, so that one lets both through and the pick skips the elements switched off.
+    pub fn object_filter(&self) -> SelectionFilter {
+        let connections = self.is_on(SelectionClass::Bolts) || self.is_on(SelectionClass::Welds);
+        self.switches.with(
+            SelectionClass::Assemblies,
+            connections || self.is_on(SelectionClass::Assemblies),
+        )
+    }
+
     /// The filter the pick queries of this window carry.
     pub fn filter(&self) -> SelectionFilter {
         self.switches
@@ -157,7 +167,7 @@ impl Selection {
     pub const fn tip(class: SelectionClass) -> &'static str {
         match class {
             SelectionClass::Parts => "Select parts (plates, beams, columns)",
-            SelectionClass::Assemblies => "Select assemblies and connections",
+            SelectionClass::Assemblies => "Select assemblies",
             SelectionClass::Bolts => "Select bolts",
             SelectionClass::Welds => "Select welds",
             SelectionClass::Holes => "Select holes",

@@ -7,7 +7,7 @@
 //! same. The facade constructors in [`super`] build the platform `Shape` from these hooks.
 
 use super::read::{MAX_HOLE_POINTS, MAX_HOLES, cut_values};
-use super::write::{CUT_FIELDS, author_bends, author_corners, author_cuts};
+use super::write::{author_bends, author_corners, author_cuts, cut_fields};
 use crate::model::command::{
     BendRecord, BendSpec, CutRecord, HoleRecord, MAX_BENDS, PlateCorner, PlateSide,
 };
@@ -273,7 +273,7 @@ impl ShapeHook for PlateShape {
             add("steel:plate:holeVertexCounts", "int[]", 0);
         }
         if !cuts.is_empty() {
-            for &(name, ty) in CUT_FIELDS {
+            for (name, ty) in cut_fields(cuts) {
                 add(name, ty, 0);
             }
         }
@@ -421,10 +421,7 @@ impl ShapeHook for PlateShape {
                         .flat_map(|r| r.polygon_mm.iter().flatten().copied()),
                 )
                 .chain([*thickness_mm])
-                .chain(
-                    cuts.iter()
-                        .flat_map(|c| c.point_mm.into_iter().chain(c.normal)),
-                )
+                .chain(cuts.iter().flat_map(CutRecord::numbers))
                 .chain(corners.iter().flat_map(|c| {
                     let (_, dimensions, offsets) = c.treatment.components();
                     dimensions.into_iter().chain(offsets)

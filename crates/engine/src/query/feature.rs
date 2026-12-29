@@ -746,6 +746,33 @@ mod tests {
     }
 
     #[test]
+    fn faces_of_a_convex_cutter_parse_in_their_canonical_form_only() {
+        let s = snapshot();
+        let e = &s.elements()[0];
+        for good in ["f.e0.0-0", "f.e12.3-47", "f.g999.999-47"] {
+            let text = format!("fid1:{}:cut:{good}", e.id);
+            let parsed = FeatureId::parse(&text).unwrap();
+            assert_eq!(parsed.kind(), FeatureKind::Face, "{good}");
+            assert_eq!(parsed.to_string(), text);
+        }
+        for bad in [
+            "f.e0",
+            "f.e0.0",
+            "f.e0-0",
+            "f.e00.0-0",
+            "f.e0.01-0",
+            "f.g0.0-01",
+            "f.g1000.0-0",
+            "f.d0.0-0",
+            "f.e0.0-0-0",
+            "f.e0.0.0-0",
+        ] {
+            let text = format!("fid1:{}:cut:{bad}", e.id);
+            assert!(FeatureId::parse(&text).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn cut_rim_and_edge_tokens_parse_in_their_canonical_form_only() {
         let s = snapshot();
         let e = &s.elements()[0];

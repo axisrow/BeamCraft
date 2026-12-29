@@ -13,6 +13,7 @@ use egui::{
     Shadow, Stroke, Theme, Ui, Vec2, pos2, vec2,
 };
 use std::path::{Path, PathBuf};
+use steel::model::command::WeldType;
 
 /// Brand cyan (logo background).
 pub const BRAND: Color32 = Color32::from_rgb(0x00, 0xB4, 0xD8);
@@ -1260,6 +1261,81 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, line: Color32) {
     }
 }
 
+/// The plates and the weld of a joint in section, each a convex outline on a field
+/// 26 wide and 18 high about (18, 9).
+/// The weld lies over the plates.
+type Section = (&'static [&'static [[f32; 2]]], &'static [[f32; 2]]);
+
+/// Two plates edge to edge.
+const BUTT: &[&[[f32; 2]]] = &[
+    &[[6.0, 4.0], [18.0, 4.0], [18.0, 14.0], [6.0, 14.0]],
+    &[[18.0, 4.0], [30.0, 4.0], [30.0, 14.0], [18.0, 14.0]],
+];
+
+const fn weld_section(weld: WeldType) -> Section {
+    match weld {
+        WeldType::Fillet => (
+            &[
+                &[[6.0, 12.0], [30.0, 12.0], [30.0, 17.0], [6.0, 17.0]],
+                &[[13.0, 1.0], [18.0, 1.0], [18.0, 12.0], [13.0, 12.0]],
+            ],
+            &[[18.0, 5.0], [25.0, 12.0], [18.0, 12.0]],
+        ),
+        WeldType::Square => (
+            BUTT,
+            &[[16.25, 4.0], [19.75, 4.0], [19.75, 14.0], [16.25, 14.0]],
+        ),
+        WeldType::V => (BUTT, &[[10.5, 4.0], [25.5, 4.0], [18.0, 12.0]]),
+        WeldType::Bevel => (BUTT, &[[18.0, 4.0], [26.0, 4.0], [18.0, 12.0]]),
+        WeldType::U => (
+            BUTT,
+            &[
+                [11.5, 4.0],
+                [24.5, 4.0],
+                [23.5, 8.5],
+                [22.0, 10.8],
+                [19.5, 12.0],
+                [16.5, 12.0],
+                [14.0, 10.8],
+                [12.5, 8.5],
+            ],
+        ),
+        WeldType::J => (
+            BUTT,
+            &[
+                [18.0, 4.0],
+                [26.0, 4.0],
+                [25.0, 8.5],
+                [23.0, 10.8],
+                [20.0, 12.0],
+                [18.0, 12.0],
+            ],
+        ),
+    }
+}
+
+/// Paints the section of a joint with a weld of this type: the plates grey, the weld coloured.
+pub fn paint_weld_section(painter: &Painter, rect: Rect, weld: WeldType) {
+    let palette = Palette::of(painter.ctx().theme());
+    let scale = (rect.width() / 26.0).min(rect.height() / 18.0);
+    let origin = rect.center() - vec2(18.0, 9.0) * scale;
+    let paint = |points: &[[f32; 2]], fill: Color32, line: Color32| {
+        painter.add(egui::Shape::convex_polygon(
+            points
+                .iter()
+                .map(|[x, y]| origin + vec2(*x, *y) * scale)
+                .collect(),
+            fill,
+            Stroke::new(1.0, line),
+        ));
+    };
+    let (plates, bead) = weld_section(weld);
+    for plate in plates {
+        paint(plate, palette.rule, palette.muted);
+    }
+    paint(bead, palette.link, palette.link);
+}
+
 /// Allocates a `size` x `size` icon in `ui`.
 pub fn icon(ui: &mut Ui, icon: Icon, size: f32, line: Color32) -> Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
@@ -1505,17 +1581,31 @@ mod tests {
 
     #[test]
     fn icon_faces_are_convex() {
-        for polygons in [BLOCK, FOLDER, DELETE] {
-            for (points, _) in polygons {
-                let n = points.len();
-                let mut sign = 0.0f32;
-                for i in 0..n {
-                    let [a, b, c] = [points[i], points[(i + 1) % n], points[(i + 2) % n]];
-                    let cross = (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0]);
-                    if cross.abs() > 1e-6 {
-                        assert!(sign == 0.0 || sign.signum() == cross.signum(), "{points:?}");
-                        sign = cross;
-                    }
+        let faces = [BLOCK, FOLDER, DELETE]
+            .into_iter()
+            .flat_map(|polygons| polygons.iter().map(|(points, _)| *points));
+        let sections = [
+            WeldType::Fillet,
+            WeldType::Square,
+            WeldType::V,
+            WeldType::Bevel,
+            WeldType::U,
+            WeldType::J,
+        ]
+        .into_iter()
+        .flat_map(|weld| {
+            let (plates, bead) = weld_section(weld);
+            plates.iter().copied().chain([bead])
+        });
+        for points in faces.chain(sections) {
+            let n = points.len();
+            let mut sign = 0.0f32;
+            for i in 0..n {
+                let [a, b, c] = [points[i], points[(i + 1) % n], points[(i + 2) % n]];
+                let cross = (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0]);
+                if cross.abs() > 1e-6 {
+                    assert!(sign == 0.0 || sign.signum() == cross.signum(), "{points:?}");
+                    sign = cross;
                 }
             }
         }

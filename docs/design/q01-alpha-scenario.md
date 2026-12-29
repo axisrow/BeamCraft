@@ -157,7 +157,8 @@ and the snap strip on the right (each button names itself on hover).
    grid selected and the inspector switches to grid properties. Write the exact text down.
 4. With `Select parts` on, click a part once more and confirm selection still works with
    `Select assemblies`, `Select bolts`, `Select welds`, `Select holes` and `Select items`
-   off. Recorded fact, not a failure: bolts, welds, holes and items have no pickable
+   off. `Select bolts` and `Select welds` each let a click pass through their own elements to
+   the part behind. Recorded fact, not a failure: assemblies, holes and items have no pickable
    geometry in the model yet, so those switches currently select nothing extra. Write down
    that this matches the app.
 5. Snap panel: toggle the master `Snap` switch (far right), then `Snap grid intersections`,

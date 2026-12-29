@@ -95,9 +95,9 @@ impl SolidMesh {
     }
 
     /// The mesh of an engine-composed solid (A15): an admitted, placed triangle set the kernel
-    /// verified segment by segment, with the summed analytic volume. It has no kernel face
-    /// table; a weld solid never reaches the scene, which is the only consumer of one. `None`
-    /// when the merged mesh fails admission or the blob is too long to hash.
+    /// verified segment by segment, with the summed analytic volume. It has no kernel face table,
+    /// so the scene draws it without named faces. `None` when the merged mesh fails admission or
+    /// the blob is too long to hash.
     pub fn composed(mesh: &TriMesh, volume_mm3: f64) -> Option<Self> {
         let blob = mesh.to_blob();
         Some(Self {

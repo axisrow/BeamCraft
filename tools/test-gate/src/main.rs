@@ -2,7 +2,7 @@
 //! Command-line entry point for local checks, publication and CI execution.
 
 use beamcraft_test_gate::{
-    Result, fail, git, github, local, process, queue, read, report::Scope, timing,
+    Result, fail, git, github, land, local, process, queue, read, report::Scope, timing,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -12,6 +12,7 @@ fn usage() {
         "beamcraft-test-gate check [--scope auto|full|cli|ui] [--base REF] [--ui-independent-reason TEXT] [--report PATH] [--wait] [--no-quiet-window] [--guard]\n\
 beamcraft-test-gate queue [--wait|--list|--release]\n\
 beamcraft-test-gate publish --report PATH --pr NUMBER [--repo OWNER/NAME]\n\
+beamcraft-test-gate land [--report PATH] [--pr NUMBER] [--repo OWNER/NAME] [--scope auto|full|cli|ui] [--base REF] [--ui-independent-reason TEXT] [--wait]\n\
 beamcraft-test-gate verify-pr --pr NUMBER [--repo OWNER/NAME]\n\
 beamcraft-test-gate mac-recheck [--dry-run|install|status|uninstall]\n\
 beamcraft-test-gate timing compare BASE CUR\n\
@@ -76,7 +77,7 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             staged_merge = true;
             continue;
         }
-        if key == "--wait" && matches!(action.as_str(), "check" | "queue") {
+        if key == "--wait" && matches!(action.as_str(), "check" | "queue" | "land") {
             wait = true;
             continue;
         }
@@ -98,23 +99,25 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         }
         let value = args.next().ok_or("option requires a value")?;
         match (action.as_str(), key.as_str()) {
-            ("check" | "ci-archive", "--scope") => {
+            ("check" | "ci-archive" | "land", "--scope") => {
                 scope = match value.as_str() {
-                    "auto" if action == "check" => None,
+                    "auto" if matches!(action.as_str(), "check" | "land") => None,
                     "full" => Some(Scope::Full),
                     "cli" => Some(Scope::Cli),
                     "ui" => Some(Scope::Ui),
                     _ => return fail("invalid gate scope"),
                 }
             }
-            ("check" | "queue", "--queue-ticket") => ticket_path = Some(PathBuf::from(value)),
-            ("check", "--base") => base = value,
-            ("check", "--ui-independent-reason") => reason = Some(value),
-            ("check" | "publish" | "sync-trailer" | "verify-sync", "--report") => {
+            ("check" | "queue" | "land", "--queue-ticket") => {
+                ticket_path = Some(PathBuf::from(value))
+            }
+            ("check" | "land", "--base") => base = value,
+            ("check" | "land", "--ui-independent-reason") => reason = Some(value),
+            ("check" | "publish" | "sync-trailer" | "verify-sync" | "land", "--report") => {
                 report = Some(absolute(&root, &value))
             }
-            ("publish" | "verify-pr", "--pr") => pr = Some(value.parse::<u64>()?),
-            ("publish" | "verify-pr", "--repo") => repo = Some(value),
+            ("publish" | "verify-pr" | "land", "--pr") => pr = Some(value.parse::<u64>()?),
+            ("publish" | "verify-pr" | "land", "--repo") => repo = Some(value),
             ("ci-archive" | "ci-test", "--output") => output = Some(absolute(&root, &value)),
             ("ci-test", "--archive") => archive = Some(absolute(&root, &value)),
             ("ci-test", "--partition") => partition = Some(value),
@@ -146,6 +149,21 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             )? {
                 println!("{}", path.display());
             }
+        }
+        "land" => {
+            land::run(
+                &root,
+                land::Options {
+                    scope,
+                    base,
+                    reason,
+                    report,
+                    wait,
+                    pr,
+                    repo,
+                },
+                ticket_path,
+            )?;
         }
         "queue" => {
             let dir = queue::directory()?;

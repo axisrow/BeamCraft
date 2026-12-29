@@ -361,7 +361,7 @@ pub fn intersection_segments(
             .ok_or(ContactError::Index(IndexError::PairCap))?;
         for candidate in candidates {
             let ta = a.tris.get(candidate as usize).ok_or(ContactError::Range)?;
-            if let Some(segment) = transverse_segment(*ta, *tb) {
+            if let Some(segment) = transverse_segment(*ta, *tb, SEGMENT_EPS_MM) {
                 if segments.len() == max_segments {
                     return Err(ContactError::Index(IndexError::PairCap));
                 }
@@ -372,24 +372,24 @@ pub fn intersection_segments(
     Ok(segments)
 }
 
-fn segment_sub([x, y, z]: [f64; 3], [a, b, c]: [f64; 3]) -> [f64; 3] {
+pub(crate) fn segment_sub([x, y, z]: [f64; 3], [a, b, c]: [f64; 3]) -> [f64; 3] {
     [x - a, y - b, z - c]
 }
 
-fn segment_dot([x, y, z]: [f64; 3], [a, b, c]: [f64; 3]) -> f64 {
+pub(crate) fn segment_dot([x, y, z]: [f64; 3], [a, b, c]: [f64; 3]) -> f64 {
     x * a + y * b + z * c
 }
 
-fn segment_cross([x, y, z]: [f64; 3], [a, b, c]: [f64; 3]) -> [f64; 3] {
+pub(crate) fn segment_cross([x, y, z]: [f64; 3], [a, b, c]: [f64; 3]) -> [f64; 3] {
     [y * c - z * b, z * a - x * c, x * b - y * a]
 }
 
-fn segment_unit(v: [f64; 3]) -> Option<[f64; 3]> {
+pub(crate) fn segment_unit(v: [f64; 3]) -> Option<[f64; 3]> {
     let length = segment_dot(v, v).sqrt();
     (length.is_finite() && length > 0.0).then(|| v.map(|value| value / length))
 }
 
-fn segment_lerp([x, y, z]: [f64; 3], [a, b, c]: [f64; 3], t: f64) -> [f64; 3] {
+pub(crate) fn segment_lerp([x, y, z]: [f64; 3], [a, b, c]: [f64; 3], t: f64) -> [f64; 3] {
     [x + (a - x) * t, y + (b - y) * t, z + (c - z) * t]
 }
 
@@ -408,10 +408,11 @@ fn plane_span(
     normal: [f64; 3],
     origin: [f64; 3],
     axis: [f64; 3],
+    eps_mm: f64,
 ) -> Option<[(f64, [f64; 3]); 2]> {
     let [a, b, c] = tri.map(|point| {
         let d = segment_dot(segment_sub(point, on_plane), normal);
-        (point, if d.abs() <= SEGMENT_EPS_MM { 0.0 } else { d })
+        (point, if d.abs() <= eps_mm { 0.0 } else { d })
     });
     if a.1 == 0.0 && b.1 == 0.0 && c.1 == 0.0 {
         return None;
@@ -437,7 +438,9 @@ fn plane_span(
     (high.0 - low.0 > SEGMENT_EPS_MM).then_some([low, high])
 }
 
-fn transverse_segment(a: Tri, b: Tri) -> Option<DisplaySegment> {
+/// The segment two triangles share along the line of their planes. A vertex within `eps_mm` of
+/// the other plane counts as lying in it.
+pub(crate) fn transverse_segment(a: Tri, b: Tri, eps_mm: f64) -> Option<DisplaySegment> {
     let na = triangle_normal(a)?;
     let nb = triangle_normal(b)?;
     let axis = segment_cross(na, nb);
@@ -447,8 +450,8 @@ fn transverse_segment(a: Tri, b: Tri) -> Option<DisplaySegment> {
     let axis = segment_unit(axis)?;
     let [pa, ..] = a;
     let [pb, ..] = b;
-    let [(a0, p), (a1, q)] = plane_span(a, pb, nb, pa, axis)?;
-    let [(b0, _), (b1, _)] = plane_span(b, pa, na, pa, axis)?;
+    let [(a0, p), (a1, q)] = plane_span(a, pb, nb, pa, axis, eps_mm)?;
+    let [(b0, _), (b1, _)] = plane_span(b, pa, na, pa, axis, eps_mm)?;
     let (low, high) = (a0.max(b0), a1.min(b1));
     (high - low > SEGMENT_EPS_MM).then(|| DisplaySegment {
         points: [low, high].map(|s| segment_lerp(p, q, (s - a0) / (a1 - a0))),

@@ -6,7 +6,7 @@
 use super::{App, View, choice_combo, field, ground_point, workbench::Bench};
 use crate::tools::{ToolError, ToolKind};
 use beamcraft_engine::query::pick::{
-    SnapContext, SnapCursor, SnapKind, SnapQuery, snap_intersection, snap_with_context,
+    SnapContext, SnapCursor, SnapKind, SnapQuery, SnapSources, snap_intersection, snap_with_context,
 };
 use beamcraft_engine::work_plane::WorkPlane;
 
@@ -179,6 +179,10 @@ impl App {
         {
             return true;
         }
+        // Enter ends a weld line with the other typed keys, which may give it a distance first.
+        if finish_click && self.finish_weld_line() {
+            return true;
+        }
         if self.beam_mode && finish_click {
             self.set_bench(Bench::Select);
             return true;
@@ -225,15 +229,19 @@ impl App {
         if self.bolt_picking_point() {
             return self.bolt.point1;
         }
+        if self.weld_picking_point() {
+            return self.weld.points.last().copied();
+        }
         self.grid_line_start_point()
     }
 
     /// Whether the pointer is picking a point outside plate and member placement: a copy or
-    /// move by two points, the two points of a bolt group, a hole location, the points of a
+    /// move by two points, the two points of a bolt group, the points of a weld line, a hole location, the points of a
     /// line or plane tool, or a leader endpoint.
     pub(super) fn picking_point(&self) -> bool {
         self.two_point.is_some()
             || self.bolt_picking_point()
+            || self.weld_picking_point()
             || self.bench == super::workbench::Bench::Hole
             || (self.line_tool().is_some() && self.fit.parts_done)
             || (self.bench == super::workbench::Bench::Annotations
@@ -366,61 +374,28 @@ impl App {
                 beamcraft_engine::work_plane::WorkPlane::new(origin, [1., 0., 0.], [0., 1., 0.])
                     .unwrap_or_default()
             });
-        let point = if planar || flat_plane.is_some() {
+        let aimed = if planar || flat_plane.is_some() {
             fallback_plane.ray_point(ray.origin, ray.direction)
-        } else if let Some(plane) = self.tools.plane {
-            plane.ray_point(ray.origin, ray.direction)
-        } else if let Some(loaded) = &self.loaded {
-            // An active model view hits only what it shows (V12); the display cut hides in the
-            // picture, so picks and snaps skip it too (issue 569 item 17).
-            match self.views.active_view() {
-                Some(view) => beamcraft_engine::views::pick_visible_except(
-                    &loaded.snapshot,
-                    view,
-                    ray.origin,
-                    ray.direction,
-                    beamcraft_engine::query::pick::SelectionFilter::ALL,
-                    &std::collections::BTreeSet::new(),
-                    self.cut.as_ref(),
-                    false,
-                )
-                .map_err(|e| ToolError::local("INVALID_ARGUMENT", e.to_string()))?
-                .map(|hit| hit.point_world_mm),
-                None => beamcraft_engine::views::pick_kept(
-                    &loaded.snapshot,
-                    ray.origin,
-                    ray.direction,
-                    beamcraft_engine::query::pick::SelectionFilter::ALL,
-                    self.cut.as_ref(),
-                    false,
-                )
-                .map_err(|e| ToolError::local("INVALID_ARGUMENT", e.to_string()))?
-                .map(|hit| hit.point_world_mm),
-            }
-            // Empty space lands on the active view's own plane, as in Tekla: a beam drawn in a
-            // level plan sits at that level, never silently at the ground.
-            .or_else(|| {
-                self.views
-                    .active_view()
-                    .filter(|view| !view.is_default)
-                    .and_then(|view| view.plane.ray_point(ray.origin, ray.direction))
-            })
-            .or_else(|| ground_point(&ray))
         } else {
-            ground_point(&ray)
+            let on_work_plane = self
+                .tools
+                .plane
+                .and_then(|plane| plane.ray_point(ray.origin, ray.direction));
+            match on_work_plane {
+                Some(point) => Some(point),
+                None => self.free_point(&ray)?,
+            }
         };
-        let point = point.ok_or_else(|| {
-            ToolError::local(
-                "INVALID_ARGUMENT",
-                "Aim at the model or the active work plane.",
-            )
-        })?;
+        // A ray that meets neither the model nor a plane can still pass by a corner.
+        let point = aimed.unwrap_or_else(|| self.point_along(&ray));
+        // Only a face-on view and a started contour hold the snap to a plane. A turned view keeps
+        // its plane for free points alone, so every point it shows can be snapped to.
         let plane = if flat_plane.is_some() {
             flat_plane
         } else if planar {
             draft_plane
         } else {
-            self.tools.plane
+            None
         };
         // The active pane is where the pointer picks: its camera and its image height.
         let pane = self
@@ -438,6 +413,12 @@ impl App {
         };
         let (target, kind) =
             self.snap_target(ray, point, plane, &view, pane.body.height(), gesture)?;
+        if aimed.is_none() && kind.is_none() {
+            return Err(ToolError::local(
+                "INVALID_ARGUMENT",
+                "Aim at the model or the active work plane.",
+            ));
+        }
         if planar
             && self.distance_input.is_empty()
             && kind == Some(SnapKind::Vertex)
@@ -447,6 +428,76 @@ impl App {
             return Ok((target, kind));
         }
         self.constrain_creation(target, kind, ray, planar)
+    }
+
+    /// Where `ray` meets the shown model, else the active view's plane, else the ground.
+    fn free_point(&self, ray: &crate::edit::Ray) -> Result<Option<[f64; 3]>, ToolError> {
+        let on_model = match &self.loaded {
+            // An active model view hits only what it shows (V12); the display cut hides in the
+            // picture, so picks and snaps skip it too (issue 569 item 17).
+            Some(loaded) => match self.views.active_view() {
+                Some(view) => beamcraft_engine::views::pick_visible_except(
+                    &loaded.snapshot,
+                    view,
+                    ray.origin,
+                    ray.direction,
+                    beamcraft_engine::query::pick::SelectionFilter::ALL,
+                    &std::collections::BTreeSet::new(),
+                    self.cut.as_ref(),
+                    false,
+                ),
+                None => beamcraft_engine::views::pick_kept(
+                    &loaded.snapshot,
+                    ray.origin,
+                    ray.direction,
+                    beamcraft_engine::query::pick::SelectionFilter::ALL,
+                    &std::collections::BTreeSet::new(),
+                    self.cut.as_ref(),
+                    false,
+                ),
+            }
+            .map_err(|e| ToolError::local("INVALID_ARGUMENT", e.to_string()))?
+            .map(|hit| hit.point_world_mm),
+            None => None,
+        };
+        Ok(on_model
+            // Empty space lands on the active view's own plane, as in Tekla: a beam drawn in a
+            // level plan sits at that level, never silently at the ground.
+            .or_else(|| {
+                self.views
+                    .active_view()
+                    .filter(|view| !view.is_default)
+                    .and_then(|view| view.plane.ray_point(ray.origin, ray.direction))
+            })
+            .or_else(|| ground_point(ray)))
+    }
+
+    /// The point of `ray` abreast of the model origin: the depth a snap is measured at when the
+    /// ray itself meets nothing.
+    fn point_along(&self, ray: &crate::edit::Ray) -> [f64; 3] {
+        let along = self
+            .view_origin()
+            .iter()
+            .zip(ray.origin)
+            .zip(ray.direction)
+            .map(|((to, from), d)| (to - from) * d)
+            .sum::<f64>()
+            .max(1.0);
+        let [x, y, z] = ray.origin;
+        let [dx, dy, dz] = ray.direction;
+        [x + dx * along, y + dy * along, z + dz * along]
+    }
+
+    /// The kinds of point a click takes, and whether it takes the nearest one on a line. A chamfer
+    /// and a weld line run along edges, so their tools find edges whatever the switches say.
+    pub(super) fn placement_snaps(&self) -> (Vec<SnapKind>, bool) {
+        let mut kinds = self.selection.snap_kinds();
+        let edges =
+            self.line_tool() == Some(super::fit_panel::LineTool::Edge) || self.weld_picking_point();
+        if edges && !kinds.contains(&SnapKind::Edge) {
+            kinds.push(SnapKind::Edge);
+        }
+        (kinds, edges || self.selection.snap_nearest)
     }
 
     /// Finds the nearby target using the snap switches and the supplied construction plane.
@@ -481,7 +532,12 @@ impl App {
             depth * f64::from(tan)
         };
         let mm_per_pixel = 2.0 * scale / f64::from(viewport_height);
+        let guide_plane = self
+            .tools
+            .plane
+            .filter(|_| !matches!(gesture, SnapGesture::DragPoint { .. }));
         let slope = plane
+            .or(guide_plane)
             .map_or(1.0, |plane| {
                 plane
                     .normal()
@@ -540,7 +596,7 @@ impl App {
         {
             return Ok((*first, Some(SnapKind::Vertex)));
         }
-        let kinds = self.selection.snap_kinds();
+        let (kinds, nearest) = self.placement_snaps();
         if !kinds.is_empty()
             && let Some(loaded) = &self.loaded
         {
@@ -571,7 +627,7 @@ impl App {
             .map_err(|e| ToolError::local("INVALID_ARGUMENT", e.to_string()))?;
             let joint = if kinds.contains(&SnapKind::Intersection) {
                 // A flat view uses its drawing plane for the result, even when the visible joint
-                // lies in front of or behind that plane. Explicit work planes still constrain 3D snaps.
+                // lies in front of or behind that plane.
                 let flat = self.flat_pick_plane();
                 let joint_plane = if flat == plane && orthographic {
                     None
@@ -693,10 +749,14 @@ impl App {
                 // displays them; the engine and the CLI resolve them already.
                 construction: &[],
                 plane,
+                guide_plane,
                 line_projection,
                 cursor: Some(cursor),
-                sources: self.selection.snap_sources(),
-                nearest: self.selection.snap_nearest,
+                sources: SnapSources {
+                    geometry: kinds.contains(&SnapKind::Edge) || self.selection.snap_geometry,
+                    ..self.selection.snap_sources()
+                },
+                nearest,
                 from,
             };
             // The candidates under the cursor in priority order: exact points first (a vertex,
@@ -967,7 +1027,8 @@ impl App {
             || self.beam_mode
             || self.two_point.is_some()
             || self.grid_line.click.is_some()
-            || self.bolt_picking_point();
+            || self.bolt_picking_point()
+            || self.weld_picking_point();
         let has_ref =
             self.last_picked_point().is_some() || self.selected_points_reference().is_some();
         let events = ctx.input(|i| i.events.clone());
@@ -1012,6 +1073,8 @@ impl App {
                         if self.plate_mode {
                             self.plate_draft.back();
                             self.plate_hover = None;
+                        } else if self.weld_picking_point() {
+                            self.weld.points.pop();
                         }
                     } else {
                         self.distance_input.pop();
@@ -1031,6 +1094,8 @@ impl App {
                     if self.distance_input.is_empty() {
                         if self.plate_mode && !chain {
                             self.finish_plate();
+                        } else if !chain {
+                            self.finish_weld_line();
                         }
                     } else {
                         self.accept_distance(chain);
@@ -1073,6 +1138,8 @@ impl App {
                 self.accept_grid_point(point);
             } else if self.bolt_picking_point() {
                 self.accept_bolt_point(point)?;
+            } else if self.weld_picking_point() {
+                self.accept_weld_point(point)?;
             } else if self.two_point.is_some() {
                 if let Some(move_points) = self.two_point.as_mut()
                     && move_points.points.is_some()
@@ -1684,17 +1751,19 @@ impl App {
                             false,
                         );
                         if column {
-                            let levels: Vec<crate::tools::Choice> = self
-                                .tools
-                                .definitions
-                                .levels
-                                .iter()
-                                .map(|l| crate::tools::Choice {
-                                    label: format!("{} · {} mm", l.name, l.elevation_mm),
-                                    digest: l.id.clone(),
-                                    rect_mm: None,
-                                })
-                                .collect();
+                            let levels: Vec<crate::tools::Choice> =
+                                crate::levels::sorted(&self.tools.definitions.levels)
+                                    .into_iter()
+                                    .map(|l| crate::tools::Choice {
+                                        label: format!(
+                                            "{} · {} mm",
+                                            l.name,
+                                            crate::edit::mm_text(l.elevation_mm)
+                                        ),
+                                        digest: l.id.clone(),
+                                        rect_mm: None,
+                                    })
+                                    .collect();
                             field(ui, "Height, mm", &mut self.tools.member.height);
                             choice_combo(
                                 ui,
