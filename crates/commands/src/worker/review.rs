@@ -33,16 +33,18 @@ pub enum Edit {
         /// Displayed revision digest.
         base: String,
     },
-    /// A missing input does not require a model element.
+    /// A missing input does not require a model element: it names a stage, elements or both.
     Block {
-        /// Exact stage name.
+        /// Exact stage name; empty when only elements are named.
         scope: String,
         /// Missing document or parameter.
         missing: String,
         /// Source of the requirement.
         source: String,
-        /// Why the stage cannot proceed.
+        /// Why the scope cannot proceed.
         reason: String,
+        /// Affected element bim:ids.
+        elements: Vec<String>,
     },
     /// Append a decision only to the tip the operator saw.
     Decide {
@@ -70,6 +72,8 @@ pub struct Row {
     pub status: String,
     /// Exact blocked scope, absent for closed blockers and notes.
     pub blocked_scope: Option<String>,
+    /// Elements an open blocker names; empty for closed blockers and notes.
+    pub blocked_elements: Vec<String>,
     /// Ordered decisions and any resolution evidence.
     pub history: Vec<(String, String)>,
     /// Root fields.
@@ -104,6 +108,8 @@ pub enum Details {
         reason: String,
         /// Missing input.
         missing: String,
+        /// Affected elements, even after resolution.
+        elements: Vec<String>,
     },
 }
 
@@ -179,11 +185,13 @@ pub(super) fn list(path: &Path) -> Result<(Reply, Vec<u8>), Refusal> {
                 missing,
                 source,
                 reason,
+                elements,
             }) => Details::Block {
                 scope: scope.clone(),
                 missing: missing.clone(),
                 source: source.clone(),
                 reason: reason.clone(),
+                elements: elements.iter().map(ToString::to_string).collect(),
             },
             _ => return Err(invalid()),
         };
@@ -203,6 +211,7 @@ pub(super) fn list(path: &Path) -> Result<(Reply, Vec<u8>), Refusal> {
             name: root.name.clone(),
             status: t.status.token().to_owned(),
             blocked_scope: t.blocked_scope,
+            blocked_elements: t.blocked_elements.iter().map(ToString::to_string).collect(),
             history,
             details,
         });
@@ -243,6 +252,7 @@ pub(super) fn save(path: &Path, edit: Edit) -> Result<(Reply, Vec<u8>), Refusal>
             missing,
             source,
             reason,
+            elements,
         } => (
             missing.clone(),
             Review::MissingInput {
@@ -250,6 +260,10 @@ pub(super) fn save(path: &Path, edit: Edit) -> Result<(Reply, Vec<u8>), Refusal>
                 missing,
                 source,
                 reason,
+                elements: elements
+                    .iter()
+                    .map(|s| parse(s))
+                    .collect::<Result<_, _>>()?,
             },
         ),
         Edit::Decide {

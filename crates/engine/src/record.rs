@@ -82,8 +82,10 @@ pub struct Thread {
     pub status: Status,
     /// Where the note's target stands. Absent for blockers and where no snapshot was supplied.
     pub target: Option<Target>,
-    /// Exact blocked scope, only while open.
+    /// Exact blocked stage, only while a blocker with a stage is open.
     pub blocked_scope: Option<String>,
+    /// Elements an open blocker names; empty once it is resolved and for notes.
+    pub blocked_elements: Vec<ElementId>,
 }
 
 /// A note's target against the resolved snapshot. The target is never re-bound: the note
@@ -167,9 +169,15 @@ pub fn reviews<'a>(
             }),
             _ => None,
         };
-        let blocked_scope = match root {
-            Review::MissingInput { scope, .. } if status == Status::Open => Some(scope.clone()),
-            _ => None,
+        // What an open blocker blocks. Its ids are stored verbatim and are not required to
+        // exist: a stage has no element yet, and an element may stop existing.
+        let (blocked_scope, blocked_elements) = match root {
+            Review::MissingInput {
+                scope, elements, ..
+            } if status == Status::Open => {
+                ((!scope.is_empty()).then(|| scope.clone()), elements.clone())
+            }
+            _ => (None, Vec::new()),
         };
         result.insert(
             id,
@@ -178,6 +186,7 @@ pub fn reviews<'a>(
                 status,
                 target,
                 blocked_scope,
+                blocked_elements,
             },
         );
     }
@@ -206,6 +215,7 @@ mod tests {
                 missing: "pitch".into(),
                 source: "A".into(),
                 reason: "missing".into(),
+                elements: Vec::new(),
             },
         );
         let resolve = event(
@@ -241,6 +251,45 @@ mod tests {
             },
         );
         assert!(reviews([&root, &resolve, &fork], None).is_err());
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_blocker_blocks_its_elements_only_while_it_is_open() {
+        let id = |n| ElementId::parse(&format!("0199e7a0-0000-7000-8000-{n:012}")).unwrap();
+        let event = |n, r| Record {
+            id: id(n),
+            name: "Test".into(),
+            payload: RecordPayload::Review(r),
+        };
+        // Elements alone: the stage is empty, so no stage is blocked.
+        let root = event(
+            3,
+            Review::MissingInput {
+                scope: String::new(),
+                missing: "paint".into(),
+                source: "A".into(),
+                reason: "missing".into(),
+                elements: vec![id(9)],
+            },
+        );
+        let blocked = reviews([&root], None).unwrap().remove(&root.id).unwrap();
+        assert_eq!(blocked.blocked_scope, None);
+        assert_eq!(blocked.blocked_elements, [id(9)]);
+        let resolve = event(
+            2,
+            Review::Decision {
+                thread: id(3),
+                previous: id(3),
+                status: Status::Resolved,
+                evidence: "B".into(),
+            },
+        );
+        let resolved = reviews([&root, &resolve], None)
+            .unwrap()
+            .remove(&root.id)
+            .unwrap();
+        assert!(resolved.blocked_elements.is_empty());
     }
 
     #[test]

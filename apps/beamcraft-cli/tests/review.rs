@@ -3,7 +3,7 @@
 
 //! A fresh binary process opens the synthetic project for every command.
 #![allow(clippy::unwrap_used)]
-use crate::support::{StoreFixture, at, list, text};
+use crate::support::{self, Scripted, StoreFixture, at, list, text};
 use beamcraft_json::Json;
 
 fn row<'a>(reply: &'a Json, key: &str, id: &str) -> &'a Json {
@@ -11,6 +11,18 @@ fn row<'a>(reply: &'a Json, key: &str, id: &str) -> &'a Json {
         .iter()
         .find(|r| text(r, "id") == id)
         .unwrap()
+}
+
+/// The texts of a JSON array, sorted: the order of a listing is not what is asserted.
+fn texts(value: &Json) -> Vec<String> {
+    let mut out: Vec<String> = value
+        .array()
+        .unwrap()
+        .iter()
+        .map(|v| v.string().unwrap().to_owned())
+        .collect();
+    out.sort();
+    out
 }
 
 #[test]
@@ -176,7 +188,8 @@ fn review_round_trip() {
 }
 
 /// A missing input is a statement about what is not known, not a finding about the model:
-/// with a blocker open, the model checks answer exactly what they answered before it.
+/// with blockers open, on a stage or on an element, the model checks answer exactly what they
+/// answered before them.
 #[test]
 fn a_missing_input_is_not_a_model_check() {
     let f = StoreFixture::new("review-checks");
@@ -185,7 +198,7 @@ fn a_missing_input_is_not_a_model_check() {
         assert_eq!(code, 0, "{cmd} {args:?} {reply:?}");
         reply
     };
-    run(
+    let plate = run(
         "create-plate",
         &[
             "--width",
@@ -198,27 +211,48 @@ fn a_missing_input_is_not_a_model_check() {
             "base",
         ],
     );
+    let target = text(at(&plate, &["plate"]), "element_id");
     // A red model makes `check-model` exit non-zero: the exit belongs to the comparison.
     let check = || f.run("check-model", &[]);
     let (exit, before) = check();
     assert_eq!(text(&before, "outcome"), "model_checked");
-    let blockers = [run(
-        "record-create",
-        &[
-            "--kind",
-            "missing_input",
-            "--name",
-            "Roof",
-            "--scope",
-            "roof",
-            "--missing",
-            "pitch",
-            "--source",
-            "schedule A",
-            "--reason",
-            "not issued",
-        ],
-    )];
+    let blockers = [
+        run(
+            "record-create",
+            &[
+                "--kind",
+                "missing_input",
+                "--name",
+                "Roof",
+                "--scope",
+                "roof",
+                "--missing",
+                "pitch",
+                "--source",
+                "schedule A",
+                "--reason",
+                "not issued",
+            ],
+        ),
+        // A blocker on the checked plate itself: no stage, only the element it affects.
+        run(
+            "record-create",
+            &[
+                "--kind",
+                "missing_input",
+                "--name",
+                "Base plate",
+                "--elements",
+                &target,
+                "--missing",
+                "paint",
+                "--source",
+                "schedule A",
+                "--reason",
+                "not ordered",
+            ],
+        ),
+    ];
     let (exit_after, after) = check();
     assert_eq!(exit_after, exit);
     // Status, rule counts and findings are what they were: nothing was substituted for a
@@ -265,4 +299,178 @@ fn a_missing_input_is_not_a_model_check() {
     for blocker in &blockers {
         assert_eq!(at(blocker, &["checks", "counts"]), at(&before, &["counts"]));
     }
+}
+
+/// A blocker names the elements a missing input affects, beside a stage or instead of one.
+/// The listing names every blocked stage and element, and splits given elements into blocked
+/// and proceedable. One `run-script` process runs the lines of the synthetic project.
+#[test]
+fn a_blocker_names_elements_and_the_listing_shows_what_can_proceed() {
+    let f = StoreFixture::new("review-elements");
+    let store = f.root.join("store");
+    let store = store.to_str().unwrap();
+    let (first, second, absent) = (
+        "01990000-0000-7000-8000-000000000a01",
+        "01990000-0000-7000-8000-000000000a02",
+        "01990000-0000-7000-8000-000000000a09",
+    );
+    let (paint, roof, decision) = (
+        "01990000-0000-7000-8000-000000000a03",
+        "01990000-0000-7000-8000-000000000a04",
+        "01990000-0000-7000-8000-000000000a05",
+    );
+    let plate = |name: &str, id: &str| {
+        Scripted::ok(&[
+            "create-plate",
+            "--store",
+            store,
+            "--name",
+            name,
+            "--new-id",
+            id,
+            "--width",
+            "1000",
+            "--length",
+            "500",
+            "--thickness",
+            "10",
+        ])
+    };
+    let listing = || Scripted::ok(&["record-list", "--store", store]);
+    let refusal = |tail: &[&str]| {
+        let mut args = vec![
+            "record-create",
+            "--store",
+            store,
+            "--kind",
+            "missing_input",
+            "--name",
+            "Again",
+            "--new-id",
+            "01990000-0000-7000-8000-000000000a06",
+            "--missing",
+            "paint",
+            "--source",
+            "schedule A",
+            "--reason",
+            "not ordered",
+        ];
+        args.extend_from_slice(tail);
+        Scripted::refused(&args)
+    };
+    let r = support::script_lines(
+        &f.root,
+        store,
+        &[
+            plate("First", first),
+            // Elements alone: there is no stage to name.
+            Scripted::ok(&[
+                "record-create",
+                "--store",
+                store,
+                "--kind",
+                "missing_input",
+                "--name",
+                "Paint",
+                "--new-id",
+                paint,
+                "--elements",
+                &format!("{first},{second}"),
+                "--missing",
+                "paint",
+                "--source",
+                "schedule A",
+                "--reason",
+                "not ordered",
+            ]),
+            // A stage beside an element.
+            Scripted::ok(&[
+                "record-create",
+                "--store",
+                store,
+                "--kind",
+                "missing_input",
+                "--name",
+                "Roof",
+                "--new-id",
+                roof,
+                "--scope",
+                "roof",
+                "--elements",
+                second,
+                "--missing",
+                "pitch",
+                "--source",
+                "schedule A",
+                "--reason",
+                "not issued",
+            ]),
+            listing(),
+            Scripted::ok(&[
+                "record-list",
+                "--store",
+                store,
+                "--elements",
+                &format!("{first},{absent}"),
+            ]),
+            Scripted::ok(&["record-list", "--store", store, "--scope", "roof"]),
+            // Neither a stage nor an element, a malformed id and a repeated element.
+            refusal(&[]),
+            refusal(&["--elements", "not-an-id"]),
+            refusal(&["--elements", &format!("{first},{first}")]),
+            Scripted::ok(&[
+                "record-create",
+                "--store",
+                store,
+                "--kind",
+                "review_status",
+                "--name",
+                "Decision",
+                "--new-id",
+                decision,
+                "--thread",
+                paint,
+                "--previous",
+                paint,
+                "--status",
+                "resolved",
+                "--evidence",
+                "schedule B",
+            ]),
+            listing(),
+        ],
+    );
+    let both = &r[3];
+    assert_eq!(texts(at(both, &["blocking", "scopes"])), ["roof"]);
+    assert_eq!(texts(at(both, &["blocking", "elements"])), [first, second]);
+    let painted = row(both, "reviews", paint);
+    assert_eq!(at(painted, &["blocked_scope"]), &Json::Null);
+    assert_eq!(texts(at(painted, &["blocked_elements"])), [first, second]);
+    let roof_row = row(both, "reviews", roof);
+    assert_eq!(text(roof_row, "blocked_scope"), "roof");
+    assert_eq!(texts(at(roof_row, &["blocked_elements"])), [second]);
+    // Of the given elements one is blocked and the other can proceed.
+    assert_eq!(texts(at(&r[4], &["elements", "blocked"])), [first]);
+    assert_eq!(texts(at(&r[4], &["elements", "proceedable"])), [absent]);
+    assert_eq!(at(&r[5], &["missing_input_blocked"]), &Json::Bool(true));
+    // In order: neither a stage nor an element, a malformed id, a repeated element.
+    for (refused, code) in
+        r.iter()
+            .skip(6)
+            .take(3)
+            .zip(["INVALID_ARGUMENT", "INVALID_ID", "INVALID_ARGUMENT"])
+    {
+        assert_eq!(text(refused, "code"), code, "{refused:?}");
+    }
+    // The resolution frees both elements of that blocker; the stage blocker keeps its own.
+    let after = &r[10];
+    assert_eq!(texts(at(after, &["blocking", "scopes"])), ["roof"]);
+    assert_eq!(texts(at(after, &["blocking", "elements"])), [second]);
+    // The refusals wrote nothing: two blockers and one decision, and the resolved blocker
+    // still names the elements it affected.
+    assert_eq!(list(after, "records").len(), 3);
+    assert_eq!(
+        texts(at(row(after, "records", paint), &["elements"])),
+        [first, second]
+    );
 }

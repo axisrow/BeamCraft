@@ -118,12 +118,13 @@ fn run(args: &[OsString]) -> Result<Json, Step> {
             "--missing",
             "--source",
             "--reason",
+            "--elements",
             "--thread",
             "--previous",
             "--status",
             "--evidence",
         ],
-        "record-list" => &["--store", "--scope"],
+        "record-list" => &["--store", "--scope", "--elements"],
         _ => return Err(refuse("unknown command")),
     };
     // `--input` repeats, once per input of a derived requirement.
@@ -192,6 +193,15 @@ fn run(args: &[OsString]) -> Result<Json, Step> {
                                     t.blocked_scope.as_ref().map_or(Json::Null, Json::text),
                                 ),
                                 (
+                                    "blocked_elements",
+                                    Json::Array(
+                                        t.blocked_elements
+                                            .iter()
+                                            .map(|id| Json::text(id.to_string()))
+                                            .collect(),
+                                    ),
+                                ),
+                                (
                                     "history",
                                     Json::Array(
                                         t.history
@@ -205,6 +215,32 @@ fn run(args: &[OsString]) -> Result<Json, Step> {
                         .collect(),
                 ),
             );
+            // What is blocked; everything not named here can proceed.
+            fields.insert(
+                "blocking".into(),
+                Json::object([
+                    (
+                        "scopes",
+                        Json::Array(
+                            report
+                                .blocked_scopes()
+                                .into_iter()
+                                .map(|scope| Json::text(scope.to_owned()))
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "elements",
+                        Json::Array(
+                            report
+                                .blocked_elements()
+                                .into_iter()
+                                .map(|id| Json::text(id.to_string()))
+                                .collect(),
+                        ),
+                    ),
+                ]),
+            );
         }
         if let Some(scope) = options.get("--scope") {
             if scope.trim() != *scope || !beamcraft_model::command::label_is_valid(scope) {
@@ -214,6 +250,21 @@ fn run(args: &[OsString]) -> Result<Json, Step> {
             fields.insert(
                 "missing_input_blocked".into(),
                 Json::Bool(report.blocked(scope)),
+            );
+        }
+        if let Some(list) = options.get("--elements") {
+            let (blocked, proceedable): (Vec<ElementId>, Vec<ElementId>) = ids(list)?
+                .into_iter()
+                .partition(|id| report.blocks_element(id));
+            let names = |ids: &[ElementId]| {
+                Json::Array(ids.iter().map(|id| Json::text(id.to_string())).collect())
+            };
+            fields.insert(
+                "elements".into(),
+                Json::object([
+                    ("blocked", names(&blocked)),
+                    ("proceedable", names(&proceedable)),
+                ]),
             );
         }
         return Ok(Json::Object(fields));
@@ -251,9 +302,9 @@ fn run(args: &[OsString]) -> Result<Json, Step> {
     if !inputs.is_empty() && kind != "derived_requirement" {
         return Err(refuse("--input belongs to a derived requirement"));
     }
-    let note_options = ["--target", "--point", "--views-file", "--view"];
-    let missing_options = ["--scope", "--missing", "--source", "--reason"];
-    let status_options = ["--thread", "--previous", "--status", "--evidence"];
+    let note_options: &[&str] = &["--target", "--point", "--views-file", "--view"];
+    let missing_options: &[&str] = &["--scope", "--missing", "--source", "--reason", "--elements"];
+    let status_options: &[&str] = &["--thread", "--previous", "--status", "--evidence"];
     let specific = match kind {
         "review_note" => Some(note_options),
         "missing_input" => Some(missing_options),
@@ -290,12 +341,26 @@ fn run(args: &[OsString]) -> Result<Json, Step> {
             let point = point_of(required("--point")?).ok_or_else(|| invalid("expected X,Y,Z"))?;
             RecordPayload::Review(note(&store, new_id, identity("--target")?, point, view)?)
         }
-        "missing_input" => RecordPayload::Review(Review::MissingInput {
-            scope: required("--scope")?.into(),
-            missing: required("--missing")?.into(),
-            source: required("--source")?.into(),
-            reason: required("--reason")?.into(),
-        }),
+        "missing_input" => {
+            // A blocker names a stage, the elements it affects, or both; never neither.
+            let scope = given("--scope").unwrap_or_default().to_owned();
+            let elements = match given("--elements") {
+                Some(list) => ids(list)?,
+                None => Vec::new(),
+            };
+            if scope.is_empty() && elements.is_empty() {
+                return Err(refuse(
+                    "a missing input names a stage with --scope or elements with --elements",
+                ));
+            }
+            RecordPayload::Review(Review::MissingInput {
+                scope,
+                missing: required("--missing")?.into(),
+                source: required("--source")?.into(),
+                reason: required("--reason")?.into(),
+                elements,
+            })
+        }
         "review_status" => RecordPayload::Review(Review::Decision {
             thread: identity("--thread")?,
             previous: identity("--previous")?,
@@ -567,12 +632,24 @@ fn list_json(stored: &[Record]) -> Run<Json> {
                                 missing,
                                 source,
                                 reason,
-                            } => fields.extend([
-                                ("scope", Json::text(scope)),
-                                ("missing", Json::text(missing)),
-                                ("source", Json::text(source)),
-                                ("reason", Json::text(reason)),
-                            ]),
+                                elements,
+                            } => {
+                                fields.extend([
+                                    ("scope", Json::text(scope)),
+                                    ("missing", Json::text(missing)),
+                                    ("source", Json::text(source)),
+                                    ("reason", Json::text(reason)),
+                                ]);
+                                fields.push((
+                                    "elements",
+                                    Json::Array(
+                                        elements
+                                            .iter()
+                                            .map(|id| Json::text(id.to_string()))
+                                            .collect(),
+                                    ),
+                                ));
+                            }
                             Review::Decision {
                                 thread,
                                 previous,
@@ -720,6 +797,13 @@ fn point_of(text: &str) -> Option<[f64; 3]> {
         return None;
     };
     Some([x, y, z])
+}
+
+/// The comma-separated element identities of one option.
+fn ids(text: &str) -> Run<Vec<ElementId>> {
+    text.split(',')
+        .map(|text| ElementId::parse(text.trim()).map_err(id_error))
+        .collect()
 }
 
 fn change_json(subject: ElementId, op_id: OpId, change: &RecordChange) -> Run<Json> {
