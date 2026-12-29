@@ -217,6 +217,7 @@ cargo build --locked -p beamcraft-ui -p beamcraft-cli -p beamcraft-usd-worker
 bc="$PWD/target/debug/beamcraft"
 ui="$PWD/target/debug/beamcraft-ui"
 lab=$(mktemp -d)
+mkdir "$lab/joint"
 a=019a7bf0-0000-7000-8000-00000094700a
 b=019a7bf0-0000-7000-8000-00000094700b
 g=019a7bf0-0000-7000-8000-00000094700c
