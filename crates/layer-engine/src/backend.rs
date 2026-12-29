@@ -280,6 +280,7 @@ impl Memo {
         let mut added_sites = BTreeSet::new();
         let mut added_deep = BTreeSet::new();
         let mut removed_deep = BTreeSet::new();
+        let mut removed_sites = BTreeSet::new();
         for name in &added {
             control.check().ok()?;
             let data = parsed.get(*name)?;
@@ -307,12 +308,20 @@ impl Memo {
                 Some(new) => {
                     semantic_changes(old.0.as_ref(), new.as_ref(), &added_set, &removed_set)
                 }
-                None => old
-                    .0
-                    .spec_paths()
-                    .into_iter()
-                    .map(|path| path.to_string())
-                    .collect(),
+                None => {
+                    // A removed layer's inert-shared prim specs drop sites only; their
+                    // other specs change what their prims compose.
+                    let mut relevant = BTreeSet::new();
+                    for path in old.0.spec_paths() {
+                        if old.0.spec_type(&path) == Some(sdf::SpecType::Prim)
+                            && is_inert_shared(old.0.as_ref(), &path)
+                        {
+                            continue;
+                        }
+                        relevant.insert(path.to_string());
+                    }
+                    relevant
+                }
             };
             // A property or relationship-target spec authors on its prim.
             let prim_paths: Vec<String> = changes
@@ -322,21 +331,22 @@ impl Memo {
             changes.extend(prim_paths);
             per_layer.insert((*name).to_owned(), changes);
             if new.is_none() {
+                // A removed layer's inert-shared specs (child names and an `over`) drop a
+                // contributing site of the prim at their own path and change nothing else;
+                // only their non-inert specs reach the provenance check.
                 for path in old.0.spec_paths() {
-                    if old.0.spec_type(&path) == Some(sdf::SpecType::Prim)
-                        && !is_inert_shared(old.0.as_ref(), &path)
-                    {
+                    removed_sites.insert(path.to_string());
+                    if old.0.spec_type(&path) != Some(sdf::SpecType::Prim) {
+                        let text = path.to_string();
+                        removed_sites.insert(prim_of_spec(&text).to_owned());
+                    } else if !is_inert_shared(old.0.as_ref(), &path) {
                         removed_deep.insert(path.to_string());
                     }
                 }
             }
         }
         let mut sites = added_sites;
-        for name in &removed_set {
-            if let Some(changes) = per_layer.get(*name) {
-                sites.extend(changes.iter().cloned());
-            }
-        }
+        sites.extend(removed_sites);
         let mut deep = added_deep;
         deep.extend(removed_deep);
         for (name, changes) in &per_layer {
@@ -348,16 +358,6 @@ impl Memo {
         for (position, prim) in kept.candidate.prims.iter().enumerate() {
             index.insert(prim.path.clone(), position);
         }
-        eprintln!(
-            "S1DEBUG delta=Some changed={:?} added={:?} removed={:?} per_layer={:?} sites={:?} deep={:?} stored_prims={}",
-            changed.iter().map(|(n, _, _)| *n).collect::<Vec<_>>(),
-            added,
-            removed.iter().map(|(n, _, _)| *n).collect::<Vec<_>>(),
-            per_layer,
-            sites,
-            deep,
-            kept.candidate.prims.len(),
-        );
         Some(Delta {
             kept: Arc::clone(&kept.candidate),
             index,
@@ -1296,15 +1296,6 @@ fn clone_unaffected(
             .iter()
             .all(|source| assets.contains_key(&source.layer))
     {
-        eprintln!(
-            "S1DEBUG no-clone path={path} stored-match={} affected={} sources-known={}",
-            stored.path.as_str() == path,
-            delta.affected(path),
-            stored
-                .sources
-                .iter()
-                .all(|source| assets.contains_key(&source.layer)),
-        );
         return None;
     }
     let mut prim = stored.clone();
@@ -2144,7 +2135,8 @@ mod memo_tests {
     }
 
     /// One element layer: the ancestor chain as `over`s, the element with its mesh, and the
-    /// mesh references the element's own geometry definition.
+    /// mesh references the element's geometry definition (the copies share the distinct
+    /// bodies, as the store's arrays do).
     fn element(index: usize) -> String {
         format!(
             concat!(
@@ -2152,13 +2144,13 @@ mod memo_tests {
                 "over \"World\"\n{{\n    over \"Steel\"\n    {{\n        over \"Parts\"\n        {{\n",
                 "            over \"{part}\"\n            {{\n",
                 "                def Mesh \"Geometry\" (\n                    instanceable = true\n",
-                "                    references = @geometry.usda@</World/Definitions/Geometry/GEO_{index}>\n",
+                "                    references = @geometry.usda@</World/Definitions/Geometry/GEO_{definition}>\n",
                 "                )\n                {{\n                    custom token purpose = \"render\"\n",
                 "                    custom double bim:volumeMm3 = {volume}\n                }}\n",
                 "            }}\n        }}\n    }}\n}}\n"
             ),
             part = part(IDS[index]),
-            index = index,
+            definition = index % 3,
             volume = 7.0 + index as f64,
         )
     }
