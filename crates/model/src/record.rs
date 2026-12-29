@@ -4,7 +4,10 @@
 //! Q03 recorded inputs: joint intent and gap requirements as authored model data
 //! (contract sections 4 and 5 of `docs/contracts/q03-model-checks-draft-v0.1.md`).
 //!
-//! A record is an authored element of kind `record` with no engineering body, no material
+//! W02 adds review notes, missing inputs and decisions. They are separate from geometric
+//! checks and preserve their history as immutable records.
+//!
+//! A Q03 record is an authored element of kind `record` with no engineering body, no material
 //! and the identity placement. Its payload is either the declared joint intent — the scope
 //! of the joint and the connections the owner declares must join its parts — or the gap
 //! requirement of one declared weld connection: the permitted gap range with the tolerance
@@ -15,6 +18,7 @@
 //! create them. A record never blocks export or publication, and deleting it is an explicit
 //! `delete-element`.
 
+pub mod review;
 use crate::command::{CommandError, label_is_valid};
 use crate::digest::{ContentDigest, Sha256};
 use crate::error::ErrorCode;
@@ -310,6 +314,8 @@ pub struct DerivedRequirement {
 /// What one record stores.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RecordPayload {
+    /// A review thread or status event, never a geometric requirement.
+    Review(review::Review),
     /// The declared joint intent.
     JointIntent(JointIntent),
     /// The gap requirement of one declared weld connection.
@@ -626,6 +632,7 @@ impl Record {
             .with_rule("DV-BASE-003"));
         }
         match &self.payload {
+            RecordPayload::Review(r) => r.validate(),
             RecordPayload::JointIntent(intent) => admit_intent(intent),
             RecordPayload::GapRequirement(gap) => admit_gap(gap),
             RecordPayload::CornerCut(corner) => admit_corner_cut(corner),
@@ -635,7 +642,8 @@ impl Record {
 
     /// The stored token of the payload's kind, the `steel:record:type` value.
     pub const fn payload_token(&self) -> &'static str {
-        match self.payload {
+        match &self.payload {
+            RecordPayload::Review(r) => r.kind(),
             RecordPayload::JointIntent(_) => "joint_intent",
             RecordPayload::GapRequirement(_) => "gap_requirement",
             RecordPayload::CornerCut(_) => "corner_cut",
@@ -682,6 +690,14 @@ impl CreateRecord {
         bytes.extend_from_slice(&self.record.id.to_string().into_bytes());
         bytes.extend_from_slice(self.record.name.as_bytes());
         match &self.record.payload {
+            RecordPayload::Review(r) => {
+                bytes.push(0);
+                bytes.extend_from_slice(r.kind().as_bytes());
+                for field in r.fields() {
+                    bytes.extend_from_slice(&(field.len() as u64).to_le_bytes());
+                    bytes.extend_from_slice(field.as_bytes());
+                }
+            }
             RecordPayload::JointIntent(intent) => {
                 bytes.extend_from_slice(b"intent:");
                 for id in &intent.scope {

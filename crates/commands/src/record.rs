@@ -17,7 +17,9 @@ use crate::assembly::read_prims;
 use crate::plate::{check_footprint, prior_op_with, replay_summary};
 use crate::publication::{PublishRequest, changed_layers, publish_revision};
 use beamcraft_engine::footprint::Footprint;
+use beamcraft_engine::record::{Thread, body_pin, reviews};
 use beamcraft_host::revision::{CommitHook, CommitOutcome, RevisionError, RevisionStore};
+use beamcraft_json::{Json, Limits};
 use beamcraft_layer_engine::authored::{
     Change, Element, Prepare, Shape, schema_identity, validate_layers,
 };
@@ -26,6 +28,7 @@ use beamcraft_model::command::CommandError;
 use beamcraft_model::digest::ContentDigest;
 use beamcraft_model::error::ErrorCode;
 use beamcraft_model::id::ElementId;
+use beamcraft_model::record::review::Review;
 use beamcraft_model::record::{CreateRecord, DerivedMeasure, Record, RecordPayload};
 use session::Refusal;
 use session::pipeline::{
@@ -79,15 +82,139 @@ pub fn records_revision(
     )?)
 }
 
+/// Verified records and their current review states, derived from one revision.
+#[derive(Debug, Default)]
+pub struct ReviewReport {
+    /// All declarations and events.
+    pub records: Vec<Record>,
+    /// Current decisions by stable root id.
+    pub threads: BTreeMap<ElementId, Thread>,
+}
+
+impl ReviewReport {
+    /// Only missing inputs for this exact scope prevent proceeding.
+    pub fn blocked(&self, scope: &str) -> bool {
+        self.threads
+            .values()
+            .any(|t| t.blocked_scope.as_deref() == Some(scope))
+    }
+    /// Stage keys with an open missing input, each once, in order.
+    pub fn blocked_scopes(&self) -> Vec<&str> {
+        let mut scopes: Vec<&str> = self
+            .threads
+            .values()
+            .filter_map(|t| t.blocked_scope.as_deref())
+            .collect();
+        scopes.sort_unstable();
+        scopes.dedup();
+        scopes
+    }
+    /// Elements with an open missing input, each once.
+    pub fn blocked_elements(&self) -> BTreeSet<ElementId> {
+        self.threads
+            .values()
+            .flat_map(|t| t.blocked_elements.iter().copied())
+            .collect()
+    }
+    /// Only an open missing input that names this element prevents proceeding.
+    pub fn blocks_element(&self, element: &ElementId) -> bool {
+        self.threads
+            .values()
+            .any(|t| t.blocked_elements.contains(element))
+    }
+}
+
+/// Read the same review query for native and command-line clients.
+pub fn review_report(store: &RevisionStore) -> Result<ReviewReport, Refusal> {
+    let revision = match store.open() {
+        Ok(r) => r,
+        Err(RevisionError::NoRevision) => return Ok(ReviewReport::default()),
+        Err(e) => return Err(e.into()),
+    };
+    let records = records_revision(&revision)?;
+    let mut snapshot = None;
+    for r in &records {
+        if let RecordPayload::Review(Review::Note { camera, .. }) = &r.payload {
+            camera_json(camera)?;
+            if snapshot.is_none() {
+                snapshot = Some(crate::plate::inspect_revision(&revision)?.snapshot);
+            }
+        }
+    }
+    let threads = reviews(&records, snapshot.as_ref())?;
+    Ok(ReviewReport { records, threads })
+}
+
+/// Decode and verify the W01 snapshot independently of the original views file.
+pub fn camera_json(camera: &str) -> Result<Json, Refusal> {
+    let json = beamcraft_json::decode(camera.as_bytes(), &Limits::DEFAULT)
+        .map_err(|_| integrity("invalid review camera"))?;
+    beamcraft_host::views::view_from_json(&json)?.validate()?;
+    Ok(json)
+}
+
+/// Pin the selected camera, world point and body in the observed revision.
+/// Publication rechecks this pin against the actual transaction base.
+pub fn note(
+    store: &RevisionStore,
+    id: ElementId,
+    target: ElementId,
+    point: [f64; 3],
+    view: &beamcraft_engine::views::ModelView,
+) -> Result<Review, Refusal> {
+    view.validate()?;
+    let bytes = beamcraft_host::views::view_to_json(view)?
+        .encode(&Limits::DEFAULT)
+        .map_err(|_| integrity("cannot encode review camera"))?;
+    let camera =
+        String::from_utf8(bytes).map_err(|_| integrity("invalid review camera encoding"))?;
+    // A retry under the original operation id must fingerprint the original
+    // placement, even after the target moved. create_record still checks the
+    // entire request and refuses a different operation reusing the same id.
+    if let Some(Record {
+        payload: RecordPayload::Review(Review::Note { revision, mesh, .. }),
+        ..
+    }) = records(store)?.into_iter().find(|r| r.id == id)
+    {
+        return Ok(Review::Note {
+            target,
+            revision,
+            mesh,
+            point,
+            camera,
+        });
+    }
+    let inspection = crate::plate::inspect(store)?;
+    let revision = beamcraft_model::id::RevisionId::parse(&inspection.revision.revision_id)
+        .map_err(|_| integrity("invalid review revision"))?;
+    let mesh = body_pin(&inspection.snapshot, &target)
+        .ok_or_else(|| Refusal::new(ErrorCode::NotFound, "review target is missing"))?;
+    let review = Review::Note {
+        target,
+        revision,
+        mesh,
+        point,
+        camera,
+    };
+    review.validate()?;
+    Ok(review)
+}
+
 /// Whether a verified snapshot has this owned record identity (for `delete-element`).
 pub(crate) fn is_record(
     request: &OpenRequest,
     id: &ElementId,
     c: &Control,
 ) -> Result<bool, Refusal> {
-    Ok(read_records(&snapshot(request.clone(), c)?)?
-        .iter()
-        .any(|r| r.id == *id))
+    let records = read_records(&snapshot(request.clone(), c)?)?;
+    let found = records.iter().find(|r| r.id == *id);
+    if found.is_some_and(|r| matches!(r.payload, RecordPayload::Review(_))) {
+        return Err(Refusal::new(
+            ErrorCode::DependencyConflict,
+            "review history is immutable",
+        ));
+    }
+    Ok(found.is_some())
 }
 
 fn read_records(prims: &[Prim]) -> Result<Vec<Record>, Refusal> {
@@ -182,7 +309,28 @@ pub fn create_record(
         return Ok(replayed);
     }
     let c = control();
-    let (_, base) = load_base(store, &context.project, &context.workspace)?;
+    let (head, base) = load_base(store, &context.project, &context.workspace)?;
+    if let RecordPayload::Review(Review::Note {
+        target,
+        revision,
+        mesh,
+        camera,
+        ..
+    }) = &command.record.payload
+    {
+        camera_json(camera)?;
+        let current = head
+            .as_ref()
+            .ok_or_else(|| Refusal::new(ErrorCode::NotFound, "review requires a committed head"))?;
+        if summarize(current.info()).revision_id != revision.to_string()
+            || body_pin(&crate::plate::inspect_revision(current)?.snapshot, target) != Some(*mesh)
+        {
+            return Err(Refusal::new(
+                ErrorCode::DependencyConflict,
+                "review target or revision changed",
+            ));
+        }
+    }
     let before: BTreeMap<String, _> = base
         .assets
         .iter()
