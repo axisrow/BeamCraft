@@ -14,6 +14,12 @@
 # maintenance", step 1.
 set -euo pipefail
 
+# The fork-only stripe paths: one list, tools/fork-stripes.txt, shared with
+# tools/upstream-mirror.sh through the reader beside it.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=tools/fork-stripes.lib.sh
+. "$SCRIPT_DIR/fork-stripes.lib.sh"
+
 usage() {
     cat <<'EOF'
 Usage: bash tools/fork-sync.sh [sync] [--dry-run] [--yes]
@@ -25,7 +31,8 @@ Modes:
            tested tree into the merge commit message, push
            origin/master, then delete merged sync/* branches. No PR: master is
            the integration branch.
-           A conflict on a fork-only path keeps the entire fork version; any
+           A conflict on a fork-only path (the list:
+           tools/fork-stripes.txt) keeps the entire fork version; any
            other conflict stops the run with exit 2 for manual integration:
            auto-keeping the fork side would silently drop upstream work.
            A conflict in a generated file is settled by regenerating the
@@ -92,26 +99,11 @@ resolve_cargo() {
     command -v cargo >/dev/null 2>&1 || die "cargo not found in PATH or ~/.cargo/bin" $EXIT_ENV
 }
 
-# The fork-only paths are owned by tools/upstream-mirror.sh: this script reads
-# the list from there instead of keeping a second copy in sync.
+# The fork-only stripe paths live in tools/fork-stripes.txt; the shared reader
+# validates the list and this script reads it from HEAD, so a sync resolves
+# conflicts against the list its own tree carries.
 read_fork_only_list() {
-    git cat-file -e HEAD:tools/upstream-mirror.sh 2>/dev/null ||
-        die "tools/upstream-mirror.sh is missing from HEAD; no FORK_ONLY list to read" $EXIT_ENV
-    local list
-    list="$(git show HEAD:tools/upstream-mirror.sh | sed -n 's/^FORK_ONLY="\([^"]*\)"$/\1/p')"
-    if [ -z "$list" ]; then
-        die "tools/upstream-mirror.sh has no FORK_ONLY= line" $EXIT_ENV
-    fi
-    printf '%s\n' "$list"
-}
-
-is_fork_only() {
-    local known
-    # shellcheck disable=SC2086  # the FORK_ONLY list is space-separated paths
-    for known in $FORK_ONLY; do
-        [ "$1" = "$known" ] && return 0
-    done
-    return 1
+    fork_stripes_use HEAD || exit $EXIT_ENV
 }
 
 # Best-effort conflict prediction; prints the conflicting paths, one per line.
@@ -188,7 +180,7 @@ resolve_conflicts() {
     listing="$(git diff --name-only --diff-filter=U)"
     while IFS= read -r path; do
         [ -n "$path" ] || continue
-        if is_fork_only "$path"; then
+        if path_is_stripe "$path"; then
             keep_fork_version "$path" || failed="$failed$path"$'\n'
         else
             hand="$hand$path"$'\n'
@@ -240,7 +232,7 @@ merge_message() {
 do_sync() {
     local dry_run=$1
     need_master_worktree
-    FORK_ONLY="$(read_fork_only_list)"
+    read_fork_only_list
 
     echo "fork-sync: fetching upstream and origin"
     git fetch upstream master
@@ -342,7 +334,7 @@ report_unmirrored() {
         [ -n "$sha" ] || continue
         mirrorable=false
         while read -r path; do
-            if ! is_fork_only "$path"; then
+            if ! path_is_stripe "$path"; then
                 mirrorable=true
                 break
             fi

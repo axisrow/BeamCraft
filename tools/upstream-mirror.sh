@@ -9,19 +9,35 @@
 # See CONTRIBUTING.md, "Mirror to upstream".
 set -euo pipefail
 
+# The fork-only stripe paths: one list, tools/fork-stripes.txt, shared with
+# tools/fork-sync.sh through the reader beside it. The mirror reads it from
+# origin/master, never from the working tree: the replay checks out
+# upstream/master, which carries no stripe path at all.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=tools/fork-stripes.lib.sh
+. "$SCRIPT_DIR/fork-stripes.lib.sh"
+
 usage() {
     cat <<'EOF'
 Usage: bash tools/upstream-mirror.sh mirror <pr-number> [--dry-run]
+       bash tools/upstream-mirror.sh delta
        bash tools/upstream-mirror.sh status
 
 Modes:
   mirror    replay the merged fork PR's commits on upstream/master, push the
             replay branch and open a mirror PR in Apibim-com/BeamCraft.
+            Fork-only paths (the list tools/fork-stripes.txt) never cross:
+            commits made only of them are skipped, and the stripe paths of a
+            mixed commit are stripped from the replay.
+  delta     read-only: the batch candidate — git diff --name-status
+            upstream/master origin/master minus the stripe paths — and then
+            the stripe paths it excluded. Reads the refs as they are; run
+            git fetch on both remotes first for the current state.
   status    read-only: recent merged fork PRs and the upstream-sync branches.
 
 Options:
   --dry-run  print the delta and its classification; touch no branch and open
-             nothing.
+             nothing (mirror mode only).
 
 Exit codes: 0 ok or a clean skip, 1 environment, 2 conflict or unexpected PR
 shape, 3 publication failure.
@@ -40,20 +56,9 @@ EXIT_PUBLISH=3
 UPSTREAM_REPO="Apibim-com/BeamCraft"
 FORK_REPO="axisrow/BeamCraft"
 
-# Paths the fork keeps to itself: upstream has its own decision for each, and
-# a conflict touching only these resolves to the upstream side (checkout --ours).
-FORK_ONLY="tools/fork-sync.sh tools/test-fork-sync.sh tools/upstream-mirror.sh .github/workflows/fork-sync.yml .github/workflows/fork-sync-test.yml .github/workflows/upstream-mirror.yml .github/workflows/no-python.yml"
-
 die() {
     echo "upstream-mirror: $1" >&2
     exit "${2:-$EXIT_ENV}"
-}
-
-is_fork_only() {
-    for known in $FORK_ONLY; do
-        [ "$1" = "$known" ] && return 0
-    done
-    return 1
 }
 
 need_repo() {
@@ -92,7 +97,7 @@ resolve_or_stop() {
     local commit=$1 conflicted path fork_only=true
     conflicted="$(git diff --name-only --diff-filter=U)"
     for path in $conflicted; do
-        if ! is_fork_only "$path"; then
+        if ! path_is_stripe "$path"; then
             fork_only=false
             break
         fi
@@ -112,6 +117,52 @@ resolve_or_stop() {
     git -c core.editor=true cherry-pick --continue >/dev/null
 }
 
+# Every path of the commit is a stripe path: the commit has no upstream form.
+commit_is_all_stripes() {
+    local path
+    while read -r path; do
+        [ -n "$path" ] || continue
+        if ! path_is_stripe "$path"; then
+            return 1
+        fi
+    done < <(git diff-tree --no-commit-id --name-only -r --root "$1")
+    return 0
+}
+
+# Strip the stripe paths a replayed mixed commit carried: each returns to
+# upstream's state, or disappears when upstream never had the path. The pick
+# is amended with the result and dropped when nothing of it survives.
+strip_stripe_paths() {
+    local commit=$1 path staged=""
+    while read -r path; do
+        [ -n "$path" ] || continue
+        path_is_stripe "$path" || continue
+        if git cat-file -e "upstream/master:$path" 2>/dev/null; then
+            git checkout upstream/master -- "$path" || {
+                echo "upstream-mirror: could not restore the upstream state of $path" >&2
+                exit $EXIT_CONFLICT
+            }
+        elif git cat-file -e "HEAD:$path" 2>/dev/null; then
+            git rm -f --quiet -- "$path" || {
+                echo "upstream-mirror: could not remove the stripe path $path from the replay" >&2
+                exit $EXIT_CONFLICT
+            }
+        else
+            continue # absent from both sides: nothing to strip
+        fi
+        staged="$staged$path"$'\n'
+    done < <(git diff-tree --no-commit-id --name-only -r "$commit")
+    [ -n "$staged" ] || return 0
+    git commit --amend --no-edit --quiet || {
+        echo "upstream-mirror: could not amend the replay of $(git log -1 --format=%s "$commit")" >&2
+        exit $EXIT_CONFLICT
+    }
+    if git diff --quiet "HEAD^" HEAD; then
+        git reset --quiet --hard "HEAD^"
+        echo "upstream-mirror: replay carried only stripe changes, dropped: $(git log -1 --format=%s "$commit")"
+    fi
+}
+
 do_mirror() {
     local number=$1 dry_run=$2
     need_repo
@@ -128,6 +179,7 @@ do_mirror() {
     echo "upstream-mirror: fetching origin and upstream"
     git fetch origin master >/dev/null 2>&1
     git fetch upstream master >/dev/null 2>&1
+    fork_stripes_use origin/master || exit $EXIT_ENV
 
     if already_mirrored "$number"; then
         echo "upstream-mirror: a mirror PR for #$number already exists upstream, skipping"
@@ -149,7 +201,7 @@ do_mirror() {
     local files fork_only_delta=true file
     files="$(git diff --name-only "$merge_oid^1" "$merge_oid")"
     for file in $files; do
-        if ! is_fork_only "$file"; then
+        if ! path_is_stripe "$file"; then
             fork_only_delta=false
             break
         fi
@@ -174,6 +226,10 @@ do_mirror() {
 
     local commit
     for commit in $commits; do
+        if commit_is_all_stripes "$commit"; then
+            echo "upstream-mirror: fork-only commit skipped: $(git log -1 --format=%s "$commit")"
+            continue
+        fi
         if ! git cherry-pick "$commit" >/dev/null 2>&1; then
             if [ -n "$(git diff --name-only --diff-filter=U)" ]; then
                 resolve_or_stop "$commit"
@@ -181,6 +237,8 @@ do_mirror() {
                 echo "upstream-mirror: already in upstream, dropped: $(git log -1 --format=%s "$commit")"
                 git cherry-pick --skip >/dev/null 2>&1
             fi
+        else
+            strip_stripe_paths "$commit"
         fi
     done
 
@@ -237,6 +295,40 @@ do_mirror() {
     echo "upstream-mirror: mirror PR for #$number opened as $branch"
 }
 
+do_delta() {
+    git rev-parse --verify --quiet upstream/master >/dev/null ||
+        die "no upstream/master ref; git fetch upstream master first" $EXIT_ENV
+    git rev-parse --verify --quiet origin/master >/dev/null ||
+        die "no origin/master ref; git fetch origin master first" $EXIT_ENV
+    fork_stripes_use origin/master || exit $EXIT_ENV
+
+    local line status paths path all content="" stripes="" n_content=0 n_stripes=0
+    while read -r line; do
+        [ -n "$line" ] || continue
+        status="${line%%$'\t'*}"
+        paths="${line#*$'\t'}"
+        all=true
+        while read -r path; do
+            [ -n "$path" ] || continue
+            if ! path_is_stripe "$path"; then
+                all=false
+                break
+            fi
+        done < <(printf '%s\n' "$paths" | tr '\t' '\n')
+        if [ "$all" = true ]; then
+            stripes="$stripes$line"$'\n'
+            n_stripes=$((n_stripes + 1))
+        else
+            content="$content$line"$'\n'
+            n_content=$((n_content + 1))
+        fi
+    done < <(git diff --name-status -r upstream/master origin/master)
+    echo "upstream-mirror: batch candidate, upstream/master..origin/master minus the stripes: $n_content path(s)"
+    printf '%s' "$content"
+    echo "upstream-mirror: excluded stripe paths (tools/fork-stripes.txt): $n_stripes"
+    printf '%s' "$stripes"
+}
+
 do_status() {
     need_repo
     echo "recently merged fork PRs:"
@@ -251,7 +343,7 @@ number=""
 dry_run=false
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        mirror | status)
+        mirror | delta | status)
             mode="$1"
             ;;
         --dry-run)
@@ -271,6 +363,12 @@ while [ "$#" -gt 0 ]; do
     esac
     shift
 done
+
+if [ "$mode" = "delta" ]; then
+    [ -z "$number" ] && [ "$dry_run" = false ] || die "delta takes no PR number and no flags" $EXIT_ENV
+    do_delta
+    exit $EXIT_OK
+fi
 
 if [ "$mode" = "status" ]; then
     [ -z "$number" ] && [ "$dry_run" = false ] || die "status takes no PR number and no flags" $EXIT_ENV
