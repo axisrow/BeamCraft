@@ -148,7 +148,7 @@ pub struct ImportOutcome {
     pub bytes: u64,
     /// The declared `FILE_SCHEMA` token.
     pub schema: Option<String>,
-    /// Beam and column products the reader saw, whatever became of them.
+    /// Beams, columns and plates seen, including products skipped with a loss.
     pub products: u64,
     /// Members authored (or re-derived, on a replay).
     pub imported: usize,
@@ -156,7 +156,7 @@ pub struct ImportOutcome {
     pub beams: usize,
     /// How many of them are columns.
     pub columns: usize,
-    /// Member products skipped with a loss.
+    /// Products skipped with a loss. Omitted features do not add to this count.
     pub skipped: usize,
     /// New profile definitions this import publishes (or published, on a replay).
     pub profiles_published: usize,
@@ -255,7 +255,7 @@ pub fn import_ifc(
     request: &ImportRequest,
     hook: &mut dyn CommitHook,
 ) -> Result<ImportOutcome, Refusal> {
-    let members = beamcraft_ifc::members::read(bytes).map_err(|error| match error {
+    let members = beamcraft_ifc::members::read_for_import(bytes).map_err(|error| match error {
         beamcraft_ifc::read::ReadError::NotAStepFile(_) => refusal(
             ErrorCode::InvalidArgument,
             "the source file is not an IFC STEP file",
@@ -996,7 +996,7 @@ fn outcome(
         imported: derived.planned.len(),
         beams: derived.beams,
         columns: derived.columns,
-        // Every beam or column product the reader saw either imported or was skipped:
+        // Every beam, column or plate seen either imported or was skipped:
         // the reader's own refusals and the mapping's skips both land here, and their
         // loss entries say which.
         skipped: members
