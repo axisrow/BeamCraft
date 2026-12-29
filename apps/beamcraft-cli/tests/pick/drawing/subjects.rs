@@ -181,10 +181,15 @@ fn svg_of(out: &std::path::Path) -> String {
     fs::read_to_string(out).unwrap()
 }
 
-/// Whether the export draws both plates: the plain plate's top edge (world z 310) and the
-/// holed end plate's (world z -188), paper millimetres at 1:100.
+/// Whether the export draws both plates beside the beam, by whole path segments of the
+/// first real export: the plain plate's top edge (world x 100..1100 at z 310), the holed
+/// end plate's lower edge (world x 0..180 at z -200) and one edge of its hole (world x 40
+/// to 140). Paper millimetres at 1:100; the sheet's y is minus world z, so z -200 is y 2.
 fn draws_both_plates(svg: &str) -> bool {
-    svg.contains("label_mm=3000") && svg.contains("3.1000") && svg.contains("-1.8800")
+    svg.contains("label_mm=3000")
+        && svg.contains("M 1.0000 -3.1000 L 11.0000 -3.1000")
+        && svg.contains("M 0.0000 1.8800 L 1.8000 1.8800")
+        && svg.contains("M 0.4000 2.0000 L 1.4000 2.0000")
 }
 
 #[test]

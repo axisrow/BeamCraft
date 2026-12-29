@@ -14,9 +14,10 @@ pub(super) const PREVIEW: &str = concat!(
 pub(super) const DOCUMENTS: &str = concat!(
     "Drawing documents (D03): create-drawing --store MODEL_ROOT --document-dir NEW_DIR (with ",
     "drawing/view/dimension/member/anchor IDs, op/revision/actor IDs, [--name TEXT] ",
-    "[--view-title TEXT] and either repeatable [--subject MEMBER_UUID] assembly subjects, up ",
-    "to sixteen, pairwise distinct and distinct from the member, drawn by every view beside it ",
-    "(D04; a malformed identity is INVALID_ID, existence and membership resolve at publish), ",
+    "[--view-title TEXT] and either repeatable [--subject ELEMENT_UUID] assembly subjects, ",
+    "up to sixteen, pairwise distinct and distinct from the member, drawn by every view ",
+    "beside it (D04; a malformed identity is INVALID_ID; existence and kind resolve at ",
+    "publish: a member or a plate draws, any other kind is unsupported_body), ",
     "or [--views-file FILE --view SELECTOR] as the subject source: the named model view ",
     "admits what its filter shows - kinds it hides are out, the first override whose filter ",
     "matches an element decides whether it is drawn, an element no override matches stays ",

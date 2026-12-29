@@ -154,14 +154,13 @@ changing the member. `inspect-drawing` reports `subjects`; the marks read opens 
 retained source archive, no live store on the command line. Typed refusals: unknown
 subject UUID → `INVALID_ID` at CLI parse; absent subject → `missing_owner` named with
 its element; subject that is neither a member nor a plate → `unsupported_body`; unresolved
-members on a drawn
-export → `InvalidArgument`; `--subject` repeated or equal to the member → admission
-refusal.
+bodies on a drawn export → `InvalidArgument`; `--subject` repeated or equal to the member →
+admission refusal.
 
 ## Boundary
 
 Deferred with the owner's ack, tracked in issue #825: section callout trace on a
 parent view (sections have no parent in the contract; the trace across several
 members' outlines with arrows is its own contract addition and the natural next
-D-task per the КМД sample), plates/bolts/welds as subjects, an assembly-reference
+D-task per the КМД sample), bolts/welds as subjects, an assembly-reference
 subject over A01 membership, auto-fit scale (never).
