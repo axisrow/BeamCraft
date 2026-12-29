@@ -315,7 +315,7 @@ impl Memo {
                     let root = sdf::Path::abs_root();
                     let mut relevant = BTreeSet::new();
                     for path in old.0.spec_paths() {
-                        if *path == root
+                        if path == root
                             || (old.0.spec_type(&path) == Some(sdf::SpecType::Prim)
                                 && is_inert_shared(old.0.as_ref(), &path))
                         {
