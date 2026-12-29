@@ -1,7 +1,7 @@
 # Q03: model checks contract draft (`check-model`), version 0.1.0
 
-Status: **draft.** This document is the slice 1 contract of [fork issue axisrow/BeamCraft#634](https://github.com/axisrow/BeamCraft/issues/634)
-(delivery task [fork issue axisrow/BeamCraft#661](https://github.com/axisrow/BeamCraft/issues/661)): it defines what the
+Status: **draft.** This document is the slice 1 contract of [#634](https://github.com/axisrow/BeamCraft/issues/634)
+(delivery task [#661](https://github.com/axisrow/BeamCraft/issues/661)): it defines what the
 `check-model` harness checks, against what basis, with what tolerances and report semantics.
 Slices 2–5 and the follow-ups of epic #634 (#721–#728, #741) implement it; every change of
 behaviour changes the code and this document together, and the "Validated" and "Amended"
@@ -81,8 +81,8 @@ automatic fixing or automatically changing cut geometry when related dimensions 
 
 ## 3. Normative research: the column-base joint
 
-The sample joint (from [fork issue axisrow/BeamCraft#559](https://github.com/axisrow/BeamCraft/issues/559), corrected by
-[fork issue axisrow/BeamCraft#634](https://github.com/axisrow/BeamCraft/issues/634)): a base plate on a foundation, a column
+The sample joint (from [#559](https://github.com/axisrow/BeamCraft/issues/559), corrected by
+[#634](https://github.com/axisrow/BeamCraft/issues/634)): a base plate on a foundation, a column
 standing on it, and vertical stiffener ribs between the column flanges. Each rib's **lower inner
 corner** — where the rib meets both the column flange and the base plate — carries a corner cut
 (clearance notch). The owner requested a **10 mm** cut for this example; that dimension is a user
@@ -809,7 +809,7 @@ dimensions `required_mm` and `tolerance_mm`. It requires the six parts in the sa
 and a clearance cut at both inner rib corners adjoining the base plate and the column. This
 template represents the #559 model with the footing and pedestal authored as columns. Its
 dimensions are supplied by the approved task. Extra requirements can specify the plate
-thickness or a recorded column trim. [fork issue axisrow/BeamCraft#559](https://github.com/axisrow/BeamCraft/issues/559)
+thickness or a recorded column trim. [#559](https://github.com/axisrow/BeamCraft/issues/559)
 
 For each approved corner, a missing record produces `TASK_CORNER_RECORD_MISSING`. A different
 size, tolerance, purpose or bound produces `TASK_CORNER_RECORD_MISMATCH`. BeamCraft measures
@@ -881,7 +881,7 @@ publication and diagnostic exports retain their check and exit behaviour.
 
 ## 15. The dimension calculator (fork issue 858)
 
-Added 2026-12-18 by slice 1 of [fork issue axisrow/BeamCraft#858](https://github.com/axisrow/BeamCraft/issues/858). Rule 1 of
+Added 2026-12-18 by slice 1 of [#858](https://github.com/axisrow/BeamCraft/issues/858). Rule 1 of
 section 1 keeps its meaning — the product invents nothing — and gains a second source beside the
 recorded requirement: **a derivation by a pinned rule from stated inputs**. `calc` is read-only:
 it changes no model and records nothing. The derived requirement as a `record-create` kind and
@@ -938,7 +938,7 @@ note 3), not by the steel grade.
 
 ### 15.5 Recorded derived requirements
 
-Added 2026-12-19 by the next slice of [fork issue axisrow/BeamCraft#858](https://github.com/axisrow/BeamCraft/issues/858),
+Added 2026-12-19 by the next slice of [#858](https://github.com/axisrow/BeamCraft/issues/858),
 and extended the same day to points by its following slice. A value that a source does not show
 becomes a requirement once the model must meet it. A value is a size — a length of a rule — or a
 point:
@@ -1056,7 +1056,7 @@ line meets no surface of the body, or the classification cannot prove the crossi
 
 ### 15.6 The audit of the recorded calculations
 
-Added 2026-12-25 by the next slice of [fork issue axisrow/BeamCraft#858](https://github.com/axisrow/BeamCraft/issues/858).
+Added 2026-12-25 by the next slice of [#858](https://github.com/axisrow/BeamCraft/issues/858).
 The calculator verifies a recorded value when the record is created (section 15.5) and, until
 this section, never again: a stored value that was no longer what its rule derives was judged as
 it lay. `check-calculations` closes that. It is a read command with the options of `check-model`

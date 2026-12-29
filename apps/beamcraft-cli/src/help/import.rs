@@ -4,7 +4,7 @@
 //! Help owned by the import command family.
 
 pub(super) const HELP: &str = concat!(
-    "Bulk import (axisrow/BeamCraft#854, slice 3): ",
+    "Bulk import (issue 854, slice 3): ",
     "import-elements --file FILE --store ROOT (authors one JSON document as ONE revision of the ",
     "store, whatever the number of its entries: the bulk path of the batch authoring, where a ",
     "session batch drafts one command at a time and every drafted command re-opens the draft; ",
