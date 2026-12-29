@@ -127,10 +127,14 @@ fn on_parser_stack<T: Send>(
 /// open, and only the last composition is kept.
 static MEMO: Memo = Memo::new();
 
-/// The last composition of a group of opens, and how many were built rather than reused.
+/// The last composition of a group of opens, and how many were built rather than reused, and
+/// how many prims a delta open served from the kept composition. The delta counter stays zero
+/// until slice S1 (issue 851) lands the delta path; the regression test reads it red first.
 pub(crate) struct Memo {
     last: Mutex<Option<(ContentDigest, Arc<Candidate>)>>,
     built: AtomicUsize,
+    #[allow(dead_code)] // read through the test seam; incremented by the delta open (S1)
+    reused_prims: AtomicUsize,
 }
 
 impl Memo {
@@ -138,6 +142,7 @@ impl Memo {
         Self {
             last: Mutex::new(None),
             built: AtomicUsize::new(0),
+            reused_prims: AtomicUsize::new(0),
         }
     }
 
@@ -1347,6 +1352,8 @@ mod memo_tests {
     const B: &str = "#usda 1.0\n(metersPerUnit=0.001\nupAxis=\"Z\")\ndef Xform \"B\" {}\n";
     const ROOT: &str =
         "#usda 1.0\n(\n    metersPerUnit=0.001\n    upAxis=\"Z\"\n    subLayers=[@a.usda@]\n)\n";
+    const ROOT_AB: &str =
+        "#usda 1.0\n(\n    metersPerUnit=0.001\n    upAxis=\"Z\"\n    subLayers=[@a.usda@, @b.usda@]\n)\n";
 
     fn control() -> Control {
         Control {
@@ -1401,6 +1408,27 @@ mod memo_tests {
         assert_eq!(built(&memo), 1);
         assert_eq!(again.prims, first.prims);
         assert_eq!(again.identity, first.identity);
+    }
+
+    /// The delta regression: an open past the head composes the new layer and serves the prims
+    /// of the unchanged one from the kept composition. The counter stays zero until the delta
+    /// path lands, so this runs red first (issue 851, slice S1).
+    #[test]
+    fn a_delta_open_counts_the_prims_it_reuses() {
+        let memo = Memo::new();
+        let head = stage(vec![asset("root.usda", ROOT), asset("a.usda", A)], "a");
+        open_into(head, &control(), &memo).unwrap();
+        let candidate = stage(
+            vec![
+                asset("root.usda", ROOT_AB),
+                asset("a.usda", A),
+                asset("b.usda", B),
+            ],
+            "b",
+        );
+        let opened = open_into(candidate, &control(), &memo).unwrap();
+        assert_eq!(opened.prims.len(), 2);
+        assert!(memo.reused_prims.load(Ordering::Relaxed) > 0);
     }
 
     #[test]
