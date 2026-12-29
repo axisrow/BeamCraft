@@ -476,6 +476,84 @@ fn a_move_from_the_tool_equals_the_move_by_hand() {
 }
 
 #[test]
+fn a_turned_and_a_mirrored_selection_match_the_cli() {
+    use beamcraft_commands::transform::SelectionTransform;
+    use beamcraft_commands::worker::{CopySelection, TransformParts, transform_parts_at};
+    use beamcraft_host::control::Control;
+    use beamcraft_model::id::ElementId;
+    use steel::model::command::{ElementMirror, ElementRotate};
+
+    let Some(cli) = cli() else { return };
+    let stores = Stores::new();
+    let (ui, hand) = (stores.ui(), stores.hand());
+    two_plates(&cli, &ui);
+    two_plates(&cli, &hand);
+    let worker = support::worker_for(&cli);
+    let control = Control::new(None, Cancellation::default()).unwrap();
+    let ids = [A, B].map(|id| ElementId::parse(id).unwrap()).to_vec();
+    let both = format!("{A},{B}");
+    let turn = SelectionTransform::Rotate(ElementRotate {
+        pivot_mm: [1000.0, 0.0, 0.0],
+        axis: [0.0, 0.0, 1.0],
+        angle_rad: 0.5,
+    });
+    let turned = [
+        "--rotate-about",
+        "1000,0,0",
+        "--rotate-axis",
+        "0,0,1",
+        "--rotate-angle",
+        "0.5",
+    ];
+    let mirror = SelectionTransform::Mirror(ElementMirror {
+        point_mm: [0.0, -2000.0, 0.0],
+        normal: [0.0, 1.0, 0.0],
+    });
+    let mirrored = ["--mirror-point", "0,-2000,0", "--mirror-normal", "0,1,0"];
+    // The copies have identities of their own: the places and bodies are compared.
+    let places = |store: &Path| {
+        let mut all: Vec<_> = state(&cli, store)
+            .into_iter()
+            .map(|(_, place, mesh, bounds)| (place, mesh, bounds))
+            .collect();
+        all.sort();
+        all
+    };
+    for (transform, options) in [(turn, turned.as_slice()), (mirror, mirrored.as_slice())] {
+        let before = places(&ui);
+        let change = transform_parts_at(
+            &worker,
+            TransformParts {
+                store: ui.clone(),
+                actor: None,
+                ids: ids.clone(),
+                transform,
+            },
+            &control,
+        )
+        .unwrap();
+        assert_eq!(change.revision.id, head(&cli, &ui));
+        let by_id = [&["--store", s(&hand), "--id", &both], options].concat();
+        ok(&cli, &[&["transform-elements"], by_id.as_slice()].concat());
+        assert_ne!(places(&ui), before);
+        assert_eq!(places(&ui), places(&hand));
+        command::commit_copy_selection(
+            &worker,
+            CopySelection {
+                store: ui.clone(),
+                actor: None,
+                sources: ids.clone(),
+                transform,
+            },
+        )
+        .unwrap();
+        ok(&cli, &[&["copy-element"], by_id.as_slice()].concat());
+        assert_eq!(places(&ui), places(&hand));
+    }
+    assert_eq!(places(&ui).len(), 6);
+}
+
+#[test]
 fn a_copy_and_a_delete_from_the_tool_equal_the_same_by_hand() {
     let Some(cli) = cli() else { return };
     let stores = Stores::new();
@@ -692,10 +770,10 @@ fn arrays_match_the_cli_and_refuse_oversized_counts_with_only_the_worker_install
     };
     let linear = ArrayStep::Linear {
         direction: [0.0, 1.0, 0.0],
-        spacing_mm: 750.0,
+        distances_mm: vec![750.0; 2],
     };
     assert_eq!(
-        array_parts_at(&worker, create(linear, 2), &control).unwrap(),
+        array_parts_at(&worker, create(linear.clone(), 2), &control).unwrap(),
         2
     );
     ok(
@@ -706,12 +784,10 @@ fn arrays_match_the_cli_and_refuse_oversized_counts_with_only_the_worker_install
             s(&hand),
             "--id",
             B,
-            "--count",
-            "2",
             "--direction",
             "0,1,0",
-            "--spacing",
-            "750",
+            "--distances",
+            "2*750",
         ],
     );
     let polar = ArrayStep::Polar {
@@ -752,7 +828,7 @@ fn arrays_match_the_cli_and_refuse_oversized_counts_with_only_the_worker_install
     assert_eq!(placements(&native), placements(&hand));
 
     let revision = head(&cli, &native);
-    let large = usize::MAX.to_string();
+    let large = format!("{}*750", usize::MAX);
     let (exit, refused) = by_hand(
         &cli,
         &[
@@ -761,12 +837,10 @@ fn arrays_match_the_cli_and_refuse_oversized_counts_with_only_the_worker_install
             s(&native),
             "--id",
             B,
-            "--count",
-            &large,
             "--direction",
             "0,1,0",
-            "--spacing",
-            "750",
+            "--distances",
+            &large,
         ],
     );
     let error = array_parts_at(&worker, create(linear, usize::MAX), &control).unwrap_err();
@@ -838,14 +912,14 @@ fn a_lost_reply_after_a_committed_array_resolves_by_operation_identity() {
     let source = ElementId::parse(B).unwrap();
     let step = ArrayStep::Linear {
         direction: [0.0, 1.0, 0.0],
-        spacing_mm: 750.0,
+        distances_mm: vec![750.0; 2],
     };
     let request = |op: Option<&str>| ArrayParts {
         store: native.clone(),
         actor: None,
         source,
         name: None,
-        step,
+        step: step.clone(),
         count: 2,
         op: op.map(str::to_owned),
     };

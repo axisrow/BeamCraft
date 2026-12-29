@@ -920,8 +920,9 @@ const RECIPES: &[Recipe] = &[
     // Delete, copies and arrays.
     r("delete-element", "delete-element --id {rib_b}", Bound),
     r("copy-element", "copy-element --id {spare} --offset 2000,0,0", Bound),
+    r("transform-elements", "transform-elements --id {spare} --rotate-about 0,0,0 --rotate-axis 0,0,1 --rotate-angle 0.5", Bound),
     r("copy-instance", "copy-instance --id {spare} --offset 2000,0,0", Bound),
-    r("array-linear", "array-linear --id {spare} --count 3 --direction 0,1,0 --spacing 1000", Bound),
+    r("array-linear", "array-linear --id {spare} --direction 0,1,0 --distances 3*1000", Bound),
     r("array-polar", "array-polar --id {spare} --count 3 --point 0,0,10000 --axis 0,0,1 --angle 1.5707963267948966", Bound),
     // Workspaces: a workspace is a store of its own, bound to the published one. A fork
     // with one drafted edit is the state the workspace commands need.
@@ -961,6 +962,8 @@ const RECIPES: &[Recipe] = &[
     r("attach-to-assembly", "attach-to-assembly --id {spare} --assembly-id {assembly}", Bound),
     r("detach-from-assembly", "detach-from-assembly --id {pedestal}", Bound),
     r("set-main-part", "set-main-part --id {base} --assembly-id {assembly}", Bound),
+    r("rename-assembly", "rename-assembly --id {assembly} --name Portal", Bound),
+    r("set-assembly-series", "set-assembly-series --id {assembly} --series FR:1", Bound),
     r("explode-assembly", "explode-assembly --id {assembly}", Bound),
     r("create-weld", "create-weld --name W1 --main {base} --secondary {column} --size 6 --location workshop --side both --new-id 019a7bf0-0000-7000-8000-00000000030a", Bound),
     r("update-weld", "create-weld --name W1 --main {base} --secondary {column} --size 6 --location workshop --side both --new-id 019a7bf0-0000-7000-8000-00000000030a ;; \
@@ -1500,6 +1503,8 @@ const BREACHES: &[Breach] = &[
         &["CORNER_NOT_CUT:105:fail", "CORNER_NOT_CUT:106:fail"]),
     b("update-element", WrongTarget, "update-element --id {rib_a} --corners 0=chamfer:10",
         &["CORNER_NOT_CUT:105:fail"]),
+    b("transform-elements", WrongValue, "transform-elements --id {rib_a} --move-from 0,0,0 --move-to 0,0,900",
+        &["CORNER_NOT_CUT:105:unknown"]),
     b("cut-by-plane", WrongValue, "cut-by-plane --id {column} --operation-id 019a7bf0-0000-7000-8000-00000000070f --point 0,0,700 --normal 0,0,1 --keep positive",
         &["TASK_MODEL_MISMATCH:104.steel:cut:operationId", "CORNER_NOT_CUT:105:unknown"]),
     b("update-cut", WrongValue, "update-cut --id {column} --operation-id {column_trim} --point 0,0,1800 --normal 0,0,1 --keep positive",
@@ -1618,6 +1623,8 @@ const NO_CASE: &[(&str, &str)] = &[
     ("correct-reference-units", "a reference model, which is not a part of the task"),
     ("create-assembly", "an assembly beside the one the task names"),
     ("attach-to-assembly", "a member of an assembly; the memberships the task requires stay"),
+    ("set-assembly-series", "the numbering series of an assembly; the task requires no mark"),
+    ("rename-assembly", "the label of an assembly; the task finds it by its identity"),
     ("set-main-part", "the main part of an assembly; the task names no main part"),
     ("update-weld", "a weld that is there already; the task names no weld"),
     ("create-bolt-group", "a bolt group over the spare plates; nothing required depends on bolts"),

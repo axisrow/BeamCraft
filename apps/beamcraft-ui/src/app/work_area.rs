@@ -336,10 +336,11 @@ impl App {
         self.drop_grid_edit();
         self.pending_selection_clicks.clear();
         self.reset_part_properties();
+        // The status bar always shows the selection; a note would say it twice.
+        self.edit_note = None;
         match many.last().cloned() {
             Some(last) => {
                 self.editor.select_id(last);
-                self.edit_note = Some(Ok(format!("{} selected.", many.len())));
                 // The primary element's details load as a click's do, so the panel shows its
                 // properties instead of "details unavailable" and the view's form.
                 self.refresh_selection();
@@ -1862,6 +1863,38 @@ impl App {
                 &draft,
             );
         }
+        // An end chamfer shows its cut face before the click.
+        if self.detail_active(super::fit_panel::Detail::ChamferEnd)
+            && !self.fit.busy()
+            && let Some(origin) = self.loaded.as_ref().map(|l| l.summary.origin_mm)
+            && let Some(pos) = response.hover_pos()
+            && let Some(ndc) = ndc_of(
+                [pos.x, pos.y],
+                [response.rect.min.x, response.rect.min.y],
+                [response.rect.width(), response.rect.height()],
+            )
+            && let Some(ray) = ray_through(view, ndc, origin)
+            && let Ok(Some((id, _))) = self.part_under(ray)
+            && let Ok(chamfer) = self.chamfer_at(&id, ray)
+        {
+            let corners: Option<Vec<_>> = chamfer
+                .face
+                .iter()
+                .map(|p| crate::grid::project(*p, response.rect, view, origin))
+                .collect();
+            if let Some(corners) = corners {
+                let red = egui::Color32::from_rgb(230, 70, 70);
+                let fill = egui::Color32::from_rgba_unmultiplied(230, 70, 70, 90);
+                let face = egui::Shape::convex_polygon(corners, fill, Stroke::new(2.0, red));
+                ui.painter_at(response.rect).add(face);
+            }
+        }
+        super::axes_mark::paint(
+            &ui.painter_at(response.rect),
+            response.rect,
+            view,
+            self.work_axes(),
+        );
         // Copy, move, bolt, hole, cut-plane and leader points snap with the same engine snap
         // pipeline as creation and show the snapped marker and live distance.
         if self.picking_point()

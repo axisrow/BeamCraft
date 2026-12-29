@@ -417,6 +417,19 @@ fn caption(ui: &mut Ui, text: &str) {
     ui.label(RichText::new(text).size(9.5).color(palette.muted));
 }
 
+/// How the status bar shows its one message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tone {
+    /// A refusal, or something wrong with the model or the typed values.
+    Error,
+    /// Work in progress.
+    Progress,
+    /// The outcome of the last command, or what the tool waits for.
+    Info,
+    /// Only what is selected.
+    Idle,
+}
+
 impl App {
     /// Switches the inspector to `bench` and points the create or edit forms at it.
     pub(crate) fn set_bench(&mut self, bench: Bench) {
@@ -439,6 +452,13 @@ impl App {
         }
         if bench == Bench::Delete && self.grid_edit.is_none() && self.delete_point_selection() {
             return;
+        }
+        // A refusal of the tool left behind says nothing about the next one.
+        if bench != self.bench {
+            self.views.drop_refusal();
+            if matches!(self.edit_note, Some(Err(_))) {
+                self.edit_note = None;
+            }
         }
         self.grid_line.click = None;
         self.tools.cancel();
@@ -467,11 +487,13 @@ impl App {
         self.beam_mode = matches!(bench, Bench::Beam | Bench::Column | Bench::Brace);
         self.beam.reset();
         self.two_point = None;
+        self.turn.mode = super::turn_panel::Mode::Points;
         self.ghost_end = None;
         self.beam_hover = None;
         self.clear_ghost();
         self.plane_pick = false;
         self.pick_cycle = None;
+        self.assembly.editing = None;
         self.bench = bench;
         // The view panel's pick and subject never outlive the panel.
         if bench != Bench::View {
@@ -1430,9 +1452,13 @@ impl App {
             Bench::Plate | Bench::Beam | Bench::Column | Bench::Brace => self.tool_note.as_ref(),
             Bench::Annotations => self.annotation.note.as_ref(),
             Bench::Move | Bench::Copy | Bench::Delete => self.edit_note.as_ref(),
-            Bench::Select => self.props_note.as_ref().or(self.grid_note.as_ref()),
+            Bench::Select => self
+                .props_note
+                .as_ref()
+                .or(self.grid_note.as_ref())
+                .or_else(|| self.selected_connection_note()),
             Bench::CutPlane => self.cut_note.as_ref(),
-            Bench::Colour => None,
+            Bench::Colour => self.colour_note.as_ref(),
         };
         // An error of the selected bolts stays on until it is mended; only a refusal goes first.
         if !matches!(bench_note, Some(Err(_)))
@@ -1443,6 +1469,15 @@ impl App {
         if let Some(note) = bench_note {
             return Some(note.as_ref().map(String::as_str).map_err(String::as_str));
         }
+        // A refusal of the view browser or of an edit goes before what the tool waits for.
+        if let Some(Err(refusal)) = self
+            .edit_note
+            .as_ref()
+            .filter(|note| note.is_err())
+            .or(self.views.note.as_ref())
+        {
+            return Some(Err(refusal));
+        }
         if self.bench == Bench::Bolt {
             if let Some(warning) = self.bolt_draft_warning() {
                 return Some(Err(warning));
@@ -1452,6 +1487,7 @@ impl App {
         // What the active tool waits for next: the panels show no step hints.
         let prompt = match self.bench {
             _ if self.plane_pick => Some("Click a face: the work plane is laid on it."),
+            Bench::Select => self.cut_grip_prompt(),
             Bench::View => self.view_prompt(),
             Bench::Pass => Some(self.pass_prompt()),
             Bench::Assembly => Some(self.assembly_prompt()),
@@ -1474,6 +1510,137 @@ impl App {
             .map(|note| note.as_ref().map(String::as_str).map_err(String::as_str))
     }
 
+    /// The outcome of the last edit of the one selected weld or bolt group.
+    fn selected_connection_note(&self) -> Option<&Result<String, String>> {
+        let id = &self.editor.selected()?.id;
+        match self.unreadable_kind(id)?.0 {
+            "weld" => self.weld.note.as_ref(),
+            _ if self.bolt.edit_target.as_ref() == Some(id) => self.bolt.note.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// The one message of the status bar: the most urgent of a refusal, the work in progress,
+    /// something wrong that stays so until it is mended, the outcome or the next step of the
+    /// tool, and what is selected.
+    fn status_message(&self, problem: Option<String>) -> (Tone, String) {
+        let note = self.status_note();
+        // These stay on while a command that may mend them runs.
+        let standing = match note {
+            Some(Err(text)) => {
+                self.selected_bolt_fault() == Some(text)
+                    || self.bench == Bench::Bolt && self.bolt_draft_warning() == Some(text)
+            }
+            _ => false,
+        };
+        if let Some(Err(text)) = note
+            && !standing
+        {
+            return (Tone::Error, text.to_owned());
+        }
+        if let Some(error) = &self.error {
+            return (Tone::Error, error.clone());
+        }
+        if self.command_running() {
+            return (Tone::Progress, "Running…".into());
+        }
+        if let Some(Err(text)) = note {
+            return (Tone::Error, text.to_owned());
+        }
+        if let Some(problem) = problem {
+            return (Tone::Error, problem);
+        }
+        if let Some(reading) = self.reading() {
+            return (Tone::Progress, reading.into());
+        }
+        // An edit's outcome is known as soon as the command answers, while the viewport still
+        // shows the scene before it.
+        if self.reload_job.is_some() {
+            return (Tone::Progress, "Updating the view…".into());
+        }
+        let selection = self.selection_text();
+        let Some(Ok(text)) = note else {
+            return (
+                Tone::Idle,
+                selection.unwrap_or_else(|| "Nothing selected".into()),
+            );
+        };
+        // The colouring counts what the view shows now: a refresh may change it later.
+        let text = match &self.colour {
+            Some((name, overlay)) if self.bench == Bench::Colour => {
+                format!("`{name}` colours {} element(s).", overlay.len())
+            }
+            _ => text.to_owned(),
+        };
+        let text = match selection {
+            Some(selection) => format!("{text}  ·  {selection}"),
+            None => text,
+        };
+        (Tone::Info, text)
+    }
+
+    /// What is selected, `None` for nothing.
+    fn selection_text(&self) -> Option<String> {
+        if let Some(grid) = self
+            .grid_edit
+            .as_ref()
+            .and_then(|edit| self.grid_scene.get(&edit.id))
+        {
+            return Some(format!("1 selected · Grid {}", grid.form.name));
+        }
+        if self.selection.assembly_select_mode()
+            && let Some(row) = self
+                .editor
+                .selected()
+                .and_then(|info| self.assembly_for_part(&info.id))
+        {
+            return Some(format!(
+                "Assembly {} · {} part(s)",
+                row.name,
+                row.parts.len().max(1)
+            ));
+        }
+        if self.selected_many.len() > 1 {
+            return Some(format!("{} selected", self.selected_many.len()));
+        }
+        self.editor
+            .selected()
+            .map(|info| format!("1 selected · {} {}", info.kind, info.name))
+    }
+
+    /// Whether a command the user started is running: the panels show no progress of their own.
+    fn command_running(&self) -> bool {
+        self.other_command_running()
+            || self.props.busy()
+            || self.editor.busy()
+            || self.views.job.is_some()
+    }
+
+    /// What is being read from the model for the panels, for the status bar.
+    fn reading(&self) -> Option<&'static str> {
+        if self.select_job.as_ref().is_some_and(|job| !job.refresh) {
+            return Some("Looking up…");
+        }
+        if self
+            .part_properties
+            .as_ref()
+            .is_some_and(|r| r.loaded.is_none())
+            || self.weld.reading()
+            || self.bolt.groups_job.is_some()
+        {
+            return Some("Reading properties…");
+        }
+        if self.annotation.busy() {
+            return Some("Reading annotations…");
+        }
+        self.views
+            .form
+            .id
+            .and_then(|id| self.views.overlays.get(&id))
+            .is_some_and(|overlay| !overlay.complete)
+            .then_some("Finding what the filters match…")
+    }
+
     /// What is wrong with the selected bolt group, or with the one being edited.
     fn selected_bolt_fault(&self) -> Option<&str> {
         let id = match self.bench {
@@ -1485,8 +1652,7 @@ impl App {
         self.grid_scene.bolt_faults.get(&id).map(String::as_str)
     }
 
-    /// The status bar: the selection switches, the snap switches, the global Snap switch and
-    /// Details.
+    /// The status bar: the selection switches, the snap switches and the one message.
     pub(crate) fn status_bar(&mut self, ui: &mut Ui) {
         let palette = Palette::current(ui);
         egui::Panel::bottom("model-status")
@@ -1637,104 +1803,53 @@ impl App {
                     });
                 });
                 ui.horizontal(|ui| {
-                    // What the active tool waits for, or its last outcome: in the bottom-left
-                    // corner, in one place for every panel, which show no step hints.
-                    if let Some(note) = self.status_note() {
-                        match note {
-                            Ok(message) => {
-                                ui.label(RichText::new(message).size(11.0).color(theme::BRAND));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let asm_mode = self.selection.assembly_select_mode();
+                        if super::switches::scope_button(
+                            ui, Icon::Assembly, "Select whole assemblies (highlights all member parts)", asm_mode,
+                        ).clicked()
+                        {
+                            self.selection.assembly_mode = true;
+                            self.selection.set(
+                                beamcraft_engine::query::pick::SelectionClass::Assemblies,
+                                true,
+                            );
+                            if let Some(sel) = self.editor.selected().map(|s| s.id.clone())
+                                && let Some(row) = self.assembly_for_part(&sel).cloned()
+                            {
+                                self.select_assembly_row(&row);
                             }
-                            Err(message) => {
-                                ui.label(RichText::new(message).size(11.0).color(palette.error));
-                            }
+                        }
+                        if super::switches::scope_button(
+                            ui, Icon::Plate, "Select individual parts", !asm_mode,
+                        ).clicked()
+                        {
+                            self.selection.assembly_mode = false;
+                            self.assembly.shown = None;
+                            self.selection.set(
+                                beamcraft_engine::query::pick::SelectionClass::Parts,
+                                true,
+                            );
                         }
                         ui.separator();
-                    }
-                    let asm_mode = self.selection.assembly_select_mode();
-                    if super::switches::scope_button(
-                        ui, Icon::Plate, "Select individual parts", !asm_mode,
-                    ).clicked()
-                    {
-                        self.selection.assembly_mode = false;
-                        self.selection.set(
-                            beamcraft_engine::query::pick::SelectionClass::Parts,
-                            true,
-                        );
-                    }
-                    if super::switches::scope_button(
-                        ui, Icon::Assembly, "Select whole assemblies (highlights all member parts)", asm_mode,
-                    ).clicked()
-                    {
-                        self.selection.assembly_mode = true;
-                        self.selection.set(
-                            beamcraft_engine::query::pick::SelectionClass::Assemblies,
-                            true,
-                        );
-                        if let Some(sel) = self.editor.selected().map(|s| s.id.clone())
-                            && let Some(row) = self.assembly_for_part(&sel).cloned()
-                        {
-                            self.select_assembly_row(&row);
-                        }
-                    }
-                    ui.separator();
-                    let selection = if let Some(grid) = self
-                        .grid_edit
-                        .as_ref()
-                        .and_then(|edit| self.grid_scene.get(&edit.id))
-                    {
-                        format!("1 selected · Grid {}", grid.form.name)
-                    } else if asm_mode
-                        && let Some(sel) = self.editor.selected()
-                        && let Some(row) = self.assembly_for_part(&sel.id)
-                    {
-                        format!(
-                            "Assembly {} · {} part(s)",
-                            row.name,
-                            row.parts.len().max(1)
-                        )
-                    } else if self.selected_many.len() > 1 {
-                        format!("{} selected", self.selected_many.len())
-                    } else {
-                        match self.editor.selected() {
-                            Some(info) => format!("1 selected · {} {}", info.kind, info.name),
-                            None => "Nothing selected".to_owned(),
-                        }
-                    };
-                    ui.label(RichText::new(selection).size(10.0).color(palette.muted));
-                    if self.select_job.as_ref().is_some_and(|job| !job.refresh) {
-                        ui.label(RichText::new("Looking up…").small().color(palette.muted));
-                    }
-                    // An edit's outcome is told as soon as the command answers, while the
-                    // viewport still shows the scene before it until the refresh lands; say
-                    // so, rather than a status that runs ahead of the picture.
-                    if self.reload_job.is_some() {
-                        ui.label(
-                            RichText::new("Updating the view…").small().color(palette.muted),
-                        );
-                    }
-                    if let Some(error) = &self.error {
-                        ui.label(RichText::new(error).small().color(palette.error));
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .selectable_label(
-                                self.selection.snapping_enabled,
-                                RichText::new("Snap").size(10.0),
-                            )
-                            .on_hover_text(
-                                "Snapping on or off for every pick; the switches to the left keep                                  their settings",
-                            )
-                            .clicked()
-                        {
-                            self.selection.snapping_enabled = !self.selection.snapping_enabled;
-                        }
-                        if ui
-                            .selectable_label(self.details, RichText::new("Details").size(10.0))
-                            .on_hover_text("Show the details of the selected objects")
-                            .clicked()
-                        {
-                            self.details = !self.details;
-                        }
+                        // The one place for every error, warning and state, in the bottom-left
+                        // corner: the panels show none of their own.
+                        let problem = self.panel_problem.take();
+                        let (tone, text) = self.status_message(problem);
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            let colour = match tone {
+                                Tone::Error => palette.error,
+                                Tone::Progress => palette.text,
+                                Tone::Info => theme::BRAND,
+                                Tone::Idle => palette.muted,
+                            };
+                            if tone == Tone::Progress {
+                                ui.add(egui::Spinner::new().size(12.0));
+                            }
+                            // Cut off at a narrow window; the pointer over it shows all of it.
+                            let text = RichText::new(text).size(11.0).color(colour);
+                            ui.add(egui::Label::new(text).truncate());
+                        });
                     });
                 });
             });
@@ -2479,6 +2594,7 @@ impl App {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use super::{App, Tone};
     use super::{Bench, RibbonTab};
     use crate::app::tests::headless;
     use crate::edit::EditKind;
@@ -2507,40 +2623,79 @@ mod tests {
     }
 
     #[test]
-    fn column_creation_draws_one_progress_indicator_in_the_inspector() {
+    fn every_state_shows_as_the_one_message_of_the_status_bar() {
         let Some(mut app) = headless() else { return };
         let ctx = egui::Context::default();
         crate::theme::install(&ctx);
         app.set_bench(Bench::Column);
         let (_pending, job) = std::sync::mpsc::channel();
         app.job = Some(job);
-        let output = ctx.run_ui(
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(800.0, 600.0),
-                )),
-                time: Some(1.0),
-                ..Default::default()
-            },
-            |ui| app.inspector(ui),
+        for (in_status_bar, expected) in [(false, 0), (true, 1)] {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1600.0, 600.0),
+                    )),
+                    time: Some(1.0),
+                    ..Default::default()
+                },
+                |ui| {
+                    if in_status_bar {
+                        app.status_bar(ui);
+                    } else {
+                        app.inspector(ui);
+                    }
+                },
+            );
+            let running = output
+                .shapes
+                .iter()
+                .filter(|item| {
+                    matches!(&item.shape, egui::Shape::Text(text)
+                    if text.galley.text() == "Running…"
+                    && item.clip_rect.contains_rect(egui::Rect::from_min_size(
+                        text.pos,
+                        text.galley.size(),
+                    )))
+                })
+                .count();
+            output.drop_without_applying_deltas();
+            assert_eq!(running, expected, "status bar: {in_status_bar}");
+        }
+        // The most urgent message stands alone; the selection never stands beside an error.
+        app.selected_many = vec!["a".into(), "b".into()];
+        let message =
+            |app: &App, problem: Option<&str>| app.status_message(problem.map(Into::into));
+        assert_eq!(
+            message(&app, Some("wrong")),
+            (Tone::Progress, "Running…".into())
         );
-        let indicators = output
-            .shapes
-            .iter()
-            .filter(|item| {
-                matches!(&item.shape, egui::Shape::Path(path)
-                if !path.closed && path.stroke.width == 3.0 && path.points.len() >= 8)
-            })
-            .count();
-        let running_visible = output.shapes.iter().any(|item| {
-            matches!(&item.shape, egui::Shape::Text(text)
-                if text.galley.text() == "Running…"
-                && item.clip_rect.contains_rect(egui::Rect::from_min_size(text.pos, text.galley.size())))
-        });
-        output.drop_without_applying_deltas();
-        assert_eq!(indicators, 1);
-        assert!(running_visible);
+        app.tool_note = Some(Err("refused".into()));
+        assert_eq!(
+            message(&app, Some("wrong")),
+            (Tone::Error, "refused".into())
+        );
+        app.tool_note = Some(Ok("Created.".into()));
+        app.job = None;
+        assert_eq!(message(&app, Some("wrong")), (Tone::Error, "wrong".into()));
+        assert_eq!(
+            message(&app, None),
+            (Tone::Info, "Created.  ·  2 selected".into())
+        );
+        app.set_bench(Bench::Weld);
+        app.tool_note = None;
+        app.weld.note = Some(Err("already welded".into()));
+        assert_eq!(message(&app, None), (Tone::Error, "already welded".into()));
+        app.weld.note = None;
+        app.set_bench(Bench::Select);
+        app.selected_many = vec!["a".into(), "b".into()];
+        assert_eq!(message(&app, None), (Tone::Idle, "2 selected".into()));
+        // A refusal of the view browser shows from any tool, until the next one starts.
+        app.view_note(Err("no such view".into()));
+        assert_eq!(message(&app, None), (Tone::Error, "no such view".into()));
+        app.set_bench(Bench::Column);
+        assert_ne!(message(&app, None).0, Tone::Error);
     }
 
     #[test]

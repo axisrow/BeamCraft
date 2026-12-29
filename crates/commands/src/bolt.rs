@@ -1954,7 +1954,8 @@ pub fn create_bolt(
 /// are regenerated in the same transaction, so the stored node never comes apart: a part that
 /// no longer crosses the row, or a generated hole the engine cannot place (a shank axis too
 /// oblique to the moved plate), refuses the whole edit with nothing written. A mirror is not rigid and refuses on a bolted
-/// part. `moved_plate` is the moved part's patched authored record when it is a plate.
+/// part. `moved_plate` is the moved part's patched authored record when it is a plate. The groups
+/// `beside` are left alone: the operation edits them itself.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn follow_moved_part(
     base_request: &OpenRequest,
@@ -1966,13 +1967,14 @@ pub(crate) fn follow_moved_part(
     mirrored: bool,
     reshaped: bool,
     moved_plate: Option<&steel::engine::command::AuthoredPlate>,
+    beside: &BTreeSet<ElementId>,
 ) -> Result<Followed, Refusal> {
     use steel::engine::transform::{placement_to_local, placement_to_world};
     let mut model = model_of(base_request, control)?;
     let groups: Vec<BoltGroupView> = model
         .groups
         .iter()
-        .filter(|g| g.parts.contains(&moved))
+        .filter(|g| g.parts.contains(&moved) && !beside.contains(&g.id))
         .cloned()
         .collect();
     if groups.is_empty() {

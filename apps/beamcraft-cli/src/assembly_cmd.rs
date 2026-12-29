@@ -54,6 +54,8 @@ fn run(args: &[OsString]) -> Run<Json> {
         "attach-to-assembly" => &["--store", "--id", "--assembly-id"],
         "detach-from-assembly" => &["--store", "--id"],
         "set-main-part" => &["--store", "--id", "--assembly-id"],
+        "rename-assembly" => &["--store", "--id", "--name"],
+        "set-assembly-series" => &["--store", "--id", "--series"],
         "explode-assembly" => &["--store", "--id"],
         "assemblies" => &["--store", "--offset", "--limit"],
         _ => return Err(invalid("unknown command")),
@@ -178,6 +180,29 @@ fn run(args: &[OsString]) -> Run<Json> {
                 part: element("--id", "--id is required")?,
             },
         ),
+        "rename-assembly" => (
+            "assembly_renamed",
+            Edit::Rename {
+                id: element("--id", "--id is required")?,
+                name: given("--name")
+                    .ok_or_else(|| invalid("--name is required"))?
+                    .to_owned(),
+            },
+        ),
+        "set-assembly-series" => {
+            let (prefix, start) = given("--series")
+                .and_then(|text| text.rsplit_once(':'))
+                .and_then(|(prefix, start)| Some((prefix, start.parse().ok()?)))
+                .ok_or_else(|| invalid("--series is PREFIX:START, as FR:1"))?;
+            (
+                "assembly_series_set",
+                Edit::SetSeries {
+                    id: element("--id", "--id is required")?,
+                    prefix: prefix.to_owned(),
+                    start,
+                },
+            )
+        }
         "explode-assembly" => (
             "assembly_exploded",
             Edit::Explode {
@@ -211,6 +236,12 @@ fn assembly_entry(v: &AssemblyView) -> Json {
         (
             "main",
             v.main.map_or(Json::Null, |p| Json::text(p.to_string())),
+        ),
+        (
+            "series",
+            v.series.as_ref().map_or(Json::Null, |(prefix, start)| {
+                Json::text(format!("{prefix}:{start}"))
+            }),
         ),
     ])
 }

@@ -1980,3 +1980,174 @@ fn copying_parts_carries_dependent_bolt_groups_only_when_all_parts_are_copied() 
     f.undo();
     assert_eq!(f.groups().len(), 1);
 }
+
+/// The world point an array of three numbers holds.
+fn triple(json: &Json, key: &str) -> [f64; 3] {
+    let values = at(json, &[key]).array().unwrap();
+    std::array::from_fn(|i| {
+        let value = &values[i];
+        value
+            .float()
+            .unwrap_or_else(|_| value.string().unwrap().parse().unwrap())
+    })
+}
+
+fn near(a: [f64; 3], b: [f64; 3]) -> bool {
+    a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-6)
+}
+
+/// A joint with its row off the plane line, so a mirror that keeps the group's own `y` shows.
+fn offset_joint(f: &mut Fixture) -> Vec<String> {
+    let parts = f.parts();
+    f.ok(&strs(
+        "create-bolt-group",
+        &f.group_args(
+            GROUP,
+            &parts,
+            WASHERED,
+            &[
+                "--spacings",
+                "150",
+                "--on-plane",
+                "60",
+                "--row-spacings",
+                "40,90",
+            ],
+        ),
+    ));
+    parts
+}
+
+#[test]
+fn a_bolted_joint_is_moved_turned_and_mirrored_whole() {
+    let mut f = Fixture::new();
+    let parts = offset_joint(&mut f);
+    let both = parts.join(",");
+    let sequence = || text(&f.ok(&strs("open-revision", &[])), "sequence");
+    let group = || f.groups().into_iter().next().unwrap();
+    let on_plane = |g: &Json| text(g, "on_plane_mm").parse::<f64>().unwrap();
+    let start = (
+        sequence(),
+        triple(&group(), "point1_mm"),
+        on_plane(&group()),
+    );
+    let cases: [(&[&str], [f64; 3], f64); 3] = [
+        // Far enough that the parts lose each other when they go one by one.
+        (
+            &["--move-from", "0,0,0", "--move-to", "9000,0,300"],
+            [9000.0, 250.0, 300.0],
+            1.0,
+        ),
+        (
+            &[
+                "--rotate-about",
+                "5000,0,0",
+                "--rotate-axis",
+                "0,0,1",
+                "--rotate-angle",
+                "1.5707963267948966",
+            ],
+            [4750.0, -5000.0, 0.0],
+            1.0,
+        ),
+        (
+            &["--mirror-point", "0,-1000,0", "--mirror-normal", "0,1,0"],
+            [0.0, -2250.0, 0.0],
+            -1.0,
+        ),
+    ];
+    for (options, point1, side) in cases {
+        let mut args = vec!["--id", both.as_str()];
+        args.extend_from_slice(options);
+        let done = f.ok(&owned("transform-elements", &args));
+        assert_eq!(text(&done, "outcome"), "elements_transformed", "{done:?}");
+        assert_eq!(strings(&done, "parts"), parts);
+        assert_eq!(strings(&done, "bolt_groups"), [GROUP]);
+        let moved = group();
+        assert!(near(triple(&moved, "point1_mm"), point1), "{moved:?}");
+        assert_eq!(on_plane(&moved), side * start.2);
+        // The rows run the other way across the mirrored line.
+        let rows = if side < 0.0 {
+            ["90", "40"]
+        } else {
+            ["40", "90"]
+        };
+        assert_eq!(strings(&moved, "row_spacings_mm"), rows);
+        for part in &parts {
+            let holes = holes_of(&f, part);
+            assert_eq!(holes.len(), 6, "{options:?}");
+            assert!(holes.iter().all(|h| text(h, "generated_by") == GROUP));
+        }
+        // One undo unit for the parts, the group and its holes.
+        f.undo();
+        assert!(near(triple(&group(), "point1_mm"), start.1));
+        assert_eq!(on_plane(&group()), start.2);
+    }
+}
+
+#[test]
+fn copies_of_a_bolted_joint_are_turned_and_mirrored_with_their_group() {
+    let mut f = Fixture::new();
+    let parts = offset_joint(&mut f);
+    let both = parts.join(",");
+    let op = "019a7bf0-0000-7000-8000-0000007100ea";
+    let mirror = |normal: &'static str| {
+        owned(
+            "copy-element",
+            &[
+                "--id",
+                &both,
+                "--mirror-point",
+                "0,-1000,0",
+                "--mirror-normal",
+                normal,
+                "--op-id",
+                op,
+            ],
+        )
+    };
+    let copied = f.ok(&mirror("0,1,0"));
+    assert_eq!(text(&copied, "outcome"), "element_copied");
+    assert_eq!(f.groups().len(), 2, "the source keeps its group");
+    let new_group = strings(&copied, "bolt_groups").remove(0);
+    let copy = f
+        .groups()
+        .into_iter()
+        .find(|g| text(g, "id") == new_group)
+        .unwrap();
+    assert!(near(triple(&copy, "point1_mm"), [0.0, -2250.0, 0.0]));
+    for element in list(&copied, "elements") {
+        assert_eq!(holes_of(&f, &text(element, "element_id")).len(), 6);
+    }
+    // A retry writes nothing; other content under the same operation is refused.
+    let head = f.head();
+    let replayed = f.ok(&mirror("0,1,0"));
+    assert_eq!(text(&replayed, "outcome"), "element_copy_replayed");
+    assert_eq!(f.head(), head);
+    assert_eq!(f.rejected(&mirror("1,0,0")), "OP_ID_REUSE");
+    f.undo();
+    assert_eq!(f.groups().len(), 1);
+    // A single part is turned too, and an offset beside a rotation is refused.
+    let turn = [
+        "--id",
+        &parts[0],
+        "--rotate-about",
+        "0,0,0",
+        "--rotate-axis",
+        "0,0,1",
+        "--rotate-angle",
+        "3.141592653589793",
+    ];
+    let turned = f.ok(&owned("copy-element", &turn));
+    assert_eq!(f.groups().len(), 1, "half a joint takes no bolts along");
+    assert!(near(
+        triple(at(&turned, &["element", "placement"]), "translation_mm"),
+        [0.0; 3]
+    ));
+    let mut both_ways = turn.to_vec();
+    both_ways.extend(["--offset", "0,0,100"]);
+    assert_eq!(
+        f.rejected(&owned("copy-element", &both_ways)),
+        "INVALID_ARGUMENT"
+    );
+}

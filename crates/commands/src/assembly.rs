@@ -19,7 +19,7 @@
 //! history cannot be checked this way and answers `NOT_FOUND`, not a replay. Copying a part
 //! that has a `part-of` record creates a loose duplicate (`DV-REL-011`); a multi-element copy
 //! is not implemented. Deleting an assembly that still has parts is `DEPENDENCY_CONFLICT`; there
-//! is no cascade. An assembly cannot be renamed or moved yet.
+//! is no cascade. An assembly cannot be moved yet.
 
 use crate::plate::{check_footprint, prior_op_with, property, replay_summary, text};
 use crate::publication::{PublishRequest, changed_layers, publish_revision};
@@ -29,12 +29,13 @@ use beamcraft_host::revision::{
     CommitHook, CommitOutcome, Revision, RevisionError, RevisionStore, Uuid7,
 };
 use beamcraft_layer_engine::authored::{
-    Change, Element, Placement as LayerPlacement, Prepare, Shape, schema_identity, validate_layers,
+    ASSEMBLY_PREFIX, ASSEMBLY_START, Change, Element, Placement as LayerPlacement, Prepare, Shape,
+    schema_identity, validate_layers,
 };
-use beamcraft_layer_engine::{Control, OpenRequest, Prim, Reader};
+use beamcraft_layer_engine::{Control, OpenRequest, Prim, Reader, Value};
 use beamcraft_model::command::{
     AttachToAssembly, CommandError, CreateAssembly, DetachFromAssembly, ExplodeAssembly,
-    SetAssemblyMainPart,
+    RenameAssembly, SetAssemblyMainPart, SetAssemblySeries,
 };
 use beamcraft_model::digest::ContentDigest;
 use beamcraft_model::error::ErrorCode;
@@ -80,6 +81,8 @@ pub struct AssemblyView {
     /// The main part, when the assembly has named one (A16.1).
     #[serde(with = "crate::view::identity::optional")]
     pub main: Option<ElementId>,
+    /// Its own numbering series, as prefix and start number.
+    pub series: Option<(String, u32)>,
 }
 
 /// One assembly editing operation accepted by both front ends.
@@ -117,6 +120,24 @@ pub enum Edit {
         #[serde(with = "crate::view::identity")]
         part: ElementId,
     },
+    /// Replaces the label of an assembly.
+    Rename {
+        /// Assembly being renamed.
+        #[serde(with = "crate::view::identity")]
+        id: ElementId,
+        /// New label.
+        name: String,
+    },
+    /// Gives an assembly its own numbering series.
+    SetSeries {
+        /// Assembly being changed.
+        #[serde(with = "crate::view::identity")]
+        id: ElementId,
+        /// Prefix of its mark.
+        prefix: String,
+        /// First number of the series.
+        start: u32,
+    },
     /// Dissolves an assembly into its component parts.
     Explode {
         /// Assembly being dissolved.
@@ -129,7 +150,10 @@ impl Edit {
     /// The element identity whose assembly state changes.
     pub fn subject(&self) -> ElementId {
         match *self {
-            Self::Create { id, .. } | Self::Explode { id } => id,
+            Self::Create { id, .. }
+            | Self::Rename { id, .. }
+            | Self::SetSeries { id, .. }
+            | Self::Explode { id } => id,
             Self::Attach { part, .. } | Self::Detach { part } => part,
             Self::SetMain { assembly, .. } => assembly,
         }
@@ -173,6 +197,25 @@ impl Edit {
                 },
                 hook,
             ),
+            Self::Rename { id, name } => rename(
+                store,
+                context,
+                &RenameAssembly {
+                    assembly_id: *id,
+                    name: name.clone(),
+                },
+                hook,
+            ),
+            Self::SetSeries { id, prefix, start } => set_series(
+                store,
+                context,
+                &SetAssemblySeries {
+                    assembly_id: *id,
+                    prefix: prefix.clone(),
+                    start: *start,
+                },
+                hook,
+            ),
             Self::Explode { id } => {
                 explode(store, context, &ExplodeAssembly { assembly_id: *id }, hook)
             }
@@ -186,36 +229,21 @@ pub(crate) enum Removal {
     Element(ElementId),
 }
 
-/// Plans the removals and assembly adjustments that delete the selected elements.
-/// A weld or bolt group (`connections`, each with its parts) goes first, with any part it joins:
-/// it cannot outlive one. Dissolve assemblies with at most one remaining part and replace any
-/// main part that will go.
-pub(crate) fn plan_removal(
-    assemblies: &[AssemblyView],
-    connections: &[(ElementId, Vec<ElementId>)],
-    ids: &[ElementId],
-) -> Vec<Removal> {
+/// Plans the removals and assembly adjustments that delete the selected elements, once the welds and
+/// bolt groups that join them are gone. Dissolve assemblies with at most one remaining part and
+/// replace any main part that will go.
+pub(crate) fn plan_removal(assemblies: &[AssemblyView], ids: &[ElementId]) -> Vec<Removal> {
     let selected: BTreeSet<_> = ids.iter().copied().collect();
-    let gone: BTreeSet<_> = connections
-        .iter()
-        .filter(|(id, parts)| {
-            selected.contains(id) || parts.iter().any(|part| selected.contains(part))
-        })
-        .map(|(id, _)| *id)
-        .collect();
-    let mut steps: Vec<_> = gone.iter().copied().map(Removal::Element).collect();
-    let mut dissolved = BTreeSet::new();
+    let mut steps = Vec::new();
     for assembly in assemblies {
-        let selected_assembly = selected.contains(&assembly.id);
         let mut remaining = assembly
             .parts
             .iter()
             .filter(|part| !selected.contains(*part));
         let next_main = remaining.next().copied();
         let parts_left = usize::from(next_main.is_some()) + remaining.count();
-        if selected_assembly || (parts_left < assembly.parts.len() && parts_left <= 1) {
+        if parts_left < assembly.parts.len() && parts_left <= 1 {
             steps.push(Removal::Assembly(Edit::Explode { id: assembly.id }));
-            dissolved.insert(assembly.id);
         } else if assembly.main.is_some_and(|main| selected.contains(&main))
             && let Some(part) = next_main
         {
@@ -228,7 +256,7 @@ pub(crate) fn plan_removal(
     let mut planned = BTreeSet::new();
     steps.extend(
         ids.iter()
-            .filter(|id| !dissolved.contains(*id) && !gone.contains(*id) && planned.insert(**id))
+            .filter(|id| planned.insert(**id))
             .copied()
             .map(Removal::Element),
     );
@@ -254,6 +282,8 @@ pub struct AssemblyChange {
 struct Model {
     membership: Membership,
     names: BTreeMap<ElementId, String>,
+    /// The assemblies with a numbering series of their own.
+    series: BTreeMap<ElementId, (String, u32)>,
     /// Every element identity, whatever its kind.
     ids: Vec<ElementId>,
 }
@@ -293,6 +323,7 @@ fn model_of(request: &OpenRequest, control: &Control) -> Result<Model, Refusal> 
     let mut model = Model {
         membership: Membership::default(),
         names: BTreeMap::new(),
+        series: BTreeMap::new(),
         ids: by_path.values().copied().collect(),
     };
     for prim in &prims {
@@ -312,6 +343,15 @@ fn model_of(request: &OpenRequest, control: &Control) -> Result<Model, Refusal> 
                 .and_then(text)
                 .ok_or_else(|| integrity("assembly has no label"))?;
             model.names.insert(id, name.to_owned());
+            if let Some(prefix) = property(prim, ASSEMBLY_PREFIX).and_then(text) {
+                let start = match property(prim, ASSEMBLY_START) {
+                    Some(Value::Int(n)) => u32::try_from(*n).ok(),
+                    Some(Value::Uint(n)) => u32::try_from(*n).ok(),
+                    _ => None,
+                }
+                .ok_or_else(|| integrity("the assembly series has no start number"))?;
+                model.series.insert(id, (prefix.to_owned(), start));
+            }
         }
         if let Some(r) = prim.relationships.iter().find(|r| r.name == "bim:partOf") {
             match r.targets.as_slice() {
@@ -353,6 +393,7 @@ fn views(model: &Model) -> Vec<AssemblyView> {
             parent: model.membership.parent(&id),
             parts: model.membership.parts(&id),
             main: model.membership.main_part(&id),
+            series: model.series.get(&id).cloned(),
         })
         .collect()
 }
@@ -390,12 +431,19 @@ pub fn assemblies(store: &RevisionStore) -> Result<Vec<AssemblyView>, Refusal> {
     if !session::draft::is_open() {
         return assemblies_revision(&revision);
     }
+    Ok(views(&model_of(
+        &open_base(&drafted_base(store, &revision)?)?,
+        &control(),
+    )?))
+}
+
+/// The head with what the open batch has drafted over it.
+pub(crate) fn drafted_base(store: &RevisionStore, revision: &Revision) -> Result<Base, Refusal> {
     let content = revision.manifest().content();
     let damaged = |_| integrity("head manifest identity is not a UUIDv7");
     let project = ProjectId::parse(content.project().as_str()).map_err(damaged)?;
     let workspace = WorkspaceId::parse(content.workspace().as_str()).map_err(damaged)?;
-    let (_, base) = load_base(store, &project, &workspace)?;
-    Ok(views(&model_of(&open_base(&base)?, &control())?))
+    Ok(load_base(store, &project, &workspace)?.1)
 }
 
 /// Reads the assembly hierarchy of an already opened verified revision.
@@ -449,7 +497,7 @@ fn apply(
     fingerprint: ContentDigest,
     needs_head: bool,
     in_head: &dyn Fn(&Model) -> bool,
-    plan: &dyn Fn(&Model) -> Result<Plan, Refusal>,
+    plan: &dyn Fn(&Model, &OpenRequest) -> Result<Plan, Refusal>,
     hook: &mut dyn CommitHook,
 ) -> Result<AssemblyChange, Refusal> {
     let control = control();
@@ -500,7 +548,7 @@ fn apply(
             assemblies: views(&model),
         });
     }
-    let Plan { changes, footprint } = plan(&model)?;
+    let Plan { changes, footprint } = plan(&model, &base_request)?;
     let schema = schema_identity()?;
     let (mut author, opened) =
         crate::scope::open_author(store, base_request, false, schema, &control)?;
@@ -559,7 +607,7 @@ pub fn create_assembly(
         fingerprint,
         false,
         &|m| m.names.get(&command.new_id) == Some(&command.name),
-        &|m| {
+        &|m, _| {
             if m.ids.contains(&command.new_id) {
                 return Err(CommandError::new(
                     ErrorCode::DuplicateId,
@@ -600,7 +648,7 @@ pub fn attach(
         fingerprint,
         true,
         &|m| m.membership.parent(&command.part_id) == Some(command.assembly_id),
-        &|m| {
+        &|m, _| {
             let decision = m.membership.attach(command)?;
             Ok(Plan {
                 changes: vec![Change::PartOf {
@@ -631,7 +679,7 @@ pub fn detach(
             m.membership.kind(&command.part_id).is_some()
                 && m.membership.parent(&command.part_id).is_none()
         },
-        &|m| {
+        &|m, _| {
             let decision = m.membership.detach(command)?;
             Ok(Plan {
                 changes: vec![Change::PartOf {
@@ -660,7 +708,7 @@ pub fn set_main_part(
         fingerprint,
         true,
         &|m| m.membership.main_part(&command.assembly_id) == Some(command.part_id),
-        &|m| {
+        &|m, _| {
             let decision = m.membership.set_main(command)?;
             Ok(Plan {
                 changes: vec![Change::MainPart {
@@ -674,8 +722,87 @@ pub fn set_main_part(
     )
 }
 
+/// Replaces the label of an assembly and publishes the next revision, or replays.
+pub fn rename(
+    store: &RevisionStore,
+    context: &AssemblyContext,
+    command: &RenameAssembly,
+    hook: &mut dyn CommitHook,
+) -> Result<AssemblyChange, Refusal> {
+    let fingerprint = command.content_fingerprint()?;
+    apply(
+        store,
+        context,
+        fingerprint,
+        true,
+        &|m| m.names.get(&command.assembly_id) == Some(&command.name),
+        &|m, _| {
+            let footprint = m.membership.rename(command)?;
+            if m.names.get(&command.assembly_id) == Some(&command.name) {
+                return Err(CommandError::new(
+                    ErrorCode::InvalidArgument,
+                    "name",
+                    "the assembly has this name already",
+                )
+                .into());
+            }
+            Ok(Plan {
+                changes: vec![Change::Label {
+                    id: command.assembly_id.to_string(),
+                    name: command.name.clone(),
+                }],
+                footprint,
+            })
+        },
+        hook,
+    )
+}
+
+/// Gives an assembly its own numbering series and publishes the next revision, or replays.
+pub fn set_series(
+    store: &RevisionStore,
+    context: &AssemblyContext,
+    command: &SetAssemblySeries,
+    hook: &mut dyn CommitHook,
+) -> Result<AssemblyChange, Refusal> {
+    let fingerprint = command.content_fingerprint()?;
+    let stored = |m: &Model| {
+        m.series
+            .get(&command.assembly_id)
+            .is_some_and(|(prefix, start)| *prefix == command.prefix && *start == command.start)
+    };
+    apply(
+        store,
+        context,
+        fingerprint,
+        true,
+        &stored,
+        &|m, _| {
+            let footprint = m.membership.set_series(command)?;
+            if stored(m) {
+                return Err(CommandError::new(
+                    ErrorCode::InvalidArgument,
+                    "series",
+                    "the assembly has this series already",
+                )
+                .into());
+            }
+            Ok(Plan {
+                changes: vec![Change::AssemblySeries {
+                    id: command.assembly_id.to_string(),
+                    prefix: command.prefix.clone(),
+                    start: command.start,
+                }],
+                footprint,
+            })
+        },
+        hook,
+    )
+}
+
 /// Dissolves one assembly level and publishes the next revision, or replays: the assembly is
-/// deleted, its direct parts become loose, and the parts themselves do not change.
+/// deleted with the workshop welds that hold it together, and its direct parts become loose. A site
+/// weld stays, and so does what is inside a sub-assembly.
 pub fn explode(
     store: &RevisionStore,
     context: &AssemblyContext,
@@ -689,7 +816,7 @@ pub fn explode(
         fingerprint,
         true,
         &|m| !m.ids.contains(&command.assembly_id),
-        &|m| {
+        &|m, base| {
             let decision = m.membership.explode(command)?;
             let mut changes: Vec<Change> = decision
                 .parts
@@ -702,9 +829,17 @@ pub fn explode(
             changes.push(Change::Delete {
                 id: command.assembly_id.to_string(),
             });
+            // A weld inside one direct sub-assembly holds that one, which stays.
+            let apart = |a: ElementId, b: ElementId| {
+                let of = |part| m.membership.member_holding(&command.assembly_id, part);
+                matches!((of(a), of(b)), (Some(a), Some(b)) if a != b)
+            };
+            let unwelded =
+                crate::weld::without_welds_between(base, &control(), context.op_id, &apart)?;
+            changes.extend(unwelded.changes);
             Ok(Plan {
                 changes,
-                footprint: decision.footprint,
+                footprint: decision.footprint.union(unwelded.footprint)?,
             })
         },
         hook,
