@@ -14,6 +14,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
+mod end_plate;
+
 use crate::support::{StoreFixture, at, list, text};
 
 use beamcraft_json::{Json, Limits};
@@ -106,15 +108,21 @@ impl Fixture {
         text(&self.ok(&strs("open-revision", &[])), "revision_id")
     }
     fn undo(&self) {
+        self.history_step("undo-workspace");
+    }
+    fn redo(&self) {
+        self.history_step("redo-workspace");
+    }
+    fn history_step(&self, command: &str) {
         let output = Command::new(env!("CARGO_BIN_EXE_beamcraft"))
             .args([
-                "undo-workspace",
+                command,
                 "--workspace-dir",
                 self.workspace.as_deref().unwrap(),
             ])
             .output()
             .unwrap();
-        assert_eq!(output.status.code().unwrap(), 0);
+        assert!(output.status.success(), "{command}: {output:?}");
     }
     /// The first-slice plate: world box `[0,1000] x [0,500] x [0,10]` at the given elevation.
     /// Runs against the store that is live: the base store before the fork, the workspace after.
@@ -1098,6 +1106,191 @@ fn owners_of(records: &[Json]) -> Vec<Option<String>> {
                 .map(str::to_owned)
         })
         .collect()
+}
+
+/// The persisted group and both drilled parts, excluding the revision envelope.
+/// Undo and redo publish new revisions even when these three records match exactly.
+#[derive(Debug, PartialEq)]
+struct JointSnapshot {
+    group: Json,
+    plate: Json,
+    member: Json,
+}
+
+fn joint_snapshot(f: &Fixture) -> JointSnapshot {
+    let inspected = f.ok(&strs("inspect-elements", &[]));
+    let only = |records: &[Json]| {
+        assert_eq!(records.len(), 1);
+        records[0].clone()
+    };
+    JointSnapshot {
+        group: only(&f.groups()),
+        plate: only(list(&inspected, "plates")),
+        member: only(list(&inspected, "members")),
+    }
+}
+
+/// A14.4 allocates one serial across plates then members, even with the member first
+/// in the parts list. Every new edit replaces the old records under the same owner.
+fn check_joint(snapshot: &JointSnapshot, op: &str, stations: &[f64]) {
+    let JointSnapshot {
+        group,
+        plate,
+        member,
+    } = snapshot;
+    assert_eq!(text(group, "id"), GROUP);
+    assert_eq!(
+        strings(group, "parts"),
+        [text(member, "element_id"), text(plate, "element_id")]
+    );
+    assert_eq!(text(group, "count"), stations.len().to_string());
+    assert_eq!(text(group, "hole_mode"), "generate");
+    assert_eq!(text(group, "length_mm"), "60");
+    let centres: Vec<_> = stations.iter().map(|&x| [x, 250.0]).collect();
+    check_holes(plate, member, GROUP, op, &centres);
+    check_removed_volume(member, 2_000_000.0, 20.0, stations.len());
+}
+
+/// The first two arguments are in serial order, regardless of the order in --parts.
+fn check_holes(plate: &Json, member: &Json, group: &str, op: &str, centres: &[[f64; 2]]) {
+    let op = beamcraft_model::id::OpId::parse(op).unwrap();
+    let plate_holes = list(plate, "hole_records");
+    let member_holes = list(member, "hole_records");
+    assert_eq!(plate_holes.len(), centres.len());
+    assert_eq!(member_holes.len(), centres.len());
+    assert!(member_holes.iter().all(|h| text(h, "extent") == "range"));
+    for (serial, hole) in plate_holes.iter().chain(member_holes).enumerate() {
+        assert_eq!(text(hole, "generated_by"), group);
+        let expected = steel::model::command::derived_op_id(op, serial).unwrap();
+        assert_eq!(text(hole, "operation_id"), expected.to_string());
+    }
+    // The synthetic 12 mm bolt has 1.5 mm clearance. Check the actual polygons in the
+    // fixed plate frame, independently of the group's reported positions.
+    let polygons = list(plate, "holes_mm");
+    assert_eq!(polygons.len(), centres.len());
+    for (polygon, [x, y]) in polygons.iter().zip(centres) {
+        let points = polygon.array().unwrap();
+        assert!(points.len() >= 3);
+        for point in points {
+            let xy = point.array().unwrap();
+            let radius = (xy[0].float().unwrap() - x).hypot(xy[1].float().unwrap() - y);
+            assert!(
+                (radius - 6.75).abs() < 1e-8,
+                "wrong hole at ({x}, {y}): {point:?}"
+            );
+        }
+    }
+}
+
+/// The synthetic 13.5 mm holes are inscribed polygons. Allow 1% for faceting.
+fn check_removed_volume(part: &Json, solid: f64, thickness: f64, count: usize) {
+    let removed = solid - at(part, &["quantities", "volume", "mm3"]).float().unwrap();
+    let exact = count as f64 * std::f64::consts::PI * 6.75_f64.powi(2) * thickness;
+    assert!(
+        (0.99 * exact..=exact).contains(&removed),
+        "{removed} vs {exact}"
+    );
+}
+
+#[test]
+fn a_bolt_row_follows_its_main_member_through_edits_retries_and_undo_redo() {
+    const CREATE: &str = "019a7bf0-0000-7000-8000-000000946005";
+    const EDIT: &str = "019a7bf0-0000-7000-8000-000000946006";
+    const MOVE: &str = "019a7bf0-0000-7000-8000-000000946007";
+    let mut f = Fixture::new();
+    let plate = f.plate("019a7bf0-0000-7000-8000-000000946001", "0");
+    let profile = f.ok(&owned(
+        "define-profile",
+        &["--width", "100", "--height", "20"],
+    ));
+    let digest = text(at(&profile, &["definition"]), "digest");
+    let member = f.ok(&owned(
+        "create-member",
+        &[
+            "--start",
+            "0,250,20",
+            "--end",
+            "1000,250,20",
+            "--profile-digest",
+            &digest,
+        ],
+    ));
+    let beam = text(at(&member, &["member"]), "element_id");
+    f.fork();
+    let create = |other: &str| {
+        let args = f.group_args(
+            GROUP,
+            &[beam.clone(), other.to_owned()],
+            WASHERED,
+            &["--count", "3", "--pitch", "120", "--op-id", CREATE],
+        );
+        strs("create-bolt-group", &args)
+    };
+    assert_eq!(f.rejected(&create(GROUP2)), "NOT_FOUND");
+    f.ok(&create(&plate));
+    let created = joint_snapshot(&f);
+    check_joint(&created, CREATE, &[100.0, 220.0, 340.0]);
+    assert_eq!(strings(&created.group, "spacings_mm"), ["120", "120"]);
+
+    // One edit removes the third fastener and moves the second on both parts.
+    let edit = |spacing: &str| f_args_edit(GROUP, &["--spacings", spacing], &[("--op-id", EDIT)]);
+    f.ok(&edit("150"));
+    let edited = joint_snapshot(&f);
+    check_joint(&edited, EDIT, &[100.0, 250.0]);
+    assert_eq!(strings(&edited.group, "spacings_mm"), ["150"]);
+    assert_eq!(
+        text(&edited.group, "fastener"),
+        text(&created.group, "fastener")
+    );
+    let head = f.head();
+    assert_eq!(text(&f.ok(&edit("150")), "outcome"), "bolt_group_replayed");
+    assert_eq!(f.head(), head);
+    assert_eq!(f.rejected(&edit("160")), "OP_ID_REUSE");
+    f.undo();
+    assert_eq!(joint_snapshot(&f), created);
+    f.redo();
+    assert_eq!(joint_snapshot(&f), edited);
+
+    // Only the fixed plate sees its holes move in local coordinates.
+    let shift = |to: &str| {
+        owned(
+            "update-element",
+            &["--id", &beam, "--move-from", "0,0,0", "--move-to", to],
+        )
+    };
+    let mut movement = shift("40,0,0");
+    movement.extend(["--op-id".to_owned(), MOVE.to_owned()]);
+    f.ok(&movement);
+    let moved = joint_snapshot(&f);
+    check_joint(&moved, MOVE, &[140.0, 290.0]);
+    assert_eq!(strings(&moved.group, "point1_mm"), ["40", "250", "0"]);
+    assert_eq!(strings(&moved.group, "point2_mm"), ["640", "250", "0"]);
+    assert_eq!(
+        at(&moved.member, &["placement", "translation_mm"])
+            .array()
+            .unwrap()[0]
+            .float()
+            .unwrap(),
+        40.0
+    );
+    assert_ne!(
+        text(&moved.plate, "mesh_digest"),
+        text(&edited.plate, "mesh_digest")
+    );
+    assert_eq!(
+        text(&moved.member, "mesh_digest"),
+        text(&edited.member, "mesh_digest")
+    );
+    assert_eq!(f.rejected(&shift("2000,0,0")), "INVALID_ARGUMENT");
+    assert_eq!(
+        f.rejected(&f_args_edit(GROUP, &["--spacings", "0"], &[])),
+        "INVALID_ARGUMENT"
+    );
+    assert_eq!(joint_snapshot(&f), moved);
+    f.undo();
+    assert_eq!(joint_snapshot(&f), edited);
+    f.redo();
+    assert_eq!(joint_snapshot(&f), moved);
 }
 
 #[test]

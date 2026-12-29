@@ -78,6 +78,7 @@ beamcraft-layer-engine = { opt-level = 3 }
 beamcraft-model = { opt-level = 3 }
 beamcraft-ui = { opt-level = 3 }
 steel = { opt-level = 3 }
+openusd = { opt-level = 3 }
 
 [profile.dist]
 inherits = "release"

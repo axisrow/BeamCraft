@@ -20,7 +20,7 @@ use beamcraft_engine::work_plane::WorkPlane;
 use beamcraft_model::id::Uuid7;
 use std::sync::mpsc::TryRecvError;
 
-fn fresh_id() -> Result<Uuid7, String> {
+pub(super) fn fresh_id() -> Result<Uuid7, String> {
     beamcraft_host::ids::IdSource::system()
         .next_id()
         .map_err(|_| "no view identity could be made".to_owned())
