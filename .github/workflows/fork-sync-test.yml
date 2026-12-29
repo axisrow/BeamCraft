@@ -1,15 +1,21 @@
 name: Fork sync conflict policy test
 
-# The committed regression harness for tools/fork-sync.sh, after the
-# tools/test-ci-queue-alert.sh precedent: synthetic repos and a fake cargo
-# drive the real script, so the conflict policy (fork-only paths keep the
-# fork version, shared conflicts abort and push nothing) cannot silently
-# regress to the old auto-keep-all form. No sync automation runs here.
+# The committed regression harness for tools/fork-sync.sh and
+# tools/upstream-mirror.sh, after the tools/test-ci-queue-alert.sh precedent:
+# synthetic repos and fake cargo and gh drive the real scripts, so the
+# conflict policy (fork-only paths keep the fork version on a sync, resolve
+# to the upstream side on a mirror, shared conflicts abort and push nothing)
+# and the stripe list (tools/fork-stripes.txt: the delta mode separates
+# content from stripes, a malformed list dies loudly) cannot silently
+# regress. No sync automation runs here.
 on:
   pull_request:
     paths:
       - .github/workflows/fork-sync-test.yml
+      - tools/fork-stripes.txt
+      - tools/fork-stripes.lib.sh
       - tools/fork-sync.sh
+      - tools/upstream-mirror.sh
       - tools/test-fork-sync.sh
   workflow_dispatch:
 
@@ -26,5 +32,5 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Test the fork-sync conflict policy
+      - name: Test the fork sync and mirror conflict policy
         run: bash tools/test-fork-sync.sh
