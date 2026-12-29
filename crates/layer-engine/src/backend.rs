@@ -281,14 +281,14 @@ impl Memo {
         let mut added_deep = BTreeSet::new();
         let mut removed_deep = BTreeSet::new();
         for name in &added {
-            control.check()?;
+            control.check().ok()?;
             let data = parsed.get(*name)?;
             for path in data.spec_paths() {
-                mark_spec(path, data.as_ref(), &mut added_sites, &mut added_deep);
+                mark_spec(&path, data.as_ref(), &mut added_sites, &mut added_deep);
             }
         }
         for (name, digest, bytes) in changed.iter().chain(removed.iter()) {
-            control.check()?;
+            control.check().ok()?;
             let old = load_asset(
                 name,
                 &Asset {
@@ -749,7 +749,7 @@ pub(crate) fn open_into(
 }
 
 fn open_on_stack(
-    mut request: OpenRequest,
+    request: OpenRequest,
     control: &Control,
     fold: bool,
     memo: &Memo,
