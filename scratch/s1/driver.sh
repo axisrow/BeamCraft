@@ -171,15 +171,17 @@ cp -a "$store" "$rs"
 grep "Maximum resident" "$T/time.txt" >> "$LOG" || log "RSS line missing"
 
 # --- batch rows: one and three drafted create-members plus batch-commit ---
+# A session line carries the session's own --store, and batch-commit takes only
+# identity and control options, so no timeout option on it.
 make_batch() {
   local file="$1" rows="$2" k y
   printf 'batch-open\n' > "$file"
   for ((k = 0; k < rows; k++)); do
     y=$((20000 + k * 10000))
-    printf 'create-member --start 0,-%s,1000 --end 3000,-%s,1000 --profile-digest %s --material-digest %s --new-id %s --op-id %s --actor-id %s --timeout-ms 120000\n' \
-      "$y" "$y" "$pd" "$md" "$(uuid $((600 + k)))" "$(uuid $((700 + k)))" "$(uuid 100)" >> "$file"
+    printf 'create-member --store %s --start 0,-%s,1000 --end 3000,-%s,1000 --profile-digest %s --material-digest %s --new-id %s --op-id %s --actor-id %s --timeout-ms 120000\n' \
+      "$T/copy" "$y" "$y" "$pd" "$md" "$(uuid $((600 + k)))" "$(uuid $((700 + k)))" "$(uuid 100)" >> "$file"
   done
-  printf 'batch-commit --op-id %s --revision-id %s --actor-id %s --timeout-ms 120000\n' \
+  printf 'batch-commit --op-id %s --revision-id %s --actor-id %s\n' \
     "$(uuid 800)" "$(uuid 801)" "$(uuid 100)" >> "$file"
 }
 make_batch "$T/batch1.txt" 1
