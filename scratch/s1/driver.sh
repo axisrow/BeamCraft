@@ -93,17 +93,14 @@ DIRS=("0,1,0" "0,0.984808,0.173648" "0,0.939693,0.342020" "0,0.866025,0.500000" 
 
 build_store() {
   local dest="$1" total="$2" j=0 count
-  # A per-build id offset: the two stores must not share op/revision ids, a
-  # contract a newer CLI may enforce even across projects.
-  local id0=$(( ${3:-0} * 1000 ))
   rm -rf "$dest"
   cli "$T/proj.json" create-project --parent "$T" --name "$(basename "$dest")" \
-    --op-id "$(uuid $((id0 + 101)))" --revision-id "$(uuid $((id0 + 102)))" --actor-id "$(uuid 100)"
+    --op-id "$(uuid 101)" --revision-id "$(uuid 102)" --actor-id "$(uuid 100)"
   cli "$T/mat.json" define-material --store "$dest" --density 7850 \
-    --op-id "$(uuid $((id0 + 103)))" --revision-id "$(uuid $((id0 + 104)))" --actor-id "$(uuid 100)"
+    --op-id "$(uuid 103)" --revision-id "$(uuid 104)" --actor-id "$(uuid 100)"
   cli "$T/prof.json" define-profile --store "$dest" --family i_shape \
     --h 200 --b 100 --tw 5.6 --tf 8.5 --r 12 --designation IPE200 \
-    --op-id "$(uuid $((id0 + 105)))" --revision-id "$(uuid $((id0 + 106)))" --actor-id "$(uuid 100)"
+    --op-id "$(uuid 105)" --revision-id "$(uuid 106)" --actor-id "$(uuid 100)"
   "$bin" definitions --store "$dest" --timeout-ms 120000 > "$T/defs.json" 2>>"$LOG"
   pd=$(jq -r '[.. | objects | select(.designation? == "IPE200") | .digest? // empty] | first // empty' "$T/defs.json")
   md=$(jq -r '[.. | objects | select((.kind? // "") | ascii_downcase | contains("material")) | .digest? // empty] | first // empty' "$T/defs.json")
@@ -122,8 +119,8 @@ build_store() {
       cli "$T/m$i.json" create-member --store "$dest" \
         --start "$x,0,0" --end "$((x + 3000)),0,0" \
         --profile-digest "$pd" --material-digest "$md" \
-        --new-id "$(uuid $((id0 + 11 + i)))" \
-        --op-id "$(uuid $((id0 + 110 + i)))" --revision-id "$(uuid $((id0 + 120 + i)))" --actor-id "$(uuid 100)"
+        --new-id "$(uuid $((11 + i)))" \
+        --op-id "$(uuid $((110 + i)))" --revision-id "$(uuid $((120 + i)))" --actor-id "$(uuid 100)"
     done
   fi
   local counts=()
@@ -141,14 +138,14 @@ build_store() {
   for count in "${counts[@]}"; do
     cli "$T/a$j.json" array-linear --store "$dest" --id "$sources" \
       --distances "$count*6000" --direction "${DIRS[$j]}" \
-      --op-id "$(uuid $((id0 + 200 + j)))" --revision-id "$(uuid $((id0 + 300 + j)))" --actor-id "$(uuid 100)"
+      --op-id "$(uuid $((200 + j)))" --revision-id "$(uuid $((300 + j)))" --actor-id "$(uuid 100)"
     j=$((j + 1))
   done
   log "STORE built profile=$profile elements=$elements dir=$dest pd=$pd"
 }
 
 # The definitions-only seed for the first create-member.
-build_store "$T/seed" 0 0
+build_store "$T/seed" 0
 pd=$(sed -n 1p "$T/digests.txt" | cut -d= -f2)
 md=$(sed -n 2p "$T/digests.txt" | cut -d= -f2)
 log "digests pd=$pd md=$md"
@@ -156,9 +153,9 @@ log "digests pd=$pd md=$md"
 # --- the element store of this job ---
 store="$T/plain-$elements"
 if [ "$elements" = 5000 ]; then
-  build_store "$store" 5000 1
+  build_store "$store" 5000
 else
-  build_store "$store" 1000 1
+  build_store "$store" 1000
 fi
 
 # --- first create-member: on a fresh copy of the definitions-only seed ---
