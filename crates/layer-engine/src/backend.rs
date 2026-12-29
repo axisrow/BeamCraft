@@ -2295,7 +2295,7 @@ mod memo_tests {
     /// R5: a mismatched root, budget or owned status composes again; the delta never runs.
     #[test]
     fn r5_a_mismatched_root_budget_or_ownership_composes_again() {
-        let mut memo = Memo::new();
+        let memo = Memo::new();
         let head = stage(vec![asset("root.usda", ROOT), asset("a.usda", A)], "a");
         open_into(head, &control(), &memo).unwrap();
         let before = memo.reused_prims.load(Ordering::Relaxed);
@@ -2355,7 +2355,7 @@ mod memo_tests {
             ],
             "b",
         );
-        *lying
+        lying
             .assets
             .iter_mut()
             .find(|asset| asset.name == "a.usda")
@@ -2405,7 +2405,7 @@ mod memo_tests {
             request.manifest = request.manifest_digest().unwrap();
             request
         };
-        let mut memo = Memo::new();
+        let memo = Memo::new();
         let plain = "#usda 1.0\n(metersPerUnit=0.01\nupAxis=\"Y\")\ndef Xform \"Site\" {}\n";
         open_into(shown(plain, "a"), &control(), &memo).unwrap();
         let before = memo.reused_prims.load(Ordering::Relaxed);
@@ -2436,7 +2436,7 @@ mod memo_tests {
             request.manifest = request.manifest_digest().unwrap();
             request
         };
-        let mut memo = Memo::new();
+        let memo = Memo::new();
         open_into(shown(false, "a"), &control(), &memo).unwrap();
         let before = memo.reused_prims.load(Ordering::Relaxed);
         delta_equals_full(&memo, &shown(true, "b"));
@@ -2451,7 +2451,7 @@ mod memo_tests {
         open_into(rig.request(), &control(), &memo).unwrap();
         let before = memo.reused_prims.load(Ordering::Relaxed);
         rig.edit_element_1();
-        let mut cancelled = control();
+        let cancelled = control();
         cancelled.cancellation.cancel();
         let refused = open_into(rig.request(), &cancelled, &memo).err().unwrap();
         assert_eq!(refused.code, ErrorCode::Cancelled);
