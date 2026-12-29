@@ -27,6 +27,7 @@ mod pick_cycle;
 mod point_selection;
 mod profile_catalog;
 mod reference_panel;
+mod review_panel;
 mod switches;
 mod view_panel;
 mod weld_panel;
@@ -6489,7 +6490,7 @@ pub(crate) mod tests {
     }
 
     /// One real `App::ui` frame with `events`; the centre of every text drawn.
-    fn app_frame(
+    pub(super) fn app_frame(
         app: &mut App,
         ctx: &egui::Context,
         events: Vec<egui::Event>,
@@ -11621,7 +11622,7 @@ pub(crate) mod tests {
         output.drop_without_applying_deltas();
     }
 
-    fn click(pos: egui::Pos2) -> Vec<egui::Event> {
+    pub(super) fn click(pos: egui::Pos2) -> Vec<egui::Event> {
         vec![
             egui::Event::PointerMoved(pos),
             egui::Event::PointerButton {

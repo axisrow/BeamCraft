@@ -1581,14 +1581,17 @@ write.
 
 ```text
 record-create --store ROOT --name TEXT
-    --kind joint_intent|gap_requirement|corner_cut|derived_requirement --new-id UUID
-    [--scope UUID,UUID,...] [--connection UUID:WELD|CONTACT:UUID] [--gap-a UUID] [--gap-b UUID]
-    [--gap-min MM] [--gap-max MM] [--gap-tolerance MM] [--target UUID] [--neighbours UUID,UUID]
-    [--required-mm MM|X,Y,Z] [--tolerance-mm MM] [--upper-bound-mm MM]
+    --kind joint_intent|gap_requirement|corner_cut|derived_requirement|review_note|missing_input|review_status
+    --new-id UUID [--scope UUID,UUID,...] [--connection UUID:WELD|CONTACT:UUID] [--gap-a UUID]
+    [--gap-b UUID] [--gap-min MM] [--gap-max MM] [--gap-tolerance MM] [--target UUID]
+    [--neighbours UUID,UUID] [--required-mm MM|X,Y,Z] [--tolerance-mm MM] [--upper-bound-mm MM]
     [--upper-bound-tolerance-mm MM] [--purpose clearance|access] [--axis x|y|z]
     [--measure axis-start|axis-end|top|underside] [--rule ID] [--input NAME=VALUE] [--result NAME]
-    [--read-from TEXT] [--op-id UUID] [--revision-id UUID] [--actor-id UUID] [--project-id UUID]
-    [--workspace-id UUID] [--timeout-ms MS] [--cancel-after-ms MS]
+    [--read-from TEXT] [--point X,Y,Z] [--views-file PATH] [--view NAME_OR_ID] [--missing TEXT]
+    [--source TEXT] [--reason TEXT] [--thread UUID] [--previous UUID]
+    [--status open|approved|rejected|resolved] [--evidence TEXT] [--op-id UUID]
+    [--revision-id UUID] [--actor-id UUID] [--project-id UUID] [--workspace-id UUID]
+    [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### record-list
@@ -1596,7 +1599,7 @@ record-create --store ROOT --name TEXT
 read.
 
 ```text
-record-list --store ROOT [--timeout-ms MS] [--cancel-after-ms MS]
+record-list --store ROOT [--scope TEXT] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ## history
