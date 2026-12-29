@@ -92,14 +92,17 @@ The last column is a scheduling input: at most that many open pull requests writ
 once. Before a worker starts, [`tools/pr-overlap.sh`](../../tools/pr-overlap.sh) names the open
 pull requests that write in the planned write set.
 
-## One zone, one open pull request
+## Zone labels
 
 A pull request that writes in a zone carries that zone's label: `zone/`, then the zone's name in
 lower case with the spaces as hyphens, `zone/gate-and-ci` for `gate and CI`; one that writes in
 several zones carries one label per zone. A pull request whose paths no row names carries no
-zone label, and `tools/pr-overlap.sh` stays the check on its write set. The worker adds the
-labels when it opens the pull request, as it adds `in progress` to the issue it works on. The
-Agent Orchestrator opens no second pull request under a zone label that an open pull request
-already carries, unless the zone's column in the map above allows more writers at once and the
-two write sets share no path; dependent work is stacked on the open pull request or waits for
-its landing.
+zone label, and `tools/pr-overlap.sh` stays the check on its write set, including when an open
+pull request carries no label. The worker adds the labels when it opens the pull request, as it
+adds `in progress` to the issue it works on. The Agent Orchestrator opens no second pull
+request under a zone label that an open pull request already carries, unless the zone's column
+in the map above allows more writers at once and the two write sets share no path; dependent
+work is stacked on the open pull request or waits for its landing. The columns that allow a
+second writer are those of the form "one per crate, domain, module, document, region or
+sub-layer", and `append only` for appends to different entries; the bare `one` allows no
+second pull request.
