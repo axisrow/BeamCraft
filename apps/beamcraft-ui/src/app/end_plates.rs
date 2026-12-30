@@ -1,20 +1,124 @@
 // SPDX-License-Identifier: MPL-2.0
 // SPDX-FileCopyrightText: 2026 Apibim
 
-//! Inspect saved end plate owners without entering the bolt editing bench.
+//! Inspect saved end plate owners without entering the bolt editing bench, and edit the two
+//! values the supported owner edit takes. The engine solves them on the displayed revision
+//! before anything is written.
 
 use super::App;
+use super::bolt_panel::{distances, format_distances, number};
 use crate::{command, edit::mm_text, tools::ToolError};
-use beamcraft_commands::worker::{self, EndPlateQuery, EndPlateView};
+use beamcraft_commands::worker::{
+    self, ChangedElement, EndPlateEdit, EndPlatePreview, EndPlateQuery, EndPlateValues,
+    EndPlateView,
+};
+use beamcraft_engine::ViewSnapshot;
 use beamcraft_host::control::Cancellation;
 use beamcraft_model::{digest::ContentDigest, id::ElementId};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use steel::engine::bolt::Bounds;
 
 type Reading = Result<Vec<EndPlateView>, ToolError>;
+type Solving = Result<EndPlatePreview, ToolError>;
+type Committing = Result<ChangedElement, ToolError>;
 
 enum State {
     Loading(Receiver<Reading>),
     Ready(Reading),
+}
+
+/// What the engine said about the values the form shows.
+enum Answer {
+    /// The values were not solved, or were typed since the last answer.
+    Unsolved,
+    /// The isolated worker is deciding them on the displayed revision.
+    Solving(Cancellation, Receiver<Solving>),
+    /// What the supported edit would drill. Nothing is written.
+    Solved(Box<EndPlatePreview>),
+    /// The engine's refusal, or the form's own. The values stay editable.
+    Refused(ToolError),
+}
+
+/// The two typed values of the owner on display.
+struct Form {
+    intervals: String,
+    gauge: String,
+    answer: Answer,
+    /// The intervals field takes the keyboard focus once its row appears.
+    focus: bool,
+    /// Apply takes the focus once the engine answered the values on display.
+    focus_apply: bool,
+}
+
+impl Form {
+    /// The form filled with the stored layout of `row`.
+    fn stored(row: &EndPlateView) -> Self {
+        Self {
+            intervals: format_distances(&row.spacings_mm),
+            gauge: mm_text(row.gauge_mm),
+            answer: Answer::Unsolved,
+            focus: true,
+            focus_apply: false,
+        }
+    }
+
+    /// The values as typed: detailer notation for the intervals, one number for the gauge.
+    fn values(&self) -> Result<EndPlateValues, String> {
+        Ok(EndPlateValues {
+            spacings_mm: distances("Intervals", &self.intervals)?,
+            gauge_mm: number("Gauge", &self.gauge)?,
+        })
+    }
+
+    /// A field changed: whatever the engine said no longer describes the form.
+    fn edited(&mut self) {
+        if let Answer::Solving(cancel, _) = &self.answer {
+            cancel.cancel();
+        }
+        self.answer = Answer::Unsolved;
+    }
+
+    /// The solved drilling of exactly the values on display, when the engine answered for them.
+    fn solved(&self) -> Option<&EndPlatePreview> {
+        match &self.answer {
+            Answer::Solved(preview) => Some(preview),
+            _ => None,
+        }
+    }
+
+    /// Takes the worker's answer to the pending solve; true when the form is newly solved.
+    fn poll_answer(&mut self) -> bool {
+        let Answer::Solving(_, rx) = &self.answer else {
+            return false;
+        };
+        let outcome = match rx.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Disconnected) => Err(ToolError::local(
+                "BACKEND_UNAVAILABLE",
+                "The component worker stopped.",
+            )),
+        };
+        self.answer = match outcome {
+            Ok(preview) => Answer::Solved(Box::new(preview)),
+            Err(error) => Answer::Refused(error),
+        };
+        if self.solved().is_some() {
+            self.focus_apply = true;
+            return true;
+        }
+        false
+    }
+}
+
+/// What the catalog's polling asks of the window.
+enum Polled {
+    /// Nothing to do.
+    None,
+    /// The catalog's own edit is acknowledged: show the revision it made.
+    Written(ChangedElement),
+    /// The edit's result was lost: reload to learn what the model holds.
+    Unknown,
 }
 
 pub(super) struct Catalog {
@@ -23,18 +127,44 @@ pub(super) struct Catalog {
     state: State,
     listing: bool,
     focus: bool,
+    /// The edit form of the single owner on display.
+    form: Option<Form>,
+    /// The owner's write to the model worker, while it runs.
+    commit: Option<Receiver<Committing>>,
+    /// The catalog's own edit is acknowledged: read the owner again once the reload shows it.
+    reread: bool,
+    /// The outcome of the catalog's own edit.
+    note: Option<Result<String, String>>,
 }
 
 impl Drop for Catalog {
     fn drop(&mut self) {
         self.cancel.cancel();
+        if let Some(form) = &mut self.form {
+            form.edited();
+        }
     }
 }
 
 impl Catalog {
-    fn poll(&mut self, current: Option<ContentDigest>) {
-        if current != Some(self.manifest) {
+    /// The single owner on display.
+    fn owner(&self) -> Option<ElementId> {
+        let State::Ready(Ok(rows)) = &self.state else {
+            return None;
+        };
+        let [row] = rows.as_slice() else {
+            return None;
+        };
+        Some(row.owner)
+    }
+
+    fn poll(&mut self, current: Option<ContentDigest>) -> Polled {
+        // While the catalog waits for the revision it wrote itself, a reload is expected.
+        if !self.reread && current != Some(self.manifest) {
             self.cancel.cancel();
+            if let Some(form) = &mut self.form {
+                form.edited();
+            }
             self.state = State::Ready(Err(ToolError::local(
                 "BASE_REVISION_MISMATCH",
                 "Model changed. Close the catalog and reopen after reload.",
@@ -42,12 +172,59 @@ impl Catalog {
         } else if let State::Loading(rx) = &self.state {
             self.state = match rx.try_recv() {
                 Ok(result) => State::Ready(result),
-                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Empty) => return Polled::None,
                 Err(TryRecvError::Disconnected) => State::Ready(Err(ToolError::local(
                     "BACKEND_UNAVAILABLE",
                     "The component worker stopped.",
                 ))),
             };
+        }
+        // The single owner's form appears with its properties.
+        if !self.listing
+            && self.form.is_none()
+            && let State::Ready(Ok(rows)) = &self.state
+            && let [row] = rows.as_slice()
+        {
+            self.form = Some(Form::stored(row));
+        }
+        let solved = self.form.as_mut().is_some_and(Form::poll_answer);
+        if solved {
+            self.note = None;
+        }
+        let Some(rx) = &self.commit else {
+            return Polled::None;
+        };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return Polled::None,
+            Err(TryRecvError::Disconnected) => Err(ToolError::local(
+                "OUTCOME_UNKNOWN",
+                "The end plate command ended without a result.",
+            )),
+        };
+        self.commit = None;
+        match result {
+            Ok(change) => {
+                self.reread = true;
+                self.note = Some(Ok(if change.replayed {
+                    "Already stored: the record holds these values, so nothing was written."
+                        .to_owned()
+                } else {
+                    format!(
+                        "Applied: revision {}. The values below are read back from the stored record.",
+                        change.revision.sequence
+                    )
+                }));
+                Polled::Written(change)
+            }
+            Err(error) => {
+                self.note = Some(Err(format!("{} · {}", error.code, error.message)));
+                if error.code == "OUTCOME_UNKNOWN" {
+                    Polled::Unknown
+                } else {
+                    Polled::None
+                }
+            }
         }
     }
 }
@@ -85,10 +262,10 @@ impl App {
             }
         };
         self.close_menu();
-        self.read_components(query);
+        self.read_components(query, None);
     }
 
-    fn read_components(&mut self, query: EndPlateQuery) {
+    fn read_components(&mut self, query: EndPlateQuery, note: Option<Result<String, String>>) {
         let Some(loaded) = &self.loaded else { return };
         let manifest = loaded.snapshot.pin().revision();
         let listing = matches!(query, EndPlateQuery::Catalog);
@@ -121,77 +298,430 @@ impl App {
             state,
             listing,
             focus: true,
+            form: None,
+            commit: None,
+            reread: false,
+            note,
         });
     }
 
+    /// Shows the outcome of the catalog's own action in its dialog.
+    fn component_note(&mut self, note: Result<String, String>) {
+        if let Some(catalog) = self.components.as_mut() {
+            catalog.note = Some(note);
+        }
+    }
+
+    /// Asks the isolated worker what the typed values drill on the displayed revision.
+    fn solve_end_plate(&mut self, owner: ElementId, values: EndPlateValues) {
+        let Some(catalog) = self.components.as_mut() else {
+            return;
+        };
+        let manifest = catalog.manifest;
+        let store = self.source.store.clone();
+        let cancel = Cancellation::default();
+        let flag = cancel.clone();
+        let (tx, rx) = channel();
+        let job = std::thread::Builder::new()
+            .name("beamcraft-end-plate-solve".into())
+            .spawn(move || {
+                let result: Solving = (|| {
+                    let worker = command::model_worker()?;
+                    let control = command::control_for(flag)?;
+                    Ok(worker::end_plate_preview_at(
+                        &worker, store, manifest, owner, values, &control,
+                    )?)
+                })();
+                let _ = tx.send(result);
+            });
+        let Some(form) = catalog.form.as_mut() else {
+            return;
+        };
+        form.answer = match job {
+            Ok(_) => Answer::Solving(cancel, rx),
+            Err(_) => Answer::Refused(ToolError::local(
+                "BACKEND_UNAVAILABLE",
+                "Cannot start the component reader.",
+            )),
+        };
+    }
+
+    /// Starts the owner's write: one revision through the supported owner edit.
+    fn commit_end_plate(&mut self, owner: ElementId, values: EndPlateValues) {
+        if self.other_command_running() {
+            self.component_note(Err(
+                "Another command is running; wait for it to finish.".into()
+            ));
+            return;
+        }
+        let request = EndPlateEdit {
+            store: self.source.store.clone(),
+            actor: self.source.actor.clone(),
+            owner,
+            values,
+        };
+        let (tx, rx) = channel();
+        let job = std::thread::Builder::new()
+            .name("beamcraft-end-plate-write".into())
+            .spawn(move || {
+                let result: Committing = (|| {
+                    let worker = command::model_worker()?;
+                    let control = command::control_for(Cancellation::default())?;
+                    Ok(worker::edit_end_plate_at(&worker, request, &control)?)
+                })();
+                let _ = tx.send(result);
+            });
+        match job {
+            Ok(_) => {
+                if let Some(catalog) = self.components.as_mut() {
+                    catalog.note = None;
+                    catalog.commit = Some(rx);
+                }
+            }
+            Err(_) => self.component_note(Err(
+                "BACKEND_UNAVAILABLE · The end plate command could not be started.".into(),
+            )),
+        }
+    }
+
     pub(super) fn component_dialog(&mut self, ctx: &egui::Context) {
+        // The revision on screen is known while no reload is in flight and the last one did not fail.
+        let unreadable = self.refresh_error.is_some();
         let current = self
             .loaded
             .as_ref()
-            .filter(|_| {
-                self.reload_job.is_none() && !self.reload_queued && self.refresh_error.is_none()
-            })
+            .filter(|_| self.reload_job.is_none() && !self.reload_queued && !unreadable)
             .map(|l| l.snapshot.pin().revision());
-        let Some(catalog) = &mut self.components else {
+        // After the catalog's own edit the owner is read again, from the revision the reload
+        // brought on screen. A failed reload leaves the typed mismatch below to say so.
+        if self
+            .components
+            .as_ref()
+            .is_some_and(|catalog| catalog.reread)
+            && self.reload_job.is_none()
+            && !self.reload_queued
+        {
+            let owner = self.components.as_ref().and_then(Catalog::owner);
+            let Some(catalog) = self.components.as_mut() else {
+                return;
+            };
+            catalog.reread = false;
+            if !unreadable && let Some(owner) = owner {
+                let note = catalog.note.take();
+                self.read_components(EndPlateQuery::Owner(owner), note);
+            }
+        }
+        let polled = self
+            .components
+            .as_mut()
+            .map_or(Polled::None, |catalog| catalog.poll(current));
+        match polled {
+            Polled::None => {}
+            Polled::Written(change) => {
+                self.props.observe_head(Some(change.revision.into()));
+                self.keep_camera = true;
+                self.reload();
+            }
+            // Never claim a rollback or retry: reload, and let the stored record say what holds.
+            Polled::Unknown => self.reload(),
+        }
+        let unreadable = self.refresh_error.is_some();
+        let snapshot = self
+            .loaded
+            .as_ref()
+            .filter(|_| self.reload_job.is_none() && !self.reload_queued && !unreadable)
+            .map(|l| l.snapshot.as_ref());
+        let Some(catalog) = self.components.as_mut() else {
             return;
         };
-        catalog.poll(current);
-        let mut next = None;
         let mut close = false;
+        let mut next = None;
+        let mut solve = None;
+        let mut apply = None;
+        let Catalog {
+            manifest,
+            state,
+            listing,
+            focus,
+            form,
+            commit,
+            reread,
+            note,
+            ..
+        } = catalog;
+        let busy = commit.is_some() || *reread;
+        let current = current == Some(*manifest);
         let modal = egui::Modal::new(egui::Id::unique("end-plate-catalog")).show(ctx, |ui| {
+            let palette = crate::theme::Palette::current(ui);
             ui.set_width((ctx.content_rect().width() - 64.).clamp(260., 510.));
             ui.heading("Component catalog");
-            ui.label("End plates  ·  Saved properties  ·  Read only");
+            ui.label(if *listing {
+                "End plates  ·  Saved properties  ·  Read only"
+            } else {
+                "End plates  ·  Station intervals and gauge  ·  Solved before it is written"
+            });
             ui.separator();
             egui::ScrollArea::vertical()
-                .max_height(ctx.content_rect().height() * 0.55)
-                .show(ui, |ui| match &catalog.state {
-                    State::Loading(_) => {
+                .max_height(ctx.content_rect().height() * 0.8)
+                .show(ui, |ui| {
+                    if let Some(outcome) = note {
+                        match outcome {
+                            Ok(text) => {
+                                ui.colored_label(palette.muted, text);
+                            }
+                            Err(text) => {
+                                ui.colored_label(palette.error, text);
+                            }
+                        }
+                    }
+                    match state {
+                        State::Loading(_) => {
+                            ui.spinner();
+                        }
+                        State::Ready(Err(error)) => {
+                            ui.colored_label(
+                                palette.error,
+                                format!("{} · {}", error.code, error.message),
+                            );
+                        }
+                        State::Ready(Ok(rows)) if *listing => {
+                            if rows.is_empty() {
+                                ui.label("No end plates in this revision.");
+                            }
+                            for row in rows.iter() {
+                                let button = ui.button(format!("{}   {}", row.name, row.owner));
+                                if *focus {
+                                    button.request_focus();
+                                    *focus = false;
+                                }
+                                if button.clicked() {
+                                    next = Some(EndPlateQuery::Owner(row.owner));
+                                }
+                            }
+                        }
+                        State::Ready(Ok(rows)) => {
+                            if let [row] = rows.as_slice() {
+                                properties(ui, row);
+                                if let Some(form) = form {
+                                    edit_form(
+                                        ui, form, row.plate, snapshot, busy, current, &mut solve,
+                                    );
+                                }
+                            } else {
+                                ui.colored_label(
+                                    palette.error,
+                                    "DEPENDENCY_CONFLICT · Expected one end plate.",
+                                );
+                            }
+                        }
+                    }
+                    if commit.is_some() {
                         ui.spinner();
-                    }
-                    State::Ready(Err(error)) => {
-                        ui.label(format!("{} · {}", error.code, error.message));
-                    }
-                    State::Ready(Ok(rows)) if catalog.listing => {
-                        if rows.is_empty() {
-                            ui.label("No end plates in this revision.");
-                        }
-                        for row in rows {
-                            let button = ui.button(format!("{}   {}", row.name, row.owner));
-                            if catalog.focus {
-                                button.request_focus();
-                                catalog.focus = false;
-                            }
-                            if button.clicked() {
-                                next = Some(EndPlateQuery::Owner(row.owner));
-                            }
-                        }
-                    }
-                    State::Ready(Ok(rows)) => {
-                        if let [row] = rows.as_slice() {
-                            properties(ui, row);
-                        } else {
-                            ui.label("DEPENDENCY_CONFLICT · Expected one end plate.");
-                        }
+                        ui.label("Writing one revision…");
+                    } else if *reread {
+                        ui.spinner();
+                        ui.label("Reading the revision that was written…");
                     }
                 });
             ui.separator();
             ui.horizontal(|ui| {
-                if !catalog.listing
-                    && current == Some(catalog.manifest)
-                    && ui.button("All end plates").clicked()
-                {
+                if !*listing && current && ui.button("All end plates").clicked() {
                     next = Some(EndPlateQuery::Catalog);
                 }
-                close = ui.button("Close").clicked();
+                close = ui
+                    .add_enabled(
+                        !busy,
+                        egui::Button::new(if *listing { "Close" } else { "Cancel" }),
+                    )
+                    .clicked();
+                if let Some(form) = form.as_mut() {
+                    let ready = current && !busy && form.solved().is_some();
+                    let button = ui.add_enabled(ready, egui::Button::new("Apply"));
+                    if std::mem::take(&mut form.focus_apply) {
+                        button.request_focus();
+                    }
+                    if button.clicked()
+                        && let Ok(values) = form.values()
+                    {
+                        apply = Some(values);
+                    }
+                }
             });
         });
-        if close || modal.should_close() {
+        // The catalog's own write is never abandoned: its outcome would be unknown. Esc is
+        // Cancel: the typed values and any solved preview are dropped, and nothing was written.
+        let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        if (close || escape || modal.should_close()) && !busy {
             self.components = None;
-        } else if let Some(query) = next {
-            self.read_components(query);
+        }
+        let owner = self.components.as_ref().and_then(Catalog::owner);
+        if let Some(query) = next {
+            self.read_components(query, None);
+        }
+        if let (Some(owner), Some(values)) = (owner, solve) {
+            self.solve_end_plate(owner, values);
+        }
+        if let (Some(owner), Some(values)) = (owner, apply) {
+            self.commit_end_plate(owner, values);
         }
     }
+}
+
+/// The two typed values, the Preview action and what the engine answered for them.
+fn edit_form(
+    ui: &mut egui::Ui,
+    form: &mut Form,
+    plate: ElementId,
+    snapshot: Option<&ViewSnapshot>,
+    busy: bool,
+    current: bool,
+    solve: &mut Option<EndPlateValues>,
+) {
+    let palette = crate::theme::Palette::current(ui);
+    ui.separator();
+    ui.label("Through the owner only the station intervals and the single gauge change.");
+    crate::kit::mark_next_tooltip(
+        ui,
+        "Distances between neighbouring stations along the row: 5*78.5, or comma-separated.",
+    );
+    let intervals = crate::kit::prop_text(ui, "Intervals, mm", &mut form.intervals).on_hover_text(
+        "Distances between neighbouring stations along the row: 5*78.5, or comma-separated.",
+    );
+    if std::mem::take(&mut form.focus) {
+        intervals.request_focus();
+    }
+    let gauge = crate::kit::prop_text(ui, "Gauge, mm", &mut form.gauge);
+    let enter = |ui: &egui::Ui, response: &egui::Response| {
+        response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
+    };
+    // Enter in a field and the Preview button ask the same thing.
+    if intervals.changed() || gauge.changed() {
+        form.edited();
+    }
+    let asked = ui
+        .add_enabled(!busy && current, egui::Button::new("Preview"))
+        .clicked()
+        || enter(ui, &intervals)
+        || enter(ui, &gauge);
+    if asked {
+        match form.values() {
+            Ok(values) => *solve = Some(values),
+            Err(message) => {
+                // A local syntax error keeps the worker out of it and names its field.
+                form.answer = Answer::Refused(ToolError::local("INVALID_ARGUMENT", message));
+                intervals.request_focus();
+            }
+        }
+    }
+    match &form.answer {
+        Answer::Unsolved => {
+            ui.label("Not solved yet. Preview asks the engine what these values drill.");
+        }
+        Answer::Solving(..) => {
+            ui.spinner();
+            ui.label("Solving on the model worker…");
+        }
+        Answer::Solved(_) => {
+            ui.label("Solved. Nothing is written until Apply.");
+        }
+        Answer::Refused(error) => {
+            ui.colored_label(palette.error, format!("{} · {}", error.code, error.message));
+        }
+    }
+    if let Some(preview) = form.solved() {
+        ui.label(format!(
+            "Stations   {}   ·   {} columns   ·   intervals {} mm",
+            preview.stations,
+            preview.columns,
+            format_distances(&preview.spacings_mm)
+        ));
+        ui.label(format!(
+            "Holes   {} in the plate   ·   {} in the connected members",
+            preview.plate_holes.len(),
+            preview.member_holes
+        ));
+        ui.label(format!("Bolt length   {} mm", mm_text(preview.length_mm)));
+        schematic(ui, snapshot, plate, preview, palette);
+    }
+}
+
+/// The margin around the plate inside its schematic.
+const MARGIN: f32 = 4.0;
+
+/// The plate as the displayed snapshot shows it, with the holes the edit would cut, drawn in
+/// the plate's own frame: the polygons are the engine's, nothing is recomputed here.
+fn schematic(
+    ui: &mut egui::Ui,
+    snapshot: Option<&ViewSnapshot>,
+    plate: ElementId,
+    preview: &EndPlatePreview,
+    palette: crate::theme::Palette,
+) {
+    let Some(plate) = snapshot.and_then(|snapshot| plate_box(snapshot, plate)) else {
+        ui.label("The displayed model carries no flat plate to draw the holes on.");
+        return;
+    };
+    let [[x0, y0, _], [x1, y1, _]] = plate;
+    let (wide, tall) = ((x1 - x0).abs(), (y1 - y0).abs());
+    let fit = f64::from((ui.available_width() - 2. * MARGIN).clamp(120.0, 240.0));
+    let scale = (fit / wide).min(300. / tall);
+    if !(scale.is_finite() && scale > 0.0) {
+        return;
+    }
+    let (response, painter) = ui.allocate_painter(
+        egui::vec2(
+            (wide * scale) as f32 + 2. * MARGIN,
+            (tall * scale) as f32 + 2. * MARGIN,
+        ),
+        egui::Sense::hover(),
+    );
+    let (centre, middle) = (response.rect.center(), [(x0 + x1) / 2., (y0 + y1) / 2.]);
+    let at = |local: [f64; 2]| schematic_point(local, middle, scale, centre);
+    painter.rect(
+        egui::Rect::from_two_pos(at([x0, y1]), at([x1, y0])),
+        0.0,
+        palette.surface,
+        egui::Stroke::new(1.0, palette.ink),
+        egui::StrokeKind::Inside,
+    );
+    for hole in &preview.plate_holes {
+        let points = hole
+            .polygon_mm
+            .iter()
+            .map(|point| at(*point))
+            .collect::<Vec<_>>();
+        if points.len() >= 3 && points.iter().all(|point| point.is_finite()) {
+            painter.add(egui::Shape::convex_polygon(
+                points,
+                palette.link.gamma_multiply(0.35),
+                egui::Stroke::new(1.0, palette.link),
+            ));
+        }
+    }
+}
+
+/// The element-local box of a flat plate as the displayed snapshot carries it: the frame of
+/// the solved hole polygons. A bent or lofted plate has no such box on show.
+fn plate_box(snapshot: &ViewSnapshot, plate: ElementId) -> Option<Bounds> {
+    let entry = snapshot.element(&plate)?;
+    if steel::kernel::ruled::is_loft_face_table(&entry.full_face_table) {
+        return None;
+    }
+    snapshot.mesh(&entry.full.mesh_digest)?.local_bounds()
+}
+
+/// A plate-local point at `scale` pixels per millimetre: the plate box's `middle` lands on
+/// `centre`, local +Y runs up the screen.
+fn schematic_point(
+    local: [f64; 2],
+    middle: [f64; 2],
+    scale: f64,
+    centre: egui::Pos2,
+) -> egui::Pos2 {
+    egui::pos2(
+        (f64::from(centre.x) + (local[0] - middle[0]) * scale) as f32,
+        (f64::from(centre.y) - (local[1] - middle[1]) * scale) as f32,
+    )
 }
 
 fn properties(ui: &mut egui::Ui, row: &EndPlateView) {
@@ -220,4 +750,354 @@ fn properties(ui: &mut egui::Ui, row: &EndPlateView) {
         .collect::<Vec<_>>()
         .join(", ");
     ui.label(format!("Longitudinal intervals (mm)   {intervals}"));
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+    use crate::app::tests::{app_frame, deliver, headless, refreshed};
+    use beamcraft_commands::worker::SolvedHole;
+
+    const OWNER: &str = "019a7bf0-0000-7000-8000-000000964001";
+    const PLATE: &str = "019a7bf0-0000-7000-8000-000000964003";
+
+    fn id(text: &str) -> ElementId {
+        ElementId::parse(text).unwrap()
+    }
+
+    fn row() -> EndPlateView {
+        EndPlateView {
+            owner: id(OWNER),
+            name: "EP".into(),
+            column: id("019a7bf0-0000-7000-8000-00000096400a"),
+            beam: id("019a7bf0-0000-7000-8000-00000096400b"),
+            plate: id(PLATE),
+            weld: id("019a7bf0-0000-7000-8000-00000096400c"),
+            group: id("019a7bf0-0000-7000-8000-00000096400d"),
+            spacings_mm: vec![200.0],
+            gauge_mm: 130.0,
+        }
+    }
+
+    fn preview() -> EndPlatePreview {
+        EndPlatePreview {
+            sequence: 9,
+            stations: 2,
+            columns: 2,
+            spacings_mm: vec![200.0],
+            length_mm: 50.0,
+            plate_holes: vec![SolvedHole {
+                part: id(PLATE),
+                polygon_mm: vec![[20., 50.], [30., 50.], [25., 60.]],
+            }],
+            member_holes: 2,
+        }
+    }
+
+    fn change(replayed: bool) -> ChangedElement {
+        ChangedElement {
+            id: id(OWNER),
+            revision: beamcraft_commands::catalog::Revision {
+                id: "019a7bf0-0000-7000-8000-00000096400e".into(),
+                manifest: String::new(),
+                sequence: 10,
+            },
+            replayed,
+        }
+    }
+
+    fn catalog() -> Catalog {
+        Catalog {
+            manifest: ContentDigest::from_bytes([7; 32]),
+            cancel: Cancellation::default(),
+            state: State::Ready(Ok(vec![row()])),
+            listing: false,
+            focus: false,
+            form: None,
+            commit: None,
+            reread: false,
+            note: None,
+        }
+    }
+
+    /// A window that shows one revision, with the catalog of the single owner on it.
+    fn window() -> Option<App> {
+        let mut app = headless()?;
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        app.text = true;
+        deliver(&mut app, refreshed(1));
+        let manifest = app.loaded.as_ref()?.snapshot.pin().revision();
+        let mut catalog = catalog();
+        catalog.manifest = manifest;
+        catalog.form = Some(Form::stored(&row()));
+        app.components = Some(catalog);
+        Some(app)
+    }
+
+    /// The labels of the catalog's dialog after one more frame with `events`.
+    fn labels(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) -> Vec<String> {
+        app_frame(app, ctx, events)
+            .into_iter()
+            .map(|(label, _)| label)
+            .collect()
+    }
+
+    #[test]
+    fn the_form_reads_what_detailers_type_and_names_what_it_cannot() {
+        let mut form = Form::stored(&row());
+        // The stored layout comes back the way the properties show it.
+        assert_eq!(form.intervals, "200");
+        assert_eq!(form.gauge, "130");
+        form.intervals = " 5*78.5 100 ".into();
+        form.gauge = "170.5".into();
+        assert_eq!(
+            form.values().unwrap(),
+            EndPlateValues {
+                spacings_mm: vec![78.5, 78.5, 78.5, 78.5, 78.5, 100.0],
+                gauge_mm: 170.5,
+            }
+        );
+        form.gauge = "170 mm".into();
+        assert!(form.values().unwrap_err().starts_with("Gauge: "));
+        form.gauge = "1e400".into();
+        assert!(form.values().unwrap_err().starts_with("Gauge: "));
+        form.gauge = "170".into();
+        form.intervals = "soon".into();
+        assert!(form.values().unwrap_err().starts_with("Intervals: "));
+        form.intervals = "200".into();
+        assert_eq!(form.values().unwrap().gauge_mm, 170.0);
+    }
+
+    #[test]
+    fn an_edit_drops_the_answer_so_apply_needs_a_new_solve() {
+        let mut form = Form::stored(&row());
+        assert!(form.solved().is_none());
+        let (tx, rx) = channel();
+        form.answer = Answer::Solving(Cancellation::default(), rx);
+        tx.send(Ok(preview())).unwrap();
+        assert!(form.poll_answer());
+        assert!(form.solved().is_some() && form.focus_apply);
+        // Asked again, then typed on: the pending solve is cancelled and nothing is solved.
+        let (tx, rx) = channel();
+        let cancel = Cancellation::default();
+        form.answer = Answer::Solving(cancel.clone(), rx);
+        form.edited();
+        assert!(cancel.is_cancelled());
+        assert!(form.solved().is_none());
+        // The answer that still arrives belongs to values the form no longer shows: nobody
+        // listens for it any more, and nothing is solved.
+        assert!(tx.send(Ok(preview())).is_err());
+        assert!(!form.poll_answer());
+        assert!(form.solved().is_none());
+    }
+
+    #[test]
+    fn a_refusal_keeps_the_form_editable_and_apply_closed() {
+        let mut form = Form::stored(&row());
+        let (tx, rx) = channel();
+        form.answer = Answer::Solving(Cancellation::default(), rx);
+        tx.send(Err(ToolError::local(
+            "INVALID_ARGUMENT",
+            "the holes do not fit",
+        )))
+        .unwrap();
+        assert!(!form.poll_answer());
+        let Answer::Refused(error) = &form.answer else {
+            panic!("expected the engine's refusal")
+        };
+        assert_eq!(error.code, "INVALID_ARGUMENT");
+        assert!(form.solved().is_none() && !form.focus_apply);
+        // The typed values are untouched by the refusal.
+        assert_eq!(form.values().unwrap().gauge_mm, 130.0);
+        // A worker that stops is a refusal too, never a success.
+        let (tx, rx) = channel();
+        drop(tx);
+        form.answer = Answer::Solving(Cancellation::default(), rx);
+        assert!(!form.poll_answer());
+        assert!(
+            matches!(form.answer, Answer::Refused(error) if error.code == "BACKEND_UNAVAILABLE")
+        );
+    }
+
+    #[test]
+    fn an_acknowledged_edit_is_read_again_and_a_lost_result_asks_for_a_reload() {
+        let shown = ContentDigest::from_bytes([7; 32]);
+        let mut catalog = catalog();
+        assert!(matches!(catalog.poll(Some(shown)), Polled::None));
+        // The single owner's form appears with the stored values.
+        let form = catalog.form.as_ref().unwrap();
+        assert_eq!(
+            (form.intervals.as_str(), form.gauge.as_str()),
+            ("200", "130")
+        );
+        // The edit is acknowledged: its revision is reported and the owner read again.
+        let (tx, rx) = channel();
+        tx.send(Ok(change(false))).unwrap();
+        catalog.commit = Some(rx);
+        let Polled::Written(written) = catalog.poll(Some(shown)) else {
+            panic!("expected the acknowledged edit")
+        };
+        assert_eq!(written.id, id(OWNER));
+        assert!(catalog.reread && catalog.commit.is_none());
+        assert_eq!(
+            catalog.note,
+            Some(Ok(
+                "Applied: revision 10. The values below are read back from the stored record."
+                    .into()
+            ))
+        );
+        assert_eq!(catalog.owner(), Some(id(OWNER)));
+        // The reload that shows the written revision withdraws the displayed one for a while;
+        // that is expected, not a mismatch.
+        assert!(matches!(catalog.poll(None), Polled::None));
+        assert_eq!(catalog.owner(), Some(id(OWNER)));
+        // A refusal explains itself and asks for nothing.
+        let (tx, rx) = channel();
+        tx.send(Err(ToolError::local(
+            "DEPENDENCY_CONFLICT",
+            "the joint is approved",
+        )))
+        .unwrap();
+        catalog.commit = Some(rx);
+        assert!(matches!(catalog.poll(Some(shown)), Polled::None));
+        assert_eq!(
+            catalog.note,
+            Some(Err("DEPENDENCY_CONFLICT · the joint is approved".into()))
+        );
+        // A lost result asks the window to reload; it never claims a rollback.
+        let (tx, rx) = channel();
+        tx.send(Err(ToolError::local("OUTCOME_UNKNOWN", "lost")))
+            .unwrap();
+        catalog.commit = Some(rx);
+        assert!(matches!(catalog.poll(Some(shown)), Polled::Unknown));
+        // A replay wrote nothing and says so.
+        let (tx, rx) = channel();
+        tx.send(Ok(change(true))).unwrap();
+        catalog.commit = Some(rx);
+        assert!(matches!(catalog.poll(Some(shown)), Polled::Written(_)));
+        assert_eq!(
+            catalog.note,
+            Some(Ok(
+                "Already stored: the record holds these values, so nothing was written.".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn a_changed_model_stops_the_catalog_with_a_typed_refusal() {
+        let mut catalog = catalog();
+        catalog.poll(Some(ContentDigest::from_bytes([8; 32])));
+        let State::Ready(Err(error)) = &catalog.state else {
+            panic!("expected the typed mismatch")
+        };
+        assert_eq!(error.code, "BASE_REVISION_MISMATCH");
+        assert!(catalog.owner().is_none());
+        assert!(catalog.cancel.is_cancelled());
+    }
+
+    #[test]
+    fn the_schematic_keeps_the_plate_upright_at_one_scale() {
+        // A 210 × 500 plate at half a pixel per millimetre around its own centre.
+        let centre = egui::pos2(50., 100.);
+        let at = |x: f64, y: f64| schematic_point([x, y], [0., 0.], 0.5, centre);
+        // Local +Y runs up the screen: the top-left corner is above and left of the centre.
+        assert_eq!(at(-105., 250.), egui::pos2(-2.5, -25.));
+        assert_eq!(at(105., -250.), egui::pos2(102.5, 225.));
+        assert_eq!(at(0., 0.), centre);
+    }
+
+    fn escape() -> egui::Event {
+        egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn form_of(app: &App) -> &Form {
+        app.components.as_ref().unwrap().form.as_ref().unwrap()
+    }
+
+    #[test]
+    fn escape_cancels_the_solved_form_without_a_write() {
+        let Some(mut app) = window() else {
+            return;
+        };
+        let ctx = egui::Context::default();
+        // The dialog names the owner, the two typed values, and Preview, Apply and Cancel.
+        for expected in [
+            "Component catalog",
+            "Intervals, mm",
+            "Gauge, mm",
+            "Preview",
+            "Apply",
+            "Cancel",
+            "EP",
+        ] {
+            assert!(
+                labels(&mut app, &ctx, vec![])
+                    .iter()
+                    .any(|label| label == expected),
+                "{expected}"
+            );
+        }
+        // Nothing was solved, so Apply is the only control that stays closed.
+        assert!(form_of(&app).solved().is_none());
+        labels(&mut app, &ctx, vec![escape()]);
+        assert!(app.components.is_none());
+        assert!(app.reload_job.is_none() && !app.reload_queued);
+    }
+
+    #[test]
+    fn escape_never_abandons_the_catalogs_own_write() {
+        let Some(mut app) = window() else {
+            return;
+        };
+        let ctx = egui::Context::default();
+        // While the owner's write runs, the dialog stays: its outcome would be unknown.
+        let (tx, rx) = channel();
+        app.components.as_mut().unwrap().commit = Some(rx);
+        labels(&mut app, &ctx, vec![]);
+        labels(&mut app, &ctx, vec![escape()]);
+        assert!(app.components.is_some());
+        assert!(
+            labels(&mut app, &ctx, vec![])
+                .iter()
+                .any(|label| label == "Writing one revision…")
+        );
+        // The acknowledgement reloads the model and keeps the dialog until the owner is read
+        // again from the revision that was written.
+        tx.send(Ok(change(false))).unwrap();
+        labels(&mut app, &ctx, vec![escape()]);
+        let catalog = app.components.as_ref().unwrap();
+        assert!(catalog.reread && catalog.commit.is_none() && catalog.note.is_some());
+        assert!(app.reload_job.is_some() || app.reload_queued);
+        assert!(
+            labels(&mut app, &ctx, vec![])
+                .iter()
+                .any(|label| label == "Reading the revision that was written…")
+        );
+    }
+
+    #[test]
+    fn typing_drops_the_solved_preview_until_the_values_are_solved_again() {
+        let Some(mut app) = window() else {
+            return;
+        };
+        let ctx = egui::Context::default();
+        let catalog = app.components.as_mut().unwrap();
+        let form = catalog.form.as_mut().unwrap();
+        form.answer = Answer::Solved(Box::new(preview()));
+        labels(&mut app, &ctx, vec![]);
+        assert!(form_of(&app).solved().is_some());
+        // The intervals field took the keyboard focus with the form, so typing edits it.
+        labels(&mut app, &ctx, vec![egui::Event::Text("5".into())]);
+        let form = form_of(&app);
+        assert_eq!(form.intervals, "2005");
+        assert!(form.solved().is_none());
+    }
 }

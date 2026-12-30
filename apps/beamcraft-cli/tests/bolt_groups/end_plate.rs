@@ -766,6 +766,249 @@ fn end_plate_owner_drives_eight_to_twelve_and_back() {
     assert_eq!(f.head(), head);
 }
 
+/// The window addresses an owner with the two editable values through its isolated worker.
+/// A solve is the engine's own decision on the pinned head and writes nothing; the edit
+/// commits exactly that drilling as one revision, and both refuse as the CLI does.
+#[test]
+fn an_owner_edit_previews_the_drilling_it_commits() {
+    use beamcraft_commands::worker::{
+        EndPlateEdit, EndPlateValues, edit_end_plate_at, end_plate_preview_at,
+    };
+    use beamcraft_host::control::{Cancellation, Control};
+    use beamcraft_model::digest::{ContentDigest, Sha256};
+    use beamcraft_model::{ErrorCode, id::ElementId};
+    use std::path::{Path, PathBuf};
+
+    /// Every byte under `root`, paths included: a solve or a refusal must not touch one.
+    fn tree(root: &Path) -> String {
+        fn files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+            let mut entries: Vec<_> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            entries.sort();
+            for path in entries {
+                if path.is_dir() {
+                    files(&path, out);
+                } else {
+                    out.push(path);
+                }
+            }
+        }
+        let mut paths = Vec::new();
+        files(root, &mut paths);
+        let mut bytes = Vec::new();
+        for path in paths {
+            bytes.extend_from_slice(path.to_string_lossy().as_bytes());
+            bytes.push(0);
+            bytes.extend_from_slice(&std::fs::read(&path).unwrap());
+        }
+        Sha256::digest(&bytes).unwrap().to_string()
+    }
+
+    let f = owner_frame();
+    let store = PathBuf::from(f.workspace.as_deref().unwrap());
+    let worker = Path::new(env!("CARGO_BIN_EXE_beamcraft")).with_file_name(format!(
+        "beamcraft-usd-worker{}",
+        std::env::consts::EXE_SUFFIX
+    ));
+    assert!(
+        worker.is_file(),
+        "build beamcraft-usd-worker before this test"
+    );
+    let control = || Control::new(None, Cancellation::default()).unwrap();
+    let pin = |f: &Fixture| {
+        text(&f.ok(&owned("open-revision", &[])), "manifest_digest")
+            .parse::<ContentDigest>()
+            .unwrap()
+    };
+    let before_binding = pin(&f);
+    let base = before_binding.to_string();
+    f.ok(&place_owner(&f, &base, &binding()));
+    let owner = ElementId::parse(OWNER).unwrap();
+    let plate = ElementId::parse(PLATE).unwrap();
+    let shown = pin(&f);
+    let head = f.head();
+    let bound = read(&f);
+    let bytes = tree(&f.shared.root);
+    // Six equally spaced stations between the two 55 mm end offsets, two columns.
+    let twelve = EndPlateValues {
+        spacings_mm: vec![78.5; 5],
+        gauge_mm: 170.0,
+    };
+    let preview = |owner: ElementId, values: EndPlateValues, pin: ContentDigest| {
+        end_plate_preview_at(&worker, store.clone(), pin, owner, values, &control())
+    };
+    let solved = preview(owner, twelve.clone(), shown).unwrap();
+    // Solved on the displayed revision: not one byte of the fixture changed.
+    assert_eq!(tree(&f.shared.root), bytes);
+    assert_eq!(f.head(), head);
+    assert_eq!(read(&f), bound);
+    assert_eq!(solved.spacings_mm, vec![78.5; 5]);
+    assert_eq!((solved.stations, solved.columns), (6, 2));
+    assert_eq!(solved.member_holes, 12);
+    assert!(solved.plate_holes.iter().all(|hole| hole.part == plate));
+    // Plate-local centres of the round holes, sorted for an order-independent comparison.
+    let centres = |polygons: &[Vec<[f64; 2]>]| {
+        let mut centres: Vec<[f64; 2]> = polygons
+            .iter()
+            .map(|polygon| {
+                assert!(polygon.len() >= 3);
+                let n = polygon.len() as f64;
+                polygon
+                    .iter()
+                    .fold([0.0; 2], |[sx, sy], [x, y]| [sx + x / n, sy + y / n])
+            })
+            .collect();
+        centres.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
+        centres
+    };
+    let expected: Vec<[f64; 2]> = [20.0, 190.0]
+        .into_iter()
+        .flat_map(|x| (0..6).map(move |i| [x, 55.0 + i as f64 * 78.5]))
+        .collect();
+    let solved_polygons: Vec<_> = solved
+        .plate_holes
+        .iter()
+        .map(|hole| hole.polygon_mm.clone())
+        .collect();
+    let solved_centres = centres(&solved_polygons);
+    // Plate-local 105 ± 85 from the plate's near edge, 55 + i · 78.5 along it.
+    let near = |actual: &[[f64; 2]], expected: &[[f64; 2]]| {
+        assert_eq!(actual.len(), expected.len(), "{actual:?}");
+        for (actual, expected) in actual.iter().zip(expected) {
+            assert!(
+                (actual[0] - expected[0]).abs() < 1e-6 && (actual[1] - expected[1]).abs() < 1e-6,
+                "{actual:?} is not at {expected:?}"
+            );
+        }
+    };
+    near(&solved_centres, &expected);
+    // Ø22: every vertex of every solved polygon lies on its hole circle.
+    for (polygon, centre) in solved_polygons.iter().zip(&solved_centres) {
+        assert!(
+            polygon
+                .iter()
+                .all(|[x, y]| { ((x - centre[0]).hypot(y - centre[1]) - 11.0).abs() < 1e-8 })
+        );
+    }
+    // Typed refusals of the solve: an unfitting gauge, a role that is not the owner, and a
+    // revision the window no longer displays. Each leaves the head and the model untouched.
+    let outside = EndPlateValues {
+        spacings_mm: vec![78.5; 5],
+        gauge_mm: 400.0,
+    };
+    for (target, values, pin, code) in [
+        (owner, outside.clone(), shown, ErrorCode::InvalidArgument),
+        (
+            ElementId::parse(ROWS).unwrap(),
+            twelve.clone(),
+            shown,
+            ErrorCode::NotFound,
+        ),
+        (
+            owner,
+            twelve.clone(),
+            before_binding,
+            ErrorCode::BaseRevisionMismatch,
+        ),
+    ] {
+        let error = preview(target, values, pin).err().expect("a typed refusal");
+        assert_eq!(error.code, code, "{}", error.message);
+        assert_eq!(tree(&f.shared.root), bytes, "a refused solve wrote");
+    }
+    assert_eq!(f.head(), head);
+    assert_eq!(read(&f), bound);
+    // The edit commits what the solve showed, as one revision.
+    let refused = edit_end_plate_at(
+        &worker,
+        EndPlateEdit {
+            store: store.clone(),
+            actor: None,
+            owner,
+            values: outside,
+        },
+        &control(),
+    )
+    .err()
+    .expect("a typed refusal");
+    assert_eq!(refused.code, ErrorCode::InvalidArgument);
+    assert_eq!(tree(&f.shared.root), bytes, "a refused edit wrote");
+    assert_eq!(f.head(), head);
+    let applied = edit_end_plate_at(
+        &worker,
+        EndPlateEdit {
+            store: store.clone(),
+            actor: None,
+            owner,
+            values: twelve,
+        },
+        &control(),
+    )
+    .unwrap();
+    assert_eq!(applied.id, owner);
+    assert!(!applied.replayed);
+    assert_ne!(applied.revision.id, head);
+    assert_eq!(applied.revision.id, f.head());
+    // The solve read the revision before, and the edit advanced the head by one.
+    assert_eq!(applied.revision.sequence, solved.sequence + 1);
+    // The CLI reads back the committed drilling: the solved polygons, on both hosts.
+    let committed = read(&f);
+    assert_eq!(text(&committed.groups[0], "count"), "12");
+    assert_eq!(strings(&committed.groups[0], "spacings_mm"), ["78.5"; 5]);
+    assert_eq!(strings(&committed.groups[0], "row_spacings_mm"), ["170"]);
+    let polygons: Vec<Vec<[f64; 2]>> = list(&committed.plates[0], "holes_mm")
+        .iter()
+        .map(|polygon| {
+            polygon
+                .array()
+                .unwrap()
+                .iter()
+                .map(|point| {
+                    let point = point.array().unwrap();
+                    [point[0].float().unwrap(), point[1].float().unwrap()]
+                })
+                .collect()
+        })
+        .collect();
+    near(&centres(&polygons), &solved_centres);
+    let column_holes = list(&committed.members[0], "hole_records");
+    assert_eq!(column_holes.len(), 12);
+    assert!(
+        column_holes
+            .iter()
+            .all(|hole| text(hole, "generated_by") == ROWS)
+    );
+    assert_eq!(committed.assemblies, bound.assemblies);
+    assert_eq!(committed.welds, bound.welds);
+    assert_eq!(committed.members[1], bound.members[1]);
+    // One undo unit: a single step returns the bound model, so the edit wrote one revision.
+    f.undo();
+    assert_eq!(read(&f), bound);
+    f.redo();
+    // An approved joint is frozen: the solve refuses as the commit does, and writes nothing.
+    let token = text(&f.ok(&owned("preview-numbering", &[])), "preview_token");
+    f.ok(&owned(
+        "approve-numbering",
+        &[
+            "--preview-token",
+            &token,
+            "--op-id",
+            "019a7bf0-0000-7000-8000-000000960031",
+        ],
+    ));
+    let frozen = f.head();
+    let again = EndPlateValues {
+        spacings_mm: vec![78.5; 5],
+        gauge_mm: 170.0,
+    };
+    let error = preview(owner, again, pin(&f))
+        .err()
+        .expect("a typed refusal");
+    assert_eq!(error.code, ErrorCode::DependencyConflict);
+    assert_eq!(f.head(), frozen);
+}
+
 /// A compatible joint on the far flange of the same column must not bind a second
 /// time: the shared drilling host would lock both owners' guards. The refusal is
 /// atomic, writes nothing, and the first owner stays editable.

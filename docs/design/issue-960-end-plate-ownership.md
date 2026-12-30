@@ -42,10 +42,22 @@ owner. Editing a bound role's geometry, the joint assembly, deleting an output o
 owner, or changing input placement independently is refused. Labels and user
 attributes remain independent.
 There is no detach, member-driven resize, formula language, automatic gauge selection,
-numbering reassignment or UI in this slice. Do not identify a component by its assembly
-or by proximity. The engine refuses a second binding whose column, plate, weld or group
-already has an owner, so one column hosts one component's drilling in this slice: a
-shared host would let each owner's guard reject the other's layout edits.
+numbering reassignment or UI beyond the two typed values below in this slice. Do not
+identify a component by its assembly or by proximity. The engine refuses a second binding
+whose column, plate, weld or group already has an owner, so one column hosts one component's
+drilling in this slice: a shared host would let each owner's guard reject the other's layout
+edits.
+
+In the native window, Menu → Catalogs → Component catalog (or Ctrl+K → component) lists the
+saved owners, or resolves one from the selected roles. With one owner on display the form
+takes the two editable values, the station intervals and the gauge. Preview asks the
+isolated worker what they drill on the displayed revision: the same owner resolution, role
+state, placement and hole decisions `update-bolt-group` commits with, without a write. Apply
+sends only the solved values as one owner edit and reads the owner back from the revision it
+made. Cancel or Esc discards the form; the dialog stays while its own write runs, because its
+outcome would be unknown. The catalog shows the engine's own refusal for a layout that does
+not fit, an approved joint, a role that is not an owner or a revision that is no longer
+displayed. A solve is a preview, not a promise: the commit decides again on its own base.
 
 The M20 regression uses the project's European library, 22 mm holes, the owner's exact
 reference plate PL20*210 with a 502.5 mm length, 55 mm longitudinal end offsets, and
