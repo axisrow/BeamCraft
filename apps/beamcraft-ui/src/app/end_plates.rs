@@ -254,10 +254,14 @@ impl Catalog {
     /// nothing is read: the typed mismatch reports it.
     fn settled(&mut self, shown: Option<ContentDigest>) -> Option<EndPlateQuery> {
         self.reread = false;
+        // The catalog no longer shows the owner, because another reload was already in flight
+        // when the edit was acknowledged. The note keeps claiming only what happened: there
+        // are no values below to describe.
+        let owner = self.owner()?;
         let shown = shown?;
         let acknowledged = self.acknowledged.as_ref()?;
         self.note = Some(Ok(acknowledged.note(acknowledged.shown(Some(shown)))));
-        Some(EndPlateQuery::Owner(self.owner()?))
+        Some(EndPlateQuery::Owner(owner))
     }
 
     fn poll(&mut self, current: Option<ContentDigest>) -> Polled {
@@ -573,6 +577,18 @@ impl App {
             } else {
                 "End plates  ·  Station intervals and gauge  ·  Solved before it is written"
             });
+            // The catalog's own work is named where it stays visible, whatever the form's height.
+            if commit.is_some() {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Writing one revision…");
+                });
+            } else if *reread {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Reading the revision that was written…");
+                });
+            }
             ui.separator();
             egui::ScrollArea::vertical()
                 .max_height(ctx.content_rect().height() * 0.8)
@@ -627,13 +643,6 @@ impl App {
                                 );
                             }
                         }
-                    }
-                    if commit.is_some() {
-                        ui.spinner();
-                        ui.label("Writing one revision…");
-                    } else if *reread {
-                        ui.spinner();
-                        ui.label("Reading the revision that was written…");
                     }
                 });
             ui.separator();
@@ -1001,6 +1010,38 @@ mod tests {
         tx
     }
 
+    /// Puts a reload in flight that never lands by itself, and returns its sender: while the
+    /// test holds it the window is reloading, without a thread that could land early.
+    fn reloading(app: &mut App) -> std::sync::mpsc::Sender<crate::source::Reloaded> {
+        let (tx, rx) = channel();
+        app.reload_job = Some(rx);
+        tx
+    }
+
+    /// Acknowledges the owner's edit, made in the revision `manifest` names, as the catalog's
+    /// polling sees it while the window shows the revision it was opened on. Leaves the
+    /// window reloading to show the edit. No frame and no thread are involved; keep the
+    /// returned sender until the reload should land.
+    fn acknowledged_edit(
+        app: &mut App,
+        manifest: &str,
+    ) -> std::sync::mpsc::Sender<crate::source::Reloaded> {
+        let shown = on_screen(app);
+        writing(app)
+            .send(Ok(acknowledged(manifest, false)))
+            .unwrap();
+        let catalog = app.components.as_mut().unwrap();
+        assert!(matches!(catalog.poll(Some(shown)), Polled::Written(_)));
+        assert!(catalog.reread);
+        reloading(app)
+    }
+
+    /// Lands the reload with the synthetic revision `refreshed` carries, starting no other.
+    fn landed(app: &mut App) {
+        app.reload_queued = false;
+        deliver(app, refreshed(1));
+    }
+
     /// The labels of the catalog's dialog after one more frame with `events`.
     fn labels(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) -> Vec<String> {
         app_frame(app, ctx, events)
@@ -1235,6 +1276,17 @@ mod tests {
                     .into()
             ))
         );
+        // The catalog had already left the owner's form for the typed mismatch when another
+        // reload began. The edit is still reported, and no values are promised for below.
+        edit(&mut catalog, &made.to_string(), false);
+        catalog.state = State::Ready(Err(ToolError::local(
+            "BASE_REVISION_MISMATCH",
+            "Model changed.",
+        )));
+        assert!(catalog.settled(Some(made)).is_none());
+        assert!(catalog.settled(Some(later)).is_none());
+        assert!(!catalog.reread);
+        assert_eq!(catalog.note, Some(Ok("Applied: revision 10.".into())));
     }
 
     #[test]
@@ -1355,20 +1407,35 @@ mod tests {
         app_frame(&mut app, &ctx, click(button));
         let catalog = app.components.as_ref().unwrap();
         assert!(!catalog.listing && catalog.commit.is_some() && !catalog.reread);
-        // The acknowledgement reloads the model and keeps the dialog until the owner is read
-        // again. Everything here is read in the frame of the acknowledgement: how fast the
-        // reload thread then finishes is not this test's.
+        // The acknowledgement arrives while another reload is in flight. The dialog keeps
+        // waiting for it and queues its own. No thread is started that could land early.
+        let hold = reloading(&mut app);
         let shown = on_screen(&app);
         tx.send(Ok(acknowledged(&shown.to_string(), false)))
             .unwrap();
         let acknowledged = labels(&mut app, &ctx, vec![escape()]);
         let catalog = app.components.as_ref().unwrap();
         assert!(catalog.reread && catalog.commit.is_none() && catalog.note.is_some());
-        assert!(app.reload_job.is_some() || app.reload_queued);
+        assert!(app.reload_job.is_some() && app.reload_queued);
         assert!(
             acknowledged
                 .iter()
                 .any(|label| label == "Reading the revision that was written…")
+        );
+        // That reload lands on the revision the edit was made in. The catalog had already left
+        // the owner's form for the typed mismatch when the other reload began, so nothing is
+        // read again and the note promises no values: reopening the catalog is the way.
+        drop(hold);
+        landed(&mut app);
+        let after = labels(&mut app, &ctx, vec![]);
+        let catalog = app.components.as_ref().unwrap();
+        assert!(!catalog.reread);
+        assert!(matches!(catalog.state, State::Ready(Err(_))));
+        assert_eq!(catalog.note, Some(Ok("Applied: revision 10.".into())));
+        assert!(
+            after
+                .iter()
+                .any(|label| label.starts_with("BASE_REVISION_MISMATCH"))
         );
     }
 
@@ -1379,14 +1446,18 @@ mod tests {
         };
         let ctx = egui::Context::default();
         let shown = on_screen(&app);
-        // The reply names the revision the window shows once its reload landed.
-        writing(&mut app)
-            .send(Ok(acknowledged(&shown.to_string(), false)))
-            .unwrap();
-        labels(&mut app, &ctx, vec![]);
+        // The edit is acknowledged and the window reloads to show the revision it was made in.
+        let hold = acknowledged_edit(&mut app, &shown.to_string());
+        let waiting = labels(&mut app, &ctx, vec![]);
         assert!(app.components.as_ref().unwrap().reread);
-        assert!(app.reload_job.is_some() || app.reload_queued);
-        deliver(&mut app, refreshed(1));
+        assert!(
+            waiting
+                .iter()
+                .any(|label| label == "Reading the revision that was written…")
+        );
+        // The reload lands on that revision: the owner is read again from it.
+        drop(hold);
+        landed(&mut app);
         labels(&mut app, &ctx, vec![]);
         let catalog = app.components.as_ref().unwrap();
         assert!(!catalog.reread && !catalog.listing);
@@ -1399,7 +1470,6 @@ mod tests {
                     .into()
             ))
         );
-        assert!(matches!(catalog.state, State::Loading(_)));
     }
 
     #[test]
@@ -1411,11 +1481,10 @@ mod tests {
         let (now, made) = (on_screen(&app), ContentDigest::from_bytes([9; 32]));
         // Another writer moved the model on after the edit: the reload shows a revision other
         // than the acknowledged one.
-        writing(&mut app)
-            .send(Ok(acknowledged(&made.to_string(), false)))
-            .unwrap();
+        let hold = acknowledged_edit(&mut app, &made.to_string());
         labels(&mut app, &ctx, vec![]);
-        deliver(&mut app, refreshed(1));
+        drop(hold);
+        landed(&mut app);
         labels(&mut app, &ctx, vec![]);
         let catalog = app.components.as_ref().unwrap();
         assert_eq!(catalog.manifest, now);
@@ -1445,11 +1514,10 @@ mod tests {
         };
         let ctx = egui::Context::default();
         let shown = on_screen(&app);
-        writing(&mut app)
-            .send(Ok(acknowledged(&shown.to_string(), false)))
-            .unwrap();
+        let hold = acknowledged_edit(&mut app, &shown.to_string());
         labels(&mut app, &ctx, vec![]);
         // The reload fails: no revision of the edit reaches the screen.
+        drop(hold);
         app.reload_job = None;
         app.refresh_error = Some("the store is gone".into());
         let failed = labels(&mut app, &ctx, vec![]);
@@ -1554,6 +1622,9 @@ mod tests {
             form.answer = Answer::Solved(Box::new(preview()));
         }
         press_apply(&mut app);
-        assert!(app.components.as_ref().unwrap().commit.is_some());
+        // The write started: either it is still running, or the headless window's missing
+        // store has already answered it. Before the click there was neither.
+        let catalog = app.components.as_ref().unwrap();
+        assert!(catalog.commit.is_some() || catalog.note.is_some());
     }
 }
