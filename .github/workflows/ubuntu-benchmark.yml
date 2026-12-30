@@ -67,15 +67,31 @@ jobs:
       - name: Compare the serialized replies
         run: |
           log="bench-${{ matrix.profile }}-${{ matrix.elements }}"
-          grep "canon=" "$RUNNER_TEMP/$log-base.log" | awk '{print $3}' > "$RUNNER_TEMP/canon-base.txt"
-          grep "canon=" "$RUNNER_TEMP/$log-s1.log" | awk '{print $3}' > "$RUNNER_TEMP/canon-s1.txt"
-          echo "serialized replies compared: $(wc -l < "$RUNNER_TEMP/canon-base.txt") base / $(wc -l < "$RUNNER_TEMP/canon-s1.txt") s1"
-          if ! diff -u "$RUNNER_TEMP/canon-base.txt" "$RUNNER_TEMP/canon-s1.txt"; then
+          paste <(grep "canon=" "$RUNNER_TEMP/$log-base.log" | awk '{print $1, $3}') \
+                <(grep "canon=" "$RUNNER_TEMP/$log-s1.log" | awk '{print $3}') \
+            | awk -v OFS=" " '{print ($2 == $3 ? "MATCH" : "DIFFER"), $1, $2, $3}' \
+            > "$RUNNER_TEMP/canon-report.txt"
+          cat "$RUNNER_TEMP/canon-report.txt"
+          differing=$(awk '$1 == "DIFFER" {print $2}' "$RUNNER_TEMP/canon-report.txt" | sort -u)
+          if [ -n "$differing" ]; then
+            for label in $differing; do
+              echo "--- differing label: $label"
+              echo "base outcome/code:"
+              grep -A2 "^$label " "$RUNNER_TEMP/$log-base.log" | grep -E '"outcome"|"code"' | head -4
+              echo "s1 outcome/code:"
+              grep -A2 "^$label " "$RUNNER_TEMP/$log-s1.log" | grep -E '"outcome"|"code"' | head -4
+              for kind in base s1; do
+                echo "--- $kind reply (first 1200 bytes):"
+                head -c 1200 "$RUNNER_TEMP/replies-${{ matrix.profile }}-${{ matrix.elements }}-$kind/$label-1.json" || true
+                echo
+              done
+            done
             echo '::error::Serialized reply bytes differ between the variants'
             exit 1
           fi
 
       - name: Upload benchmark evidence
+        if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ab-bench-${{ matrix.profile }}-${{ matrix.elements }}
@@ -83,5 +99,6 @@ jobs:
             ${{ runner.temp }}/bench-*.log
             ${{ runner.temp }}/walls-*.txt
             ${{ runner.temp }}/replies-*/
-          if-no-files-found: error
+            ${{ runner.temp }}/canon-report.txt
+          if-no-files-found: warn
           retention-days: 7
