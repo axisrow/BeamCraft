@@ -583,7 +583,7 @@ pub(super) fn guard_end_plates(
         };
         let assembly = prims
             .iter()
-            .find(|q| q.path == parent)
+            .find(|q| q.path == *parent)
             .and_then(|q| q.element_id.as_deref())
             .ok_or_else(invalid)
             .and_then(element)?;
