@@ -5016,8 +5016,8 @@ impl eframe::App for App {
         if !picking {
             self.construction_keyboard(ui.ctx());
         }
-        if self.menu_open {
-            // The menu page handles Esc itself (`menu_back`), level by level.
+        if self.menu_open || self.command_search {
+            // The search dialog and menu consume Esc before it can clear the selection.
         } else if ui.input(|i| i.key_pressed(egui::Key::Escape))
             && !(wants_text
                 || self.other_command_running()
@@ -6920,6 +6920,35 @@ pub(crate) mod tests {
             assert!(!app.menu_open);
             app.menu_open = true;
         }
+    }
+
+    #[test]
+    fn command_search_escape_preserves_the_selected_member() {
+        let Some(mut app) = headless() else { return };
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        assert!(crate::app::inter(&ctx));
+        app.text = true;
+        let id = "019a7bf0-0000-7000-8000-000000946102";
+        app.editor.select(crate::edit::ElementInfo {
+            id: id.into(),
+            kind: "beam".into(),
+            name: "Beam".into(),
+            translation_mm: [0.0; 3],
+            contour: None,
+        });
+        app.command_search = true;
+        app.command_focus = true;
+        app_frame(&mut app, &ctx, vec![]);
+        app_frame(&mut app, &ctx, vec![]);
+        app_frame(&mut app, &ctx, vec![egui::Event::Text("component".into())]);
+        app_frame(&mut app, &ctx, escape());
+        assert!(!app.command_search);
+        assert_eq!(app.editor.selected().map(|s| s.id.as_str()), Some(id));
+
+        app_frame(&mut app, &ctx, vec![]);
+        app_frame(&mut app, &ctx, escape());
+        assert!(app.editor.selected().is_none());
     }
 
     #[test]
