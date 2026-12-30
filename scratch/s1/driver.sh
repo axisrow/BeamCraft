@@ -42,6 +42,20 @@ cli() {
 # headhash STORE: sha256 of the sorted blob inventory, the head manifest included.
 headhash() { find "$1/blobs" -type f -printf '%P\n' 2>/dev/null | sort | sha256sum | cut -d' ' -f1; }
 
+# canon REPLY: the sha256 of the serialized reply after the run-local identities
+# (time-based uuid7 project/workspace/revision ids and their derivations) are
+# stripped. The base and S1 variants must agree on this hash for every reply.
+canon() {
+  jq -cS 'walk(if type == "object" and has("revision_id") then del(.revision_id) else . end)
+          | del(.revision.manifest_digest,
+                .revision.manifest.project_id,
+                .revision.manifest.workspace_id,
+                .base,
+                .project_id_record,
+                .pin_revision,
+                .token)' "$1" 2>/dev/null | sha256sum | cut -d" " -f1
+}
+
 # timed LABEL SRC args...: warm-up plus three runs on fresh copies of SRC; each
 # timed run logs its wall ms, the manifest inventory hash and the outcome.
 timed() {
@@ -60,6 +74,7 @@ timed() {
     echo "$label $run manifest=$hash" >> "$LOG"
     grep -m1 -o '"outcome"[^,}]*' "$OUT/$label-$run.json" >> "$LOG" || true
     grep -m1 -o '"code"[^,}]*' "$OUT/$label-$run.json" >> "$LOG" || true
+    echo "$label $run canon=$(canon "$OUT/$label-$run.json")" >> "$LOG"
   done
   median=$(grep "^$label " "$WALLS" | grep -v warmup | awk '{ print $3 }' | sort -g | sed -n 2p)
   log "MEDIAN label=$label profile=$profile elements=$elements ms=$median"
@@ -81,6 +96,7 @@ timed_session() {
     hash=$(headhash "$rs")
     echo "$label $run manifest=$hash" >> "$LOG"
     grep -m1 -c '"outcome"' "$OUT/$label-$run.json" >> "$LOG" || true
+    echo "$label $run canon=$(canon "$OUT/$label-$run.json")" >> "$LOG"
   done
   median=$(grep "^$label " "$WALLS" | grep -v warmup | awk '{ print $3 }' | sort -g | sed -n 2p)
   log "MEDIAN label=$label profile=$profile elements=$elements ms=$median"

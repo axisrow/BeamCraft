@@ -27,7 +27,7 @@ jobs:
       fail-fast: false
       matrix:
         profile: [release, dist]
-        elements: ['5000']
+        elements: ['1000', '5000']
     timeout-minutes: 110
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -63,6 +63,17 @@ jobs:
 
       - name: Benchmark the S1 variant
         run: S1_BIN="$RUNNER_TEMP/beamcraft-s1" S1_VARIANT=s1 bash scratch/s1/driver.sh ${{ matrix.profile }} ${{ matrix.elements }}
+
+      - name: Compare the serialized replies
+        run: |
+          log="bench-${{ matrix.profile }}-${{ matrix.elements }}"
+          grep "canon=" "$RUNNER_TEMP/$log-base.log" | awk '{print $3}' > "$RUNNER_TEMP/canon-base.txt"
+          grep "canon=" "$RUNNER_TEMP/$log-s1.log" | awk '{print $3}' > "$RUNNER_TEMP/canon-s1.txt"
+          echo "serialized replies compared: $(wc -l < "$RUNNER_TEMP/canon-base.txt") base / $(wc -l < "$RUNNER_TEMP/canon-s1.txt") s1"
+          if ! diff -u "$RUNNER_TEMP/canon-base.txt" "$RUNNER_TEMP/canon-s1.txt"; then
+            echo '::error::Serialized reply bytes differ between the variants'
+            exit 1
+          fi
 
       - name: Upload benchmark evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

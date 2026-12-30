@@ -1037,37 +1037,17 @@ impl Author {
         }
         let (reads, writes) = validate::changes(&input, self.scope.as_ref(), &live.prims, b)?;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let apply_started = std::time::Instant::now();
             let (mut request, opinions) =
                 edit::apply(&self.request, &self.targets, &input, &live.prims, control)?;
-            crate::backend::s1probe(&format!(
-                "AUTH apply_ms={}",
-                apply_started.elapsed().as_millis()
-            ));
             request.identity.generation = request
                 .identity
                 .generation
                 .checked_add(1)
                 .ok_or_else(limit)?;
             request.manifest = request.manifest_digest()?;
-            let open_started = std::time::Instant::now();
             let candidate = backend::open(request.clone(), control)?;
-            crate::backend::s1probe(&format!(
-                "AUTH open_ms={}",
-                open_started.elapsed().as_millis()
-            ));
-            let snap_started = std::time::Instant::now();
             let validation = validate::snapshot(&candidate.prims, &candidate.metadata)?;
-            crate::backend::s1probe(&format!(
-                "AUTH snap_ms={}",
-                snap_started.elapsed().as_millis()
-            ));
-            let ref_started = std::time::Instant::now();
             reference::layers(&request, &candidate.prims)?;
-            crate::backend::s1probe(&format!(
-                "AUTH ref_ms={}",
-                ref_started.elapsed().as_millis()
-            ));
             control.check()?;
             Ok::<_, Diagnostic>((request, candidate, opinions, validation))
         }))
