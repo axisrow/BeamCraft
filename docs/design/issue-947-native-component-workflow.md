@@ -172,3 +172,90 @@ when finished.
   and navigation at narrow and normal widths in both themes. Save authorized native captures,
   exact SHA, fixture, commands and recorded test report. Walk through the live result with
   the owner before claiming acceptance.
+
+## The shipped bolt layout editor
+
+One slice of this issue ships now: editing an existing bolt group's layout in the native
+window (the rows-and-columns counts, not creation). The text below was written for that
+implementation; it records what the shipped editor does and how to reproduce its result.
+
+### Interaction and command boundary
+
+1. In Select, pick one existing group. The [inspector](../../apps/beamcraft-ui/src/app/bolt_panel.rs)
+   loads the matching record from the [worker](../../crates/commands/src/worker/bolt.rs)
+   through `bolt_groups_at` (CLI `bolts`). Keep the name, main and secondary identities,
+   points and fastener available. Move Spacing next to Group on the edit form.
+2. In explicit distance mode, Columns (X) follows Point 1 towards Point 2. Rows (Y)
+   spans the transverse direction. Each count is one plus the number of intervals.
+   **+** repeats one equal interval. **−** removes one. Tab or Shift+Tab moves focus
+   and Space activates the focused button. Empty or zero means one position. Enter
+   the first interval explicitly. Unequal intervals stay editable as lists. Only
+   uniform positive finite steps within the model bound can repeat. Additions stop
+   at 512 positions. Use stored precision for untouched values. Creation, holes-only,
+   multi-selection, pitch and offset-end retain their own controls.
+3. The count describes the saved or draft distance lists. It cannot certify that a
+   fastener fits. The existing `bolt_draft` calls `preview_row` and computes candidate
+   holes and warnings. Preview limits still apply. Never infer a saved value from
+   the drawing. Cancel discards the form, including a failed draft, without a write.
+4. Apply requires the same selected target, loaded listing, form and properties revision,
+   a changed form, an idle editor and a writable model. Cancel restores the displayed group
+   and disables Apply again. This is a local snapshot guard. The existing
+   `EditBoltGroup` request has no additional expected-revision argument. Submit one
+   `BoltEdit::Update` with the group's ID, `BoltSpacing::Spacings` and `row_spacings_mm`
+   through `edit_bolt_group_at` (CLI `update-bolt-group`). A layout edit keeps the pin.
+   While running, show progress and prevent resubmission. On refusal show the engine
+   message and retain editable values. On success read the model again.
+
+### Reproduce the supported case
+
+From the repository root with the normal native runtime configured, use absolute store
+paths. These dimensions are synthetic. The recorded values are unknown.
+
+```sh
+set -eu
+cargo build --locked -p beamcraft-ui -p beamcraft-cli -p beamcraft-usd-worker
+bc="$PWD/target/debug/beamcraft"
+ui="$PWD/target/debug/beamcraft-ui"
+lab=$(mktemp -d)
+mkdir "$lab/joint"
+a=019a7bf0-0000-7000-8000-00000094700a
+b=019a7bf0-0000-7000-8000-00000094700b
+g=019a7bf0-0000-7000-8000-00000094700c
+"$bc" create-plate --store "$lab/joint" --width 560 --length 320 --thickness 10 \
+  --translation 0,0,0 --name Support --new-id "$a"
+"$bc" create-plate --store "$lab/joint" --width 560 --length 320 --thickness 10 \
+  --translation 0,0,10 --name Cover --new-id "$b"
+"$bc" create-bolt-group --store "$lab/joint" --name G1 --new-id "$g" --parts "$a,$b" \
+  --fastener-library "$PWD/assets/libraries/synthetic-fasteners.usda" \
+  --designation SYN-BOLT-12x50 --point1 80,160,0 --point2 480,160,0 \
+  --plane-normal 0,0,1 --offset-start 80 --spacings 120 --row-spacings 80 \
+  --washer-under-head true --washer-under-nut true --hole-mode generate
+cp -R "$lab/joint" "$lab/control"
+cp -R "$lab/joint" "$lab/expected"
+"$bc" update-bolt-group --store "$lab/expected" --target "$g" \
+  --spacings 120,120 --row-spacings 80,80
+"$ui" --store "$lab/joint"
+```
+
+Use the original window on the control copy for the baseline. Pick G1, scroll to Spacing, enter
+`2*120` in X and `2*80` in Y and apply. On a fresh copy in the changed window, pick
+G1, click **+** once on each axis and apply. In both cases compare
+`open-revision`, `bolts` and `inspect-elements` for each store against the independent
+CLI result. Distinct operations have distinct IDs.
+
+| Model feature | Before | After one Apply |
+|---|---|---|
+| Revision sequence | 3 | 4 |
+| G1, spacing X/Y in mm | 2 × 2, 120 / 80 | 3 × 3, 120 / 80 |
+| Centre X in mm | 160, 280 | 160, 280, 400 |
+| Centre Y in mm | 120, 200 | 80, 160, 240 |
+| Generated round holes per plate | 4 | 9 |
+
+Require identical group records, plate IDs, hole ownership, ordinals, contours and plate
+mesh digests. Check Cancel on a valid draft and Apply on an overlapping 3 mm X interval
+on a fresh copy. Both must keep the original revision and records. Correct the input and
+apply. Verify Undo, Redo and a fresh process reopening the store. Check keyboard operation
+and surrounding view navigation. Record the two native runs with the same camera and
+input pacing. Count each target selection, continuous scroll, field focus, field edit,
+step or Apply as one action. Report edit time separately from reload and verification.
+Keep measurements relative to the two BeamCraft builds until the source comparison is possible.

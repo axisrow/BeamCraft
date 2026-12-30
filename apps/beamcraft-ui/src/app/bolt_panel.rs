@@ -19,6 +19,7 @@ use beamcraft_engine::view_clipping::ClipPlane;
 use beamcraft_host::control::Cancellation;
 use beamcraft_model::command::Placement as PartPlacement;
 use beamcraft_model::id::ElementId;
+use beamcraft_model::limits::{DIMENSION_CAP_MM, MAX_BOLT_GROUP_SIZE};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
@@ -775,6 +776,78 @@ impl Panel {
         self.commit_job.is_some()
     }
 
+    // As for other numeric fields, a displayed list can hide decimals. Both the count
+    // controls and the worker request must use the same, unrounded distances.
+    fn column_gaps(&self) -> Result<Vec<f64>, String> {
+        if let Some(spec) = &self.stored
+            && self.spacings.trim() == format_distances(&spec.spacings_mm)
+        {
+            return Ok(spec.spacings_mm.clone());
+        }
+        spacings(&self.spacings, self.holes == Holes::Only)
+    }
+
+    fn row_gaps(&self) -> Result<Vec<f64>, String> {
+        if let Some(spec) = &self.stored
+            && self.row_spacings.trim() == format_distances(&spec.row_spacings_mm)
+        {
+            return Ok(spec.row_spacings_mm.clone());
+        }
+        row_spacings(&self.row_spacings, self.holes == Holes::Only)
+    }
+
+    fn discard_changes(&mut self, id: &str) {
+        if !self.busy()
+            && self.edit_target.as_deref() == Some(id)
+            && let Some(listed) = self.group(id).cloned()
+        {
+            self.grip_drag = None;
+            self.load_group(&listed);
+        }
+    }
+
+    /// Counts are a view of the command's lists. There is no separate layout to synchronise
+    /// after a text edit, a selection change, a refusal, or undo.
+    fn layout_controls(&mut self, ui: &mut egui::Ui) {
+        let x = self.column_gaps().ok();
+        let y = self.row_gaps().ok();
+        let columns = axis_count(x.as_deref());
+        let rows = axis_count(y.as_deref());
+        let next_x = axis_control(ui, "Columns (X)", x.as_deref(), rows);
+        let next_y = axis_control(ui, "Rows (Y)", y.as_deref(), columns);
+        if let Some(value) = next_x {
+            self.spacings = value;
+            self.note = None;
+        } else if let Some(value) = next_y {
+            self.row_spacings = value;
+            self.note = None;
+        }
+        let caption = match (columns, rows) {
+            (None, _) => Err("Check X distances"),
+            (_, None) => Err("Check Y distances"),
+            (Some(nx), Some(ny)) => {
+                let total = nx.saturating_mul(ny);
+                if total > MAX_BOLT_GROUP_SIZE {
+                    Err("Too many bolts")
+                } else {
+                    Ok(format!("{nx} × {ny} = {total}"))
+                }
+            }
+        };
+        let saved = self.stored.as_ref().is_some_and(|s| {
+            s.spacing_mode == "spacings"
+                && x.as_ref() == Some(&s.spacings_mm)
+                && y.as_ref() == Some(&s.row_spacings_mm)
+        });
+        let label = if saved { "Saved bolts" } else { "Draft bolts" };
+        match caption {
+            Ok(text) => crate::kit::prop_info(ui, label, Some(&text), ""),
+            Err(reason) => crate::kit::prop_row(ui, label, |ui| {
+                ui.colored_label(crate::theme::Palette::current(ui).error, reason);
+            }),
+        }
+    }
+
     /// Whether a bolt endpoint grip holds the primary pointer drag.
     pub(crate) fn holds_pointer(&self) -> bool {
         self.grip_drag.is_some()
@@ -1161,6 +1234,91 @@ fn row_spacings(value: &str, holes: bool) -> Result<Vec<f64>, String> {
     Ok(if parsed == [0.0] { Vec::new() } else { parsed })
 }
 
+fn axis_count(gaps: Option<&[f64]>) -> Option<usize> {
+    let gaps = gaps?;
+    gaps.iter()
+        .all(|&v| v > 0.0 && v <= DIMENSION_CAP_MM)
+        .then_some(gaps.len().saturating_add(1))
+}
+
+/// Only repeat an explicit, uniform pitch. Never guess a first distance, flatten unequal
+/// intervals or round a stored value when changing the number of intervals.
+fn stepped_gaps(gaps: &[f64], other: usize, add: bool) -> Option<String> {
+    let &pitch = gaps.first()?;
+    let count = axis_count(Some(gaps))?;
+    if other == 0 || gaps.iter().any(|&v| v != pitch) {
+        return None;
+    }
+    let next = if add {
+        count.checked_add(1)?
+    } else {
+        count.checked_sub(1)?
+    };
+    if add && next.saturating_mul(other) > MAX_BOLT_GROUP_SIZE {
+        return None;
+    }
+    let step = if pitch < 1e-6 {
+        format!("{pitch:e}")
+    } else {
+        pitch.to_string()
+    };
+    Some(match next.saturating_sub(1) {
+        0 => String::new(),
+        1 => step,
+        n => format!("{n}*{step}"),
+    })
+}
+
+fn axis_control(
+    ui: &mut egui::Ui,
+    label: &str,
+    gaps: Option<&[f64]>,
+    other: Option<usize>,
+) -> Option<String> {
+    use crate::theme::Palette;
+    let count = axis_count(gaps);
+    let step = |add| stepped_gaps(gaps?, other?, add);
+    let less = step(false);
+    let more = step(true);
+    let disabled = match (count, other) {
+        (None, _) | (_, None) => "Correct the distances below.".to_owned(),
+        (Some(1), _) => "Enter the first distance below to repeat it.".to_owned(),
+        _ if less.is_none() => "Edit unequal distances in the list below.".to_owned(),
+        _ => format!("The group limit is {MAX_BOLT_GROUP_SIZE} bolts."),
+    };
+    crate::kit::prop_row(ui, label, |ui| {
+        // The inspector can grow to the left as catalogue fields arrive. Keep both
+        // targets at the same distance from the window edge while the list loads.
+        let width = 32.0;
+        let value_width = 40.0;
+        ui.add_space((ui.available_width() - 2.0 * width - value_width).max(0.0));
+        let button = |ui: &mut egui::Ui, symbol: &str, tip: &str, text: Option<String>| {
+            let palette = Palette::current(ui);
+            let enabled = text.is_some() && ui.is_enabled();
+            let response = ui.add_enabled(
+                enabled,
+                egui::Button::new(symbol)
+                    .min_size(egui::vec2(width, 22.0))
+                    .fill(palette.head)
+                    .stroke(egui::Stroke::new(1.0, palette.rule)),
+            );
+            let help = format!("{tip} · {label}");
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, &help));
+            response
+                .on_hover_text(help)
+                .on_disabled_hover_text(&disabled)
+                .clicked()
+                .then_some(text)
+                .flatten()
+        };
+        let minus = button(ui, "−", "Remove one", less);
+        let value = count.map_or_else(|| "—".into(), |n| n.to_string());
+        ui.add_sized([value_width, 22.0], egui::Label::new(value));
+        let plus = button(ui, "+", "Repeat the spacing", more);
+        minus.or(plus)
+    })
+}
+
 /// The checked name, parts and points of the form.
 type Placement = (String, Vec<ElementId>, [f64; 3], [f64; 3]);
 
@@ -1284,12 +1442,7 @@ fn group_input(panel: &Panel, normal: [f64; 3]) -> Result<(String, GroupInput), 
             .map(|spec| spec.spacing_value_mm)
     };
     let spacing = match panel.spacing {
-        Spacing::List => BoltSpacing::Spacings(match stored {
-            Some(spec) if panel.spacings.trim() == format_distances(&spec.spacings_mm) => {
-                spec.spacings_mm.clone()
-            }
-            _ => spacings(&panel.spacings, hole_group)?,
-        }),
+        Spacing::List => BoltSpacing::Spacings(panel.column_gaps()?),
         Spacing::Pitch => BoltSpacing::Pitch {
             pitch_mm: typed_or_stored("Pitch", &panel.pitch, spaced("pitch"))?,
             count: count("Count", &panel.count)?,
@@ -1319,14 +1472,7 @@ fn group_input(panel: &Panel, normal: [f64; 3]) -> Result<(String, GroupInput), 
             },
             offset_start_mm,
             spacing,
-            row_spacings_mm: Some(match stored {
-                Some(spec)
-                    if panel.row_spacings.trim() == format_distances(&spec.row_spacings_mm) =>
-                {
-                    spec.row_spacings_mm.clone()
-                }
-                _ => row_spacings(&panel.row_spacings, hole_group)?,
-            }),
+            row_spacings_mm: Some(panel.row_gaps()?),
             washer_under_head: Some(panel.washer_head),
             washer_under_nut: Some(panel.washer_nut),
             length: None,
@@ -2482,8 +2628,17 @@ impl App {
             .and_then(|_| self.bolt_draft())
             .and_then(|draft| draft.warning);
         let busy = self.bolt.busy() || self.other_command_running();
-        if crate::theme::button(ui, crate::theme::Kind::Primary, "Apply", ready && !busy).clicked()
-        {
+        // The footer has its own UI. Disable both actions until the listing is current.
+        if !ready {
+            ui.disable();
+        }
+        let changed = ready && !self.source.read_only() && self.bolt_form_dirty(id);
+        let actions = crate::kit::actions(ui, "Apply", changed, "Cancel", busy);
+        if actions.cancel && ready {
+            self.bolt.discard_changes(id);
+            return;
+        }
+        if actions.primary {
             self.start_bolt_commit();
         }
         if editing {
@@ -2600,7 +2755,9 @@ impl App {
     }
 
     fn bolt_form_dirty(&self, id: &str) -> bool {
-        if self.bolt.grip_drag.is_some() {
+        // A repin is an edit even with unchanged placement. Apply must still
+        // validate the requested fastener, including an incomplete choice.
+        if self.bolt.grip_drag.is_some() || (self.bolt.repin && self.bolt.holes != Holes::Only) {
             return true;
         }
         let Some(listed) = self.bolt.group(id) else {
@@ -2618,26 +2775,21 @@ impl App {
             return true;
         };
         let spec = &listed.spec;
-        let diff = |a: f64, b: f64| (a - b).abs() > 1e-6;
-        let diff_pt =
-            |a: [f64; 3], b: [f64; 3]| diff(a[0], b[0]) || diff(a[1], b[1]) || diff(a[2], b[2]);
-        diff_pt(input.point1_mm, spec.point1_mm)
-            || diff_pt(input.point2_mm, spec.point2_mm)
-            || diff(input.offset_start_mm, spec.offset_start_mm)
-            || diff(input.on_plane_mm, spec.on_plane_mm)
-            || diff(input.rotation_rad, spec.rotation_rad)
-            || diff(input.depth_mm, spec.depth_mm)
+        // Untouched fields use stored values. An explicitly typed small change must
+        // still enable Apply even when both values round to the same label.
+        input.point1_mm != spec.point1_mm
+            || input.point2_mm != spec.point2_mm
+            || input.offset_start_mm != spec.offset_start_mm
+            || input.on_plane_mm != spec.on_plane_mm
+            || input.rotation_rad != spec.rotation_rad
+            || input.depth_mm != spec.depth_mm
             || input.cut_depth_mm != spec.cut_depth_mm
             || input.washer_under_head != Some(spec.washer_under_head)
             || input.washer_under_nut != Some(spec.washer_under_nut)
             || input.hole_mode != HoleMode::from_token(&spec.hole_mode)
             || input.hole_diameter_mm != spec.hole_diameter_mm
             || input.hole_type != Some(spec.hole_type())
-            || match (input.hole_clearance_mm, spec.hole_clearance_mm) {
-                (Some(a), Some(b)) => diff(a, b),
-                (None, None) => false,
-                _ => true,
-            }
+            || input.hole_clearance_mm != spec.hole_clearance_mm
             || input.row_spacings_mm.as_deref() != Some(spec.row_spacings_mm.as_slice())
             || input.spacing != spec.spacing()
     }
@@ -3292,6 +3444,11 @@ impl App {
         if let Some(pair) = self.bolt.spec_query() {
             self.start_spec_load(pair);
         }
+        // Keep the layout next to the selected group's name, even on a short screen.
+        // Creation still follows the order of the picks and the fastener choice.
+        if editing {
+            self.group_spacing_section(ui, false);
+        }
         self.group_parts_section(ui, in_properties, false);
         kit::section(ui, "bolt", "Fastener", true, |ui| {
             let stored = self
@@ -3422,7 +3579,9 @@ impl App {
             );
         });
         self.group_position_section(ui, false);
-        self.group_spacing_section(ui, false);
+        if !editing {
+            self.group_spacing_section(ui, false);
+        }
     }
 
     /// The hole type rows shared by both forms: round or slotted, and the slot's size and
@@ -3600,6 +3759,13 @@ impl App {
                 ],
             )
             .on_hover_text(spacing_tip);
+            if !holes && self.bolt.edit_target.is_some() && self.bolt.spacing == Spacing::List {
+                let editable = !self.source.read_only()
+                    && !self.bolt.busy()
+                    && !self.other_command_running()
+                    && !self.bolt.holds_pointer();
+                ui.add_enabled_ui(editable, |ui| self.bolt.layout_controls(ui));
+            }
             match self.bolt.spacing {
                 Spacing::List => form_text(
                     ui,
@@ -3936,6 +4102,20 @@ mod tests {
         assert_eq!(sent.cut_depth_mm, spec.cut_depth_mm);
         assert_eq!(sent.hole_type, Some(spec.hole_type()));
 
+        // Identical rounded labels do not turn distinct intervals into a uniform layout.
+        assert!(stepped_gaps(&panel.column_gaps().unwrap(), 2, true).is_none());
+        panel.row_spacings = stepped_gaps(&panel.row_gaps().unwrap(), 3, true).unwrap();
+        assert_eq!(panel.row_gaps().unwrap(), [60.123_45, 60.123_45]);
+        panel.groups.push(group.clone());
+        panel.note = Some(Err("Refused".into()));
+        panel.discard_changes(OTHER);
+        assert!(panel.note.is_some());
+        panel.discard_changes(MAIN);
+        assert_eq!(panel.edit_target.as_deref(), Some(MAIN));
+        assert_eq!(panel.row_gaps().unwrap(), spec.row_spacings_mm);
+        assert_eq!(panel.column_gaps().unwrap(), spec.spacings_mm);
+        assert!(panel.note.is_none() && panel.commit_job.is_none());
+
         // A typed value is taken as typed; the others stay exact.
         panel.on_plane = "7.5".into();
         let (_, sent) = group_input(&panel, normal).unwrap();
@@ -3981,6 +4161,107 @@ mod tests {
         panel.library = "fasteners.usda".into();
         panel.designation = "SYN-BOLT-12x50".into();
         panel
+    }
+
+    #[test]
+    fn selected_layout_buttons_change_both_axes_of_one_update() {
+        let mut panel = form();
+        panel.edit_target = Some(MAIN.into());
+        panel.spacings = "120".into();
+        panel.row_spacings = "80".into();
+        let context = egui::Context::default();
+        let frame = |panel: &mut Panel, width, events| {
+            let out = context.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 210.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| panel.layout_controls(ui),
+            );
+            let labels: Vec<_> = out
+                .shapes
+                .iter()
+                .filter_map(|s| {
+                    let egui::Shape::Text(t) = &s.shape else {
+                        return None;
+                    };
+                    Some((t.galley.text().to_owned(), t.pos + t.galley.size() / 2.0))
+                })
+                .collect();
+            out.drop_without_applying_deltas();
+            labels
+        };
+        let wide = frame(&mut panel, 284., vec![]);
+        let labels = frame(&mut panel, 265., vec![]);
+        for (text, pos) in labels.iter().filter(|(s, _)| s == "+" || s == "−") {
+            assert!(wide.iter().any(|(label, p)| {
+                label == text && p.y == pos.y && (p.x - pos.x - 19.0).abs() < 0.1
+            }));
+        }
+        let buttons: Vec<_> = labels.iter().filter(|(text, _)| text == "+").collect();
+        assert_eq!(buttons.len(), 2);
+        for &(_, pos) in buttons {
+            assert!(pos.x < 265.);
+            let press = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(
+                &mut panel,
+                265.,
+                vec![egui::Event::PointerMoved(pos), press(true), press(false)],
+            );
+        }
+        assert!(
+            frame(&mut panel, 265., vec![])
+                .iter()
+                .any(|(v, _)| v == "3 × 3 = 9")
+        );
+        assert!(panel.commit_job.is_none());
+        let request = edit_request(&panel, [0., 0., 1.], PathBuf::from("S"), None).unwrap();
+        assert_eq!(
+            request.edit,
+            BoltEdit::Update {
+                target: ElementId::parse(MAIN).unwrap(),
+                repin: None
+            }
+        );
+        assert_eq!(
+            request.input.spacing,
+            BoltSpacing::Spacings(vec![120., 120.])
+        );
+        assert_eq!(request.input.row_spacings_mm, Some(vec![80., 80.]));
+    }
+
+    #[test]
+    fn count_changes_preserve_pitch_and_never_invent_or_regularise_a_gap() {
+        let pitch = 60.123_456_7;
+        let more = stepped_gaps(&[pitch], 2, true).unwrap();
+        assert_eq!(row_spacings(&more, false).unwrap(), [pitch, pitch]);
+        assert_eq!(stepped_gaps(&[80., 80.], 3, false).as_deref(), Some("80"));
+        assert_eq!(stepped_gaps(&[80.], 3, false).as_deref(), Some(""));
+        assert_eq!(axis_count(Some(&[])), Some(1));
+        assert_eq!(axis_count(None), None);
+        for bad in [
+            &[][..],
+            &[0.],
+            &[-1.],
+            &[f64::INFINITY],
+            &[f64::NAN],
+            &[80.000_01, 80.000_02],
+        ] {
+            assert_eq!(stepped_gaps(bad, 2, true), None);
+            assert_eq!(stepped_gaps(bad, 2, false), None);
+        }
+        assert!(stepped_gaps(&[80.; 2], MAX_BOLT_GROUP_SIZE / 4, true).is_some());
+        assert!(stepped_gaps(&[80.; 2], MAX_BOLT_GROUP_SIZE / 4 + 1, true).is_none());
+        assert!(stepped_gaps(&[80.], usize::MAX, true).is_none());
     }
 
     #[test]
