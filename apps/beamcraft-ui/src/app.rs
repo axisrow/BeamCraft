@@ -9134,6 +9134,40 @@ pub(crate) mod tests {
         app.arm_two_point(crate::edit::EditKind::Move);
         assert!(app.two_point.is_none());
 
+        // The properties footer gates its actions: on an untouched form Apply must stay inert,
+        // and Cancel must restore the stored values without a write or a model move.
+        let idle_labels = frame(&mut app, vec![]);
+        let apply_idle = idle_labels
+            .iter()
+            .find(|(text, _)| text == "Apply")
+            .map(|(_, pos)| *pos)
+            .unwrap_or_else(|| panic!("bolt properties show Apply, got {:?}", idle_labels));
+        frame(&mut app, click(apply_idle));
+        assert!(
+            app.bolt.commit_job.is_none(),
+            "Apply on an untouched form must not start a commit"
+        );
+        let stored_head = app.props.head_stamp().cloned();
+        app.bolt.spacings = "120,130".into();
+        let cancel_labels = frame(&mut app, vec![]);
+        let cancel_pos = cancel_labels
+            .iter()
+            .find(|(text, _)| text == "Cancel")
+            .map(|(_, pos)| *pos)
+            .unwrap_or_else(|| panic!("bolt properties show Cancel, got {:?}", cancel_labels));
+        frame(&mut app, click(cancel_pos));
+        assert_eq!(
+            app.bolt.spacings, "150",
+            "Cancel restores the stored spacing"
+        );
+        assert_eq!(app.bolt.offset_start, "50");
+        assert!(app.bolt.commit_job.is_none(), "Cancel writes nothing");
+        assert_eq!(
+            app.props.head_stamp().cloned(),
+            stored_head,
+            "Cancel keeps the head stamp"
+        );
+
         // Editing in Properties and clicking Apply runs the same `update-bolt-group` a user types.
         app.bolt.offset_start = "70".into();
         app.bolt.spacings = "120,130".into();
