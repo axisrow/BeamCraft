@@ -510,6 +510,7 @@ fn a_plate_subject_draws_beside_the_primary_and_follows_the_model_history() {
     assert_eq!(code, 0, "{exported:?}");
     let first = fs::read(&out).unwrap();
     let svg = svg_of(&out);
+    assert!(svg.contains("label_mm=3000"), "{svg}");
     assert!(missing_plate_segments(&svg).is_empty(), "{svg}");
 
     // A second export, from a fresh process over the reopened stores, is the same bytes.
@@ -580,6 +581,7 @@ fn a_plate_subject_draws_beside_the_primary_and_follows_the_model_history() {
     let (code, exported) = export_as(&f, &plate_dir, VERSION_AGAIN, &restored);
     assert_eq!(code, 0, "{exported:?}");
     let restored_svg = svg_of(&restored);
+    assert!(restored_svg.contains("label_mm=3000"), "{restored_svg}");
     assert!(
         missing_plate_segments(&restored_svg).is_empty(),
         "{restored_svg}"
@@ -591,6 +593,7 @@ fn a_plate_subject_draws_beside_the_primary_and_follows_the_model_history() {
     let (code, exported) = export_as(&f, &plate_dir, VERSION_AGAIN, &redone);
     assert_eq!(code, 0, "{exported:?}");
     let redone_svg = svg_of(&redone);
+    assert!(redone_svg.contains("label_mm=3000"), "{redone_svg}");
     assert!(
         missing_plate_segments(&redone_svg).is_empty(),
         "{redone_svg}"
