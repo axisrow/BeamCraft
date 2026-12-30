@@ -425,7 +425,7 @@ fn end_plate_owner_drives_eight_to_twelve_and_back() {
                 "create-weld --name W1 --new-id {WELD} --main {BEAM} --secondary {PLATE} --location workshop --assemble auto --side arrow --type fillet --size 5 --path contact --all-around true --op-id 019a7bf0-0000-7000-8000-000000960008"
             ),
             format!(
-                "create-bolt-group --name BG1 --new-id {ROWS} --parts {COLUMN},{PLATE} --designation M20 --point1 0,170,295 --point2 0,170,797.5 --plane-normal 0,1,0 --offset-start 55 --count 4 --pitch 100 --row-spacings 115 --cut-depth 80 --op-id {DRILL}"
+                "create-bolt-group --name BG1 --new-id {ROWS} --parts {COLUMN},{PLATE} --designation M20 --point1 0,170,295 --point2 0,170,797.5 --plane-normal 0,1,0 --offset-start 55 --count 4 --offset-end 55 --row-spacings 115 --cut-depth 80 --op-id {DRILL}"
             ),
             binding.to_owned(),
         ];
@@ -505,15 +505,26 @@ fn end_plate_owner_drives_eight_to_twelve_and_back() {
             assert_eq!(holes.len(), 2 * n);
             assert!(holes.iter().all(|h| text(h, "generated_by") == ROWS));
         }
+        let dims = at(&s.plates[0], &["dimensions_mm"]);
+        assert_eq!(dims.get("width").unwrap().float().unwrap(), 210.0);
+        assert_eq!(dims.get("length").unwrap().float().unwrap(), 502.5);
+        assert_eq!(dims.get("thickness").unwrap().float().unwrap(), 20.0);
         let polygons = list(&s.plates[0], "holes_mm");
         assert_eq!(polygons.len(), 2 * n);
+        let mut plate_stations = Vec::new();
         for (i, polygon) in polygons.iter().enumerate() {
             let x = 105.0 + if i < n { -gauge / 2.0 } else { gauge / 2.0 };
-            // Rows start at the 55 mm end distance: 100 mm pitch at four stations,
-            // 60 mm at six, so both patterns span 300 mm from the same start.
-            let y = 55.0 + (i % n) as f64 * 300.0 / (n - 1) as f64;
+            // Both longitudinal edges retain the measured 55 mm distance.
+            let y = 55.0 + (i % n) as f64 * 392.5 / (n - 1) as f64;
             let points = polygon.array().unwrap();
             assert!(points.len() >= 3);
+            plate_stations.push(
+                points
+                    .iter()
+                    .map(|point| point.array().unwrap()[1].float().unwrap())
+                    .sum::<f64>()
+                    / points.len() as f64,
+            );
             for point in points {
                 let p = point.array().unwrap();
                 assert!(
@@ -522,6 +533,49 @@ fn end_plate_owner_drives_eight_to_twelve_and_back() {
                 );
             }
         }
+        let check_stations = |mut actual: Vec<f64>| {
+            actual.sort_by(f64::total_cmp);
+            let expected: Vec<_> = (0..n)
+                .flat_map(|i| [55.0 + i as f64 * 392.5 / (n - 1) as f64; 2])
+                .collect();
+            assert_eq!(actual.len(), expected.len());
+            for (actual, expected) in actual.iter().zip(expected) {
+                assert!((*actual - expected).abs() < 1e-8);
+            }
+            assert!((actual[0] - 55.0).abs() < 1e-8);
+            assert!((502.5 - actual[actual.len() - 1] - 55.0).abs() < 1e-8);
+        };
+        check_stations(plate_stations);
+        // The CLI inspection exposes only member hole identities. Reopen the same
+        // committed workspace via the engine to read the actual cutter axes, rather
+        // than inferring the column's drilling from the bolt group's requested spacing.
+        let reopened = beamcraft_commands::workspace::open_workspace(
+            &f.shared.root.join("store"),
+            std::path::Path::new(store),
+        )
+        .unwrap();
+        let report = beamcraft_commands::plate::inspect(&reopened).unwrap();
+        let column = report
+            .members
+            .iter()
+            .find(|member| member.authored.id.to_string() == COLUMN)
+            .unwrap();
+        assert_eq!(
+            column.authored.axis_points_mm,
+            [[0.0, 0.0, 0.0], [0.0, 0.0, 1000.0]]
+        );
+        let mut column_stations = Vec::new();
+        for hole in &column.authored.hole_records {
+            assert_eq!(hole.owner.unwrap().to_string(), ROWS);
+            assert!(hole.polygon_mm.len() >= 3);
+            for [x, y] in &hole.polygon_mm {
+                assert!((x.hypot(*y) - 11.0).abs() < 1e-8);
+            }
+            // The straight vertical column's member-axis coordinate is world Z;
+            // measure both end offsets against the shared plate's span [295, 797.5].
+            column_stations.push(hole.axis_point_mm[2] - 295.0);
+        }
+        check_stations(column_stations);
         s
     };
     let first = inspect(4, 115.);
@@ -536,8 +590,10 @@ fn end_plate_owner_drives_eight_to_twelve_and_back() {
             &[
                 "--target",
                 target,
-                "--spacings",
-                "60,60,60,60,60",
+                "--count",
+                "6",
+                "--offset-end",
+                "55",
                 "--row-spacings",
                 gauge,
                 "--op-id",
@@ -578,8 +634,10 @@ fn end_plate_owner_drives_eight_to_twelve_and_back() {
         &[
             "--target",
             OWNER,
-            "--spacings",
-            "100,100,100",
+            "--count",
+            "4",
+            "--offset-end",
+            "55",
             "--row-spacings",
             "115",
         ],
@@ -627,8 +685,10 @@ fn end_plate_owner_drives_eight_to_twelve_and_back() {
                 OWNER,
                 "--name",
                 "EPX",
-                "--spacings",
-                "60,60,60,60,60",
+                "--count",
+                "6",
+                "--offset-end",
+                "55",
                 "--row-spacings",
                 "170",
                 "--op-id",
@@ -645,8 +705,10 @@ fn end_plate_owner_drives_eight_to_twelve_and_back() {
                 OWNER,
                 "--offset-start",
                 "60",
-                "--spacings",
-                "60,60,60,60,60",
+                "--count",
+                "6",
+                "--offset-end",
+                "55",
                 "--row-spacings",
                 "170",
                 "--op-id",
@@ -669,8 +731,10 @@ fn end_plate_owner_drives_eight_to_twelve_and_back() {
             &[
                 "--target",
                 OWNER,
-                "--spacings",
-                "60,60,60,60,60",
+                "--count",
+                "6",
+                "--offset-end",
+                "55",
                 "--row-spacings",
                 "170",
                 "--op-id",
@@ -705,20 +769,129 @@ fn a_second_joint_on_a_bound_column_is_refused_atomically() {
     const GROUP_OP: &str = "019a7bf0-0000-7000-8000-000000946215";
     const BIND2: &str = "019a7bf0-0000-7000-8000-000000946216";
     const EDIT: &str = "019a7bf0-0000-7000-8000-000000946217";
-    let f = frame();
-    let store = f.workspace.as_deref().unwrap();
-    // The second beam needs a profile of its own; the first frame's definition is
-    // already pinned, so pin a distinct one for the mirrored beam.
-    let profile = f.ok(&owned(
-        "define-profile",
-        &[
-            "--family", "i_shape", "--h", "200", "--b", "100", "--tw", "8", "--tf", "12", "--r",
-            "0",
-        ],
-    ));
-    let digest = text(at(&profile, &["definition"]), "digest");
-    let placed_base = text(&f.ok(&owned("open-revision", &[])), "manifest_digest");
-    f.ok(&apply(&f, &placed_base, COLUMN, "130"));
+    let place_mirrored = |f: &Fixture| {
+        let store = f.workspace.as_deref().unwrap();
+        // The second beam needs a profile of its own; the first frame's definition is
+        // already pinned, so pin a distinct one for the mirrored beam.
+        let profile = f.ok(&owned(
+            "define-profile",
+            &[
+                "--family", "i_shape", "--h", "200", "--b", "100", "--tw", "8", "--tf", "12",
+                "--r", "0",
+            ],
+        ));
+        let digest = text(at(&profile, &["definition"]), "digest");
+        let base = text(&f.ok(&owned("open-revision", &[])), "manifest_digest");
+        let line = |tokens: &[&str]| Json::Array(tokens.iter().map(|s| Json::text(*s)).collect());
+        let script = Json::Array(vec![
+            line(&[
+                "create-member",
+                "--store",
+                store,
+                "--new-id",
+                BEAM2,
+                "--kind",
+                "beam",
+                "--start",
+                "0,-162,500",
+                "--end",
+                "0,-1000,500",
+                "--material",
+                "FixtureSteel",
+                "--profile-digest",
+                &digest,
+                "--op-id",
+                MEMBER_OP,
+            ]),
+            line(&[
+                "create-plate",
+                "--store",
+                store,
+                "--name",
+                "EP2",
+                "--material",
+                "FixtureSteel",
+                "--new-id",
+                PLATE2,
+                "--width",
+                "180",
+                "--length",
+                "300",
+                "--thickness",
+                "12",
+                "--plane",
+                "-90,-150,350,1,0,0,0,0,1",
+                "--op-id",
+                PLATE_OP,
+            ]),
+            line(&[
+                "create-weld",
+                "--store",
+                store,
+                "--name",
+                "W2",
+                "--new-id",
+                WELD2,
+                "--main",
+                BEAM2,
+                "--secondary",
+                PLATE2,
+                "--location",
+                "workshop",
+                "--assemble",
+                "auto",
+                "--side",
+                "arrow",
+                "--type",
+                "fillet",
+                "--size",
+                "5",
+                "--path",
+                "contact",
+                "--all-around",
+                "true",
+                "--op-id",
+                WELD_OP,
+            ]),
+            line(&[
+                "create-bolt-group",
+                "--store",
+                store,
+                "--name",
+                "BG2",
+                "--new-id",
+                GROUP2,
+                "--parts",
+                &format!("{COLUMN},{PLATE2}"),
+                "--designation",
+                WASHERED,
+                "--point1",
+                "0,-162,350",
+                "--point2",
+                "0,-162,650",
+                "--plane-normal",
+                "0,-1,0",
+                "--offset-start",
+                "40",
+                "--count",
+                "2",
+                "--pitch",
+                "220",
+                "--row-spacings",
+                "130",
+                "--cut-depth",
+                "80",
+                "--op-id",
+                GROUP_OP,
+            ]),
+        ]);
+        let path = f.shared.root.join("second-joint.json");
+        fs::write(&path, script.encode(&Limits::DEFAULT).unwrap()).unwrap();
+        f.ok(&owned(
+            "run-script",
+            &["--file", path.to_str().unwrap(), "--atomic-base", &base],
+        ));
+    };
     let bind = |owner: &str, op: &str| {
         owned(
             "record-create",
@@ -736,120 +909,9 @@ fn a_second_joint_on_a_bound_column_is_refused_atomically() {
             ],
         )
     };
-    f.ok(&bind(OWNER, BIND));
-    let first = read(&f);
-    let bindings = || list(&f.ok(&owned("record-list", &[])), "records").to_vec();
-    let saved = bindings();
-    assert_eq!(saved.len(), 1);
-    assert_eq!(text(&saved[0], "id"), OWNER);
-
-    let base = text(&f.ok(&owned("open-revision", &[])), "manifest_digest");
-    let line = |tokens: &[&str]| Json::Array(tokens.iter().map(|s| Json::text(*s)).collect());
-    let script = Json::Array(vec![
-        line(&[
-            "create-member",
-            "--store",
-            store,
-            "--new-id",
-            BEAM2,
-            "--kind",
-            "beam",
-            "--start",
-            "0,-162,500",
-            "--end",
-            "0,-1000,500",
-            "--material",
-            "FixtureSteel",
-            "--profile-digest",
-            &digest,
-            "--op-id",
-            MEMBER_OP,
-        ]),
-        line(&[
-            "create-plate",
-            "--store",
-            store,
-            "--name",
-            "EP2",
-            "--material",
-            "FixtureSteel",
-            "--new-id",
-            PLATE2,
-            "--width",
-            "180",
-            "--length",
-            "300",
-            "--thickness",
-            "12",
-            "--plane",
-            "-90,-162,350,1,0,0,0,0,1",
-            "--op-id",
-            PLATE_OP,
-        ]),
-        line(&[
-            "create-weld",
-            "--store",
-            store,
-            "--name",
-            "W2",
-            "--new-id",
-            WELD2,
-            "--main",
-            BEAM2,
-            "--secondary",
-            PLATE2,
-            "--location",
-            "workshop",
-            "--assemble",
-            "auto",
-            "--side",
-            "arrow",
-            "--type",
-            "fillet",
-            "--size",
-            "5",
-            "--path",
-            "contact",
-            "--all-around",
-            "true",
-            "--op-id",
-            WELD_OP,
-        ]),
-        line(&[
-            "create-bolt-group",
-            "--store",
-            store,
-            "--name",
-            "BG2",
-            "--new-id",
-            GROUP2,
-            "--parts",
-            &format!("{COLUMN},{PLATE2}"),
-            "--designation",
-            WASHERED,
-            "--point1",
-            "0,-162,350",
-            "--point2",
-            "0,-162,650",
-            "--plane-normal",
-            "0,-1,0",
-            "--offset-start",
-            "40",
-            "--count",
-            "2",
-            "--pitch",
-            "220",
-            "--row-spacings",
-            "130",
-            "--cut-depth",
-            "80",
-            "--op-id",
-            GROUP_OP,
-        ]),
-        line(&[
-            "record-create",
-            "--store",
-            store,
+    let bind_second = owned(
+        "record-create",
+        &[
             "--name",
             "EP2J",
             "--kind",
@@ -860,20 +922,40 @@ fn a_second_joint_on_a_bound_column_is_refused_atomically() {
             OWNER2,
             "--op-id",
             BIND2,
-        ]),
-    ]);
-    let path = f.shared.root.join("second-joint.json");
-    fs::write(&path, script.encode(&Limits::DEFAULT).unwrap()).unwrap();
-    assert_eq!(
-        f.rejected(&owned(
-            "run-script",
-            &["--file", path.to_str().unwrap(), "--atomic-base", &base],
-        )),
-        "DEPENDENCY_CONFLICT"
+        ],
     );
-    // The refused draft discarded its geometry and wrote no binding.
+    let bindings = |f: &Fixture| list(&f.ok(&owned("record-list", &[])), "records").to_vec();
+    // Positive control in a separate workspace: the mirror is a valid component
+    // without a competing owner, and binding does not regenerate any geometry.
+    let control = frame();
+    place_mirrored(&control);
+    let second_unbound = read(&control);
+    control.ok(&bind_second);
+    let independent = bindings(&control);
+    assert_eq!(independent.len(), 1);
+    assert_eq!(text(&independent[0], "id"), OWNER2);
+    assert_eq!(read(&control), second_unbound);
+    // Both joints must already exist, unbound, before testing ownership conflict.
+    // Creating a drilling group after the first bind would fail for another reason.
+    let f = frame();
+    place_mirrored(&f);
+    let placed_base = text(&f.ok(&owned("open-revision", &[])), "manifest_digest");
+    f.ok(&apply(&f, &placed_base, COLUMN, "130"));
+    let both_unbound = read(&f);
+    assert_eq!(both_unbound.groups.len(), 2);
+    assert_eq!(both_unbound.plates.len(), 2);
+    assert!(bindings(&f).is_empty());
+    f.ok(&bind(OWNER, BIND));
+    let first = read(&f);
+    assert_eq!(first, both_unbound);
+    let saved = bindings(&f);
+    assert_eq!(saved.len(), 1);
+    assert_eq!(text(&saved[0], "id"), OWNER);
+    let head = f.head();
+    assert_eq!(f.rejected(&bind_second), "DEPENDENCY_CONFLICT");
+    assert_eq!(f.head(), head);
     assert_eq!(read(&f), first);
-    assert_eq!(bindings(), saved);
+    assert_eq!(bindings(&f), saved);
     // The first owner still drives its layout on the shared column.
     f.ok(&owned(
         "update-bolt-group",
@@ -891,5 +973,7 @@ fn a_second_joint_on_a_bound_column_is_refused_atomically() {
     let edited = read(&f);
     assert_eq!(strings(&edited.groups[0], "row_spacings_mm"), ["140"]);
     assert_eq!(text(&edited.groups[0], "count"), "4");
-    assert_eq!(bindings(), saved);
+    assert_eq!(edited.groups[1], first.groups[1]);
+    assert_eq!(edited.plates[1], first.plates[1]);
+    assert_eq!(bindings(&f), saved);
 }

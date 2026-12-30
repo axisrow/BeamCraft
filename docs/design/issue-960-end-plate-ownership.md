@@ -49,8 +49,9 @@ shared host would let each owner's guard reject the other's layout edits.
 
 The M20 regression uses the project's European library, 22 mm holes, the owner's exact
 reference plate PL20*210 with a 502.5 mm length, 55 mm longitudinal end offsets, and
-synthetic supports. Gauge 115 with three 100 mm intervals gives eight holes per host.
-Gauge 170 with five 60 mm intervals gives twelve.
+synthetic supports. Gauge 115 with four stations equally spaced across 392.5 mm gives
+eight holes per host. Gauge 170 with six equally spaced stations across the same span
+gives twelve. Both ends retain a 55 mm offset.
 The original pattern is then restored. The column and plate contact check can return
 `PART_CLASH unknown` at these counts. No green check or design adequacy is implied.
 
