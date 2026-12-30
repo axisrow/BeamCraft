@@ -17,6 +17,8 @@ const ROWS: &str = "019a7bf0-0000-7000-8000-000000946105";
 const DRILL: &str = "019a7bf0-0000-7000-8000-000000946113";
 const EDIT: &str = "019a7bf0-0000-7000-8000-000000946114";
 
+mod drawing;
+
 fn frame() -> Fixture {
     frame_for(SYNTHETIC, WASHERED, "220", "0,162,500")
 }
@@ -394,14 +396,10 @@ fn end_plate_grid_grows_and_shrinks_without_leaving_surplus_holes() {
     }
 }
 
-#[test]
-fn end_plate_owner_drives_eight_to_twelve_and_back() {
-    const OWNER: &str = "019a7bf0-0000-7000-8000-000000960006";
-    const NAME_OP: &str = "019a7bf0-0000-7000-8000-000000960021";
-    const START_OP: &str = "019a7bf0-0000-7000-8000-000000960022";
-    const EDIT2: &str = "019a7bf0-0000-7000-8000-000000960023";
-    const APPROVE_OP: &str = "019a7bf0-0000-7000-8000-000000960024";
-    let f = frame_for(
+const OWNER: &str = "019a7bf0-0000-7000-8000-000000960006";
+
+fn owner_frame() -> Fixture {
+    frame_for(
         concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../environments/europe/din-fasteners.usda"
@@ -409,46 +407,80 @@ fn end_plate_owner_drives_eight_to_twelve_and_back() {
         "M20",
         "320",
         "0,170,500",
+    )
+}
+
+fn binding() -> String {
+    format!(
+        "record-create --name EP --kind end_plate_v1 --scope {COLUMN},{BEAM},{PLATE},{WELD},{ROWS} --new-id {OWNER} --op-id 019a7bf0-0000-7000-8000-000000960010"
+    )
+}
+
+fn place_owner(f: &Fixture, base: &str, binding: &str) -> Vec<String> {
+    let store = f.workspace.as_deref().unwrap();
+    let lines = [
+        format!(
+            "create-plate --name PLT7 --material FixtureSteel --new-id {PLATE} --width 210 --length 502.5 --thickness 20 --plane -105,170,295,1,0,0,0,0,1 --op-id 019a7bf0-0000-7000-8000-000000960007"
+        ),
+        format!(
+            "create-weld --name W1 --new-id {WELD} --main {BEAM} --secondary {PLATE} --location workshop --assemble auto --side arrow --type fillet --size 5 --path contact --all-around true --op-id 019a7bf0-0000-7000-8000-000000960008"
+        ),
+        format!(
+            "create-bolt-group --name BG1 --new-id {ROWS} --parts {COLUMN},{PLATE} --designation M20 --point1 0,170,295 --point2 0,170,797.5 --plane-normal 0,1,0 --offset-start 55 --count 4 --offset-end 55 --row-spacings 115 --cut-depth 80 --op-id {DRILL}"
+        ),
+        binding.to_owned(),
+    ];
+    let script = Json::Array(
+        lines
+            .iter()
+            .map(|line| {
+                Json::Array(
+                    line.split_whitespace()
+                        .chain(["--store", store])
+                        .map(Json::text)
+                        .collect(),
+                )
+            })
+            .collect(),
     );
+    let path = f.shared.root.join("component.json");
+    fs::write(&path, script.encode(&Limits::DEFAULT).unwrap()).unwrap();
+    owned(
+        "run-script",
+        &["--file", path.to_str().unwrap(), "--atomic-base", base],
+    )
+}
+
+fn expand(target: &str, gauge: &str) -> Vec<String> {
+    owned(
+        "update-bolt-group",
+        &[
+            "--target",
+            target,
+            "--count",
+            "6",
+            "--offset-end",
+            "55",
+            "--row-spacings",
+            gauge,
+            "--op-id",
+            EDIT,
+        ],
+    )
+}
+
+#[test]
+fn end_plate_owner_drives_eight_to_twelve_and_back() {
+    const NAME_OP: &str = "019a7bf0-0000-7000-8000-000000960021";
+    const START_OP: &str = "019a7bf0-0000-7000-8000-000000960022";
+    const EDIT2: &str = "019a7bf0-0000-7000-8000-000000960023";
+    const APPROVE_OP: &str = "019a7bf0-0000-7000-8000-000000960024";
+    let f = owner_frame();
     let store = f.workspace.as_deref().unwrap();
     let base = text(&f.ok(&owned("open-revision", &[])), "manifest_digest");
     let bare = read(&f);
-    let bind = format!(
-        "record-create --name EP --kind end_plate_v1 --scope {COLUMN},{BEAM},{PLATE},{WELD},{ROWS} --new-id {OWNER} --op-id 019a7bf0-0000-7000-8000-000000960010"
-    );
-    let place = |binding: &str| {
-        let lines = [
-            format!(
-                "create-plate --name PLT7 --material FixtureSteel --new-id {PLATE} --width 210 --length 502.5 --thickness 20 --plane -105,170,295,1,0,0,0,0,1 --op-id 019a7bf0-0000-7000-8000-000000960007"
-            ),
-            format!(
-                "create-weld --name W1 --new-id {WELD} --main {BEAM} --secondary {PLATE} --location workshop --assemble auto --side arrow --type fillet --size 5 --path contact --all-around true --op-id 019a7bf0-0000-7000-8000-000000960008"
-            ),
-            format!(
-                "create-bolt-group --name BG1 --new-id {ROWS} --parts {COLUMN},{PLATE} --designation M20 --point1 0,170,295 --point2 0,170,797.5 --plane-normal 0,1,0 --offset-start 55 --count 4 --offset-end 55 --row-spacings 115 --cut-depth 80 --op-id {DRILL}"
-            ),
-            binding.to_owned(),
-        ];
-        let script = Json::Array(
-            lines
-                .iter()
-                .map(|line| {
-                    Json::Array(
-                        line.split_whitespace()
-                            .chain(["--store", store])
-                            .map(Json::text)
-                            .collect(),
-                    )
-                })
-                .collect(),
-        );
-        let path = f.shared.root.join("component.json");
-        fs::write(&path, script.encode(&Limits::DEFAULT).unwrap()).unwrap();
-        owned(
-            "run-script",
-            &["--file", path.to_str().unwrap(), "--atomic-base", &base],
-        )
-    };
+    let bind = binding();
+    let place = |binding: &str| place_owner(&f, &base, binding);
     assert_eq!(
         f.rejected(&place(
             &bind.replace(WELD, "019a7bf0-0000-7000-8000-000000960099")
@@ -584,46 +616,29 @@ fn end_plate_owner_drives_eight_to_twelve_and_back() {
     assert!(bindings().is_empty());
     f.redo();
     assert_eq!(read(&f), first);
-    let edit = |target, gauge| {
-        owned(
-            "update-bolt-group",
-            &[
-                "--target",
-                target,
-                "--count",
-                "6",
-                "--offset-end",
-                "55",
-                "--row-spacings",
-                gauge,
-                "--op-id",
-                EDIT,
-            ],
-        )
-    };
-    assert_eq!(f.rejected(&edit(ROWS, "170")), "DEPENDENCY_CONFLICT");
+    assert_eq!(f.rejected(&expand(ROWS, "170")), "DEPENDENCY_CONFLICT");
     for id in [PLATE, WELD, ROWS, OWNER] {
         assert_eq!(
             f.rejected(&owned("delete-element", &["--id", id])),
             "DEPENDENCY_CONFLICT"
         );
     }
-    assert_eq!(f.rejected(&edit(OWNER, "400")), "INVALID_ARGUMENT");
+    assert_eq!(f.rejected(&expand(OWNER, "400")), "INVALID_ARGUMENT");
     assert_eq!(read(&f), first);
-    f.ok(&edit(OWNER, "170"));
+    f.ok(&expand(OWNER, "170"));
     let expanded = inspect(6, 170.);
     assert_eq!(first.assemblies, expanded.assemblies);
     assert_eq!(first.welds, expanded.welds);
     assert_eq!(first.members[1], expanded.members[1]);
     let head = f.head();
     assert_eq!(
-        text(&f.ok(&edit(OWNER, "170")), "outcome"),
+        text(&f.ok(&expand(OWNER, "170")), "outcome"),
         "bolt_group_replayed"
     );
     assert_eq!(f.head(), head);
     // The accepted id belongs to the owner request. Aiming it at the group is a
     // different request identity: refuse without mutation instead of replaying.
-    assert_eq!(f.rejected(&edit(ROWS, "170")), "OP_ID_REUSE");
+    assert_eq!(f.rejected(&expand(ROWS, "170")), "OP_ID_REUSE");
     assert_eq!(read(&f), expanded);
     f.undo();
     assert_eq!(inspect(4, 115.), first);
@@ -745,7 +760,7 @@ fn end_plate_owner_drives_eight_to_twelve_and_back() {
     );
     assert_eq!(f.head(), head);
     assert_eq!(
-        text(&f.ok(&edit(OWNER, "170")), "outcome"),
+        text(&f.ok(&expand(OWNER, "170")), "outcome"),
         "bolt_group_replayed"
     );
     assert_eq!(f.head(), head);
