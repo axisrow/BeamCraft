@@ -186,3 +186,127 @@ fn the_grids_switch_is_part_of_the_same_filter_and_the_defaults_are_all_on() {
     assert_eq!(on.as_deref(), Some(PLATE));
     let _ = (f, store);
 }
+
+/// The existing CLI authors all five roles. The window must read their binding, never
+/// infer it from the fully assembled but still unbound joint.
+#[test]
+fn end_plate_discovery_uses_the_pinned_owner_and_leaves_the_store_untouched() {
+    use beamcraft_commands::worker::{EndPlateQuery, end_plates_at};
+    use beamcraft_host::control::Control;
+    use beamcraft_model::{ErrorCode, id::ElementId};
+
+    let f = Fixture::new();
+    let store = f.root.join("ui");
+    let worker = support::worker_for(Path::new(env!("CARGO_BIN_EXE_beamcraft-ui")));
+    let run = |line: &str| {
+        let mut args: Vec<_> = line.split_whitespace().collect();
+        args.extend(["--store", store.to_str().unwrap()]);
+        f.ok(&args)
+    };
+    let [column, beam, plate, weld, group, owner] = [1, 2, 3, 4, 5, 6]
+        .map(|n| ElementId::parse(&format!("019a7bf0-0000-7000-8000-00000096400{n}")).unwrap());
+    run("define-material --name FixtureSteel --density 7850");
+    f.ok(&[
+        "define-fastener",
+        "--store",
+        store.to_str().unwrap(),
+        "--fastener-library",
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../assets/libraries/synthetic-fasteners.usda"
+        ),
+        "--designation",
+        "SYN-BOLT-12x50",
+    ]);
+    for (id, kind, start, end, profile) in [
+        (
+            column,
+            "column",
+            "0,0,0",
+            "0,0,1000",
+            "--h 300 --b 220 --tw 12 --tf 15",
+        ),
+        (
+            beam,
+            "beam",
+            "0,162,500",
+            "0,1000,500",
+            "--h 180 --b 100 --tw 8 --tf 12",
+        ),
+    ] {
+        let section = run(&format!("define-profile --family i_shape {profile} --r 0"));
+        let digest = section
+            .get("definition")
+            .unwrap()
+            .get("digest")
+            .unwrap()
+            .string()
+            .unwrap();
+        run(&format!(
+            "create-member --kind {kind} --new-id {id} --start {start} --end {end} --material FixtureSteel --profile-digest {digest}"
+        ));
+    }
+    run(&format!(
+        "create-plate --new-id {plate} --width 180 --length 300 --thickness 12 --material FixtureSteel --plane -90,162,350,1,0,0,0,0,1"
+    ));
+    run(&format!(
+        "create-weld --name W1 --new-id {weld} --main {beam} --secondary {plate} --location workshop --assemble auto --side arrow --type fillet --size 5 --path contact --all-around true"
+    ));
+    run(&format!(
+        "create-bolt-group --name BG --new-id {group} --parts {column},{plate} --designation SYN-BOLT-12x50 --point1 0,162,350 --point2 0,162,650 --plane-normal 0,1,0 --offset-start 50 --spacings 200 --row-spacings 130 --cut-depth 80"
+    ));
+    let read = |pin, query| {
+        end_plates_at(
+            &worker,
+            store.clone(),
+            pin,
+            query,
+            &Control::new(None, Cancellation::default()).unwrap(),
+        )
+    };
+    let old = support::load_store(&store).unwrap().pin().revision();
+    assert!(read(old, EndPlateQuery::Catalog).unwrap().is_empty());
+    run(&format!(
+        "record-create --name EP --new-id {owner} --kind end_plate_v1 --scope {column},{beam},{plate},{weld},{group}"
+    ));
+    let head = f.head(&store);
+    let pin = support::load_store(&store).unwrap().pin().revision();
+    assert_eq!(
+        read(old, EndPlateQuery::Catalog).unwrap_err().code,
+        ErrorCode::BaseRevisionMismatch
+    );
+    for query in [
+        EndPlateQuery::Catalog,
+        EndPlateQuery::Owner(owner),
+        EndPlateQuery::Selection(vec![beam, column]),
+        EndPlateQuery::Selection(vec![plate]),
+    ] {
+        let rows = read(pin, query).unwrap();
+        let [row] = rows.as_slice() else {
+            panic!("expected exactly one owner")
+        };
+        assert_eq!(
+            [
+                row.column, row.beam, row.plate, row.weld, row.group, row.owner
+            ],
+            [column, beam, plate, weld, group, owner]
+        );
+        assert_eq!(row.spacings_mm, [200.0]);
+        assert_eq!(row.gauge_mm, 130.0);
+    }
+    for (query, code) in [
+        (EndPlateQuery::Owner(group), ErrorCode::NotFound),
+        (EndPlateQuery::Selection(vec![]), ErrorCode::InvalidArgument),
+        (
+            EndPlateQuery::Selection(vec![beam, beam]),
+            ErrorCode::InvalidArgument,
+        ),
+        (
+            EndPlateQuery::Selection(vec![column, beam, owner]),
+            ErrorCode::NotFound,
+        ),
+    ] {
+        assert_eq!(read(pin, query).unwrap_err().code, code);
+    }
+    assert_eq!(f.head(&store), head);
+}
