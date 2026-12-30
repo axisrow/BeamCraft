@@ -1648,6 +1648,49 @@ pub fn update_bolt_group(
         .collect();
     let base_request = open_base(&base)?;
     let model = model_of(&base_request, &control)?;
+    // Resolve the owner again on the pinned base. Only the station pattern
+    // and gauge may change. Keep the request fingerprint bound to the owner.
+    let fingerprint = command.content_fingerprint()?;
+    let mut authorized = None;
+    let mut layout = command.clone();
+    let mut bound = None;
+    let mut dependencies = Footprint::default();
+    if !model.groups.iter().any(|g| g.id == command.target_id) {
+        let mut reader = Reader::default();
+        let opened = reader.open(base_request.clone(), &control)?;
+        let prims = read_prims(&reader, &opened.context, &control)?;
+        for record in beamcraft_layer_engine::authored::record::read_records(&prims)? {
+            if record.id == command.target_id
+                && let beamcraft_model::record::RecordPayload::EndPlate(ep) = record.payload
+            {
+                let group = model
+                    .groups
+                    .iter()
+                    .find(|g| g.id == ep.group)
+                    .ok_or_else(|| integrity("end plate lost its bolt group"))?;
+                let mut allowed = group
+                    .spec
+                    .stored_inputs(group.parts.clone(), &model.definitions)?;
+                allowed.spacing = command.inputs.spacing.clone();
+                allowed.row_spacings_mm = command.inputs.row_spacings_mm.clone();
+                if command.name.is_some()
+                    || allowed != command.inputs
+                    || allowed.row_spacings_mm.len() != 1
+                {
+                    return Err(Refusal::new(
+                        ErrorCode::InvalidArgument,
+                        "an end plate edit accepts only station spacing and one gauge",
+                    ));
+                }
+                bound = Some((ep, prims));
+                authorized = Some(record.id);
+                layout.target_id = ep.group;
+                layout.validate_arguments()?;
+                break;
+            }
+        }
+    }
+    let command = &layout;
     // The target is a placed group of this slice or a stored A05 annotation group (the
     // upgrade of the amendment section 6); either way the identity must exist.
     if !model.groups.iter().any(|g| g.id == command.target_id)
@@ -1664,6 +1707,14 @@ pub fn update_bolt_group(
     let (prior, recorded) = prior_op_with(store, &op_host, || {
         digest_of(b"the accepted request is decided from the operation's revision")
     })?;
+    // The recorded answer is the original request, not this one: the owner target is
+    // part of the request fingerprint, so a retry that names another target reuses
+    // the id and must refuse instead of replaying the owner's edit.
+    let recorded_request = match &prior {
+        PriorOp::Accepted { .. } => crate::command_evidence::accepted(store, &op_host)?
+            .map(|(evidence, _)| evidence.fingerprint),
+        PriorOp::Unseen => None,
+    };
     // A request that no longer places is not a replay of anything (see the create).
     let expected = || {
         steel::engine::bolt::place_bolt_group_with_members(
@@ -1681,17 +1732,18 @@ pub fn update_bolt_group(
         }
         _ => None,
     };
-    let same = accepted.is_some_and(|(existed_before, group)| {
-        existed_before
-            && expected().is_some_and(|expected| {
-                group.parts == command.inputs.parts
-                    && group.spec == expected
-                    && command
-                        .name
-                        .as_deref()
-                        .is_none_or(|name| group.name == name)
-            })
-    });
+    let same = recorded_request.is_some_and(|recorded| recorded == fingerprint)
+        && accepted.is_some_and(|(existed_before, group)| {
+            existed_before
+                && expected().is_some_and(|expected| {
+                    group.parts == command.inputs.parts
+                        && group.spec == expected
+                        && command
+                            .name
+                            .as_deref()
+                            .is_none_or(|name| group.name == name)
+                })
+        });
     match prior {
         PriorOp::Accepted { .. } if same => {
             return Ok(GroupChange {
@@ -1711,6 +1763,12 @@ pub fn update_bolt_group(
             .into());
         }
         PriorOp::Unseen => {}
+    }
+    // The role-state check runs after the replay decision, so an accepted operation
+    // stays idempotent: an approval that arrived after the fact cannot turn a retry
+    // of that operation into a refusal.
+    if let Some((owner, (ep, prims))) = authorized.as_ref().zip(bound.as_ref()) {
+        dependencies = crate::record::end_plate_reads(prims, *ep, *owner)?;
     }
     let (placed, footprint) = model.parts.update_bolt_group_with_members(
         command,
@@ -1778,7 +1836,8 @@ pub fn update_bolt_group(
         });
     }
     changes.extend(hole_writes);
-    let prepared = author.prepare(
+    let footprint = footprint.union(dependencies)?;
+    let prepared = author.prepare_layout(
         Prepare {
             context: opened.context.clone(),
             op_id: context.op_id.to_string(),
@@ -1788,6 +1847,7 @@ pub fn update_bolt_group(
             changes,
         },
         &control,
+        authorized,
     )?;
     check_footprint(&prepared, &footprint)?;
     let changed_layers = changed_layers(&prepared, &before);
@@ -1795,7 +1855,7 @@ pub fn update_bolt_group(
         store,
         &PublishRequest {
             footprint: &footprint,
-            fingerprint: command.content_fingerprint()?,
+            fingerprint,
             prepared: &prepared,
             schema,
             project: &base.project,

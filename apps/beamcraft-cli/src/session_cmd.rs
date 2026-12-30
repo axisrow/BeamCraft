@@ -260,7 +260,8 @@ impl<'a> Session<'a> {
         }
         let word = tokens.first().map(String::as_str).unwrap_or_default();
         let operation = option_value(tokens, "--op-id").and_then(|op| OpId::parse(op).ok());
-        self.batch.admit(route, word, operation)
+        self.batch
+            .admit_with_kind(route, word, operation, option_value(tokens, "--kind"))
     }
 
     /// `batch-open`: pins the verified head as the base the whole batch builds on and commits
@@ -497,7 +498,7 @@ pub(crate) fn check_batch_options(word: &str, options: &[OsString]) -> Result<()
 }
 
 /// The value of one option in a tokenized line, for the session's own checks.
-fn option_value<'a>(tokens: &'a [String], name: &str) -> Option<&'a str> {
+pub(crate) fn option_value<'a>(tokens: &'a [String], name: &str) -> Option<&'a str> {
     tokens
         .iter()
         .zip(tokens.iter().skip(1))

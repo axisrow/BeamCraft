@@ -713,7 +713,18 @@ fn run(args: &[OsString], candidates: &mut Vec<Json>) -> Run<Json> {
     // update-bolt: the complete new inputs replace the stored ones; an absent input keeps the
     // stored value, and a stored A05 group is upgraded from its parts plus the given inputs.
     let target = element("--target", "--target is required")?;
-    let current = bolt_groups(&store)?.into_iter().find(|g| g.id == target);
+    let groups = bolt_groups(&store)?;
+    let mut current = groups.iter().find(|g| g.id == target).cloned();
+    if current.is_none() {
+        for record in beamcraft_commands::record::records(&store)? {
+            if record.id == target
+                && let beamcraft_model::record::RecordPayload::EndPlate(ep) = record.payload
+            {
+                current = groups.into_iter().find(|g| g.id == ep.group);
+                break;
+            }
+        }
+    }
     let annotation = if current.is_none() {
         bolts(&store)?.into_iter().find(|b| b.id == target)
     } else {

@@ -192,7 +192,15 @@ const WORKSPACE_WORDS: &[&str] = &[
 /// brackets, so no command can escape a batch by writing the store behind the draft's back.
 /// Reads of these routes answer from the committed store; a read never sees the draft.
 pub fn batchable(route: crate::registry::Route, word: &str) -> bool {
+    batchable_with_kind(route, word, None)
+}
+
+/// Only an explicit end plate binding is a draftable record.
+pub fn batchable_with_kind(route: crate::registry::Route, word: &str, kind: Option<&str>) -> bool {
     use crate::registry::Route;
+    if route == Route::Record {
+        return word == "record-create" && kind == Some("end_plate_v1");
+    }
     if WORKSPACE_WORDS.contains(&word) {
         return false;
     }

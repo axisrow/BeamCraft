@@ -311,9 +311,34 @@ pub struct DerivedRequirement {
     pub read_from: String,
 }
 
+/// The fixed role order of the built-in end plate. Geometry and parameters are
+/// authoritative on the bound elements, never duplicated as editable metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EndPlate {
+    /// Supporting column.
+    pub column: ElementId,
+    /// Beam at the workshop joint.
+    pub beam: ElementId,
+    /// Owned plate.
+    pub plate: ElementId,
+    /// Owned workshop weld.
+    pub weld: ElementId,
+    /// Owned drilling pattern.
+    pub group: ElementId,
+}
+
+impl EndPlate {
+    /// Stable v1 wire order.
+    pub fn roles(self) -> [ElementId; 5] {
+        [self.column, self.beam, self.plate, self.weld, self.group]
+    }
+}
+
 /// What one record stores.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RecordPayload {
+    /// Explicit ownership of a built-in end plate.
+    EndPlate(EndPlate),
     /// A review thread or status event, never a geometric requirement.
     Review(review::Review),
     /// The declared joint intent.
@@ -632,6 +657,17 @@ impl Record {
             .with_rule("DV-BASE-003"));
         }
         match &self.payload {
+            RecordPayload::EndPlate(ep) => {
+                let mut ids = std::collections::BTreeSet::from([self.id]);
+                if !ep.roles().into_iter().all(|id| ids.insert(id)) {
+                    return Err(CommandError::new(
+                        ErrorCode::InvalidArgument,
+                        "scope",
+                        "end plate roles and owner must be distinct",
+                    ));
+                }
+                Ok(())
+            }
             RecordPayload::Review(r) => r.validate(),
             RecordPayload::JointIntent(intent) => admit_intent(intent),
             RecordPayload::GapRequirement(gap) => admit_gap(gap),
@@ -643,6 +679,7 @@ impl Record {
     /// The stored token of the payload's kind, the `steel:record:type` value.
     pub const fn payload_token(&self) -> &'static str {
         match &self.payload {
+            RecordPayload::EndPlate(_) => "end_plate_v1",
             RecordPayload::Review(r) => r.kind(),
             RecordPayload::JointIntent(_) => "joint_intent",
             RecordPayload::GapRequirement(_) => "gap_requirement",
@@ -690,6 +727,12 @@ impl CreateRecord {
         bytes.extend_from_slice(&self.record.id.to_string().into_bytes());
         bytes.extend_from_slice(self.record.name.as_bytes());
         match &self.record.payload {
+            RecordPayload::EndPlate(ep) => {
+                bytes.extend_from_slice(b"end_plate_v1:");
+                for id in ep.roles() {
+                    bytes.extend_from_slice(id.to_string().as_bytes());
+                }
+            }
             RecordPayload::Review(r) => {
                 bytes.push(0);
                 bytes.extend_from_slice(r.kind().as_bytes());
