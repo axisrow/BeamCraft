@@ -565,6 +565,28 @@ pub(super) fn guard_end_plates(
         let RecordPayload::EndPlate(ep) = record.payload else {
             return Err(invalid());
         };
+        // Every owner edit reads the joint's workshop assembly: its main part must
+        // stay the beam, and no detach exists in this slice. An independent rewrite
+        // of the assembly would brick the owner, so it is guarded like a role.
+        let beam = prims
+            .iter()
+            .find(|q| q.element_id.as_deref() == Some(ep.beam.to_string().as_str()))
+            .ok_or_else(invalid)?;
+        let targets = beam
+            .relationships
+            .iter()
+            .find(|r| r.name == "bim:partOf")
+            .map(|r| r.targets.as_slice())
+            .ok_or_else(invalid)?;
+        let [parent] = targets else {
+            return Err(invalid());
+        };
+        let assembly = prims
+            .iter()
+            .find(|q| q.path == parent)
+            .and_then(|q| q.element_id.as_deref())
+            .ok_or_else(invalid)
+            .and_then(element)?;
         let editing = owner == Some(record.id);
         found |= editing;
         if editing {
@@ -592,7 +614,7 @@ pub(super) fn guard_end_plates(
                 ));
             }
         }
-        for id in ep.roles().into_iter().chain([record.id]) {
+        for id in ep.roles().into_iter().chain([record.id, assembly]) {
             if editing && [ep.column, ep.plate, ep.group].contains(&id) {
                 continue;
             }

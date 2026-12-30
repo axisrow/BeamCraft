@@ -397,6 +397,10 @@ fn end_plate_grid_grows_and_shrinks_without_leaving_surplus_holes() {
 #[test]
 fn end_plate_owner_drives_eight_to_twelve_and_back() {
     const OWNER: &str = "019a7bf0-0000-7000-8000-000000960006";
+    const NAME_OP: &str = "019a7bf0-0000-7000-8000-000000960021";
+    const START_OP: &str = "019a7bf0-0000-7000-8000-000000960022";
+    const EDIT2: &str = "019a7bf0-0000-7000-8000-000000960023";
+    const APPROVE_OP: &str = "019a7bf0-0000-7000-8000-000000960024";
     let f = frame_for(
         concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -589,6 +593,98 @@ fn end_plate_owner_drives_eight_to_twelve_and_back() {
         text(&restored.members[0], "mesh_digest"),
         text(&first.members[0], "mesh_digest")
     );
+
+    // Input placement and non-layout fields are driven: refuse without a write.
+    assert_eq!(
+        f.rejected(&owned(
+            "transform-elements",
+            &[
+                "--id",
+                COLUMN,
+                "--move-from",
+                "0,0,0",
+                "--move-to",
+                "10,0,0"
+            ],
+        )),
+        "DEPENDENCY_CONFLICT"
+    );
+    // The joint assembly must keep the beam as its main part; there is no detach
+    // in this slice, so an independent rewrite would brick the owner.
+    let assembly = text(&first.assemblies[0], "id");
+    assert_eq!(
+        f.rejected(&owned(
+            "set-main-part",
+            &["--id", PLATE, "--assembly-id", &assembly],
+        )),
+        "DEPENDENCY_CONFLICT"
+    );
+    assert_eq!(
+        f.rejected(&owned(
+            "update-bolt-group",
+            &[
+                "--target",
+                OWNER,
+                "--name",
+                "EPX",
+                "--spacings",
+                "60,60,60,60,60",
+                "--row-spacings",
+                "170",
+                "--op-id",
+                NAME_OP,
+            ],
+        )),
+        "INVALID_ARGUMENT"
+    );
+    assert_eq!(
+        f.rejected(&owned(
+            "update-bolt-group",
+            &[
+                "--target",
+                OWNER,
+                "--offset-start",
+                "60",
+                "--spacings",
+                "60,60,60,60,60",
+                "--row-spacings",
+                "170",
+                "--op-id",
+                START_OP,
+            ],
+        )),
+        "INVALID_ARGUMENT"
+    );
+    // Approving numbering freezes the joint: a fresh owner edit refuses, while the
+    // accepted operation still replays from its recorded request.
+    let token = text(&f.ok(&owned("preview-numbering", &[])), "preview_token");
+    f.ok(&owned(
+        "approve-numbering",
+        &["--preview-token", &token, "--op-id", APPROVE_OP],
+    ));
+    let head = f.head();
+    assert_eq!(
+        f.rejected(&owned(
+            "update-bolt-group",
+            &[
+                "--target",
+                OWNER,
+                "--spacings",
+                "60,60,60,60,60",
+                "--row-spacings",
+                "170",
+                "--op-id",
+                EDIT2,
+            ],
+        )),
+        "DEPENDENCY_CONFLICT"
+    );
+    assert_eq!(f.head(), head);
+    assert_eq!(
+        text(&f.ok(&edit(OWNER, "170")), "outcome"),
+        "bolt_group_replayed"
+    );
+    assert_eq!(f.head(), head);
 }
 
 /// A compatible joint on the far flange of the same column must not bind a second

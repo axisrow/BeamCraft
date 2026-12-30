@@ -1653,6 +1653,7 @@ pub fn update_bolt_group(
     let fingerprint = command.content_fingerprint()?;
     let mut authorized = None;
     let mut layout = command.clone();
+    let mut bound = None;
     let mut dependencies = Footprint::default();
     if !model.groups.iter().any(|g| g.id == command.target_id) {
         let mut reader = Reader::default();
@@ -1681,7 +1682,7 @@ pub fn update_bolt_group(
                         "an end plate edit accepts only station spacing and one gauge",
                     ));
                 }
-                dependencies = crate::record::end_plate_reads(&prims, ep, record.id)?;
+                bound = Some((ep, prims));
                 authorized = Some(record.id);
                 layout.target_id = ep.group;
                 layout.validate_arguments()?;
@@ -1762,6 +1763,12 @@ pub fn update_bolt_group(
             .into());
         }
         PriorOp::Unseen => {}
+    }
+    // The role-state check runs after the replay decision, so an accepted operation
+    // stays idempotent: an approval that arrived after the fact cannot turn a retry
+    // of that operation into a refusal.
+    if let Some((owner, (ep, prims))) = authorized.as_ref().zip(bound.as_ref()) {
+        dependencies = crate::record::end_plate_reads(prims, *ep, *owner)?;
     }
     let (placed, footprint) = model.parts.update_bolt_group_with_members(
         command,

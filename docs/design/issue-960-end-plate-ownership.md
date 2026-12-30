@@ -33,11 +33,14 @@ pitch list and gauge stay on the owned group. Read them via `bolts` using the
 elements. A14.4 hole operation IDs still identify the edit and serial. They are distinct
 from the stable owner, plate, weld and group IDs. A retry of an accepted edit replays
 only when it repeats the recorded request: the same operation ID aimed at the group
-instead of the owner is `OP_ID_REUSE` and writes nothing.
+instead of the owner is `OP_ID_REUSE` and writes nothing. The replay decision precedes
+the role-state checks, so an accepted edit still replays after a numbering approval
+changes the joint; a fresh edit after that approval is refused.
 
 Only longitudinal spacing and the single transverse gauge are editable through the
-owner. Editing a bound role's geometry, deleting an output or owner, or changing input
-placement independently is refused. Labels and user attributes remain independent.
+owner. Editing a bound role's geometry, the joint assembly, deleting an output or
+owner, or changing input placement independently is refused. Labels and user
+attributes remain independent.
 There is no detach, member-driven resize, formula language, automatic gauge selection,
 numbering reassignment or UI in this slice. Do not identify a component by its assembly
 or by proximity. The engine refuses a second binding whose column, plate, weld or group
