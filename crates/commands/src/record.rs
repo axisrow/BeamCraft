@@ -77,9 +77,16 @@ pub fn records(store: &RevisionStore) -> Result<Vec<Record>, Refusal> {
 pub fn records_revision(
     revision: &beamcraft_host::revision::Revision,
 ) -> Result<Vec<Record>, Refusal> {
-    Ok(beamcraft_layer_engine::authored::record::read_records(
-        &snapshot(open_base(&base_of(revision)?)?, &control())?,
-    )?)
+    records_and_prims(revision).map(|(records, _)| records)
+}
+
+/// Keep role references and their authoritative properties on the same validated layer read.
+pub(crate) fn records_and_prims(
+    revision: &beamcraft_host::revision::Revision,
+) -> Result<(Vec<Record>, Vec<Prim>), Refusal> {
+    let prims = snapshot(open_base(&base_of(revision)?)?, &control())?;
+    let records = beamcraft_layer_engine::authored::record::read_records(&prims)?;
+    Ok((records, prims))
 }
 
 /// Verified records and their current review states, derived from one revision.

@@ -16,6 +16,7 @@ mod bolt_catalog;
 mod bolt_panel;
 mod contour_grips;
 mod creation_panel;
+mod end_plates;
 mod export_panel;
 mod fit_panel;
 mod grid_panel;
@@ -371,6 +372,7 @@ pub struct App {
     /// What the Project page shows: the project read from the store's head, or why it could not
     /// be read; `None` while the read runs or before the page was opened.
     project_facts: Option<Result<crate::library::ProjectFacts, String>>,
+    components: Option<end_plates::Catalog>,
     command_search: bool,
     command_focus: bool,
     command_query: String,
@@ -1439,6 +1441,7 @@ impl App {
             open_source_request: None,
             project_job: None,
             project_facts: None,
+            components: None,
             command_search: false,
             command_focus: false,
             command_query: String::new(),
@@ -4948,7 +4951,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.picker.show_folder(ui.ctx());
         self.poll_picker();
-        let picking = self.picker.pending();
+        let picking = self.picker.pending() || self.components.is_some();
         if picking {
             ui.disable();
         }
@@ -5048,7 +5051,11 @@ impl eframe::App for App {
             // The inspector wraps long values within the width chosen by the user.
             self.header(ui);
             let ctx = ui.ctx().clone();
-            self.command_dialog(&ctx);
+            if self.components.is_none() {
+                self.command_dialog(&ctx);
+            } else {
+                self.component_dialog(&ctx);
+            }
             if self.menu_open {
                 self.menu_page(ui);
                 if !ctx.embed_viewports() {
