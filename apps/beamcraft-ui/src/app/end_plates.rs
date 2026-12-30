@@ -146,6 +146,69 @@ enum Polled {
     Unknown,
 }
 
+/// The revision the catalog's own edit was acknowledged in.
+struct Acknowledged {
+    /// Manifest digest of that revision, when the reply named a well-formed one.
+    manifest: Option<ContentDigest>,
+    /// Sequence of that revision, for the note.
+    sequence: u64,
+    /// The record already held the values, so nothing was written.
+    replayed: bool,
+}
+
+/// Which revision the window shows once the reload after the catalog's own edit has landed.
+#[derive(Clone, Copy, PartialEq)]
+enum Shown {
+    /// The reload is still running.
+    Waiting,
+    /// The revision the edit was acknowledged in.
+    Exact,
+    /// Another revision: the model moved on, or was undone, meanwhile.
+    Other,
+    /// The reply named no well-formed digest, so the two cannot be told apart.
+    Unverified,
+}
+
+impl Acknowledged {
+    /// The outcome note. Whatever the reload brought, it never passes the values on screen
+    /// off as the ones this edit stored.
+    fn note(&self, shown: Shown) -> String {
+        let applied = || {
+            if self.replayed {
+                "Nothing was written: the record already held these values.".to_owned()
+            } else {
+                format!("Applied: revision {}.", self.sequence)
+            }
+        };
+        match shown {
+            Shown::Waiting => applied(),
+            Shown::Exact => format!(
+                "{} The values below are read back from the stored record of that revision.",
+                applied()
+            ),
+            Shown::Other => format!(
+                "{} The model now shows a different revision: the values below are read from \
+                 it and may differ from those of that edit.",
+                applied()
+            ),
+            Shown::Unverified => format!(
+                "{} The values below are read back from the revision now on screen.",
+                applied()
+            ),
+        }
+    }
+
+    /// How `shown`, the revision on screen, relates to the acknowledged one.
+    fn shown(&self, shown: Option<ContentDigest>) -> Shown {
+        match (shown, self.manifest) {
+            (Some(shown), Some(acknowledged)) if shown == acknowledged => Shown::Exact,
+            (Some(_), Some(_)) => Shown::Other,
+            (Some(_), None) => Shown::Unverified,
+            (None, _) => Shown::Unverified,
+        }
+    }
+}
+
 pub(super) struct Catalog {
     manifest: ContentDigest,
     cancel: Cancellation,
@@ -156,8 +219,10 @@ pub(super) struct Catalog {
     form: Option<Form>,
     /// The owner's write to the model worker, while it runs.
     commit: Option<Receiver<Committing>>,
-    /// The catalog's own edit is acknowledged: read the owner again once the reload shows it.
+    /// The catalog's own edit is acknowledged: the window is reloading to show it.
     reread: bool,
+    /// The revision that edit was acknowledged in.
+    acknowledged: Option<Acknowledged>,
     /// The outcome of the catalog's own edit.
     note: Option<Result<String, String>>,
 }
@@ -181,6 +246,18 @@ impl Catalog {
             return None;
         };
         Some(row.owner)
+    }
+
+    /// The catalog's own edit is acknowledged and the window finished reloading. The owner is
+    /// read again from `shown`, the revision now on screen, and the note says whether that is
+    /// the revision the edit was acknowledged in. With no revision on screen, a failed reload,
+    /// nothing is read: the typed mismatch reports it.
+    fn settled(&mut self, shown: Option<ContentDigest>) -> Option<EndPlateQuery> {
+        self.reread = false;
+        let shown = shown?;
+        let acknowledged = self.acknowledged.as_ref()?;
+        self.note = Some(Ok(acknowledged.note(acknowledged.shown(Some(shown)))));
+        Some(EndPlateQuery::Owner(self.owner()?))
     }
 
     fn poll(&mut self, current: Option<ContentDigest>) -> Polled {
@@ -230,16 +307,14 @@ impl Catalog {
         self.commit = None;
         match result {
             Ok(change) => {
+                let acknowledged = Acknowledged {
+                    manifest: change.revision.manifest.parse().ok(),
+                    sequence: change.revision.sequence,
+                    replayed: change.replayed,
+                };
+                self.note = Some(Ok(acknowledged.note(Shown::Waiting)));
                 self.reread = true;
-                self.note = Some(Ok(if change.replayed {
-                    "Already stored: the record holds these values, so nothing was written."
-                        .to_owned()
-                } else {
-                    format!(
-                        "Applied: revision {}. The values below are read back from the stored record.",
-                        change.revision.sequence
-                    )
-                }));
+                self.acknowledged = Some(acknowledged);
                 Polled::Written(change)
             }
             Err(error) => {
@@ -334,6 +409,7 @@ impl App {
             form: None,
             commit: None,
             reread: false,
+            acknowledged: None,
             note,
         });
     }
@@ -426,7 +502,9 @@ impl App {
             .filter(|_| self.reload_job.is_none() && !self.reload_queued && !unreadable)
             .map(|l| l.snapshot.pin().revision());
         // After the catalog's own edit the owner is read again, from the revision the reload
-        // brought on screen. A failed reload leaves the typed mismatch below to say so.
+        // brought on screen, and the note says whether that is the revision the edit was
+        // acknowledged in. After a failed reload nothing is read: the typed mismatch below
+        // says so instead.
         if self
             .components
             .as_ref()
@@ -434,14 +512,16 @@ impl App {
             && self.reload_job.is_none()
             && !self.reload_queued
         {
-            let owner = self.components.as_ref().and_then(Catalog::owner);
-            let Some(catalog) = self.components.as_mut() else {
-                return;
-            };
-            catalog.reread = false;
-            if !unreadable && let Some(owner) = owner {
-                let note = catalog.note.take();
-                self.read_components(EndPlateQuery::Owner(owner), note);
+            let reread = self
+                .components
+                .as_mut()
+                .and_then(|catalog| catalog.settled(current));
+            if let Some(query) = reread {
+                let note = self
+                    .components
+                    .as_mut()
+                    .and_then(|catalog| catalog.note.take());
+                self.read_components(query, note);
             }
         }
         let polled = self
@@ -839,15 +919,38 @@ mod tests {
         }
     }
 
-    fn change(replayed: bool) -> ChangedElement {
+    /// The worker's acknowledgement of the owner's edit, made in the revision `manifest`
+    /// names, sequence 10.
+    fn acknowledged(manifest: &str, replayed: bool) -> ChangedElement {
         ChangedElement {
             id: id(OWNER),
             revision: beamcraft_commands::catalog::Revision {
                 id: "019a7bf0-0000-7000-8000-00000096400e".into(),
-                manifest: String::new(),
+                manifest: manifest.to_owned(),
                 sequence: 10,
             },
             replayed,
+        }
+    }
+
+    /// The solve of the typed change `5*78.5` at gauge 170: six stations, two columns, and
+    /// so twelve holes on each host.
+    fn twelve() -> EndPlatePreview {
+        let hole = |x: f64, y: f64| SolvedHole {
+            part: id(PLATE),
+            polygon_mm: vec![[x - 5.5, y], [x + 5.5, y], [x, y + 5.5]],
+        };
+        EndPlatePreview {
+            sequence: 9,
+            stations: 6,
+            columns: 2,
+            spacings_mm: vec![78.5; 5],
+            length_mm: 50.0,
+            plate_holes: [20.0, 190.0]
+                .into_iter()
+                .flat_map(|x| (0..6).map(move |i| hole(x, 55.0 + i as f64 * 78.5)))
+                .collect(),
+            member_holes: 12,
         }
     }
 
@@ -861,8 +964,18 @@ mod tests {
             form: None,
             commit: None,
             reread: false,
+            acknowledged: None,
             note: None,
         }
+    }
+
+    /// Opens the catalog of the single owner on the revision the window shows.
+    fn show(app: &mut App) {
+        let manifest = app.loaded.as_ref().unwrap().snapshot.pin().revision();
+        let mut catalog = catalog();
+        catalog.manifest = manifest;
+        catalog.form = Some(Form::stored(&row()));
+        app.components = Some(catalog);
     }
 
     /// A window that shows one revision, with the catalog of the single owner on it.
@@ -872,12 +985,20 @@ mod tests {
         crate::theme::install(&ctx);
         app.text = true;
         deliver(&mut app, refreshed(1));
-        let manifest = app.loaded.as_ref()?.snapshot.pin().revision();
-        let mut catalog = catalog();
-        catalog.manifest = manifest;
-        catalog.form = Some(Form::stored(&row()));
-        app.components = Some(catalog);
+        show(&mut app);
         Some(app)
+    }
+
+    /// The manifest digest of the revision the window shows.
+    fn on_screen(app: &App) -> ContentDigest {
+        app.loaded.as_ref().unwrap().snapshot.pin().revision()
+    }
+
+    /// Puts the owner's write in flight and returns the sender of its acknowledgement.
+    fn writing(app: &mut App) -> std::sync::mpsc::Sender<Committing> {
+        let (tx, rx) = channel();
+        app.components.as_mut().unwrap().commit = Some(rx);
+        tx
     }
 
     /// The labels of the catalog's dialog after one more frame with `events`.
@@ -980,27 +1101,38 @@ mod tests {
             (form.intervals.as_str(), form.gauge.as_str()),
             ("200", "130")
         );
-        // The edit is acknowledged: its revision is reported and the owner read again.
+        // The edit is acknowledged: the window reloads, and until the owner is read again the
+        // note claims only what happened.
         let (tx, rx) = channel();
-        tx.send(Ok(change(false))).unwrap();
+        tx.send(Ok(acknowledged(&shown.to_string(), false)))
+            .unwrap();
         catalog.commit = Some(rx);
         let Polled::Written(written) = catalog.poll(Some(shown)) else {
             panic!("expected the acknowledged edit")
         };
         assert_eq!(written.id, id(OWNER));
         assert!(catalog.reread && catalog.commit.is_none());
-        assert_eq!(
-            catalog.note,
-            Some(Ok(
-                "Applied: revision 10. The values below are read back from the stored record."
-                    .into()
-            ))
-        );
+        assert_eq!(catalog.note, Some(Ok("Applied: revision 10.".into())));
         assert_eq!(catalog.owner(), Some(id(OWNER)));
         // The reload that shows the written revision withdraws the displayed one for a while;
         // that is expected, not a mismatch.
         assert!(matches!(catalog.poll(None), Polled::None));
         assert_eq!(catalog.owner(), Some(id(OWNER)));
+        // The acknowledged revision lands: the owner is read again from it, and the note
+        // names it.
+        let Some(EndPlateQuery::Owner(owner)) = catalog.settled(Some(shown)) else {
+            panic!("expected the owner to be read again")
+        };
+        assert_eq!(owner, id(OWNER));
+        assert!(!catalog.reread);
+        assert_eq!(
+            catalog.note,
+            Some(Ok(
+                "Applied: revision 10. The values below are read back from the stored record \
+                 of that revision."
+                    .into()
+            ))
+        );
         // A refusal explains itself and asks for nothing.
         let (tx, rx) = channel();
         tx.send(Err(ToolError::local(
@@ -1022,13 +1154,85 @@ mod tests {
         assert!(matches!(catalog.poll(Some(shown)), Polled::Unknown));
         // A replay wrote nothing and says so.
         let (tx, rx) = channel();
-        tx.send(Ok(change(true))).unwrap();
+        tx.send(Ok(acknowledged(&shown.to_string(), true))).unwrap();
         catalog.commit = Some(rx);
         assert!(matches!(catalog.poll(Some(shown)), Polled::Written(_)));
         assert_eq!(
             catalog.note,
             Some(Ok(
-                "Already stored: the record holds these values, so nothing was written.".into()
+                "Nothing was written: the record already held these values.".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn the_note_never_passes_another_revision_off_as_the_one_the_edit_made() {
+        let (made, later) = (
+            ContentDigest::from_bytes([7; 32]),
+            ContentDigest::from_bytes([8; 32]),
+        );
+        let mut catalog = catalog();
+        let edit = |catalog: &mut Catalog, manifest: &str, replayed: bool| {
+            let (tx, rx) = channel();
+            tx.send(Ok(acknowledged(manifest, replayed))).unwrap();
+            catalog.commit = Some(rx);
+            assert!(matches!(catalog.poll(Some(made)), Polled::Written(_)));
+            assert!(catalog.reread);
+        };
+        // Another revision landed after the edit: the owner is read from it, and the note does
+        // not claim its values are the ones the edit stored.
+        edit(&mut catalog, &made.to_string(), false);
+        let Some(EndPlateQuery::Owner(owner)) = catalog.settled(Some(later)) else {
+            panic!("expected the owner to be read again")
+        };
+        assert_eq!(owner, id(OWNER));
+        assert!(!catalog.reread);
+        assert_eq!(
+            catalog.note,
+            Some(Ok(
+                "Applied: revision 10. The model now shows a different revision: the values \
+                 below are read from it and may differ from those of that edit."
+                    .into()
+            ))
+        );
+        // A failed reload puts no revision on screen: nothing is read, the wait ends so that
+        // the typed mismatch can show, and the note still claims only what happened.
+        edit(&mut catalog, &made.to_string(), false);
+        assert!(catalog.settled(None).is_none());
+        assert!(!catalog.reread);
+        assert_eq!(catalog.note, Some(Ok("Applied: revision 10.".into())));
+        // A reply without a well-formed digest cannot be matched to the screen: the note
+        // names no revision for the values.
+        edit(&mut catalog, "not a digest", false);
+        assert!(catalog.settled(Some(later)).is_some());
+        assert_eq!(
+            catalog.note,
+            Some(Ok(
+                "Applied: revision 10. The values below are read back from the revision now \
+                 on screen."
+                    .into()
+            ))
+        );
+        // A replay wrote nothing, whichever revision landed.
+        edit(&mut catalog, &made.to_string(), true);
+        assert!(catalog.settled(Some(later)).is_some());
+        assert_eq!(
+            catalog.note,
+            Some(Ok(
+                "Nothing was written: the record already held these values. The model now \
+                 shows a different revision: the values below are read from it and may differ \
+                 from those of that edit."
+                    .into()
+            ))
+        );
+        edit(&mut catalog, &made.to_string(), true);
+        assert!(catalog.settled(Some(made)).is_some());
+        assert_eq!(
+            catalog.note,
+            Some(Ok(
+                "Nothing was written: the record already held these values. The values below \
+                 are read back from the stored record of that revision."
+                    .into()
             ))
         );
     }
@@ -1071,11 +1275,13 @@ mod tests {
     }
 
     #[test]
-    fn escape_cancels_the_solved_form_without_a_write() {
+    fn escape_cancels_a_solved_change_without_a_write_or_a_reload() {
         let Some(mut app) = window() else {
             return;
         };
         let ctx = egui::Context::default();
+        let shown = on_screen(&app);
+        let reloads = app.reloads;
         // The dialog names the owner, the two typed values, and Preview, Apply and Cancel.
         for expected in [
             "Component catalog",
@@ -1093,11 +1299,35 @@ mod tests {
                 "{expected}"
             );
         }
-        // Nothing was solved, so Apply is the only control that stays closed.
+        // An unsolved form cancels.
         assert!(form_of(&app).solved().is_none());
         labels(&mut app, &ctx, vec![escape()]);
         assert!(app.components.is_none());
+
+        // A solved change cancels the same way. The user typed another layout and the engine
+        // solved exactly that: Apply is open and holds the focus.
+        show(&mut app);
+        let (tx, rx) = channel();
+        {
+            let catalog = app.components.as_mut().unwrap();
+            let form = catalog.form.as_mut().unwrap();
+            (form.intervals, form.gauge) = ("5*78.5".into(), "170".into());
+            form.answer = Answer::Solving(Cancellation::default(), rx);
+        }
+        tx.send(Ok(twelve())).unwrap();
+        labels(&mut app, &ctx, vec![]);
+        let form = form_of(&app);
+        assert!(form.changed());
+        let solved = form.solved().unwrap();
+        assert_eq!(solved.spacings_mm, form.values().unwrap().spacings_mm);
+        assert_eq!((solved.stations, solved.columns), (6, 2));
+        assert!(app.components.as_ref().unwrap().commit.is_none());
+        labels(&mut app, &ctx, vec![escape()]);
+        assert!(app.components.is_none());
+        // Nothing was written and nothing was reloaded: the window shows the same revision.
+        assert_eq!(app.reloads, reloads);
         assert!(app.reload_job.is_none() && !app.reload_queued);
+        assert_eq!(on_screen(&app), shown);
     }
 
     #[test]
@@ -1107,8 +1337,7 @@ mod tests {
         };
         let ctx = egui::Context::default();
         // While the owner's write runs, the dialog stays: its outcome would be unknown.
-        let (tx, rx) = channel();
-        app.components.as_mut().unwrap().commit = Some(rx);
+        let tx = writing(&mut app);
         labels(&mut app, &ctx, vec![]);
         labels(&mut app, &ctx, vec![escape()]);
         assert!(app.components.is_some());
@@ -1127,9 +1356,11 @@ mod tests {
         let catalog = app.components.as_ref().unwrap();
         assert!(!catalog.listing && catalog.commit.is_some() && !catalog.reread);
         // The acknowledgement reloads the model and keeps the dialog until the owner is read
-        // again from the revision that was written. Everything here is read in the frame of
-        // the acknowledgement: how fast the reload thread then finishes is not this test's.
-        tx.send(Ok(change(false))).unwrap();
+        // again. Everything here is read in the frame of the acknowledgement: how fast the
+        // reload thread then finishes is not this test's.
+        let shown = on_screen(&app);
+        tx.send(Ok(acknowledged(&shown.to_string(), false)))
+            .unwrap();
         let acknowledged = labels(&mut app, &ctx, vec![escape()]);
         let catalog = app.components.as_ref().unwrap();
         assert!(catalog.reread && catalog.commit.is_none() && catalog.note.is_some());
@@ -1139,16 +1370,107 @@ mod tests {
                 .iter()
                 .any(|label| label == "Reading the revision that was written…")
         );
-        // A failed reload is not hidden behind the wait: the catalog says what it shows.
+    }
+
+    #[test]
+    fn an_acknowledged_edit_is_read_again_from_the_revision_it_made() {
+        let Some(mut app) = window() else {
+            return;
+        };
+        let ctx = egui::Context::default();
+        let shown = on_screen(&app);
+        // The reply names the revision the window shows once its reload landed.
+        writing(&mut app)
+            .send(Ok(acknowledged(&shown.to_string(), false)))
+            .unwrap();
+        labels(&mut app, &ctx, vec![]);
+        assert!(app.components.as_ref().unwrap().reread);
+        assert!(app.reload_job.is_some() || app.reload_queued);
+        deliver(&mut app, refreshed(1));
+        labels(&mut app, &ctx, vec![]);
+        let catalog = app.components.as_ref().unwrap();
+        assert!(!catalog.reread && !catalog.listing);
+        assert_eq!(catalog.manifest, shown);
+        assert_eq!(
+            catalog.note,
+            Some(Ok(
+                "Applied: revision 10. The values below are read back from the stored record \
+                 of that revision."
+                    .into()
+            ))
+        );
+        assert!(matches!(catalog.state, State::Loading(_)));
+    }
+
+    #[test]
+    fn an_acknowledged_edit_is_not_passed_off_as_the_revision_now_on_screen() {
+        let Some(mut app) = window() else {
+            return;
+        };
+        let ctx = egui::Context::default();
+        let (now, made) = (on_screen(&app), ContentDigest::from_bytes([9; 32]));
+        // Another writer moved the model on after the edit: the reload shows a revision other
+        // than the acknowledged one.
+        writing(&mut app)
+            .send(Ok(acknowledged(&made.to_string(), false)))
+            .unwrap();
+        labels(&mut app, &ctx, vec![]);
+        deliver(&mut app, refreshed(1));
+        labels(&mut app, &ctx, vec![]);
+        let catalog = app.components.as_ref().unwrap();
+        assert_eq!(catalog.manifest, now);
+        let note = "Applied: revision 10. The model now shows a different revision: the values \
+                    below are read from it and may differ from those of that edit.";
+        assert_eq!(catalog.note, Some(Ok(note.to_owned())));
+        // What that revision holds is what the form shows, under that note: not the values the
+        // edit stored, and not an unsolved change of them.
+        let mut stored = row();
+        stored.spacings_mm = vec![100.0; 3];
+        let (tx, rx) = channel();
+        tx.send(Ok(vec![stored])).unwrap();
+        app.components.as_mut().unwrap().state = State::Loading(rx);
+        labels(&mut app, &ctx, vec![]);
+        assert_eq!(form_of(&app).intervals, "3*100");
+        assert!(!form_of(&app).changed());
+        assert_eq!(
+            app.components.as_ref().unwrap().note,
+            Some(Ok(note.to_owned()))
+        );
+    }
+
+    #[test]
+    fn a_failed_reload_after_the_edit_reports_the_mismatch_and_reads_nothing() {
+        let Some(mut app) = window() else {
+            return;
+        };
+        let ctx = egui::Context::default();
+        let shown = on_screen(&app);
+        writing(&mut app)
+            .send(Ok(acknowledged(&shown.to_string(), false)))
+            .unwrap();
+        labels(&mut app, &ctx, vec![]);
+        // The reload fails: no revision of the edit reaches the screen.
         app.reload_job = None;
         app.refresh_error = Some("the store is gone".into());
         let failed = labels(&mut app, &ctx, vec![]);
-        assert!(!app.components.as_ref().unwrap().reread);
+        let catalog = app.components.as_ref().unwrap();
+        assert!(!catalog.reread);
+        let State::Ready(Err(error)) = &catalog.state else {
+            panic!("expected the typed mismatch, not a form")
+        };
+        assert_eq!(error.code, "BASE_REVISION_MISMATCH");
+        // The form of the revision from before the edit is not passed off as the applied
+        // record, and nothing was read again.
+        assert!(failed.iter().all(|label| label != "Intervals, mm"));
         assert!(
             failed
                 .iter()
                 .any(|label| label.starts_with("BASE_REVISION_MISMATCH"))
         );
+        assert_eq!(catalog.note, Some(Ok("Applied: revision 10.".into())));
+        // The wait is over, so the dialog closes again.
+        labels(&mut app, &ctx, vec![escape()]);
+        assert!(app.components.is_none());
     }
 
     #[test]

@@ -54,8 +54,12 @@ takes the two editable values, the station intervals and the gauge. Preview asks
 isolated worker what they drill on the displayed revision: the same owner resolution, role
 state, placement and hole decisions `update-bolt-group` commits with, without a write. Apply
 sends only the solved values as one owner edit and reads the owner back from the revision it
-made. Apply is offered only when the solved values differ from the stored layout, and a field
-that still shows the stored text keeps the stored number at its full precision. Cancel or Esc
+made. The reply names that revision by its manifest digest. If the reload shows another one,
+because the model moved on or was undone meanwhile, the owner is read from the revision on
+screen and the note says so: values are never passed off as the ones the edit stored. After a
+failed reload nothing is read and the catalog reports the mismatch. Apply is offered only when
+the solved values differ from the stored layout, and a field that still shows the stored text
+keeps the stored number at its full precision. Cancel or Esc
 discards the form; the dialog stays, with every control that would replace it, while its own
 write runs, because its outcome would be unknown. The catalog shows the engine's own refusal
 for a layout that does

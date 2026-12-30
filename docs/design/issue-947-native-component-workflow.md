@@ -288,7 +288,9 @@ part of it: the engine has no operation for them.
    layout: an unchanged edit would write a revision that alters nothing but the hole
    identities. It submits them once as one owner edit, shows progress, and the dialog stays
    open, with its other controls held, until the owner is read back from the revision it made.
-   A refusal keeps the form. A lost acknowledgement reloads the model and says so; nothing is
+   When the reload shows another revision instead, the owner is read from that one and the note
+   says so; after a failed reload nothing is read and the catalog reports the mismatch. A
+   refusal keeps the form. A lost acknowledgement reloads the model and says so; nothing is
    claimed about the outcome.
 5. Cancel or Esc closes the dialog without a write. While the dialog's own write runs it does
    not close.
