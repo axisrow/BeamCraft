@@ -31,18 +31,23 @@ ordered IDs use the existing USD record and scope fields. The pinned fastener, o
 pitch list and gauge stay on the owned group. Read them via `bolts` using the
 `bolt_group` ID from `record-list`. Plate and weld dimensions remain on their respective
 elements. A14.4 hole operation IDs still identify the edit and serial. They are distinct
-from the stable owner, plate, weld and group IDs.
+from the stable owner, plate, weld and group IDs. A retry of an accepted edit replays
+only when it repeats the recorded request: the same operation ID aimed at the group
+instead of the owner is `OP_ID_REUSE` and writes nothing.
 
 Only longitudinal spacing and the single transverse gauge are editable through the
 owner. Editing a bound role's geometry, deleting an output or owner, or changing input
 placement independently is refused. Labels and user attributes remain independent.
 There is no detach, member-driven resize, formula language, automatic gauge selection,
 numbering reassignment or UI in this slice. Do not identify a component by its assembly
-or by proximity. Avoid sharing a driven drilling host across components in this slice.
+or by proximity. The engine refuses a second binding whose column, plate, weld or group
+already has an owner, so one column hosts one component's drilling in this slice: a
+shared host would let each owner's guard reject the other's layout edits.
 
-The M20 regression uses the project's European library, 22 mm holes, 20 mm plate,
-55 mm longitudinal end offsets, and synthetic supports. Gauge 115 with three 100 mm
-intervals gives eight holes per host. Gauge 170 with five 60 mm intervals gives twelve.
+The M20 regression uses the project's European library, 22 mm holes, the owner's exact
+reference plate PL20*210 with a 502.5 mm length, 55 mm longitudinal end offsets, and
+synthetic supports. Gauge 115 with three 100 mm intervals gives eight holes per host.
+Gauge 170 with five 60 mm intervals gives twelve.
 The original pattern is then restored. The column and plate contact check can return
 `PART_CLASH unknown` at these counts. No green check or design adequacy is implied.
 

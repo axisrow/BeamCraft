@@ -1706,6 +1706,14 @@ pub fn update_bolt_group(
     let (prior, recorded) = prior_op_with(store, &op_host, || {
         digest_of(b"the accepted request is decided from the operation's revision")
     })?;
+    // The recorded answer is the original request, not this one: the owner target is
+    // part of the request fingerprint, so a retry that names another target reuses
+    // the id and must refuse instead of replaying the owner's edit.
+    let recorded_request = match &prior {
+        PriorOp::Accepted { .. } => crate::command_evidence::accepted(store, &op_host)?
+            .map(|(evidence, _)| evidence.fingerprint),
+        PriorOp::Unseen => None,
+    };
     // A request that no longer places is not a replay of anything (see the create).
     let expected = || {
         steel::engine::bolt::place_bolt_group_with_members(
@@ -1723,17 +1731,18 @@ pub fn update_bolt_group(
         }
         _ => None,
     };
-    let same = accepted.is_some_and(|(existed_before, group)| {
-        existed_before
-            && expected().is_some_and(|expected| {
-                group.parts == command.inputs.parts
-                    && group.spec == expected
-                    && command
-                        .name
-                        .as_deref()
-                        .is_none_or(|name| group.name == name)
-            })
-    });
+    let same = recorded_request.is_some_and(|recorded| recorded == fingerprint)
+        && accepted.is_some_and(|(existed_before, group)| {
+            existed_before
+                && expected().is_some_and(|expected| {
+                    group.parts == command.inputs.parts
+                        && group.spec == expected
+                        && command
+                            .name
+                            .as_deref()
+                            .is_none_or(|name| group.name == name)
+                })
+        });
     match prior {
         PriorOp::Accepted { .. } if same => {
             return Ok(GroupChange {

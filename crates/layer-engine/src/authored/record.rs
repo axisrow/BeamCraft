@@ -531,13 +531,16 @@ pub(super) fn end_plate_links(prims: &[Prim]) -> Result<(), Diagnostic> {
                 return Err(invalid());
             }
         }
-        if ![ep.plate, ep.weld, ep.group]
+        // The column is a drilling host, so its holes belong to one owner in this
+        // slice: a second binding on the same column would lock both layouts,
+        // because each owner's guard refuses the shared host rewrite.
+        if ![ep.column, ep.plate, ep.weld, ep.group]
             .into_iter()
             .all(|id| owned.insert(id))
         {
             return Err(fail(
                 ErrorCode::DependencyConflict,
-                "an end plate output already has an owner",
+                "an end plate output or its drilling host already has an owner",
             ));
         }
     }
