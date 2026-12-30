@@ -276,17 +276,20 @@ part of it: the engine has no operation for them.
    with the engine's code.
 2. With one owner on display the form holds the two values the owner edit takes, filled from
    the stored record: the longitudinal station intervals in detailer notation and the single
-   gauge in millimetres. The intervals field takes the keyboard focus.
+   gauge in millimetres. The intervals field takes the keyboard focus. A field that still
+   shows the stored text keeps the stored number at full precision.
 3. Preview, or Enter in either field, sends both values to the isolated worker. The worker
    runs the owner resolution, the role-state check, the placement and the hole decisions that
    `update-bolt-group --target <owner>` commits with, against the displayed revision, and
    writes nothing. The dialog shows the station count, the expanded intervals, the holes per
    host, the bolt length and the plate with the solved hole polygons. A refusal keeps the
    typed values and shows its code. Editing a field drops the answer.
-4. Apply is enabled only for the values the engine just solved. It submits them once as one
-   owner edit, shows progress, and the dialog stays open until the owner is read back from
-   the revision it made. A refusal keeps the form. A lost acknowledgement reloads the model
-   and says so; nothing is claimed about the outcome.
+4. Apply is enabled only when the values the engine just solved differ from the stored
+   layout: an unchanged edit would write a revision that alters nothing but the hole
+   identities. It submits them once as one owner edit, shows progress, and the dialog stays
+   open, with its other controls held, until the owner is read back from the revision it made.
+   A refusal keeps the form. A lost acknowledgement reloads the model and says so; nothing is
+   claimed about the outcome.
 5. Cancel or Esc closes the dialog without a write. While the dialog's own write runs it does
    not close.
 

@@ -54,8 +54,11 @@ takes the two editable values, the station intervals and the gauge. Preview asks
 isolated worker what they drill on the displayed revision: the same owner resolution, role
 state, placement and hole decisions `update-bolt-group` commits with, without a write. Apply
 sends only the solved values as one owner edit and reads the owner back from the revision it
-made. Cancel or Esc discards the form; the dialog stays while its own write runs, because its
-outcome would be unknown. The catalog shows the engine's own refusal for a layout that does
+made. Apply is offered only when the solved values differ from the stored layout, and a field
+that still shows the stored text keeps the stored number at its full precision. Cancel or Esc
+discards the form; the dialog stays, with every control that would replace it, while its own
+write runs, because its outcome would be unknown. The catalog shows the engine's own refusal
+for a layout that does
 not fit, an approved joint, a role that is not an owner or a revision that is no longer
 displayed. A solve is a preview, not a promise: the commit decides again on its own base.
 

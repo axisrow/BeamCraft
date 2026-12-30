@@ -43,10 +43,12 @@ enum Answer {
 struct Form {
     intervals: String,
     gauge: String,
+    /// The stored layout the fields were filled with, at the record's full precision.
+    stored: EndPlateValues,
     answer: Answer,
     /// The intervals field takes the keyboard focus once its row appears.
     focus: bool,
-    /// Apply takes the focus once the engine answered the values on display.
+    /// Apply takes the focus once the engine answered values that differ from the stored ones.
     focus_apply: bool,
 }
 
@@ -56,6 +58,10 @@ impl Form {
         Self {
             intervals: format_distances(&row.spacings_mm),
             gauge: mm_text(row.gauge_mm),
+            stored: EndPlateValues {
+                spacings_mm: row.spacings_mm.clone(),
+                gauge_mm: row.gauge_mm,
+            },
             answer: Answer::Unsolved,
             focus: true,
             focus_apply: false,
@@ -63,11 +69,28 @@ impl Form {
     }
 
     /// The values as typed: detailer notation for the intervals, one number for the gauge.
+    /// A field that still shows the stored text keeps the stored number: the text stops at
+    /// three decimals, the record does not.
     fn values(&self) -> Result<EndPlateValues, String> {
+        let stored = &self.stored;
         Ok(EndPlateValues {
-            spacings_mm: distances("Intervals", &self.intervals)?,
-            gauge_mm: number("Gauge", &self.gauge)?,
+            spacings_mm: if self.intervals == format_distances(&stored.spacings_mm) {
+                stored.spacings_mm.clone()
+            } else {
+                distances("Intervals", &self.intervals)?
+            },
+            gauge_mm: if self.gauge == mm_text(stored.gauge_mm) {
+                stored.gauge_mm
+            } else {
+                number("Gauge", &self.gauge)?
+            },
         })
+    }
+
+    /// Whether the values on display differ from the stored layout. Only a change is applied:
+    /// an unchanged edit would write a revision that alters nothing but the hole identities.
+    fn changed(&self) -> bool {
+        self.values().is_ok_and(|values| values != self.stored)
     }
 
     /// A field changed: whatever the engine said no longer describes the form.
@@ -104,7 +127,9 @@ impl Form {
             Err(error) => Answer::Refused(error),
         };
         if self.solved().is_some() {
-            self.focus_apply = true;
+            // A solve of the stored values has nothing to apply, so Apply stays out of the
+            // keyboard's way.
+            self.focus_apply = self.changed();
             return true;
         }
         false
@@ -266,6 +291,14 @@ impl App {
     }
 
     fn read_components(&mut self, query: EndPlateQuery, note: Option<Result<String, String>>) {
+        // A catalog whose own write is running is the only listener for its acknowledgement.
+        if self
+            .components
+            .as_ref()
+            .is_some_and(|catalog| catalog.commit.is_some())
+        {
+            return;
+        }
         let Some(loaded) = &self.loaded else { return };
         let manifest = loaded.snapshot.pin().revision();
         let listing = matches!(query, EndPlateQuery::Catalog);
@@ -525,7 +558,13 @@ impl App {
                 });
             ui.separator();
             ui.horizontal(|ui| {
-                if !*listing && current && ui.button("All end plates").clicked() {
+                // Like Cancel, this waits for the catalog's own write: replacing the catalog
+                // would drop the acknowledgement nobody else polls.
+                if !*listing
+                    && ui
+                        .add_enabled(current && !busy, egui::Button::new("All end plates"))
+                        .clicked()
+                {
                     next = Some(EndPlateQuery::Catalog);
                 }
                 close = ui
@@ -535,7 +574,8 @@ impl App {
                     )
                     .clicked();
                 if let Some(form) = form.as_mut() {
-                    let ready = current && !busy && form.solved().is_some();
+                    // Only values that differ from the stored layout are applied.
+                    let ready = current && !busy && form.solved().is_some() && form.changed();
                     let button = ui.add_enabled(ready, egui::Button::new("Apply"));
                     if std::mem::take(&mut form.focus_apply) {
                         button.request_focus();
@@ -594,15 +634,15 @@ fn edit_form(
     let enter = |ui: &egui::Ui, response: &egui::Response| {
         response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
     };
-    // Enter in a field and the Preview button ask the same thing.
+    // Enter in a field and the Preview button ask the same thing, and neither asks while the
+    // catalog's own write runs.
     if intervals.changed() || gauge.changed() {
         form.edited();
     }
     let asked = ui
         .add_enabled(!busy && current, egui::Button::new("Preview"))
         .clicked()
-        || enter(ui, &intervals)
-        || enter(ui, &gauge);
+        || (!busy && current && (enter(ui, &intervals) || enter(ui, &gauge)));
     if asked {
         match form.values() {
             Ok(values) => *solve = Some(values),
@@ -622,7 +662,11 @@ fn edit_form(
             ui.label("Solving on the model worker…");
         }
         Answer::Solved(_) => {
-            ui.label("Solved. Nothing is written until Apply.");
+            ui.label(if form.changed() {
+                "Solved. Nothing is written until Apply."
+            } else {
+                "Solved. These are the stored values, so there is nothing to apply."
+            });
         }
         Answer::Refused(error) => {
             ui.colored_label(palette.error, format!("{} · {}", error.code, error.message));
@@ -756,7 +800,7 @@ fn properties(ui: &mut egui::Ui, row: &EndPlateView) {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
-    use crate::app::tests::{app_frame, deliver, headless, refreshed};
+    use crate::app::tests::{app_frame, click, deliver, headless, refreshed};
     use beamcraft_commands::worker::SolvedHole;
 
     const OWNER: &str = "019a7bf0-0000-7000-8000-000000964001";
@@ -874,6 +918,10 @@ mod tests {
     fn an_edit_drops_the_answer_so_apply_needs_a_new_solve() {
         let mut form = Form::stored(&row());
         assert!(form.solved().is_none());
+        // The stored layout is no change; a typed gauge is.
+        assert!(!form.changed());
+        form.gauge = "170".into();
+        assert!(form.changed());
         let (tx, rx) = channel();
         form.answer = Answer::Solving(Cancellation::default(), rx);
         tx.send(Ok(preview())).unwrap();
@@ -1069,6 +1117,15 @@ mod tests {
                 .iter()
                 .any(|label| label == "Writing one revision…")
         );
+        // "All end plates" would replace the catalog and drop the acknowledgement, so it
+        // waits like Cancel: a pointer click on it changes nothing.
+        let (_, button) = app_frame(&mut app, &ctx, vec![])
+            .into_iter()
+            .find(|(label, _)| label == "All end plates")
+            .unwrap();
+        app_frame(&mut app, &ctx, click(button));
+        let catalog = app.components.as_ref().unwrap();
+        assert!(!catalog.listing && catalog.commit.is_some() && !catalog.reread);
         // The acknowledgement reloads the model and keeps the dialog until the owner is read
         // again from the revision that was written. Everything here is read in the frame of
         // the acknowledgement: how fast the reload thread then finishes is not this test's.
@@ -1110,5 +1167,71 @@ mod tests {
         let form = form_of(&app);
         assert_eq!(form.intervals, "2005");
         assert!(form.solved().is_none());
+    }
+
+    #[test]
+    fn an_untouched_field_keeps_the_stored_number_at_full_precision() {
+        let mut stored = row();
+        // Four stations equally spaced over 392.5 mm: a repeating decimal the text rounds.
+        stored.spacings_mm = vec![392.5 / 3.0; 3];
+        stored.gauge_mm = 115.123456789;
+        let mut form = Form::stored(&stored);
+        assert_eq!(
+            (form.intervals.as_str(), form.gauge.as_str()),
+            ("3*130.833", "115.123")
+        );
+        assert!(!form.changed());
+        assert_eq!(form.values().unwrap(), form.stored);
+        // Editing one field leaves the other at the stored precision.
+        form.gauge = "170".into();
+        assert!(form.changed());
+        let values = form.values().unwrap();
+        assert_eq!(values.spacings_mm, form.stored.spacings_mm);
+        assert_eq!(values.gauge_mm, 170.0);
+        // A typed field is the typed number, at the typed precision.
+        form.intervals = "130.833".into();
+        assert_eq!(form.values().unwrap().spacings_mm, [130.833]);
+        // Typed back to the stored text, a field is the stored number again.
+        form.intervals = "3*130.833".into();
+        assert_eq!(form.values().unwrap().spacings_mm, form.stored.spacings_mm);
+    }
+
+    #[test]
+    fn apply_starts_a_write_only_for_values_that_differ_from_the_stored_ones() {
+        let Some(mut app) = window() else {
+            return;
+        };
+        let ctx = egui::Context::default();
+        let press_apply = |app: &mut App| {
+            let (_, button) = app_frame(app, &ctx, vec![])
+                .into_iter()
+                .find(|(label, _)| label == "Apply")
+                .unwrap();
+            app_frame(app, &ctx, click(button));
+        };
+        // The stored values, solved: there is nothing to apply, and a pointer click on the
+        // closed Apply starts no write.
+        app.components
+            .as_mut()
+            .unwrap()
+            .form
+            .as_mut()
+            .unwrap()
+            .answer = Answer::Solved(Box::new(preview()));
+        press_apply(&mut app);
+        assert!(app.components.as_ref().unwrap().commit.is_none());
+        assert!(
+            labels(&mut app, &ctx, vec![]).iter().any(|label| label
+                == "Solved. These are the stored values, so there is nothing to apply.")
+        );
+        // A changed value, solved: Apply starts the owner's write.
+        {
+            let catalog = app.components.as_mut().unwrap();
+            let form = catalog.form.as_mut().unwrap();
+            form.gauge = "170".into();
+            form.answer = Answer::Solved(Box::new(preview()));
+        }
+        press_apply(&mut app);
+        assert!(app.components.as_ref().unwrap().commit.is_some());
     }
 }
