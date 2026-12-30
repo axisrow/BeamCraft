@@ -1070,16 +1070,27 @@ mod tests {
                 .any(|label| label == "Writing one revision…")
         );
         // The acknowledgement reloads the model and keeps the dialog until the owner is read
-        // again from the revision that was written.
+        // again from the revision that was written. Everything here is read in the frame of
+        // the acknowledgement: how fast the reload thread then finishes is not this test's.
         tx.send(Ok(change(false))).unwrap();
-        labels(&mut app, &ctx, vec![escape()]);
+        let acknowledged = labels(&mut app, &ctx, vec![escape()]);
         let catalog = app.components.as_ref().unwrap();
         assert!(catalog.reread && catalog.commit.is_none() && catalog.note.is_some());
         assert!(app.reload_job.is_some() || app.reload_queued);
         assert!(
-            labels(&mut app, &ctx, vec![])
+            acknowledged
                 .iter()
                 .any(|label| label == "Reading the revision that was written…")
+        );
+        // A failed reload is not hidden behind the wait: the catalog says what it shows.
+        app.reload_job = None;
+        app.refresh_error = Some("the store is gone".into());
+        let failed = labels(&mut app, &ctx, vec![]);
+        assert!(!app.components.as_ref().unwrap().reread);
+        assert!(
+            failed
+                .iter()
+                .any(|label| label.starts_with("BASE_REVISION_MISMATCH"))
         );
     }
 
