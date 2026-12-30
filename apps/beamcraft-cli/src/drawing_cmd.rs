@@ -498,8 +498,9 @@ fn document_sheet(options: &BTreeMap<&str, &str>) -> Run<Option<SheetSpec>> {
 }
 
 /// Parses repeatable `--subject UUID` values into the document's assembly subjects. A
-/// malformed identity is an `INVALID_ID` refusal at the CLI parse; existence and membership
-/// are the resolution-time contract, and every bound is re-checked by engine admission.
+/// malformed identity is an `INVALID_ID` refusal at the CLI parse; existence and kind (a
+/// member or a plate draws) are the resolution-time contract, and every bound is
+/// re-checked by engine admission.
 fn subject_ids(values: &[&str]) -> Run<Vec<ElementId>> {
     values
         .iter()
