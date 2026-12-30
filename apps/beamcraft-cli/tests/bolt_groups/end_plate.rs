@@ -913,7 +913,7 @@ fn an_owner_edit_previews_the_drilling_it_commits() {
             ErrorCode::BaseRevisionMismatch,
         ),
     ] {
-        let error = preview(target, values, pin).err().expect("a typed refusal");
+        let error = preview(target, values, pin).expect_err("a typed refusal");
         assert_eq!(error.code, code, "{}", error.message);
         assert_eq!(tree(&f.shared.root), bytes, "a refused solve wrote");
     }
@@ -930,8 +930,7 @@ fn an_owner_edit_previews_the_drilling_it_commits() {
         },
         &control(),
     )
-    .err()
-    .expect("a typed refusal");
+    .expect_err("a typed refusal");
     assert_eq!(refused.code, ErrorCode::InvalidArgument);
     assert_eq!(tree(&f.shared.root), bytes, "a refused edit wrote");
     assert_eq!(f.head(), head);
@@ -1002,9 +1001,7 @@ fn an_owner_edit_previews_the_drilling_it_commits() {
         spacings_mm: vec![78.5; 5],
         gauge_mm: 170.0,
     };
-    let error = preview(owner, again, pin(&f))
-        .err()
-        .expect("a typed refusal");
+    let error = preview(owner, again, pin(&f)).expect_err("a typed refusal");
     assert_eq!(error.code, ErrorCode::DependencyConflict);
     assert_eq!(f.head(), frozen);
 }
