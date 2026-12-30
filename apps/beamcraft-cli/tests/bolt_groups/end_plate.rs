@@ -191,7 +191,7 @@ fn read(f: &Fixture) -> State {
     }
 }
 
-fn check(state: &State, op: &str, centres: &[[f64; 2]; 4]) {
+fn check(state: &State, op: &str, centres: &[[f64; 2]]) {
     assert_eq!(state.members.len(), 2);
     assert_eq!(state.plates.len(), 1);
     assert_eq!(state.assemblies.len(), 1);
@@ -215,12 +215,12 @@ fn check(state: &State, op: &str, centres: &[[f64; 2]; 4]) {
     let group = &state.groups[0];
     assert_eq!(text(group, "id"), ROWS);
     assert_eq!(strings(group, "parts"), [COLUMN, PLATE]);
-    assert_eq!(text(group, "count"), "4");
+    assert_eq!(text(group, "count"), centres.len().to_string());
     assert_eq!(text(group, "length_mm"), "50");
     check_holes(plate, column, ROWS, op, centres);
     // The 80 mm search straddles the plate face. Only the near 15 mm flange is cut.
-    check_removed_volume(column, 9_840_000.0, 15.0, 4);
-    check_removed_volume(plate, 648_000.0, 12.0, 4);
+    check_removed_volume(column, 9_840_000.0, 15.0, centres.len());
+    check_removed_volume(plate, 648_000.0, 12.0, centres.len());
 }
 
 #[test]
@@ -305,4 +305,87 @@ fn a_welded_end_plate_and_two_bolt_rows_land_in_one_undoable_revision() {
     assert_eq!(read(&f), placed);
     f.redo();
     assert_eq!(read(&f), edited);
+}
+
+/// Only the drilling pattern is driven. Exercise a change in cardinality on both
+/// hosts without attributing ownership of the plate or weld to the group.
+#[test]
+fn end_plate_grid_grows_and_shrinks_without_leaving_surplus_holes() {
+    let f = frame();
+    let base = text(&f.ok(&owned("open-revision", &[])), "manifest_digest");
+    f.ok(&apply(&f, &base, COLUMN, "130"));
+    let initial = read(&f);
+    let resize = |op, spacings, gauge| {
+        owned(
+            "update-bolt-group",
+            &[
+                "--target",
+                ROWS,
+                "--offset-start",
+                "50",
+                "--spacings",
+                spacings,
+                "--row-spacings",
+                gauge,
+                "--op-id",
+                op,
+            ],
+        )
+    };
+    let two = "200";
+    let three = "100,100";
+    let grow = "019a7bf0-0000-7000-8000-000000946115";
+    let shrink = "019a7bf0-0000-7000-8000-000000946116";
+    let validate = |op, xs: [f64; 2], ys: &[f64]| {
+        let state = read(&f);
+        let centres: Vec<_> = xs
+            .into_iter()
+            .flat_map(|x| ys.iter().map(move |&y| [x, y]))
+            .collect();
+        check(&state, op, &centres);
+        assert_eq!(state.members[1], initial.members[1]);
+        assert_eq!(state.assemblies, initial.assemblies);
+        assert_eq!(state.welds, initial.welds);
+        assert_eq!(
+            text(&state.groups[0], "fastener"),
+            text(&initial.groups[0], "fastener")
+        );
+        let report = f.ok(&owned("check-model", &[]));
+        assert_eq!(text(&report, "status"), "green", "{op}: {report:?}");
+        state
+    };
+    let stations = [50., 250.];
+    f.ok(&resize(EDIT, two, "130"));
+    let before = validate(EDIT, [25., 155.], &stations);
+
+    assert_eq!(strings(&before.groups[0], "spacings_mm"), ["200"]);
+    assert_eq!(strings(&before.groups[0], "row_spacings_mm"), ["130"]);
+
+    // Outside the plate. A refused operation must leave even its id reusable.
+    assert_eq!(f.rejected(&resize(grow, three, "260")), "INVALID_ARGUMENT");
+    assert_eq!(read(&f), before);
+    let edit = resize(grow, three, "140");
+    f.ok(&edit);
+    let expanded = validate(grow, [20., 160.], &[50., 150., 250.]);
+    assert_eq!(strings(&expanded.groups[0], "spacings_mm"), ["100"; 2]);
+    assert_eq!(strings(&expanded.groups[0], "row_spacings_mm"), ["140"]);
+    let head = f.head();
+    assert_eq!(text(&f.ok(&edit), "outcome"), "bolt_group_replayed");
+    assert_eq!(f.head(), head);
+    assert_eq!(read(&f), expanded);
+    f.undo();
+    assert_eq!(read(&f), before);
+    f.redo();
+    assert_eq!(read(&f), expanded);
+
+    // A fresh op authors fresh hole records but restores identical drilled meshes.
+    f.ok(&resize(shrink, two, "130"));
+    let restored = validate(shrink, [25., 155.], &stations);
+    assert_eq!(restored.groups, before.groups);
+    for (a, b) in [
+        (&before.members[0], &restored.members[0]),
+        (&before.plates[0], &restored.plates[0]),
+    ] {
+        assert_eq!(text(a, "mesh_digest"), text(b, "mesh_digest"));
+    }
 }
