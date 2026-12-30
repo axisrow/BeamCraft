@@ -4,7 +4,8 @@
 //! D04 slice 2: the CLI authors the document's assembly subjects. `--subject` is repeatable
 //! document intent on `create-drawing`/`refresh-drawing` only, `inspect-drawing` reports it,
 //! a resolvable subject member draws in the export beside the primary member, and one
-//! unresolvable subject refuses the publication instead of drawing a partial assembly.
+//! unresolvable subject refuses the publication instead of drawing a partial assembly. A
+//! plate draws as a subject the same way (fork issue 946: a joint's end plate).
 
 use super::*;
 
@@ -25,6 +26,17 @@ const REV_PUBLISH: &str = "01900000-0000-7000-8000-00000000035d";
 const SECOND: &str = "019a7bf0-0000-7000-8000-000000700010";
 /// A subject identity that claims no element: admission grants no claim it exists.
 const ABSENT: &str = "01900000-0000-7000-8000-0000000003d1";
+/// A holed plate beside the fixture model, drawn as a subject like the plain plate.
+const END_PLATE: &str = "019a7bf0-0000-7000-8000-000000700020";
+const OP_REFRESH_3: &str = "01900000-0000-7000-8000-000000000361";
+const REV_REFRESH_3: &str = "01900000-0000-7000-8000-000000000362";
+const OP_PUBLISH_3: &str = "01900000-0000-7000-8000-000000000363";
+const REV_PUBLISH_3: &str = "01900000-0000-7000-8000-000000000364";
+const OP_REFRESH_4: &str = "01900000-0000-7000-8000-000000000365";
+const REV_REFRESH_4: &str = "01900000-0000-7000-8000-000000000366";
+const OP_PUBLISH_4: &str = "01900000-0000-7000-8000-000000000367";
+const REV_PUBLISH_4: &str = "01900000-0000-7000-8000-000000000368";
+const VERSION_AGAIN: &str = "01900000-0000-7000-8000-00000000035e";
 
 fn argv(options: &[String]) -> Vec<&str> {
     options.iter().map(String::as_str).collect()
@@ -120,6 +132,71 @@ fn subjects_of(json: &Json) -> Vec<String> {
     list(json, "subjects")
         .iter()
         .map(|subject| subject.string().unwrap().to_owned())
+        .collect()
+}
+
+/// Publishes the document's head under its own operation, revision and version identities.
+fn publish_as(
+    f: &Fixture,
+    document_dir: &str,
+    head: &str,
+    [op, revision, version]: [&str; 3],
+) -> (i32, Json) {
+    f.run(
+        "publish-drawing",
+        &argv(&[
+            "--document-dir".to_owned(),
+            document_dir.to_owned(),
+            "--expected-head".to_owned(),
+            head.to_owned(),
+            "--op-id".to_owned(),
+            op.to_owned(),
+            "--revision-id".to_owned(),
+            revision.to_owned(),
+            "--actor-id".to_owned(),
+            ACTOR.to_owned(),
+            "--version-id".to_owned(),
+            version.to_owned(),
+        ]),
+    )
+}
+
+/// Exports one published version of the document to a file that does not exist yet.
+fn export_as(f: &Fixture, document_dir: &str, version: &str, out: &std::path::Path) -> (i32, Json) {
+    f.run(
+        "export-drawing",
+        &argv(&[
+            "--document-dir".to_owned(),
+            document_dir.to_owned(),
+            "--version-id".to_owned(),
+            version.to_owned(),
+            "--out".to_owned(),
+            out.to_str().unwrap_or_default().to_owned(),
+        ]),
+    )
+}
+
+/// The exported file's text, read once the command has succeeded.
+fn svg_of(out: &std::path::Path) -> String {
+    fs::read_to_string(out).unwrap()
+}
+
+/// Path segments of the first real export, one per plate path: the plain plate's top edge
+/// (world x 100..1100 at z 310), the holed end plate's lower edge (world x 0..180 at z -200)
+/// and one edge of its hole (world x 40 to 140). Paper millimetres at 1:100; the sheet's y is
+/// minus world z, so z -200 is y 2.
+const PLATE_SEGMENTS: [&str; 3] = [
+    "M 1.0000 -3.1000 L 11.0000 -3.1000",
+    "M 0.0000 1.8800 L 1.8000 1.8800",
+    "M 0.4000 2.0000 L 1.4000 2.0000",
+];
+
+/// The plate segments an export lacks, each judged on its own.
+fn missing_plate_segments(svg: &str) -> Vec<&'static str> {
+    PLATE_SEGMENTS
+        .iter()
+        .copied()
+        .filter(|segment| !svg.contains(segment))
         .collect()
 }
 
@@ -322,12 +399,12 @@ fn a_subject_member_draws_beside_the_primary_and_an_unresolvable_one_refuses() {
     let joined_svg = std::str::from_utf8(&joined_bytes).unwrap();
     assert!(joined_svg.contains("70.0000"), "{joined_svg}");
 
-    // One unresolvable subject — an absent element, a non-member plate, or a valid member
-    // mixed with an absent one — refuses the publication as unresolved, and nothing ever
-    // publishes under the version: a partial assembly is never drawn.
+    // One unresolvable subject — an absent element, or a valid member mixed with an absent
+    // one — refuses the publication as unresolved, and nothing ever publishes under the
+    // version: a partial assembly is never drawn. A plate resolves since fork issue 946, so
+    // the plate subject has its own suite below.
     for (name, subjects) in [
         ("absent-doc", vec![ABSENT.to_owned()]),
-        ("plate-doc", vec![PLATE.to_owned()]),
         ("mixed-doc", vec![SECOND.to_owned(), ABSENT.to_owned()]),
     ] {
         let dir = root.join(name).to_str().unwrap().to_owned();
@@ -354,4 +431,171 @@ fn a_subject_member_draws_beside_the_primary_and_an_unresolvable_one_refuses() {
         assert_eq!(text(&refusal, "code"), "NOT_FOUND");
         assert!(!never.exists());
     }
+}
+
+/// Fork issue 946: plates are assembly subjects. Both plates draw under their own
+/// identities beside the beam, the dimension still measures the primary member, a
+/// published version stays pinned to its captured source through a model edit, undo and
+/// redo, and an absent plate refuses the publication with nothing partial drawn. Every
+/// command is its own process, so each read reopens the stores.
+#[test]
+fn a_plate_subject_draws_beside_the_primary_and_follows_the_model_history() {
+    let f = Fixture::new();
+    f.model();
+    f.ok(
+        "create-plate",
+        &[
+            "--width",
+            "180",
+            "--length",
+            "300",
+            "--thickness",
+            "12",
+            "--hole-rect",
+            "40,120,100,60",
+            "--translation",
+            "0,0,-200",
+            "--new-id",
+            END_PLATE,
+        ],
+    );
+    let root = &f.shared.root;
+    let subjects = [PLATE.to_owned(), END_PLATE.to_owned()];
+
+    // Nothing of the plates reaches a document that does not name them.
+    let plain_dir = root.join("plates-plain-doc").to_str().unwrap().to_owned();
+    let (code, plain) = capture(
+        &f,
+        "create-drawing",
+        &plain_dir,
+        OP_CREATE,
+        REV_CREATE,
+        None,
+        &[],
+    );
+    assert_eq!(code, 0, "{plain:?}");
+    let (code, published) = publish(&f, &plain_dir, &text(&plain, "revision_id"));
+    assert_eq!(code, 0, "{published:?}");
+    let plain_out = root.join("plates-plain.svg");
+    let (code, exported) = export(&f, &plain_dir, &plain_out);
+    assert_eq!(code, 0, "{exported:?}");
+    let plain_svg = svg_of(&plain_out);
+    assert!(plain_svg.contains("label_mm=3000"), "{plain_svg}");
+    // Each plate path is absent on its own, not only all of them together.
+    assert_eq!(
+        missing_plate_segments(&plain_svg),
+        PLATE_SEGMENTS,
+        "{plain_svg}"
+    );
+
+    // The plate (world x 100..1100, z 300..310) and the holed end plate (z -200..-188) draw
+    // beside the beam as the second and third bodies, in document order.
+    let plate_dir = root.join("plates-doc").to_str().unwrap().to_owned();
+    let (code, created) = capture(
+        &f,
+        "create-drawing",
+        &plate_dir,
+        OP_CREATE,
+        REV_CREATE,
+        None,
+        &subjects,
+    );
+    assert_eq!(code, 0, "{created:?}");
+    assert_eq!(subjects_of(&created), subjects);
+    let (code, published) = publish(&f, &plate_dir, &text(&created, "revision_id"));
+    assert_eq!(code, 0, "{published:?}");
+    let head = text(&published, "revision_id");
+    let out = root.join("plates.svg");
+    let (code, exported) = export(&f, &plate_dir, &out);
+    assert_eq!(code, 0, "{exported:?}");
+    let first = fs::read(&out).unwrap();
+    let svg = svg_of(&out);
+    assert!(svg.contains("label_mm=3000"), "{svg}");
+    assert!(missing_plate_segments(&svg).is_empty(), "{svg}");
+
+    // A second export, from a fresh process over the reopened stores, is the same bytes.
+    let again = root.join("plates-again.svg");
+    let (code, exported) = export(&f, &plate_dir, &again);
+    assert_eq!(code, 0, "{exported:?}");
+    assert_eq!(fs::read(&again).unwrap(), first);
+
+    // A published version stays pinned to its captured source: deleting the plate from the
+    // model changes nothing in it.
+    f.ok("delete-element", &["--id", PLATE]);
+    let pinned = root.join("plates-pinned.svg");
+    let (code, exported) = export(&f, &plate_dir, &pinned);
+    assert_eq!(code, 0, "{exported:?}");
+    assert_eq!(fs::read(&pinned).unwrap(), first);
+
+    // A refresh against the head without the plate keeps it as intent and refuses to publish
+    // it: the document stays a draft and nothing partial is drawn.
+    let (code, refreshed) = capture(
+        &f,
+        "refresh-drawing",
+        &plate_dir,
+        OP_REFRESH_3,
+        REV_REFRESH_3,
+        Some(&head),
+        &subjects,
+    );
+    assert_eq!(code, 0, "{refreshed:?}");
+    assert_eq!(text(&refreshed, "state"), "draft");
+    assert_eq!(subjects_of(&refreshed), subjects);
+    let (code, refusal) = publish_as(
+        &f,
+        &plate_dir,
+        &text(&refreshed, "revision_id"),
+        [OP_PUBLISH_3, REV_PUBLISH_3, VERSION_AGAIN],
+    );
+    assert_eq!(code, 2, "{refusal:?}");
+    assert_eq!(text(&refusal, "code"), "INVALID_ARGUMENT");
+    let inspected = f.ok("inspect-drawing", &["--document-dir", &plate_dir]);
+    assert_eq!(text(&inspected, "state"), "draft");
+    let never = root.join("plates-never.svg");
+    let (code, refusal) = export_as(&f, &plate_dir, VERSION_AGAIN, &never);
+    assert_eq!(code, 2, "{refusal:?}");
+    assert!(!never.exists());
+
+    // Undo restores the plate: a refresh against the restored head publishes a second
+    // version that draws both plates again.
+    f.ok("undo-revision", &[]);
+    let (code, refreshed) = capture(
+        &f,
+        "refresh-drawing",
+        &plate_dir,
+        OP_REFRESH_4,
+        REV_REFRESH_4,
+        Some(&text(&refreshed, "revision_id")),
+        &subjects,
+    );
+    assert_eq!(code, 0, "{refreshed:?}");
+    let (code, published_again) = publish_as(
+        &f,
+        &plate_dir,
+        &text(&refreshed, "revision_id"),
+        [OP_PUBLISH_4, REV_PUBLISH_4, VERSION_AGAIN],
+    );
+    assert_eq!(code, 0, "{published_again:?}");
+    assert_eq!(text(&published_again, "state"), "published");
+    let restored = root.join("plates-restored.svg");
+    let (code, exported) = export_as(&f, &plate_dir, VERSION_AGAIN, &restored);
+    assert_eq!(code, 0, "{exported:?}");
+    let restored_svg = svg_of(&restored);
+    assert!(restored_svg.contains("label_mm=3000"), "{restored_svg}");
+    assert!(
+        missing_plate_segments(&restored_svg).is_empty(),
+        "{restored_svg}"
+    );
+
+    // Redo deletes the plate again; both published versions keep their captured sources.
+    f.ok("redo-revision", &[]);
+    let redone = root.join("plates-redone.svg");
+    let (code, exported) = export_as(&f, &plate_dir, VERSION_AGAIN, &redone);
+    assert_eq!(code, 0, "{exported:?}");
+    let redone_svg = svg_of(&redone);
+    assert!(redone_svg.contains("label_mm=3000"), "{redone_svg}");
+    assert!(
+        missing_plate_segments(&redone_svg).is_empty(),
+        "{redone_svg}"
+    );
 }
