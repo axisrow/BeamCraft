@@ -551,6 +551,7 @@ pub(super) fn snapshot(
     metadata: &BTreeMap<String, Value>,
 ) -> Result<Validation, Diagnostic> {
     reference::stray_holders(prims)?;
+    record::end_plate_links(prims)?;
     for (path, kind) in [
         ("/World", "assembly"),
         ("/World/Steel", "group"),

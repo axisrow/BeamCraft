@@ -130,8 +130,13 @@ fn execute_atomic(
     if script.is_empty()
         || script.iter().any(|tokens| {
             tokens.first().is_none_or(|word| {
-                registry::route(&OsString::from(word))
-                    .is_none_or(|route| !batch::batchable(route, word))
+                registry::route(&OsString::from(word)).is_none_or(|route| {
+                    !batch::batchable_with_kind(
+                        route,
+                        word,
+                        crate::session_cmd::option_value(tokens, "--kind"),
+                    )
+                })
             })
         })
     {

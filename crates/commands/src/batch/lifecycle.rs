@@ -3,7 +3,7 @@
 
 //! A store-bound draft batch shared by command clients.
 
-use super::{BatchCommit, BatchCommitted, batchable, commit_batch};
+use super::{BatchCommit, BatchCommitted, batchable_with_kind, commit_batch};
 use crate::registry::Route;
 use beamcraft_host::control::Control;
 use beamcraft_host::ids::IdSource;
@@ -93,10 +93,21 @@ impl<'a> BatchSession<'a> {
         command: &str,
         operation: Option<OpId>,
     ) -> Result<(), Refusal> {
+        self.admit_with_kind(route, command, operation, None)
+    }
+
+    /// Admit a command whose draft support depends on the requested record kind.
+    pub fn admit_with_kind(
+        &mut self,
+        route: Option<Route>,
+        command: &str,
+        operation: Option<OpId>,
+        kind: Option<&str>,
+    ) -> Result<(), Refusal> {
         if !self.is_open() {
             return Ok(());
         }
-        if !route.is_some_and(|route| batchable(route, command)) {
+        if !route.is_some_and(|route| batchable_with_kind(route, command, kind)) {
             return Err(Refusal::invalid(
                 "only modelling commands may run inside a batch",
             ));

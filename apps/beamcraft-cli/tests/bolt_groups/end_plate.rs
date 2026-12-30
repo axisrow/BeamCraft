@@ -18,6 +18,10 @@ const DRILL: &str = "019a7bf0-0000-7000-8000-000000946113";
 const EDIT: &str = "019a7bf0-0000-7000-8000-000000946114";
 
 fn frame() -> Fixture {
+    frame_for(SYNTHETIC, WASHERED, "220", "0,162,500")
+}
+
+fn frame_for(library: &str, designation: &str, width: &str, beam_start: &str) -> Fixture {
     let mut f = Fixture::new();
     f.ok(&owned(
         "define-material",
@@ -25,17 +29,17 @@ fn frame() -> Fixture {
     ));
     f.ok(&owned(
         "define-fastener",
-        &["--fastener-library", SYNTHETIC, "--designation", WASHERED],
+        &["--fastener-library", library, "--designation", designation],
     ));
-    // The column flange ends at Y=150. The beam starts at Y=162, leaving the plate thickness.
+    // The beam starts one plate thickness beyond the column flange at Y=150.
     for (id, kind, start, end, h, b, tw, tf) in [
         (
-            COLUMN, "column", "0,0,0", "0,0,1000", "300", "220", "12", "15",
+            COLUMN, "column", "0,0,0", "0,0,1000", "300", width, "12", "15",
         ),
         (
             BEAM,
             "beam",
-            "0,162,500",
+            beam_start,
             "0,1000,500",
             "180",
             "100",
@@ -388,4 +392,195 @@ fn end_plate_grid_grows_and_shrinks_without_leaving_surplus_holes() {
     ] {
         assert_eq!(text(a, "mesh_digest"), text(b, "mesh_digest"));
     }
+}
+
+#[test]
+fn end_plate_owner_drives_eight_to_twelve_and_back() {
+    const OWNER: &str = "019a7bf0-0000-7000-8000-000000960006";
+    let f = frame_for(
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../environments/europe/din-fasteners.usda"
+        ),
+        "M20",
+        "320",
+        "0,170,500",
+    );
+    let store = f.workspace.as_deref().unwrap();
+    let base = text(&f.ok(&owned("open-revision", &[])), "manifest_digest");
+    let bare = read(&f);
+    let bind = format!(
+        "record-create --name EP --kind end_plate_v1 --scope {COLUMN},{BEAM},{PLATE},{WELD},{ROWS} --new-id {OWNER} --op-id 019a7bf0-0000-7000-8000-000000960010"
+    );
+    let place = |binding: &str| {
+        let lines = [
+            format!(
+                "create-plate --name PLT7 --material FixtureSteel --new-id {PLATE} --width 280 --length 410 --thickness 20 --plane -140,170,295,1,0,0,0,0,1 --op-id 019a7bf0-0000-7000-8000-000000960007"
+            ),
+            format!(
+                "create-weld --name W1 --new-id {WELD} --main {BEAM} --secondary {PLATE} --location workshop --assemble auto --side arrow --type fillet --size 5 --path contact --all-around true --op-id 019a7bf0-0000-7000-8000-000000960008"
+            ),
+            format!(
+                "create-bolt-group --name BG1 --new-id {ROWS} --parts {COLUMN},{PLATE} --designation M20 --point1 0,170,295 --point2 0,170,705 --plane-normal 0,1,0 --offset-start 55 --count 4 --pitch 100 --row-spacings 115 --cut-depth 80 --op-id {DRILL}"
+            ),
+            binding.to_owned(),
+        ];
+        let script = Json::Array(
+            lines
+                .iter()
+                .map(|line| {
+                    Json::Array(
+                        line.split_whitespace()
+                            .chain(["--store", store])
+                            .map(Json::text)
+                            .collect(),
+                    )
+                })
+                .collect(),
+        );
+        let path = f.shared.root.join("component.json");
+        fs::write(&path, script.encode(&Limits::DEFAULT).unwrap()).unwrap();
+        owned(
+            "run-script",
+            &["--file", path.to_str().unwrap(), "--atomic-base", &base],
+        )
+    };
+    assert_eq!(
+        f.rejected(&place(
+            &bind.replace(WELD, "019a7bf0-0000-7000-8000-000000960099")
+        )),
+        "NOT_FOUND"
+    );
+    assert_eq!(read(&f), bare);
+    let result = f.ok(&place(&bind));
+    assert_eq!(text(&result, "outcome"), "batch_committed");
+    let head = f.head();
+    let retry = bind
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    assert_eq!(text(&f.ok(&retry), "outcome"), "record_created_replayed");
+    assert_eq!(f.head(), head);
+    let duplicate = bind
+        .replace(OWNER, "019a7bf0-0000-7000-8000-000000960016")
+        .replace("000000960010", "000000960020");
+    assert_eq!(
+        f.rejected(
+            &duplicate
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        ),
+        "DEPENDENCY_CONFLICT"
+    );
+    let bindings = || list(&f.ok(&owned("record-list", &[])), "records").to_vec();
+    let saved = bindings();
+    assert_eq!(saved.len(), 1);
+    for (key, value) in [
+        ("kind", "end_plate_v1"),
+        ("id", OWNER),
+        ("beam", BEAM),
+        ("column", COLUMN),
+        ("plate", PLATE),
+        ("weld", WELD),
+        ("bolt_group", ROWS),
+    ] {
+        assert_eq!(text(&saved[0], key), value);
+    }
+    let inspect = |n: usize, gauge: f64| {
+        let s = read(&f);
+        assert_eq!(bindings(), saved);
+        assert_eq!(text(&s.groups[0], "id"), ROWS);
+        assert_eq!(text(&s.groups[0], "count"), (2 * n).to_string());
+        assert_eq!(
+            strings(&s.groups[0], "row_spacings_mm"),
+            [gauge.to_string()]
+        );
+        for part in [&s.members[0], &s.plates[0]] {
+            let holes = list(part, "hole_records");
+            assert_eq!(holes.len(), 2 * n);
+            assert!(holes.iter().all(|h| text(h, "generated_by") == ROWS));
+        }
+        let polygons = list(&s.plates[0], "holes_mm");
+        assert_eq!(polygons.len(), 2 * n);
+        for (i, polygon) in polygons.iter().enumerate() {
+            let x = 140.0 + if i < n { -gauge / 2.0 } else { gauge / 2.0 };
+            let y = 55.0 + (i % n) as f64 * 300.0 / (n - 1) as f64;
+            let points = polygon.array().unwrap();
+            assert!(points.len() >= 3);
+            for point in points {
+                let p = point.array().unwrap();
+                assert!(
+                    ((p[0].float().unwrap() - x).hypot(p[1].float().unwrap() - y) - 11.0).abs()
+                        < 1e-8
+                );
+            }
+        }
+        s
+    };
+    let first = inspect(4, 115.);
+    f.undo();
+    assert_eq!(read(&f), bare);
+    assert!(bindings().is_empty());
+    f.redo();
+    assert_eq!(read(&f), first);
+    let edit = |target, gauge| {
+        owned(
+            "update-bolt-group",
+            &[
+                "--target",
+                target,
+                "--spacings",
+                "60,60,60,60,60",
+                "--row-spacings",
+                gauge,
+                "--op-id",
+                EDIT,
+            ],
+        )
+    };
+    assert_eq!(f.rejected(&edit(ROWS, "170")), "DEPENDENCY_CONFLICT");
+    for id in [PLATE, WELD, ROWS, OWNER] {
+        assert_eq!(
+            f.rejected(&owned("delete-element", &["--id", id])),
+            "DEPENDENCY_CONFLICT"
+        );
+    }
+    assert_eq!(f.rejected(&edit(OWNER, "400")), "INVALID_ARGUMENT");
+    assert_eq!(read(&f), first);
+    f.ok(&edit(OWNER, "170"));
+    let expanded = inspect(6, 170.);
+    assert_eq!(first.assemblies, expanded.assemblies);
+    assert_eq!(first.welds, expanded.welds);
+    assert_eq!(first.members[1], expanded.members[1]);
+    let head = f.head();
+    assert_eq!(
+        text(&f.ok(&edit(OWNER, "170")), "outcome"),
+        "bolt_group_replayed"
+    );
+    assert_eq!(f.head(), head);
+    f.undo();
+    assert_eq!(inspect(4, 115.), first);
+    f.redo();
+    assert_eq!(inspect(6, 170.), expanded);
+    f.ok(&owned(
+        "update-bolt-group",
+        &[
+            "--target",
+            OWNER,
+            "--spacings",
+            "100,100,100",
+            "--row-spacings",
+            "115",
+        ],
+    ));
+    let restored = inspect(4, 115.);
+    assert_eq!(
+        text(&restored.plates[0], "mesh_digest"),
+        text(&first.plates[0], "mesh_digest")
+    );
+    assert_eq!(
+        text(&restored.members[0], "mesh_digest"),
+        text(&first.members[0], "mesh_digest")
+    );
 }

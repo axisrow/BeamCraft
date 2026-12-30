@@ -1648,6 +1648,48 @@ pub fn update_bolt_group(
         .collect();
     let base_request = open_base(&base)?;
     let model = model_of(&base_request, &control)?;
+    // Resolve the owner again on the pinned base. Only the station pattern
+    // and gauge may change. Keep the request fingerprint bound to the owner.
+    let fingerprint = command.content_fingerprint()?;
+    let mut authorized = None;
+    let mut layout = command.clone();
+    let mut dependencies = Footprint::default();
+    if !model.groups.iter().any(|g| g.id == command.target_id) {
+        let mut reader = Reader::default();
+        let opened = reader.open(base_request.clone(), &control)?;
+        let prims = read_prims(&reader, &opened.context, &control)?;
+        for record in beamcraft_layer_engine::authored::record::read_records(&prims)? {
+            if record.id == command.target_id
+                && let beamcraft_model::record::RecordPayload::EndPlate(ep) = record.payload
+            {
+                let group = model
+                    .groups
+                    .iter()
+                    .find(|g| g.id == ep.group)
+                    .ok_or_else(|| integrity("end plate lost its bolt group"))?;
+                let mut allowed = group
+                    .spec
+                    .stored_inputs(group.parts.clone(), &model.definitions)?;
+                allowed.spacing = command.inputs.spacing.clone();
+                allowed.row_spacings_mm = command.inputs.row_spacings_mm.clone();
+                if command.name.is_some()
+                    || allowed != command.inputs
+                    || allowed.row_spacings_mm.len() != 1
+                {
+                    return Err(Refusal::new(
+                        ErrorCode::InvalidArgument,
+                        "an end plate edit accepts only station spacing and one gauge",
+                    ));
+                }
+                dependencies = crate::record::end_plate_reads(&prims, ep, record.id)?;
+                authorized = Some(record.id);
+                layout.target_id = ep.group;
+                layout.validate_arguments()?;
+                break;
+            }
+        }
+    }
+    let command = &layout;
     // The target is a placed group of this slice or a stored A05 annotation group (the
     // upgrade of the amendment section 6); either way the identity must exist.
     if !model.groups.iter().any(|g| g.id == command.target_id)
@@ -1778,7 +1820,8 @@ pub fn update_bolt_group(
         });
     }
     changes.extend(hole_writes);
-    let prepared = author.prepare(
+    let footprint = footprint.union(dependencies)?;
+    let prepared = author.prepare_layout(
         Prepare {
             context: opened.context.clone(),
             op_id: context.op_id.to_string(),
@@ -1788,6 +1831,7 @@ pub fn update_bolt_group(
             changes,
         },
         &control,
+        authorized,
     )?;
     check_footprint(&prepared, &footprint)?;
     let changed_layers = changed_layers(&prepared, &before);
@@ -1795,7 +1839,7 @@ pub fn update_bolt_group(
         store,
         &PublishRequest {
             footprint: &footprint,
-            fingerprint: command.content_fingerprint()?,
+            fingerprint,
             prepared: &prepared,
             schema,
             project: &base.project,

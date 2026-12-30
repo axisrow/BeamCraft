@@ -1,14 +1,52 @@
 # End plate ownership for #946 and #947
 
-This design note separates the executable subset of [#960](https://github.com/axisrow/BeamCraft/issues/960)
-from the decisions needed for a persistent connection. It changes no storage contract.
-The [fork decision](../plan/decisions.md#q03-model-checks-automatic-geometry-versus-owner-decisions-2026-11-15)
-and [H01 maintainer decision](https://github.com/Apibim-com/BeamCraft/issues/818)
-defer parametric connections beyond MVP. [#856](https://github.com/axisrow/BeamCraft/issues/856)
-requests template construction, including a beam splice. Even a successful template insertion
-would still need an owner and a recomputation path for later edits.
+## Built-in end plate v1 in the fork
 
-## What can be edited today
+[Issue #960](https://github.com/axisrow/BeamCraft/issues/960) uses the fork owner's
+decision of 2026-12-30 for one built-in layout. The [upstream H01 roadmap](https://github.com/Apibim-com/BeamCraft/issues/818)
+and [#856 template library](https://github.com/axisrow/BeamCraft/issues/856) remain separate.
+The fixture calls the existing steel commands, including their actual placement and drilling
+decisions. There is no second generator.
+
+Use `run-script --atomic-base` with four lines, each with its own operation ID. Create a
+plate, a workshop contact weld (beam main, plate secondary, automatic assembly) and a
+two-column bolt group drilling column then plate. Finish the draft with the binding below.
+Substitute the five exact element IDs and the component's new UUIDv7. The same operation
+can bind existing compatible geometry. The engine checks the role links, shared workshop
+assembly, approval state and exclusive output ownership. If binding fails the draft is
+discarded, including its geometry.
+
+```sh
+beamcraft record-create --store "$store" --kind end_plate_v1 --name EP25 \
+    --new-id "$owner" --scope "$column,$beam,$plate,$weld,$group" --op-id "$bind"
+beamcraft record-list --store "$store"
+beamcraft update-bolt-group --store "$store" --target "$owner" \
+    --spacings 60,60,60,60,60 --row-spacings 170 --op-id "$edit"
+beamcraft bolts --store "$store"
+beamcraft check-model --store "$store"
+```
+
+The record UUID is the persistent component ID. Its versioned record type and five
+ordered IDs use the existing USD record and scope fields. The pinned fastener, offset,
+pitch list and gauge stay on the owned group. Read them via `bolts` using the
+`bolt_group` ID from `record-list`. Plate and weld dimensions remain on their respective
+elements. A14.4 hole operation IDs still identify the edit and serial. They are distinct
+from the stable owner, plate, weld and group IDs.
+
+Only longitudinal spacing and the single transverse gauge are editable through the
+owner. Editing a bound role's geometry, deleting an output or owner, or changing input
+placement independently is refused. Labels and user attributes remain independent.
+There is no detach, member-driven resize, formula language, automatic gauge selection,
+numbering reassignment or UI in this slice. Do not identify a component by its assembly
+or by proximity. Avoid sharing a driven drilling host across components in this slice.
+
+The M20 regression uses the project's European library, 22 mm holes, 20 mm plate,
+55 mm longitudinal end offsets, and synthetic supports. Gauge 115 with three 100 mm
+intervals gives eight holes per host. Gauge 170 with five 60 mm intervals gives twelve.
+The original pattern is then restored. The column and plate contact check can return
+`PART_CLASH unknown` at these counts. No green check or design adequacy is implied.
+
+## Earlier unbound baseline
 
 Run from the repository root with an empty application configuration directory.
 
@@ -44,52 +82,13 @@ are the ordered drilling targets. The beam is never drilled.
 
 The fixture requires green `check-model` results. A larger trial on the same frame
 (offset 50, spacings 60,80,60 and gauge 110 or 130) returned `unknown` for `PART_CLASH`
-between column and plate due to unresolved contact predicates. Eight bolts therefore
-remain unverified, and this test makes no claim about twelve.
+between column and plate due to unresolved contact predicates. The smaller baseline covers only four and six bolts.
 
-Neither an assembly ID nor the bolt group ID identifies a persistent end plate connection.
-The existing [connection layer hooks](../../crates/steel/src/layer/connection.rs) encode welds
-and bolt groups. There is no stored relation identifying which weld and plate an edit
-may replace. Inferring ownership from contact, labels or shared assembly membership could
-overwrite independently authored parts.
+## Outside this fork slice
 
-## Proposed first persistent slice, pending H01
-
-Use one built-in steel definition for the orthogonal arrangement above. Keep both consumers
-on the same engine operation. The UI can currently offer a bolt group edit only.
-
-| Input | Meaning and boundary |
-| --- | --- |
-| column, beam | Distinct element IDs of straight I members. Resolve column outer flange and beam start plane from base geometry using [H01.3](https://github.com/Apibim-com/BeamCraft/issues/821). Require opposed faces, beam normal to flange, and gap equal to thickness. Refuse ambiguous sides, unsupported placement and missing inputs. |
-| Plate and weld | Explicit positive finite width, height, thickness and fillet size in mm, pinned material, centred on beam start. Require contact. Initially fixed on update. |
-| Drilling | Pinned fastener definition, two columns, positive finite gauge, first offset, ordered pitch list and search depth in mm. Station count equals one plus pitch count. Only gauge and pitch list editable initially. Apply existing bolt limits, fit, penetration and length checks. |
-| Owner | One H01 connection element with immutable definition digest, algorithm version, role bindings and typed values. The operation ID identifies a request, independently of the connection element ID. |
-
-Follow [H01.4](https://github.com/Apibim-com/BeamCraft/issues/822) for element identity.
-Reconcile plate, workshop weld and group by owner and stable role key. Keep drilling under
-the group, keyed by host ID, column side and station index. Growing appends keys and
-shrinking drops surplus keys on each host. Preserve manual holes and other owners.
-Keep edit provenance separate from persistent hole identity. This requires an agreed
-record identity representation before changing A14.4. The workshop assembly remains
-subject to assembly rules and must never be treated as wholly generated.
-
-Evaluate inside the existing command draft before layer publication. Read the pinned
-definition, base anchors and current owned set. Compute and validate all desired records,
-derive the combined read/write footprint including affected hosts, and publish once.
-Reject a cycle, an over-budget footprint or an unsolved fit before publication under the
-proposed strict policy. Reuse accepted-operation replay and revision history. Re-evaluate
-from stored inputs on verify and compare canonical outputs. A rename, reopen or library
-change must never repin the definition.
-
-[H01.1](https://github.com/Apibim-com/BeamCraft/issues/819) must settle F04/F10 attributes,
-footprint groups, driven edits and detach, failure policy, approved numbering and workshop
-assembly changes. [H01.6](https://github.com/Apibim-com/BeamCraft/issues/824) proposes a
-shear tab first. Scheduling an end plate needs explicit scope agreement. This slice needs
-neither [user formulas](https://github.com/Apibim-com/BeamCraft/issues/825) nor
-[bulk or window operations](https://github.com/Apibim-com/BeamCraft/issues/826).
-
-For independent acceptance, repeat the fixture through create and update of the actual
-connection. Compare owner and surviving role IDs across growth, shrink, retry, history and
-reopen. Add a manual hole and unrelated assembly as preservation witnesses. Exercise a
-driven edit and an impossible fit and compare head and records before and after each.
-The current fixture cannot certify these component-level properties.
+Full [semantic anchors](https://github.com/Apibim-com/BeamCraft/issues/821) and
+[role-keyed hole reconciliation](https://github.com/Apibim-com/BeamCraft/issues/822)
+remain outside this binding. The upstream [definition format](https://github.com/Apibim-com/BeamCraft/issues/825)
+and [bulk and UI operations](https://github.com/Apibim-com/BeamCraft/issues/826) have
+no role in the built-in transaction. Independent acceptance must use the owner ID,
+compare reopened records and verify refusals against the same head.

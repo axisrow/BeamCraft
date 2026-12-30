@@ -988,10 +988,16 @@ impl Author {
         self.reader.read(context, cursor, control)
     }
     /// Validates privately and retains at most one candidate; failure leaves all live bytes intact.
-    pub fn prepare(
+    pub fn prepare(&mut self, input: Prepare, control: &Control) -> Result<Prepared, Diagnostic> {
+        self.prepare_layout(input, control, None)
+    }
+
+    /// Prepare an engine-validated layout replacement on behalf of its owner.
+    pub fn prepare_layout(
         &mut self,
         mut input: Prepare,
         control: &Control,
+        owner: Option<beamcraft_model::id::ElementId>,
     ) -> Result<Prepared, Diagnostic> {
         control.check()?;
         validate::schema(input.schema)?;
@@ -1036,6 +1042,7 @@ impl Author {
             ));
         }
         let (reads, writes) = validate::changes(&input, self.scope.as_ref(), &live.prims, b)?;
+        record::guard_end_plates(&live.prims, &writes, &input.changes, owner)?;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let (mut request, opinions) =
                 edit::apply(&self.request, &self.targets, &input, &live.prims, control)?;

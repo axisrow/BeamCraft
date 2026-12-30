@@ -306,6 +306,7 @@ fn run(args: &[OsString]) -> Result<Json, Step> {
     let missing_options: &[&str] = &["--scope", "--missing", "--source", "--reason", "--elements"];
     let status_options: &[&str] = &["--thread", "--previous", "--status", "--evidence"];
     let specific = match kind {
+        "end_plate_v1" => Some(&["--scope"][..]),
         "review_note" => Some(note_options),
         "missing_input" => Some(missing_options),
         "review_status" => Some(status_options),
@@ -368,6 +369,24 @@ fn run(args: &[OsString]) -> Result<Json, Step> {
                 .ok_or_else(|| invalid("unknown status"))?,
             evidence: given("--evidence").unwrap_or_default().into(),
         }),
+        "end_plate_v1" => {
+            let roles = required("--scope")?
+                .split(',')
+                .map(|value| ElementId::parse(value.trim()).map_err(id_error))
+                .collect::<Run<Vec<_>>>()?;
+            let &[column, beam, plate, weld, group] = roles.as_slice() else {
+                return Err(refuse(
+                    "end plate needs --scope COLUMN,BEAM,PLATE,WELD,BOLT_GROUP",
+                ));
+            };
+            RecordPayload::EndPlate(beamcraft_model::record::EndPlate {
+                column,
+                beam,
+                plate,
+                weld,
+                group,
+            })
+        }
         "joint_intent" => {
             let scope = given("--scope")
                 .ok_or_else(|| invalid("a joint intent needs --scope UUID,UUID,..."))?
@@ -661,6 +680,15 @@ fn list_json(stored: &[Record]) -> Run<Json> {
                                 ("status", Json::text(status.token())),
                                 ("evidence", Json::text(evidence)),
                             ]),
+                        }
+                    }
+                    RecordPayload::EndPlate(ep) => {
+                        fields.push(("kind", Json::text(record.payload_token())));
+                        for (key, id) in ["column", "beam", "plate", "weld", "bolt_group"]
+                            .into_iter()
+                            .zip(ep.roles())
+                        {
+                            fields.push((key, Json::text(id.to_string())));
                         }
                     }
                     RecordPayload::JointIntent(intent) => {

@@ -63,6 +63,7 @@ pub(super) fn author(data: &mut sdf::Data, path: &str, r: &Record) -> Result<(),
     )?;
     let pair = |c: &DeclaredConnection| format!("{}|{}|{}", c.a, c.b, c.kind.token());
     match &r.payload {
+        RecordPayload::EndPlate(ep) => strings(data, path, "bim:record:scope", &ep.roles())?,
         RecordPayload::Review(r) => strings(data, path, "bim:record:reviewV1", &r.fields())?,
         RecordPayload::JointIntent(intent) => {
             strings(data, path, "bim:record:scope", &intent.scope)?;
@@ -364,6 +365,19 @@ pub fn read(p: &Prim) -> Result<Record, Diagnostic> {
             )
             .ok_or_else(invalid)?,
         ),
+        "end_plate_v1" => {
+            let fields = strings_of(p, "bim:record:scope")?;
+            let [column, beam, plate, weld, group] = fields.as_slice() else {
+                return Err(invalid());
+            };
+            RecordPayload::EndPlate(beamcraft_model::record::EndPlate {
+                column: element(column)?,
+                beam: element(beam)?,
+                plate: element(plate)?,
+                weld: element(weld)?,
+                group: element(group)?,
+            })
+        }
         "joint_intent" => {
             let scope = strings_of(p, "bim:record:scope")?;
             if scope.len() < 2 || scope.len() > MAX_SCOPE {
@@ -470,4 +484,129 @@ pub fn read_records(prims: &[Prim]) -> Result<Vec<Record>, Diagnostic> {
     }
     out.sort_by_key(|r| r.id);
     Ok(out)
+}
+
+/// An end plate is an explicit binding, never inferred from names. Check the
+/// relationship graph on reopen as well as on candidate validation.
+pub(super) fn end_plate_links(prims: &[Prim]) -> Result<(), Diagnostic> {
+    if !prims
+        .iter()
+        .any(|p| text(p, "bim:record:type", "token").ok() == Some("end_plate_v1"))
+    {
+        return Ok(());
+    }
+    let by_id: BTreeMap<_, _> = prims
+        .iter()
+        .filter_map(|p| Some((p.element_id.as_deref()?, p)))
+        .collect();
+    let mut owned = std::collections::BTreeSet::new();
+    for record in read_records(prims)? {
+        let RecordPayload::EndPlate(ep) = record.payload else {
+            continue;
+        };
+        let get = |id: ElementId, kind: &str| {
+            let p = by_id
+                .get(id.to_string().as_str())
+                .copied()
+                .ok_or_else(invalid)?;
+            if p.sources.is_empty()
+                || !p.sources.iter().all(|s| s.owned)
+                || text(p, "bim:elementKind", "token")? != kind
+            {
+                return Err(invalid());
+            }
+            Ok(p)
+        };
+        let column = get(ep.column, "column")?;
+        let beam = get(ep.beam, "beam")?;
+        let plate = get(ep.plate, "plate")?;
+        for (id, main) in [(ep.weld, beam), (ep.group, column)] {
+            let connection = get(id, "connection")?;
+            let targets = connection
+                .relationships
+                .iter()
+                .find(|r| r.name == "bim:connects")
+                .ok_or_else(invalid)?;
+            if !matches!(targets.targets.as_slice(),[a,b] if *a==main.path && *b==plate.path) {
+                return Err(invalid());
+            }
+        }
+        if ![ep.plate, ep.weld, ep.group]
+            .into_iter()
+            .all(|id| owned.insert(id))
+        {
+            return Err(fail(
+                ErrorCode::DependencyConflict,
+                "an end plate output already has an owner",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Refuse any independent rewrite of a bound output or its geometry inputs.
+/// A layout transaction may only regenerate the group and the drilled hosts.
+pub(super) fn guard_end_plates(
+    prims: &[Prim],
+    writes: &std::collections::BTreeSet<Footprint>,
+    changes: &[Change],
+    owner: Option<ElementId>,
+) -> Result<(), Diagnostic> {
+    let mut found = owner.is_none();
+    for p in prims.iter().filter(|p| {
+        !p.sources.is_empty()
+            && p.sources.iter().all(|s| s.owned)
+            && text(p, "bim:record:type", "token").ok() == Some("end_plate_v1")
+    }) {
+        let record = read(p)?;
+        let RecordPayload::EndPlate(ep) = record.payload else {
+            return Err(invalid());
+        };
+        let editing = owner == Some(record.id);
+        found |= editing;
+        if editing {
+            // A caller cannot use an owner id to authorize a move, deletion,
+            // different host or partial replacement of the pattern.
+            let column = ep.column.to_string();
+            let plate = ep.plate.to_string();
+            let group = ep.group.to_string();
+            let keys = changes
+                .iter()
+                .map(Change::key)
+                .collect::<std::collections::BTreeSet<_>>();
+            if keys
+                != std::collections::BTreeSet::from([
+                    (group.as_str(), "steel:bolt"),
+                    (plate.as_str(), "steel:hole"),
+                    (plate.as_str(), "derived"),
+                    (column.as_str(), "steel:mhole"),
+                    (column.as_str(), "derived"),
+                ])
+            {
+                return Err(fail(
+                    ErrorCode::DependencyConflict,
+                    "incomplete end plate layout change",
+                ));
+            }
+        }
+        for id in ep.roles().into_iter().chain([record.id]) {
+            if editing && [ep.column, ep.plate, ep.group].contains(&id) {
+                continue;
+            }
+            let identity = id.to_string();
+            if writes.iter().any(|write| {
+                write.identity == identity
+                    && !matches!(write.group, Group::Attributes | Group::Label)
+            }) {
+                return Err(fail(
+                    ErrorCode::DependencyConflict,
+                    "end plate is driven: edit the owner layout",
+                ));
+            }
+        }
+    }
+    if !found {
+        return Err(fail(ErrorCode::NotFound, "end plate owner not found"));
+    }
+    Ok(())
 }
