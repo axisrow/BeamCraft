@@ -13,6 +13,7 @@ use openusd::{
 };
 use std::sync::PoisonError;
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     io,
     sync::{
@@ -127,10 +128,28 @@ fn on_parser_stack<T: Send>(
 /// open, and only the last composition is kept.
 static MEMO: Memo = Memo::new();
 
-/// The last composition of a group of opens, and how many were built rather than reused.
+/// The bytes of one kept layer and the digest they verify against.
+type KeptLayer = (ContentDigest, Arc<[u8]>);
+/// The kept composition's layers by name.
+type KeptLayers = Arc<BTreeMap<String, KeptLayer>>;
+
+/// The kept composition and everything a delta open needs beside it: the root, and every
+/// layer of it by name, with the digest its bytes verify against and the bytes themselves.
+/// The backend pin needs no entry: an open under another pin refuses before the memo is
+/// asked.
+struct Kept {
+    key: ContentDigest,
+    root: String,
+    candidate: Arc<Candidate>,
+    layers: KeptLayers,
+}
+
+/// The last composition of a group of opens, and how many were built rather than reused, and
+/// how many prims a delta open served from the kept composition.
 pub(crate) struct Memo {
-    last: Mutex<Option<(ContentDigest, Arc<Candidate>)>>,
+    last: Mutex<Option<Kept>>,
     built: AtomicUsize,
+    reused_prims: AtomicUsize,
 }
 
 impl Memo {
@@ -138,6 +157,7 @@ impl Memo {
         Self {
             last: Mutex::new(None),
             built: AtomicUsize::new(0),
+            reused_prims: AtomicUsize::new(0),
         }
     }
 
@@ -146,8 +166,8 @@ impl Memo {
         let kept = {
             let last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
             last.as_ref()
-                .filter(|(kept, _)| *kept == *key)
-                .map(|(_, candidate)| Arc::clone(candidate))
+                .filter(|kept| kept.key == *key)
+                .map(|kept| Arc::clone(&kept.candidate))
         };
         kept.map(|candidate| Candidate {
             identity: identity.clone(),
@@ -155,11 +175,589 @@ impl Memo {
         })
     }
 
-    fn remember(&self, key: ContentDigest, candidate: &Candidate) {
+    fn remember(&self, key: ContentDigest, candidate: &Candidate, root: &str, assets: Vec<Asset>) {
         self.built.fetch_add(1, Ordering::Relaxed);
-        *self.last.lock().unwrap_or_else(PoisonError::into_inner) =
-            Some((key, Arc::new(candidate.clone())));
+        let layers = assets
+            .into_iter()
+            .map(|asset| {
+                (
+                    asset.name,
+                    (asset.digest, Arc::from(asset.bytes.into_boxed_slice())),
+                )
+            })
+            .collect();
+        *self.last.lock().unwrap_or_else(PoisonError::into_inner) = Some(Kept {
+            key,
+            root: root.to_owned(),
+            candidate: Arc::new(candidate.clone()),
+            layers: Arc::new(layers),
+        });
     }
+
+    /// The delta an open that missed its key may reuse, and `None` for a full open. Any doubt
+    /// is a full open: the delta must never compose something a full open would not.
+    ///
+    /// Admissible when the root and the budgets equal the kept one (the pin cannot differ, an
+    /// open under another pin refuses earlier), the owned status of shared layers is
+    /// unchanged, every kept layer is present with the same digest (unchanged), with a
+    /// different one (changed) or absent (removed), the other request layers are added, and
+    /// changed, added and removed layers are project layers, never displayed or foreign
+    /// sources. The old bytes of changed and removed layers parse here, once, for the
+    /// semantic diff; a refusal is a full open. An unchanged displayed layer whose arc starts
+    /// or stops naming an added or removed layer is a full open too: no delta condition
+    /// tracks such a remapping.
+    fn delta(
+        &self,
+        request: &OpenRequest,
+        assets: &BTreeMap<String, &Asset>,
+        parsed: &BTreeMap<String, Box<dyn AbstractData>>,
+        graph: &BTreeMap<String, Vec<String>>,
+        b: Budgets,
+        control: &Control,
+    ) -> Option<Delta> {
+        let kept = {
+            let last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+            last.as_ref().map(|kept| Kept {
+                key: kept.key,
+                root: kept.root.clone(),
+                candidate: Arc::clone(&kept.candidate),
+                layers: Arc::clone(&kept.layers),
+            })
+        }?;
+        if kept.root != request.root || !budgets_equal(&request.budgets, &kept.candidate.budgets) {
+            return None;
+        }
+        let mut unchanged = Vec::new();
+        let mut changed: Vec<(&str, ContentDigest, &Arc<[u8]>)> = Vec::new();
+        let mut removed: Vec<(&str, ContentDigest, &Arc<[u8]>)> = Vec::new();
+        for (name, (digest, bytes)) in kept.layers.iter() {
+            let kept_owned = kept.candidate.layers.get(name).copied().unwrap_or_default();
+            match assets.get(name) {
+                Some(asset) if asset.digest == *digest => {
+                    if request.owned_layers.contains(name) != kept_owned {
+                        return None;
+                    }
+                    unchanged.push(name.as_str());
+                }
+                Some(_) => {
+                    // A shared layer keeps its owned status, so it is displayed here exactly
+                    // when it was in the kept composition.
+                    if request.owned_layers.contains(name) != kept_owned
+                        || displayed(name, &request.owned_layers)
+                    {
+                        return None;
+                    }
+                    changed.push((name.as_str(), *digest, bytes));
+                }
+                None => {
+                    if displayed(name, &request.owned_layers) || (!kept_owned && is_external(name))
+                    {
+                        return None;
+                    }
+                    removed.push((name.as_str(), *digest, bytes));
+                }
+            }
+        }
+        let added: Vec<&str> = assets
+            .keys()
+            .map(String::as_str)
+            .filter(|name| !kept.layers.contains_key(*name))
+            .collect();
+        let added_set: BTreeSet<&str> = added.iter().copied().collect();
+        let removed_set: BTreeSet<&str> = removed.iter().map(|(name, _, _)| *name).collect();
+        for name in &added {
+            if displayed(name, &request.owned_layers) {
+                return None;
+            }
+        }
+        let absent: BTreeSet<&str> = added_set.union(&removed_set).copied().collect();
+        for name in &unchanged {
+            if displayed(name, &request.owned_layers)
+                && graph
+                    .get(*name)
+                    .into_iter()
+                    .flatten()
+                    .any(|dependency| absent.contains(dependency.as_str()))
+            {
+                return None;
+            }
+        }
+        let mut per_layer: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut added_sites = BTreeSet::new();
+        let mut added_deep = BTreeSet::new();
+        let mut removed_deep = BTreeSet::new();
+        let mut removed_sites = BTreeSet::new();
+        for name in &added {
+            control.check().ok()?;
+            let data = parsed.get(*name)?;
+            for path in data.spec_paths() {
+                mark_spec(&path, data.as_ref(), &mut added_sites, &mut added_deep);
+            }
+        }
+        for (name, digest, bytes) in changed.iter().chain(removed.iter()) {
+            control.check().ok()?;
+            let old = load_asset(
+                name,
+                &Asset {
+                    name: (*name).to_owned(),
+                    digest: *digest,
+                    bytes: (*bytes).to_vec(),
+                },
+                b,
+                control,
+                &mut Counters::default(),
+                false,
+            )
+            .ok()?;
+            let new = parsed.get(*name);
+            let mut changes = match new {
+                Some(new) => {
+                    semantic_changes(old.0.as_ref(), new.as_ref(), &added_set, &removed_set)
+                }
+                None => {
+                    // A removed layer's inert-shared prim specs drop sites only; their
+                    // other specs change what their prims compose. The layer's own
+                    // pseudo-root metadata composes nothing for any prim.
+                    let root = sdf::Path::abs_root();
+                    let mut relevant = BTreeSet::new();
+                    for path in old.0.spec_paths() {
+                        if path == root
+                            || (old.0.spec_type(&path) == Some(sdf::SpecType::Prim)
+                                && is_inert_shared(old.0.as_ref(), &path))
+                        {
+                            continue;
+                        }
+                        relevant.insert(path.to_string());
+                    }
+                    relevant
+                }
+            };
+            // A property or relationship-target spec authors on its prim.
+            let prim_paths: Vec<String> = changes
+                .iter()
+                .map(|path| prim_of_spec(path).to_owned())
+                .collect();
+            changes.extend(prim_paths);
+            per_layer.insert((*name).to_owned(), changes);
+            if new.is_none() {
+                // A removed layer's inert-shared specs (child names and an `over`) drop a
+                // contributing site of the prim at their own path and change nothing else;
+                // only their non-inert specs reach the provenance check.
+                for path in old.0.spec_paths() {
+                    removed_sites.insert(path.to_string());
+                    if old.0.spec_type(&path) != Some(sdf::SpecType::Prim) {
+                        let text = path.to_string();
+                        removed_sites.insert(prim_of_spec(&text).to_owned());
+                    } else if !is_inert_shared(old.0.as_ref(), &path) {
+                        removed_deep.insert(path.to_string());
+                    }
+                }
+            }
+        }
+        let mut sites = added_sites;
+        sites.extend(removed_sites);
+        let mut deep = added_deep;
+        deep.extend(removed_deep);
+        for (name, changes) in &per_layer {
+            if !removed_set.contains(name.as_str()) {
+                deep.extend(changes.iter().cloned());
+            }
+        }
+        Some(Delta {
+            kept: Arc::clone(&kept.candidate),
+            sites,
+            deep,
+            per_layer,
+            walked: RefCell::new(BTreeMap::new()),
+        })
+    }
+}
+
+/// What a delta open reuses: the kept composition, the prim paths an added or removed layer
+/// authors on, the paths whose change pulls their subtree in, and the changed paths of every
+/// changed or removed layer for the provenance check.
+struct Delta {
+    kept: Arc<Candidate>,
+    /// A prim at such a path gains or loses a contributing site of an added or removed layer.
+    sites: BTreeSet<String>,
+    /// A change on such a path or an ancestor recomputes the prim and its subtree: the
+    /// semantic changes of changed layers, and an added or removed prim spec that carries
+    /// more than child names and an `over` specifier.
+    deep: BTreeSet<String>,
+    /// Per changed or removed layer: the paths its change touches, checked against the paths
+    /// of the provenance sites that name the layer.
+    per_layer: BTreeMap<String, BTreeSet<String>>,
+    /// Whether a walked node pulls a recompute through its own provenance (the `deep` and
+    /// provenance judgements are the same for every prim that walks the node, and sibling
+    /// walks share the whole ancestor chain), so each node is judged once per delta.
+    walked: RefCell<BTreeMap<String, bool>>,
+}
+
+impl Delta {
+    /// Whether the stored prim at `path` can differ: it or an ancestor gains or loses a site
+    /// of an added or removed layer, a change touches its path or an ancestor, or one of its
+    /// or an ancestor's sources lies on or under a change of its own layer.
+    fn affected(&self, path: &str) -> bool {
+        // A site marks only the prim at its own path: an ancestor gaining or losing a site
+        // changes nothing for the prim under it.
+        if self.sites.contains(path) {
+            return true;
+        }
+        let mut cur = path;
+        loop {
+            if self.walked_affected(cur) {
+                return true;
+            }
+            let parent = parent_of(cur);
+            if parent == cur {
+                break;
+            }
+            cur = parent;
+        }
+        false
+    }
+
+    /// Whether a change on `node` or a change of the provenance of the kept prim at `node`
+    /// recomputes a prim at or under it. The same for every prim that walks the node.
+    fn walked_affected(&self, node: &str) -> bool {
+        if let Some(hit) = self.walked.borrow().get(node) {
+            return *hit;
+        }
+        let verdict = self.deep.contains(node) || self.provenance(node);
+        self.walked.borrow_mut().insert(node.to_owned(), verdict);
+        verdict
+    }
+
+    /// Whether one of the kept prim's sources at `node` lies on or under a change of its own
+    /// layer. The kept prims are sorted by path, so the prim is found by binary search.
+    fn provenance(&self, node: &str) -> bool {
+        let Ok(position) = self
+            .kept
+            .prims
+            .binary_search_by(|prim| prim.path.as_str().cmp(node))
+        else {
+            return false;
+        };
+        let Some(prim) = self.kept.prims.get(position) else {
+            return false;
+        };
+        for source in &prim.sources {
+            if let Some(changes) = self.per_layer.get(source.layer.as_str()) {
+                let mut site: &str = &source.path;
+                loop {
+                    if changes.contains(site) {
+                        return true;
+                    }
+                    let parent = parent_of(site);
+                    if parent == site {
+                        break;
+                    }
+                    site = parent;
+                }
+            }
+        }
+        false
+    }
+}
+
+/// The parent of a prim path; the pseudo-root maps to itself, so a walk stops there.
+fn parent_of(path: &str) -> &str {
+    match path.rsplit_once('/') {
+        Some((parent, _)) if !parent.is_empty() => parent,
+        _ => "/",
+    }
+}
+
+/// The prim a spec path authors on: a property or relationship-target spec authors on its
+/// prim, a prim path authors on itself.
+fn prim_of_spec(path: &str) -> &str {
+    let stripped = match path.rsplit_once('[') {
+        Some((prim, _)) => prim,
+        None => path,
+    };
+    match stripped.rsplit_once('.') {
+        Some((prim, _)) => prim,
+        None => stripped,
+    }
+}
+
+/// Marks one authored spec of an added or removed layer: the prim at the path, and for a
+/// property or target spec the prim it authors on, gains or loses a contributing site; a
+/// prim spec that carries more than child names and an `over` specifier pulls its whole
+/// subtree in.
+fn mark_spec(
+    path: &sdf::Path,
+    data: &dyn AbstractData,
+    sites: &mut BTreeSet<String>,
+    deep: &mut BTreeSet<String>,
+) {
+    sites.insert(path.to_string());
+    if data.spec_type(path) != Some(sdf::SpecType::Prim) {
+        let text = path.to_string();
+        sites.insert(prim_of_spec(&text).to_owned());
+        return;
+    }
+    if !is_inert_shared(data, path) {
+        deep.insert(path.to_string());
+    }
+}
+
+/// Whether a prim spec authors nothing but its child names and an `over` specifier — the
+/// shape of a shared ancestor chain, where an added or removed layer changes nothing beside
+/// the site list of the prim itself.
+fn is_inert_shared(data: &dyn AbstractData, path: &sdf::Path) -> bool {
+    for field in data.list_fields(path).unwrap_or_default() {
+        match field.as_str() {
+            "primChildren" => {
+                if !matches!(
+                    data.try_field(path, "primChildren")
+                        .ok()
+                        .flatten()
+                        .as_deref(),
+                    Some(sdf::Value::TokenVec(_))
+                ) {
+                    return false;
+                }
+            }
+            "specifier" => {
+                if !matches!(
+                    data.try_field(path, "specifier").ok().flatten().as_deref(),
+                    Some(sdf::Value::Specifier(sdf::Specifier::Over))
+                ) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// The paths a changed layer's semantic changes touch: a spec whose type or any field except
+/// `primChildren` differs. A `subLayers` list that only gains added layers or loses removed
+/// ones, with the common layers in their order, moves strength through those layers' own
+/// specs alone, which the delta tracks by their specs — such a change does not make the
+/// pseudo-root a blanket change.
+fn semantic_changes(
+    old: &dyn AbstractData,
+    new: &dyn AbstractData,
+    added: &BTreeSet<&str>,
+    removed: &BTreeSet<&str>,
+) -> BTreeSet<String> {
+    let old_paths: BTreeSet<sdf::Path> = old.spec_paths().into_iter().collect();
+    let new_paths: BTreeSet<sdf::Path> = new.spec_paths().into_iter().collect();
+    let mut changed = BTreeSet::new();
+    for path in old_paths.union(&new_paths) {
+        if old.spec_type(path) != new.spec_type(path)
+            || fields_differ(old, path, new, added, removed)
+        {
+            changed.insert(path.to_string());
+        }
+    }
+    changed
+}
+
+/// Whether any field of the spec at `path` but `primChildren` differs between the old and
+/// the new bytes of one layer.
+fn fields_differ(
+    old: &dyn AbstractData,
+    path: &sdf::Path,
+    new: &dyn AbstractData,
+    added: &BTreeSet<&str>,
+    removed: &BTreeSet<&str>,
+) -> bool {
+    let old_fields = old.list_fields(path).unwrap_or_default();
+    let new_fields = new.list_fields(path).unwrap_or_default();
+    let mut fields: BTreeSet<&str> = old_fields.iter().map(String::as_str).collect();
+    fields.extend(new_fields.iter().map(String::as_str));
+    let root = sdf::Path::abs_root();
+    let sublayer_pair = *path == root;
+    for field in fields {
+        // Child names are not part of what the prim itself composes.
+        if field == "primChildren" {
+            continue;
+        }
+        let left = old.try_field(path, field).ok().flatten();
+        let right = new.try_field(path, field).ok().flatten();
+        let same = match (&left, &right) {
+            (Some(left), Some(right)) => left == right,
+            _ => false,
+        };
+        if same {
+            continue;
+        }
+        // The pseudo-root's sublayer list and the identity offsets the parser
+        // materializes beside it change together with the layer set; one check covers
+        // both fields.
+        let tracked = sublayer_pair
+            && matches!(field, "subLayers" | "subLayerOffsets")
+            && sublayer_change_is_tracked(
+                old.try_field(path, "subLayers").ok().flatten().as_deref(),
+                new.try_field(path, "subLayers").ok().flatten().as_deref(),
+                old.try_field(path, "subLayerOffsets")
+                    .ok()
+                    .flatten()
+                    .as_deref(),
+                new.try_field(path, "subLayerOffsets")
+                    .ok()
+                    .flatten()
+                    .as_deref(),
+                added,
+                removed,
+            );
+        if tracked {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
+/// Whether a `subLayers` difference — with the identity offsets the parser materializes
+/// beside it — only adds `added` layers and drops `removed` ones, with the common layers
+/// in their order. Strength between the common layers is untouched then, and what the
+/// added or removed layers contribute is found by their own specs.
+fn sublayer_change_is_tracked(
+    old: Option<&sdf::Value>,
+    new: Option<&sdf::Value>,
+    old_offsets: Option<&sdf::Value>,
+    new_offsets: Option<&sdf::Value>,
+    added: &BTreeSet<&str>,
+    removed: &BTreeSet<&str>,
+) -> bool {
+    let (Some(sdf::Value::StringVec(old)), Some(sdf::Value::StringVec(new))) = (old, new) else {
+        return false;
+    };
+    let old_names: Vec<&str> = old.iter().map(String::as_str).collect();
+    let new_names: Vec<&str> = new.iter().map(String::as_str).collect();
+    let identity_offsets = |offsets: Option<&sdf::Value>, names: usize| -> bool {
+        match offsets {
+            None => true,
+            Some(sdf::Value::LayerOffsetVec(list)) => {
+                list.len() == names
+                    && list
+                        .iter()
+                        .all(|offset| *offset == sdf::LayerOffset::IDENTITY)
+            }
+            Some(_) => false,
+        }
+    };
+    if !identity_offsets(old_offsets, old_names.len())
+        || !identity_offsets(new_offsets, new_names.len())
+    {
+        return false;
+    }
+    if old_names
+        .iter()
+        .any(|name| !new_names.contains(name) && !removed.contains(name))
+    {
+        return false;
+    }
+    if new_names
+        .iter()
+        .any(|name| !old_names.contains(name) && !added.contains(name))
+    {
+        return false;
+    }
+    let common_old: Vec<&str> = old_names
+        .iter()
+        .copied()
+        .filter(|name| new_names.contains(name))
+        .collect();
+    let common_new: Vec<&str> = new_names
+        .iter()
+        .copied()
+        .filter(|name| old_names.contains(name))
+        .collect();
+    common_old == common_new
+}
+
+/// The same ceilings, field by field: the budgets refuse, and the delta reuses nothing under
+/// different ones.
+fn budgets_equal(left: &Budgets, right: &Budgets) -> bool {
+    left.layer_bytes == right.layer_bytes
+        && left.total_bytes == right.total_bytes
+        && left.layers == right.layers
+        && left.depth == right.depth
+        && left.prims == right.prims
+        && left.values == right.values
+        && left.array_items == right.array_items
+        && left.text_bytes == right.text_bytes
+        && left.decoded_bytes == right.decoded_bytes
+        && left.snapshot_bytes == right.snapshot_bytes
+        && left.page_items == right.page_items
+}
+
+/// The charges composing the prim would have made, over the cloned prim: the sources, the
+/// relationships and their targets, the attributes and their values, the display name, the
+/// kind and the path.
+fn charge_cloned(
+    prim: &Prim,
+    output_bytes: &mut usize,
+    output_values: &mut usize,
+    b: Budgets,
+) -> Result<(), Diagnostic> {
+    for source in &prim.sources {
+        charge(
+            output_bytes,
+            source
+                .layer
+                .len()
+                .saturating_add(source.path.len())
+                .saturating_add(128),
+            b.snapshot_bytes,
+        )?;
+    }
+    for relationship in &prim.relationships {
+        charge(output_values, 1, b.values)?;
+        charge(
+            output_bytes,
+            relationship.name.len().saturating_add(128),
+            b.snapshot_bytes,
+        )?;
+        for target in &relationship.targets {
+            charge(
+                output_bytes,
+                target.len().saturating_add(32),
+                b.snapshot_bytes,
+            )?;
+        }
+    }
+    for property in &prim.properties {
+        charge(output_values, 1, b.values)?;
+        if let Some(value) = &property.value {
+            value_size(value, output_bytes, b.snapshot_bytes)?;
+        }
+        charge(
+            output_bytes,
+            property
+                .name
+                .len()
+                .saturating_add(property.type_name.len())
+                .saturating_add(property.interpolation.as_ref().map_or(0, String::len))
+                .saturating_add(128),
+            b.snapshot_bytes,
+        )?;
+    }
+    if let Some(name) = &prim.display_name {
+        charge(
+            output_bytes,
+            name.len().saturating_add(32),
+            b.snapshot_bytes,
+        )?;
+    }
+    if let Some(kind) = &prim.kind {
+        charge(
+            output_bytes,
+            kind.len().saturating_add(32),
+            b.snapshot_bytes,
+        )?;
+    }
+    charge(
+        output_bytes,
+        prim.path.len().saturating_add(256),
+        b.snapshot_bytes,
+    )
 }
 
 /// What a composition depends on besides the bytes (whose digests this commits to): the layers
@@ -407,12 +1005,32 @@ fn open_on_stack(
             "composition dependency is unavailable",
         ));
     }
+    // The delta is computed after the stage composes: a refusal above is a full open that
+    // never reached the prim loop.
+    let delta = memo.delta(&request, &assets, &parsed, &graph, b, control);
     paths.sort();
     let mut prims = Vec::new();
     let mut output_bytes = metadata_bytes;
     let mut output_values = 0usize;
+    let mut stored_pos = 0usize;
+    let mut reused = 0usize;
     for path in paths {
         control.check()?;
+        if let Some(delta) = &delta
+            && let Some(prim) = clone_unaffected(
+                delta,
+                &mut stored_pos,
+                &path,
+                &request,
+                &assets,
+                &mut output_bytes,
+                &mut output_values,
+            )
+        {
+            reused += 1;
+            prims.push(prim);
+            continue;
+        }
         let prim = stage.prim(path.as_str()).map_err(|_| corrupt())?;
         let mut sources = Vec::new();
         for site in prim.prim_stack().map_err(|_| corrupt())? {
@@ -678,8 +1296,50 @@ fn open_on_stack(
             .map(|n| (n.clone(), request.owned_layers.contains(n)))
             .collect(),
     };
-    memo.remember(key, &candidate);
+    memo.reused_prims.fetch_add(reused, Ordering::Relaxed);
+    memo.remember(key, &candidate, &request.root, request.assets);
     Ok(candidate)
+}
+
+/// The stored prim at `path` when the delta proves it unaffected: the merge walk advances
+/// over stored prims the stage no longer lists, the clone substitutes the digests of
+/// changed-layer sites, and the same charges run that composing the prim would have made.
+fn clone_unaffected(
+    delta: &Delta,
+    stored_pos: &mut usize,
+    path: &str,
+    request: &OpenRequest,
+    assets: &BTreeMap<String, &Asset>,
+    output_bytes: &mut usize,
+    output_values: &mut usize,
+) -> Option<Prim> {
+    while let Some(stored) = delta.kept.prims.get(*stored_pos) {
+        if stored.path.as_str() < path {
+            *stored_pos += 1;
+        } else {
+            break;
+        }
+    }
+    let stored = delta.kept.prims.get(*stored_pos)?;
+    if stored.path.as_str() != path
+        || delta.affected(path)
+        || !stored
+            .sources
+            .iter()
+            .all(|source| assets.contains_key(&source.layer))
+    {
+        return None;
+    }
+    let mut prim = stored.clone();
+    *stored_pos += 1;
+    for source in &mut prim.sources {
+        if let Some(asset) = assets.get(&source.layer) {
+            source.digest = asset.digest;
+            source.owned = request.owned_layers.contains(&source.layer);
+        }
+    }
+    charge_cloned(&prim, output_bytes, output_values, request.budgets).ok()?;
+    Some(prim)
 }
 
 fn is_external(name: &str) -> bool {
@@ -1347,6 +2007,7 @@ mod memo_tests {
     const B: &str = "#usda 1.0\n(metersPerUnit=0.001\nupAxis=\"Z\")\ndef Xform \"B\" {}\n";
     const ROOT: &str =
         "#usda 1.0\n(\n    metersPerUnit=0.001\n    upAxis=\"Z\"\n    subLayers=[@a.usda@]\n)\n";
+    const ROOT_AB: &str = "#usda 1.0\n(\n    metersPerUnit=0.001\n    upAxis=\"Z\"\n    subLayers=[@a.usda@, @b.usda@]\n)\n";
 
     fn control() -> Control {
         Control {
@@ -1403,6 +2064,27 @@ mod memo_tests {
         assert_eq!(again.identity, first.identity);
     }
 
+    /// The delta regression: an open past the head composes the new layer and serves the prims
+    /// of the unchanged one from the kept composition. The counter stays zero until the delta
+    /// path lands, so this runs red first (issue 851, slice S1).
+    #[test]
+    fn a_delta_open_counts_the_prims_it_reuses() {
+        let memo = Memo::new();
+        let head = stage(vec![asset("root.usda", ROOT), asset("a.usda", A)], "a");
+        open_into(head, &control(), &memo).unwrap();
+        let candidate = stage(
+            vec![
+                asset("root.usda", ROOT_AB),
+                asset("a.usda", A),
+                asset("b.usda", B),
+            ],
+            "b",
+        );
+        let opened = open_into(candidate, &control(), &memo).unwrap();
+        assert_eq!(opened.prims.len(), 2);
+        assert!(memo.reused_prims.load(Ordering::Relaxed) > 0);
+    }
+
     #[test]
     fn the_same_layers_in_another_order_are_the_same_stage() {
         // The candidate of an edit appends its new element file after the geometry asset; the
@@ -1455,5 +2137,408 @@ mod memo_tests {
         tighter.manifest = tighter.manifest_digest().unwrap();
         open_into(tighter, &control(), &memo).unwrap();
         assert_eq!(built(&memo), 3);
+    }
+
+    const IDS: [&str; 4] = [
+        "0199e7a0-0000-7000-8000-000000000001",
+        "0199e7a0-0000-7000-8000-000000000002",
+        "0199e7a0-0000-7000-8000-000000000003",
+        "0199e7a0-0000-7000-8000-000000000004",
+    ];
+    const STACK: &str = "derived.usda";
+    const GEOMETRY: &str = "derived/geometry.usda";
+
+    /// The identity as a prim name spells it: the 32 digits without hyphens.
+    fn part(id: &str) -> String {
+        format!("PRT_{}", id.replace('-', ""))
+    }
+
+    fn member(id: &str) -> String {
+        crate::authored::element_layer(id).unwrap()
+    }
+
+    fn header(sublayers: &[String]) -> String {
+        let list = sublayers
+            .iter()
+            .map(|name| format!("@{name}@"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("#usda 1.0\n(metersPerUnit=0.001\nupAxis=\"Z\"\nsubLayers=[{list}])\n")
+    }
+
+    /// One element layer: the ancestor chain as `over`s, the element with its mesh, and the
+    /// mesh references the element's geometry definition (the copies share the distinct
+    /// bodies, as the store's arrays do).
+    fn element(index: usize) -> String {
+        format!(
+            concat!(
+                "#usda 1.0\n(metersPerUnit=0.001\nupAxis=\"Z\")\n",
+                "over \"World\"\n{{\n    over \"Steel\"\n    {{\n        over \"Parts\"\n        {{\n",
+                "            over \"{part}\"\n            {{\n",
+                "                def Mesh \"Geometry\" (\n                    instanceable = true\n",
+                "                    references = @geometry.usda@</World/Definitions/Geometry/GEO_{definition}>\n",
+                "                )\n                {{\n                    custom token purpose = \"render\"\n",
+                "                    custom double bim:volumeMm3 = {volume}\n                }}\n",
+                "            }}\n        }}\n    }}\n}}\n"
+            ),
+            part = part(IDS[index]),
+            definition = index % 3,
+            volume = 7.0 + index as f64,
+        )
+    }
+
+    /// The geometry asset layer: one mesh definition per element.
+    fn geometry() -> String {
+        let mut text = String::from(
+            "#usda 1.0\n(metersPerUnit=0.001\nupAxis=\"Z\")\nover \"World\"\n{\n    over \"Definitions\"\n    {\n        def Scope \"Geometry\"\n        {\n",
+        );
+        for index in 0..3 {
+            text.push_str(&format!(
+                concat!(
+                    "            def Mesh \"GEO_{index}\"\n            {{\n",
+                    "                int[] faceVertexCounts = [3]\n",
+                    "                int[] faceVertexIndices = [0, 1, 2]\n",
+                    "                point3f[] points = [(0, 0, 0), ({x}, 0, 0), (0, 1, 0)]\n",
+                    "            }}\n"
+                ),
+                index = index,
+                x = index + 1,
+            ));
+        }
+        text.push_str("        }\n    }\n}\n");
+        text
+    }
+
+    /// The authored layer: the element roots with their identities.
+    fn authored() -> String {
+        let mut text = String::from(
+            "#usda 1.0\n(metersPerUnit=0.001\nupAxis=\"Z\")\ndef Xform \"World\"\n{\n    def Scope \"Steel\"\n    {\n        def Scope \"Parts\"\n        {\n",
+        );
+        for id in IDS {
+            text.push_str(&format!(
+                concat!(
+                    "            def Xform \"{part}\"\n            {{\n",
+                    "                token bim:elementKind = \"beam\"\n",
+                    "                string bim:id = \"{id}\"\n            }}\n"
+                ),
+                part = part(id),
+                id = id,
+            ));
+        }
+        text.push_str("        }\n    }\n}\n");
+        text
+    }
+
+    /// A project of three members over a per-element derived stack: the shape a write
+    /// composes, with the fold taken.
+    struct Rig {
+        elements: Vec<String>,
+        geometry: String,
+        authored: String,
+        sublayers: Vec<String>,
+    }
+
+    impl Rig {
+        fn new() -> Self {
+            Self {
+                elements: (0..3).map(element).collect(),
+                geometry: geometry(),
+                authored: authored(),
+                sublayers: (0..3)
+                    .map(|index| member(IDS[index]))
+                    .chain([GEOMETRY.to_owned()])
+                    .collect(),
+            }
+        }
+
+        fn assets(&self) -> Vec<Asset> {
+            let roots = ["authored.usda".to_owned(), STACK.to_owned()];
+            let mut assets = vec![
+                asset("root.usda", &header(&roots)),
+                asset("authored.usda", &self.authored),
+                asset(STACK, &header(&self.sublayers)),
+            ];
+            for (index, text) in self.elements.iter().enumerate() {
+                assets.push(asset(&member(IDS[index]), text));
+            }
+            assets.push(asset(GEOMETRY, &self.geometry));
+            assets
+        }
+
+        fn request(&self) -> OpenRequest {
+            stage(self.assets(), "rig")
+        }
+
+        /// Rewrites one property of element 1's mesh, the single-element edit.
+        fn edit_element_1(&mut self) {
+            self.elements[1] = self.elements[1].replace("bim:volumeMm3 = 8", "bim:volumeMm3 = 9");
+        }
+    }
+
+    /// The delta answer of `request` over the warm memo equals the full compose of the same
+    /// request on a fresh one.
+    fn delta_equals_full(warm: &Memo, request: &OpenRequest) {
+        let full = open_into(request.clone(), &control(), &Memo::new()).unwrap();
+        let served = open_into(request.clone(), &control(), warm).unwrap();
+        assert_eq!(served.prims, full.prims);
+        assert_eq!(served.layers, full.layers);
+        assert_eq!(served.metadata, full.metadata);
+        assert_eq!(served.meters_per_unit, full.meters_per_unit);
+        assert_eq!(served.up_axis, full.up_axis);
+    }
+
+    /// R1: the head unchanged, a new element layer added. The shared ancestor prims gain the
+    /// new layer's site, the other elements' prims are cloned.
+    #[test]
+    fn r1_a_new_element_layer_reuses_the_other_elements() {
+        let mut rig = Rig::new();
+        let memo = Memo::new();
+        open_into(rig.request(), &control(), &memo).unwrap();
+        let name = member(IDS[3]);
+        rig.sublayers.insert(rig.sublayers.len() - 1, name);
+        rig.elements.push(element(3));
+        delta_equals_full(&memo, &rig.request());
+        assert_eq!(built(&memo), 2);
+        assert!(memo.reused_prims.load(Ordering::Relaxed) > 0);
+    }
+
+    /// R2: a single-element edit. The element's subtree recomposes, the other elements'
+    /// prims are cloned.
+    #[test]
+    fn r2_a_single_element_edit_reuses_the_others() {
+        let mut rig = Rig::new();
+        let memo = Memo::new();
+        open_into(rig.request(), &control(), &memo).unwrap();
+        rig.edit_element_1();
+        delta_equals_full(&memo, &rig.request());
+        assert!(memo.reused_prims.load(Ordering::Relaxed) > 0);
+    }
+
+    /// R3: an ancestor spec of one element changes — `active`, the specifier or a reference
+    /// arc. The subtree recomposes; the other elements are cloned.
+    #[test]
+    fn r3_an_ancestor_change_recomputes_the_subtree() {
+        let element_root = format!("over \"{}\"", part(IDS[1]));
+        let variants: [(&str, String); 3] = [
+            ("active", format!("{element_root} (active = false)")),
+            ("specifier", format!("def \"{}\"", part(IDS[1]))),
+            (
+                "references",
+                format!(
+                    "{element_root} (prepend references = @geometry.usda@</World/Definitions/Geometry/GEO_0>)"
+                ),
+            ),
+        ];
+        for (what, replacement) in &variants {
+            let mut rig = Rig::new();
+            let memo = Memo::new();
+            open_into(rig.request(), &control(), &memo).unwrap();
+            rig.elements[1] = rig.elements[1].replace(&element_root, replacement);
+            delta_equals_full(&memo, &rig.request());
+            assert!(
+                memo.reused_prims.load(Ordering::Relaxed) > 0,
+                "{what} recomposed nothing else"
+            );
+        }
+    }
+
+    /// R4: a changed asset in the geometry layer. The affected element's mesh recomposes
+    /// through its provenance; the other elements are cloned, with the new digest
+    /// substituted into their sources.
+    #[test]
+    fn r4_a_changed_asset_reuses_the_unaffected_elements() {
+        let mut rig = Rig::new();
+        let memo = Memo::new();
+        open_into(rig.request(), &control(), &memo).unwrap();
+        rig.geometry = rig.geometry.replace(
+            "point3f[] points = [(0, 0, 0), (2, 0, 0), (0, 1, 0)]",
+            "point3f[] points = [(0, 0, 0), (5, 0, 0), (0, 1, 0)]",
+        );
+        let request = rig.request();
+        let new_digest = request
+            .assets
+            .iter()
+            .find(|asset| asset.name == GEOMETRY)
+            .unwrap()
+            .digest;
+        delta_equals_full(&memo, &request);
+        assert!(memo.reused_prims.load(Ordering::Relaxed) > 0);
+        let served = open_into(request, &control(), &memo).unwrap();
+        let mesh = served
+            .prims
+            .iter()
+            .find(|prim| prim.path == format!("/World/Steel/Parts/{}/Geometry", part(IDS[0])))
+            .unwrap();
+        assert!(
+            mesh.sources
+                .iter()
+                .any(|source| source.layer == GEOMETRY && source.digest == new_digest)
+        );
+    }
+
+    /// R5: a mismatched root, budget or owned status composes again; the delta never runs.
+    #[test]
+    fn r5_a_mismatched_root_budget_or_ownership_composes_again() {
+        let memo = Memo::new();
+        let head = stage(vec![asset("root.usda", ROOT), asset("a.usda", A)], "a");
+        open_into(head, &control(), &memo).unwrap();
+        let before = memo.reused_prims.load(Ordering::Relaxed);
+        // The root is another layer of the same assets.
+        let mut rooted = stage(
+            vec![
+                asset("root.usda", ROOT),
+                asset("a.usda", A),
+                asset("b.usda", B),
+            ],
+            "b",
+        );
+        rooted.root = "a.usda".into();
+        rooted.manifest = rooted.manifest_digest().unwrap();
+        delta_equals_full(&memo, &rooted);
+        assert_eq!(memo.reused_prims.load(Ordering::Relaxed), before);
+        // The page budget differs.
+        let mut paged = stage(
+            vec![
+                asset("root.usda", ROOT),
+                asset("a.usda", A),
+                asset("b.usda", B),
+            ],
+            "c",
+        );
+        paged.budgets.page_items = 3;
+        paged.manifest = paged.manifest_digest().unwrap();
+        delta_equals_full(&memo, &paged);
+        assert_eq!(memo.reused_prims.load(Ordering::Relaxed), before);
+        // One shared layer loses its owned status.
+        let mut unowned = stage(
+            vec![
+                asset("root.usda", ROOT),
+                asset("a.usda", A),
+                asset("b.usda", B),
+            ],
+            "d",
+        );
+        unowned.owned_layers.remove("a.usda");
+        unowned.manifest = unowned.manifest_digest().unwrap();
+        delta_equals_full(&memo, &unowned);
+        assert_eq!(memo.reused_prims.load(Ordering::Relaxed), before);
+    }
+
+    /// R6: bytes that do not match their digest are refused before any reuse, delta included.
+    #[test]
+    fn r6_lying_bytes_are_refused_before_any_reuse() {
+        let memo = Memo::new();
+        let head = stage(vec![asset("root.usda", ROOT), asset("a.usda", A)], "a");
+        open_into(head, &control(), &memo).unwrap();
+        let before = memo.reused_prims.load(Ordering::Relaxed);
+        let mut lying = stage(
+            vec![
+                asset("root.usda", ROOT_AB),
+                asset("a.usda", A),
+                asset("b.usda", B),
+            ],
+            "b",
+        );
+        lying
+            .assets
+            .iter_mut()
+            .find(|asset| asset.name == "a.usda")
+            .unwrap()
+            .bytes = B.as_bytes().to_vec();
+        let refused = open_into(lying, &control(), &memo).err().unwrap();
+        assert_eq!(refused.code, ErrorCode::IntegrityError);
+        assert_eq!(memo.reused_prims.load(Ordering::Relaxed), before);
+    }
+
+    /// R7a: a deleted element layer. The shared ancestors and the authored layer recompose,
+    /// the remaining elements are cloned.
+    #[test]
+    fn r7a_a_deleted_element_layer_reuses_the_rest() {
+        let mut rig = Rig::new();
+        let memo = Memo::new();
+        open_into(rig.request(), &control(), &memo).unwrap();
+        let name = member(IDS[2]);
+        rig.sublayers.retain(|entry| entry != &name);
+        rig.elements.truncate(2);
+        let block = format!(
+            "            def Xform \"{part}\"\n            {{\n                token bim:elementKind = \"beam\"\n                string bim:id = \"{id}\"\n            }}\n",
+            part = part(IDS[2]),
+            id = IDS[2],
+        );
+        assert!(rig.authored.contains(&block));
+        rig.authored = rig.authored.replace(&block, "");
+        delta_equals_full(&memo, &rig.request());
+        assert!(memo.reused_prims.load(Ordering::Relaxed) > 0);
+    }
+
+    /// R7b: a changed displayed source composes again; the delta never runs on it. The
+    /// source is sublayered, so its prim composes and the change is observable.
+    #[test]
+    fn r7b_a_changed_displayed_layer_composes_again() {
+        const ROOT_SHOWN: &str = "#usda 1.0\n(\n    metersPerUnit=0.001\n    upAxis=\"Z\"\n    subLayers=[@a.usda@, @external/source.usda@]\n)\n";
+        let shown = |text: &str, tag: &str| {
+            let mut request = stage(
+                vec![
+                    asset("root.usda", ROOT_SHOWN),
+                    asset("a.usda", A),
+                    asset("external/source.usda", text),
+                ],
+                tag,
+            );
+            request.owned_layers.remove("external/source.usda");
+            request.manifest = request.manifest_digest().unwrap();
+            request
+        };
+        let memo = Memo::new();
+        let plain = "#usda 1.0\n(metersPerUnit=0.01\nupAxis=\"Y\")\ndef Xform \"Site\" {}\n";
+        open_into(shown(plain, "a"), &control(), &memo).unwrap();
+        let before = memo.reused_prims.load(Ordering::Relaxed);
+        let changed = "#usda 1.0\n(metersPerUnit=0.01\nupAxis=\"Y\")\ndef Xform \"Site\"\n{\n    string note = \"x\"\n}\n";
+        delta_equals_full(&memo, &shown(changed, "b"));
+        assert_eq!(memo.reused_prims.load(Ordering::Relaxed), before);
+    }
+
+    /// R7c: an unchanged displayed layer whose inert arc starts naming an added layer
+    /// composes again; the delta never runs over such a remapping. The layer is sublayered,
+    /// so its prim composes, and the arc is a sublayer of the displayed layer.
+    #[test]
+    fn r7c_a_displayed_arc_into_an_added_layer_composes_again() {
+        const ROOT_WATCHER: &str = "#usda 1.0\n(\n    metersPerUnit=0.001\n    upAxis=\"Z\"\n    subLayers=[@a.usda@, @external/watcher.usda@]\n)\n";
+        let watcher = "#usda 1.0\n(metersPerUnit=0.001\nupAxis=\"Z\"\nsubLayers=[@added.usda@])\ndef Xform \"Watcher\"\n{\n    def \"Mark\"\n    {\n    }\n}\n";
+        let pulled = "#usda 1.0\n(metersPerUnit=0.001\nupAxis=\"Z\")\nover \"Watcher\"\n{\n    token bim:tag = \"pulled\"\n}\n";
+        let shown = |added: bool, tag: &str| {
+            let mut assets = vec![
+                asset("root.usda", ROOT_WATCHER),
+                asset("a.usda", A),
+                asset("external/watcher.usda", watcher),
+            ];
+            if added {
+                assets.push(asset("external/added.usda", pulled));
+            }
+            let mut request = stage(assets, tag);
+            request.owned_layers.remove("external/watcher.usda");
+            request.manifest = request.manifest_digest().unwrap();
+            request
+        };
+        let memo = Memo::new();
+        open_into(shown(false, "a"), &control(), &memo).unwrap();
+        let before = memo.reused_prims.load(Ordering::Relaxed);
+        delta_equals_full(&memo, &shown(true, "b"));
+        assert_eq!(memo.reused_prims.load(Ordering::Relaxed), before);
+    }
+
+    /// R8: a cancelled control aborts a delta open; nothing is served from the kept side.
+    #[test]
+    fn r8_a_cancelled_control_aborts_a_delta_open() {
+        let mut rig = Rig::new();
+        let memo = Memo::new();
+        open_into(rig.request(), &control(), &memo).unwrap();
+        let before = memo.reused_prims.load(Ordering::Relaxed);
+        rig.edit_element_1();
+        let cancelled = control();
+        cancelled.cancellation.cancel();
+        let refused = open_into(rig.request(), &cancelled, &memo).err().unwrap();
+        assert_eq!(refused.code, ErrorCode::Cancelled);
+        assert_eq!(memo.reused_prims.load(Ordering::Relaxed), before);
     }
 }
