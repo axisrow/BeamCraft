@@ -43,17 +43,21 @@ cli() {
 headhash() { find "$1/blobs" -type f -printf '%P\n' 2>/dev/null | sort | sha256sum | cut -d' ' -f1; }
 
 # canon REPLY: the sha256 of the serialized reply after the run-local identities
-# (time-based uuid7 project/workspace/revision ids and their derivations) are
-# stripped. The base and S1 variants must agree on this hash for every reply.
+# are stripped at any depth: the time-based uuid7 project/workspace ids, the
+# manifest and base-revision digests derived from them, the per-layer digests
+# of a seed whose layer bytes embed the project identity (a "digest" key beside
+# a "role" key), the revision ids and the view tokens. The base and S1 variants
+# must agree on this hash for every reply; every content digest (mesh, material,
+# profile, structure) keeps its coverage.
 canon() {
-  jq -cS 'walk(if type == "object" and has("revision_id") then del(.revision_id) else . end)
-          | del(.revision.manifest_digest,
-                .revision.manifest.project_id,
-                .revision.manifest.workspace_id,
-                .base,
-                .project_id_record,
-                .pin_revision,
-                .token)' "$1" 2>/dev/null | sha256sum | cut -d" " -f1
+  jq -cS 'walk(
+    if type == "object" then
+      (if has("digest") and has("role") then del(.digest) else . end)
+      | with_entries(select(.key != "base" and .key != "project_id" and .key != "workspace_id"
+        and .key != "manifest_digest" and .key != "revision_id" and .key != "pin_revision"
+        and .key != "project_id_record" and .key != "token"))
+    else . end
+  )' "$1" 2>/dev/null | sha256sum | cut -d" " -f1
 }
 
 # timed LABEL SRC args...: warm-up plus three runs on fresh copies of SRC; each
