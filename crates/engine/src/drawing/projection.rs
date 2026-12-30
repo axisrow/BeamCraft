@@ -297,12 +297,28 @@ fn member_edges(
         return Err(UnresolvedReason::UnsupportedBody);
     }
     if BoxFeatures::world(snapshot, owner).is_none() {
-        let boundary = face_boundary_edges(owner, snapshot)?;
+        let named =
+            NamedFeatures::world(snapshot, owner).ok_or(UnresolvedReason::UnsupportedBody)?;
+        let boundary = face_boundary_edges(&named)?;
         if boundary.len() <= BOUNDARY_WIREFRAME_BUDGET {
             return Ok(MemberWireframe::Boundary(boundary));
         }
-        // A hole-riddled body's boundary outruns the bounded drawing surfaces; it keeps
-        // the named-edge wireframe below, exactly as before this change.
+        // A drilled plate can have hundreds of edges. Resolve the same local and
+        // world identities as lookup_feature without rebuilding both topologies
+        // for every edge of the named wireframe.
+        let local =
+            NamedFeatures::local(snapshot, owner).ok_or(UnresolvedReason::MissingFeature)?;
+        let mut edges = Vec::with_capacity(named.edges.len());
+        for edge in &named.edges {
+            if local.geometry(&edge.id).is_none() {
+                return Err(UnresolvedReason::MissingFeature);
+            }
+            let Some(FeatureGeometry::Edge { ends, .. }) = named.geometry(&edge.id) else {
+                return Err(UnresolvedReason::MissingFeature);
+            };
+            edges.push((edge.id.clone(), ends));
+        }
+        return Ok(MemberWireframe::Box(edges));
     }
     let Ok(features) = list_features(snapshot, &member) else {
         return Err(UnresolvedReason::UnsupportedBody);
@@ -326,13 +342,7 @@ fn member_edges(
 /// The evaluated boundary wireframe of a reshaped member: every named face's boundary
 /// edges, deduplicated by geometry, each addressed by its owning face's `FeatureId`. A
 /// body without named faces stays explicitly unresolved.
-fn face_boundary_edges(
-    owner: &crate::query::snapshot::ElementEntry,
-    snapshot: &ViewSnapshot,
-) -> Result<MemberEdges, UnresolvedReason> {
-    let Some(named) = NamedFeatures::world(snapshot, owner) else {
-        return Err(UnresolvedReason::UnsupportedBody);
-    };
+fn face_boundary_edges(named: &NamedFeatures) -> Result<MemberEdges, UnresolvedReason> {
     // Boundary edges are shared by two faces, so the same segment arrives twice; the
     // orientation-independent bit key deduplicates without fabricating addresses.
     let mut seen = std::collections::BTreeSet::new();
@@ -1339,7 +1349,32 @@ mod tests {
                 panic!("the plate subject resolves");
             };
             assert_eq!(bodies.len(), 2);
-            bodies.into_iter().nth(1).expect("the plate body")
+            let plate = bodies.into_iter().nth(1).expect("the plate body");
+            if plate
+                .edges
+                .iter()
+                .any(|e| e.feature.kind() == FeatureKind::Edge)
+            {
+                // Independently resolve every named edge using the public single-feature
+                // API. The batched projection must retain order and coincident strokes.
+                let expected: Vec<_> = list_features(&snapshot, &plate_element)
+                    .unwrap()
+                    .into_iter()
+                    .filter(|id| id.kind() == FeatureKind::Edge)
+                    .map(|feature| {
+                        let found = lookup_feature(&snapshot, &feature.to_string()).unwrap();
+                        let FeatureGeometry::Edge { ends, .. } = found.world else {
+                            panic!("edge geometry expected");
+                        };
+                        ProjectedEdge {
+                            feature,
+                            paper_mm: ends.map(|p| paper(&view, p).unwrap()),
+                        }
+                    })
+                    .collect();
+                assert_eq!(plate.edges, expected);
+            }
+            plate
         };
 
         // One hole: measured 56 boundary edges, inside the 64-edge boundary budget, so the
