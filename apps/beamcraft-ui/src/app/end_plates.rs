@@ -731,6 +731,22 @@ impl App {
     }
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+struct GaugeClickProbe {
+    rect: egui::Rect,
+    clip: egui::Rect,
+    clicked: bool,
+    field: egui::Id,
+}
+
+#[cfg(test)]
+thread_local! {
+    static SOLVED_GAUGE_PROBE: std::cell::Cell<Option<GaugeClickProbe>> = const {
+        std::cell::Cell::new(None)
+    };
+}
+
 /// The two typed values, the Preview action and what the engine answered for them.
 fn edit_form(
     ui: &mut egui::Ui,
@@ -805,17 +821,27 @@ fn edit_form(
         ui.horizontal_wrapped(|ui| {
             for (label, field) in [
                 (
-                    format!("Edit intervals · {} mm", format_distances(&preview.spacings_mm)),
+                    format!(
+                        "Edit intervals · {} mm",
+                        format_distances(&preview.spacings_mm)
+                    ),
                     &intervals,
                 ),
                 (format!("Edit gauge · {} mm", form.gauge), &gauge),
             ] {
-                if ui
-                    .add_enabled(current && !busy, egui::Button::new(label))
-                    .clicked()
-                {
+                let button = ui.add_enabled(current && !busy, egui::Button::new(label));
+                if button.clicked() {
                     field.request_focus();
                     field.scroll_to_me(Some(egui::Align::Center));
+                }
+                #[cfg(test)]
+                if std::ptr::eq(field, &gauge) {
+                    SOLVED_GAUGE_PROBE.set(Some(GaugeClickProbe {
+                        rect: button.rect,
+                        clip: ui.clip_rect(),
+                        clicked: button.clicked(),
+                        field: field.id,
+                    }));
                 }
             }
         });
@@ -912,9 +938,11 @@ fn schematic_point(
 fn matches_filter(row: &EndPlateView, needle: &str) -> bool {
     needle.is_empty()
         || row.name.to_lowercase().contains(needle)
-        || [row.owner, row.column, row.beam, row.plate, row.weld, row.group]
-            .iter()
-            .any(|id| id.to_string().to_lowercase().contains(needle))
+        || [
+            row.owner, row.column, row.beam, row.plate, row.weld, row.group,
+        ]
+        .iter()
+        .any(|id| id.to_string().to_lowercase().contains(needle))
 }
 
 fn properties(ui: &mut egui::Ui, row: &EndPlateView) {
@@ -1826,7 +1854,24 @@ mod tests {
             .into_iter()
             .find(|(label, _)| label == "Edit gauge · 130 mm")
             .unwrap();
+        SOLVED_GAUGE_PROBE.set(None);
         app_frame(&mut app, &ctx, click(button));
+        let probe = SOLVED_GAUGE_PROBE
+            .get()
+            .expect("gauge shortcut was not drawn");
+        assert!(
+            probe.rect.contains(button) && probe.clip.contains(button),
+            "pointer {button:?} was not on the visible gauge shortcut: {probe:?}"
+        );
+        assert!(
+            probe.clicked,
+            "gauge shortcut did not receive click: {probe:?}"
+        );
+        assert_eq!(
+            ctx.memory(|memory| memory.focused()),
+            Some(probe.field),
+            "gauge shortcut clicked but its field did not take focus: {probe:?}"
+        );
         labels(&mut app, &ctx, vec![egui::Event::Text("5".into())]);
         let form = form_of(&app);
         assert_ne!(form.gauge, "130");
