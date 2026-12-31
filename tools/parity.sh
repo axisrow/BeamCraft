@@ -8,18 +8,24 @@
 #
 # Usage:
 #   bash tools/parity.sh record MANIFEST --ui BIN --cli BIN --out DIR [--runs N] [--window]
-#   bash tools/parity.sh compare MANIFEST --clip FILE --out DIR [--native DIR]
+#   bash tools/parity.sh compare MANIFEST --clip FILE --out DIR [--native DIR [--ui BIN --cli BIN]]
 #
 # `record` builds each checkpoint's fixture from the manifest with the real `beamcraft`
 # binary and renders the checkpoint through the real `beamcraft-ui` binary, offscreen,
 # with the pose the manifest names: the viewport aligned to the reference picture. Every
 # run starts from an empty directory. `--window-shot` adds the window's own picture
-# (it opens a window on the desktop). The result is a ledger of frames, replies, file
-# digests and machine seconds.
+# (it opens a window on the desktop). The result is a ledger: the digest of the manifest
+# and of both binaries, and per run and checkpoint the frame's path, digest and reply.
 #
 # `compare` holds the clip against the manifest's SHA-256, cuts every checkpoint's
 # viewport out of its exact frame, measures the keyed silhouette in the reference and in
-# each native run, writes side-by-side and overlay pictures, and prints a report.
+# each native run, writes side-by-side and overlay pictures, and prints a report. A
+# ledger is a file anyone can edit, so `compare` trusts none of it: the run numbers must
+# be 1 to N, every run the same checkpoints, every frame at the one path its run and
+# checkpoint give it, every file equal to the digest the ledger wrote down, and the
+# manifest equal to the one that was recorded. With `--ui` and `--cli` the binaries are
+# matched to the ledger's digests too. A ledger that fails any of this is a HOLD for
+# every checkpoint, whatever its frames would have scored.
 #
 # The reference is never committed and never published: the clip and the pictures cut
 # from it stay local files. The harness downloads nothing. The attachment host answers
@@ -87,7 +93,7 @@ need() {
 
 usage() {
 	echo 'usage: bash tools/parity.sh record MANIFEST --ui BIN --cli BIN --out DIR [--runs N] [--window]' >&2
-	echo '       bash tools/parity.sh compare MANIFEST --clip FILE --out DIR [--native DIR]' >&2
+	echo '       bash tools/parity.sh compare MANIFEST --clip FILE --out DIR [--native DIR [--ui BIN --cli BIN]]' >&2
 	exit "$EXIT_HOLD"
 }
 
@@ -106,6 +112,10 @@ size_of() {
 now_s() {
 	perl -MTime::HiRes=time -e 'printf "%.3f", time'
 }
+
+# Every jq program below keeps parentheses around each operation inside an object value
+# and starts no object value with a control keyword: jq 1.7 refuses the bare forms
+# (`{dcx: $a - $b}`) that jq 1.8 accepts.
 
 # measure <picture> <key> [<roi>]: the bounding box of the pixels that pass every range
 # KEY names, inside ROI (both JSON; see the manifest). Lines up to five pixels wide
@@ -242,17 +252,21 @@ record() {
 			id=$(jq -r '.id' <<< "$cp")
 			recipe=$(jq -c '.native.recipe // empty' <<< "$cp")
 			if [ -n "$recipe" ]; then
+				case $id in
+				'' | .* | */* | *..*) die "checkpoint id is not a file name: $id" ;;
+				esac
 				record_checkpoint
 			fi
 			ci=$((ci + 1))
 		done
 		run=$((run + 1))
 	done
-	jq -n --arg manifest "$title" --arg ui "$ui" --arg cli "$cli" \
-		--arg ui_sha "$(sha256 "$ui")" --arg cli_sha "$(sha256 "$cli")" --argjson count "$runs" \
-		--slurpfile rows "$rows" '{schema: 1, manifest: $manifest, clock: "machine",
+	jq -n --arg manifest "$title" --arg manifest_sha "$(sha256 "$manifest")" --arg ui "$ui" \
+		--arg cli "$cli" --arg ui_sha "$(sha256 "$ui")" --arg cli_sha "$(sha256 "$cli")" \
+		--argjson count "$runs" --slurpfile rows "$rows" '{schema: 1, manifest: $manifest,
+			manifest_sha256: $manifest_sha, clock: "machine",
 			binaries: {ui: {path: $ui, sha256: $ui_sha}, cli: {path: $cli, sha256: $cli_sha}},
-			runs: [range(1; $count + 1) as $r |
+			runs: [range(1; ($count + 1)) as $r |
 				{run: $r, checkpoints: [$rows[] | select(.run == $r) | del(.run)]}]}' >"$out/ledger.json"
 	rm "$rows"
 	echo "parity: recorded $(jq '[.runs[].checkpoints[]] | length' "$out/ledger.json") frames in $runs runs from manifest $title"
@@ -325,11 +339,13 @@ compare() {
 	count=$(jq '.checkpoints | length' "$manifest")
 	[ "$count" -ge 1 ] || die "the manifest declares no checkpoint"
 	ledger=
+	ledger_note=
+	LEDGER_JSON=null
 	if [ -n "$native" ]; then
 		[ -f "$native/ledger.json" ] || die "no ledger.json under $native: record first"
-		[ "$(jq -r '.manifest' "$native/ledger.json")" = "$title" ] ||
-			die "the ledger under $native belongs to another manifest"
 		ledger=$native/ledger.json
+		check_ledger
+		[ -z "$ledger_note" ] || ledger=
 	fi
 
 	# The reference: present, the authorized original, and the file the manifest describes.
@@ -368,10 +384,14 @@ compare() {
 		ci=$((ci + 1))
 	done
 
-	# The runs: at least three, and the same picture in every one of them.
+	# The runs: a ledger that is bound to this manifest, its binaries and its frames,
+	# at least three of them, and the same picture in every one.
 	runs_status=absent
 	runs_note="no native recording supplied"
-	if [ -n "$ledger" ]; then
+	if [ -n "$ledger_note" ]; then
+		runs_status=hold
+		runs_note="the ledger is not bound: $ledger_note"
+	elif [ -n "$ledger" ]; then
 		check_runs
 	fi
 	case $runs_status in
@@ -395,11 +415,12 @@ compare() {
 	jq -n --arg manifest "$title" --arg sha "$want_sha" --arg note "$reference_note" \
 		--arg runs_status "$runs_status" --arg runs_note "$runs_note" \
 		--argjson runs_detail "${RUNS_DETAIL:-[]}" --slurpfile cps "$rows" --arg verdict "$verdict" \
-		--argjson segments "$(jq -c '.segments // []' "$manifest")" '
+		--argjson ledger "$LEDGER_JSON" --argjson segments "$(jq -c '.segments // []' "$manifest")" '
 		{schema: 1, manifest: $manifest, viewport_verdict: $verdict,
 		parity: "not issued by this tool. It still needs the task outcomes, the controls, the action counts, three native runs by a person under the same conditions, cancel, error and reopen, and the owner looking at the pictures.",
 		reference: {sha256: $sha, status: (if $note == "" then "verified" else "hold" end),
 			note: (if $note == "" then "the authorized original, digest and format as declared" else $note end)},
+		ledger: $ledger,
 		runs: {status: $runs_status, note: $runs_note, differences: $runs_detail},
 		segments: $segments, checkpoints: $cps}' >"$out/report.json"
 	rm "$rows"
@@ -408,6 +429,7 @@ compare() {
 		"", "# Viewport comparison: \(.manifest)", "",
 		"- Reference: **\(.reference.status)** — \(.reference.note)",
 		"- Runs: **\(.runs.status)** — \(.runs.note)",
+		"- Ledger: \(if .ledger == null then "none supplied" elif .ledger.status == "bound" then "**bound** to manifest \(.ledger.manifest_sha256[0:12]), window binary \(.ledger.binaries.ui[0:12]) (\(if .ledger.binaries.ui_verified then "re-verified" else "not re-verified" end)) and CLI \(.ledger.binaries.cli[0:12]) (\(if .ledger.binaries.cli_verified then "re-verified" else "not re-verified" end)); pass --ui and --cli to re-verify both" else "**rejected** — \(.ledger.note)" end)",
 		"- Clock: machine. The ledger seconds are one scripted render each; the clip shows a person. They are not compared.",
 		"- Parity: \(.parity)", "",
 		"| Checkpoint | Frame | Caption | Reference | Native run 1 | Δ aspect | Δ centre px, scale | Status |",
@@ -468,24 +490,24 @@ check_checkpoint() {
 	tolerance=$(jq -r '.tolerance // 0.05' <<< "$measure_json")
 	REST=$(jq -cn --argjson ref "$ref_json" '{reference: $ref}')
 
-	# The native side: a ledger, then a recipe that was recorded, then the frames themselves.
+	# The native side: a recipe that was recorded, then a ledger that is bound, then the
+	# frames themselves, at the one path each run must keep.
 	hold=$(jq -r '.native.hold // empty' <<< "$cp")
 	recipe=$(jq -c '.native.recipe // empty' <<< "$cp")
-	hold=$(jq -r '.native.hold // empty' <<< "$cp")
-	if [ -n "$hold" ]; then
-		REASON="native: $hold"
-		return
-	fi
-	if [ -z "$ledger" ]; then
-		REASON="no native recording supplied (--native DIR)"
-		return
-	fi
 	if [ -n "$hold" ]; then
 		REASON="native: $hold"
 		return
 	fi
 	if [ -z "$recipe" ]; then
 		REASON="the manifest declares no native recipe"
+		return
+	fi
+	if [ -z "$ledger" ]; then
+		if [ -n "$ledger_note" ]; then
+			REASON="ledger: $ledger_note"
+		else
+			REASON="no native recording supplied (--native DIR)"
+		fi
 		return
 	fi
 	native_json=$(jq -c '.native' <<< "$cp")
@@ -500,11 +522,7 @@ check_checkpoint() {
 	png=
 	r=0
 	while [ "$r" -lt "$runs" ]; do
-		rel=$(jq -r --arg id "$id" --argjson r "$r" '.runs[$r].checkpoints[] | select(.id == $id) | .png' "$ledger")
-		if [ -z "$rel" ]; then
-			REASON="run $((r + 1)) holds no frame of this checkpoint"
-			return
-		fi
+		rel=run-$((r + 1))/$id.png
 		file=$native/$rel
 		if [ ! -s "$file" ]; then
 			REASON="the frame of run $((r + 1)) is missing: $rel"
@@ -531,8 +549,10 @@ check_checkpoint() {
 	done
 	off=$(jq -n --argjson ref "$ref_json" --argjson rows "$native_rows" \
 		'[$rows[] | .aspect / $ref.aspect - 1 | if . < 0 then -. else . end] | max')
+	# Parentheses around every operation inside an object value: jq 1.7 refuses the bare
+	# form (`{dcx: $a - $b}`) while jq 1.8 accepts it.
 	align=$(jq -n --argjson ref "$ref_json" --argjson rows "$native_rows" \
-		'{dcx: $rows[0].cx - $ref.cx, dcy: $rows[0].cy - $ref.cy, scale: $rows[0].h / $ref.h}')
+		'{dcx: ($rows[0].cx - $ref.cx), dcy: ($rows[0].cy - $ref.cy), scale: ($rows[0].h / $ref.h)}')
 	aligned=true
 	align_limits=$(jq -c '.align // empty' <<< "$native_json")
 	if [ -n "$align_limits" ]; then
@@ -553,9 +573,122 @@ check_checkpoint() {
 	composite "$crop" "$png" "$id"
 }
 
-# check_runs: sets runs_status, runs_note and RUNS_DETAIL from the ledger. Reads `native`.
+# check_ledger: holds the ledger against the manifest, its own shape, its binaries and
+# the frames on disk. A ledger is a file anyone can edit, so nothing in it is trusted:
+# the run numbers are 1 to N, every run holds the same checkpoints, every frame sits at
+# the one path its run and checkpoint give it, and every file matches the digest the
+# ledger wrote down. Sets `ledger_note` to the first violation and leaves it empty when
+# the ledger is bound, with LEDGER_JSON describing what was verified. Reads `ledger`,
+# `manifest`, `title`, `native`, `ui` and `cli`.
+check_ledger() {
+	local problem entries rel recorded sha
+	ledger_note=
+	LEDGER_JSON=null
+	msha=none
+	ui_ok=false
+	cli_ok=false
+	msha=$(sha256 "$manifest") || { ledger_note="the manifest could not be digested"; ledger_json; return; }
+	problem=$(jq -r --arg title "$title" --arg msha "$msha" \
+		--argjson ids "$(jq -c '[.checkpoints[] | select(.native.recipe != null) | .id]' "$manifest")" '
+		. as $l
+		| [$l.runs[]? as $r | $r.checkpoints[]?] as $cps
+		| [$cps[] | .id] as $seen
+		| def bad_id: ((.id | type) != "string")
+			or ((.id | test("^[A-Za-z0-9][A-Za-z0-9._-]*$")) | not)
+			or (.id | contains(".."));
+		def bad_png($r): (.png // "") != ("run-\($r.run)/\(.id).png");
+		def bad_window($r): ((.window // null) != null)
+			and (.window != ("run-\($r.run)/\(.id).window.png"));
+		def twice: ((.checkpoints | map(.id) | length)) != ((.checkpoints | map(.id) | unique) | length);
+		def absent($i): [$seen[] | select(. == $i)] | length == 0;
+		if ($l.schema // 0) != 1 then
+			"the ledger schema is \($l.schema // "missing"), not 1"
+		elif ($l.manifest // "") != $title then
+			"the ledger belongs to manifest \($l.manifest // "none"), not to \($title)"
+		elif (($l.manifest_sha256 // "") | test("^[0-9a-f]{64}$") | not) then
+			"the ledger names no manifest digest: record again with this harness"
+		elif $l.manifest_sha256 != $msha then
+			"the manifest changed since the recording (recorded \($l.manifest_sha256[0:12]), now \($msha[0:12])): record again"
+		elif (($l.runs | type) != "array") or (($l.runs | length) == 0) then
+			"the ledger holds no run"
+		elif [$l.runs[].run] != [range(1; (($l.runs | length) + 1))] then
+			"the ledger run numbers are \([$l.runs[].run] | map(tostring) | join(", ")): expected 1 to \($l.runs | length)"
+		elif ([$l.runs[] | (.checkpoints | map(.id) | sort)] | unique | length) != 1 then
+			"the runs do not hold the same checkpoints: \([$l.runs[] | "run \(.run) holds \(.checkpoints | map(.id) | join(", "))"] | join("; "))"
+		elif any($cps[]; bad_id) then
+			"checkpoint id is not a file name: \([$cps[] | select(bad_id) | .id][0])"
+		elif any($l.runs[]; . as $r | any($r.checkpoints[]?; bad_png($r))) then
+			[$l.runs[] as $r | $r.checkpoints[] | select(bad_png($r)) | "run \($r.run) names \(.png // "no file") for checkpoint \(.id); expected run-\($r.run)/\(.id).png"][0]
+		elif any($l.runs[]; . as $r | any($r.checkpoints[]?; bad_window($r))) then
+			"the ledger names a window picture outside the directory of its run"
+		elif any($l.runs[]; twice) then
+			[$l.runs[] | select(twice) | "run \(.run) names one checkpoint twice"][0]
+		elif any($seen[]; . as $i | ($ids | index($i)) == null) then
+			"the ledger holds checkpoint \([$seen[] | . as $i | select(($ids | index($i)) == null) | $i][0]), which the manifest gives no recipe"
+		elif any($ids[]; . as $i | absent($i)) then
+			"no run holds a frame of checkpoint \([$ids[] | . as $i | select(absent($i)) | $i][0])"
+		else "" end' "$ledger" 2>/dev/null) || {
+		ledger_note="the ledger is not readable as a recording of this harness"
+		ledger_json
+		return
+	}
+	if [ -n "$problem" ]; then
+		ledger_note=$problem
+		ledger_json
+		return
+	fi
+	entries=$(jq -r '.runs[] | .checkpoints[] | "\(.png)\t\(.sha256 // "")"' "$ledger") || {
+		ledger_note="the frames of the ledger could not be listed"
+		ledger_json
+		return
+	}
+	while IFS=$'\t' read -r rel recorded; do
+		[ -n "$rel" ] || break
+		if [ ! -s "$native/$rel" ]; then
+			ledger_note="the frame $rel is missing"
+		elif ! sha=$(sha256 "$native/$rel"); then
+			ledger_note="the frame $rel could not be read"
+		elif [ "$sha" != "$recorded" ]; then
+			ledger_note="the frame $rel on disk does not match the ledger's digest (ledger ${recorded:0:12}, disk ${sha:0:12})"
+		fi
+		[ -z "$ledger_note" ] || break
+	done <<< "$entries"
+	[ -z "$ledger_note" ] || {
+		ledger_json
+		return
+	}
+	ui_sha=$(jq -r '.binaries.ui.sha256 // "none"' "$ledger" 2>/dev/null) || ui_sha=none
+	cli_sha=$(jq -r '.binaries.cli.sha256 // "none"' "$ledger" 2>/dev/null) || cli_sha=none
+	if [ -n "$ui" ]; then
+		if [ "$(sha256 "$ui")" = "$ui_sha" ]; then ui_ok=true; else
+			ledger_note="the window binary at $ui is not the one that recorded (ledger ${ui_sha:0:12}, this $(sha256 "$ui" | cut -c1-12))"
+		fi
+	fi
+	if [ -z "$ledger_note" ] && [ -n "$cli" ]; then
+		if [ "$(sha256 "$cli")" = "$cli_sha" ]; then cli_ok=true; else
+			ledger_note="the CLI binary at $cli is not the one that recorded (ledger ${cli_sha:0:12}, this $(sha256 "$cli" | cut -c1-12))"
+		fi
+	fi
+	ledger_json
+}
+
+# ledger_json: fills LEDGER_JSON from `ledger_note` and the ledger. Reads `msha`, `ledger`,
+# `ui_ok` and `cli_ok`.
+ledger_json() {
+	local n ui_sha cli_sha
+	n=$(jq -r '.runs | length' "$ledger" 2>/dev/null) || n=0
+	ui_sha=$(jq -r '.binaries.ui.sha256 // "none"' "$ledger" 2>/dev/null) || ui_sha=none
+	cli_sha=$(jq -r '.binaries.cli.sha256 // "none"' "$ledger" 2>/dev/null) || cli_sha=none
+	LEDGER_JSON=$(jq -cn --arg note "$ledger_note" --arg msha "$msha" --argjson runs "$n" \
+		--arg ui "$ui_sha" --arg cli "$cli_sha" --argjson ui_ok "$ui_ok" --argjson cli_ok "$cli_ok" \
+		'{status: (if $note == "" then "bound" else "rejected" end), note: $note,
+			manifest_sha256: $msha, runs: $runs,
+			binaries: {ui: $ui, cli: $cli, ui_verified: $ui_ok, cli_verified: $cli_ok}}')
+}
+
+# check_runs: sets runs_status, runs_note and RUNS_DETAIL from a ledger that is bound.
 check_runs() {
-	local ledger_runs ids id shas first other pixels
+	local ledger_runs ids id shas first other_run other pixels
 	RUNS_DETAIL='[]'
 	ledger_runs=$(jq '.runs | length' "$ledger")
 	runs_status=incomplete
@@ -569,29 +702,22 @@ check_runs() {
 		runs_note="the ledger holds no frame: no checkpoint declares a recipe"
 		return
 	fi
-	# The frames as they are on disk now, not the digests the ledger wrote down.
+	# check_ledger matched every file to the digest the ledger wrote down, so the ledger's
+	# digests are the frames on disk.
 	shas=1
 	for id in $ids; do
-		for rel in $(jq -r --arg id "$id" '.runs[].checkpoints[] | select(.id == $id) | .png' "$ledger"); do
-			if [ ! -s "$native/$rel" ]; then
-				runs_status=hold
-				runs_note="the frame $rel of checkpoint $id is missing"
-				return
-			fi
-		done
-		shas=$(jq -r --arg id "$id" '.runs[].checkpoints[] | select(.id == $id) | .png' "$ledger" |
-			while IFS= read -r rel; do sha256 "$native/$rel"; done | sort -u | wc -l | tr -d ' ')
+		shas=$(jq -r --arg id "$id" '[.runs[].checkpoints[] | select(.id == $id) | .sha256] | unique | length' "$ledger")
 		[ "$shas" = 1 ] || break
 	done
 	if [ "$shas" != 1 ]; then
+		runs_status=differ
 		# Name the first other run whose picture differs from run 1, and by how many pixels.
-		first=$(jq -r --arg id "$id" '.runs[0].checkpoints[] | select(.id == $id) | .png' "$ledger")
+		first=$native/run-1/$id.png
 		other_run=2
 		pixels=0
 		while [ "$other_run" -le "$ledger_runs" ] && [ "$pixels" = 0 ]; do
-			other=$(jq -r --arg id "$id" --argjson r "$((other_run - 1))" \
-				'.runs[$r].checkpoints[] | select(.id == $id) | .png' "$ledger")
-			pixels=$(differing_pixels "$native/$first" "$native/$other") ||
+			other=$native/run-$other_run/$id.png
+			pixels=$(differing_pixels "$first" "$other") ||
 				die "ffmpeg could not compare the runs of checkpoint $id"
 			other_run=$((other_run + 1))
 		done

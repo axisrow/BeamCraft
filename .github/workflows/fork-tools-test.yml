@@ -25,7 +25,8 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
-    # The parity suite also runs itself against four broken copies of its tool.
+    # The parity suite also runs itself against seven broken copies of its tool and once
+    # more under another jq, when the image has one.
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
