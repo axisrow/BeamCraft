@@ -1613,7 +1613,7 @@ write.
 
 ```text
 record-create --store ROOT --name TEXT
-    --kind end_plate_v1|joint_intent|gap_requirement|corner_cut|derived_requirement|review_note|missing_input|review_status
+    --kind end_plate_v1|base_plate_v1|joint_intent|gap_requirement|corner_cut|derived_requirement|review_note|missing_input|review_status
     --new-id UUID [--scope UUID,UUID,...] [--connection UUID:WELD|CONTACT:UUID] [--gap-a UUID]
     [--gap-b UUID] [--gap-min MM] [--gap-max MM] [--gap-tolerance MM] [--target UUID]
     [--neighbours UUID,UUID] [--required-mm MM|X,Y,Z] [--tolerance-mm MM] [--upper-bound-mm MM]
