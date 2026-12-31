@@ -548,7 +548,9 @@ pub(super) fn end_plate_links(prims: &[Prim]) -> Result<(), Diagnostic> {
 }
 
 /// Refuse any independent rewrite of a bound output or its geometry inputs.
-/// A layout transaction may only regenerate the group and the drilled hosts.
+/// A layout transaction may only regenerate the group and the drilled hosts. An extension
+/// transaction of the plate (issue 965) also rewrites the plate's contour, and the line and the
+/// solid of its weld, and nothing else.
 pub(super) fn guard_end_plates(
     prims: &[Prim],
     writes: &std::collections::BTreeSet<Footprint>,
@@ -589,24 +591,35 @@ pub(super) fn guard_end_plates(
             .and_then(element)?;
         let editing = owner == Some(record.id);
         found |= editing;
+        // An extension edit (issue 965) rewrites the plate's contour and its weld besides the
+        // layout; the contour change it carries is what tells it from a layout edit.
+        let mut extensions = false;
         if editing {
             // A caller cannot use an owner id to authorize a move, deletion,
             // different host or partial replacement of the pattern.
             let column = ep.column.to_string();
             let plate = ep.plate.to_string();
             let group = ep.group.to_string();
+            let weld = ep.weld.to_string();
+            let layout = [
+                (group.as_str(), "steel:bolt"),
+                (plate.as_str(), "steel:hole"),
+                (plate.as_str(), "derived"),
+                (column.as_str(), "steel:mhole"),
+                (column.as_str(), "derived"),
+            ];
+            let contour = (plate.as_str(), "steel:plate:contourPointsMm");
+            let weld_writes = [(weld.as_str(), "steel:weld"), (weld.as_str(), "derived")];
             let keys = changes
                 .iter()
                 .map(Change::key)
                 .collect::<std::collections::BTreeSet<_>>();
-            if keys
-                != std::collections::BTreeSet::from([
-                    (group.as_str(), "steel:bolt"),
-                    (plate.as_str(), "steel:hole"),
-                    (plate.as_str(), "derived"),
-                    (column.as_str(), "steel:mhole"),
-                    (column.as_str(), "derived"),
-                ])
+            extensions = keys.contains(&contour);
+            if !layout.iter().all(|key| keys.contains(key))
+                || !keys.iter().all(|key| {
+                    layout.contains(key)
+                        || (extensions && (key == &contour || weld_writes.contains(key)))
+                })
             {
                 return Err(fail(
                     ErrorCode::DependencyConflict,
@@ -615,7 +628,9 @@ pub(super) fn guard_end_plates(
             }
         }
         for id in ep.roles().into_iter().chain([record.id, assembly]) {
-            if editing && [ep.column, ep.plate, ep.group].contains(&id) {
+            if editing && [ep.column, ep.plate, ep.group].contains(&id)
+                || (extensions && id == ep.weld)
+            {
                 continue;
             }
             let identity = id.to_string();

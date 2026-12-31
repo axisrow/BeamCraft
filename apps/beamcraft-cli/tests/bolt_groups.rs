@@ -15,6 +15,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 mod end_plate;
+mod end_plate_extensions;
 
 use crate::support::{StoreFixture, at, list, text};
 

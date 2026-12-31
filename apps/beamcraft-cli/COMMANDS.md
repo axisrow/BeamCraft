@@ -910,6 +910,25 @@ update-bolt-group --store ROOT --target UUID [--name TEXT] [--parts UUID[,UUID..
     [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
+### preview-end-plate
+
+read.
+
+```text
+preview-end-plate --store ROOT --target UUID --extension-above MM --extension-below MM
+    [--timeout-ms MS] [--cancel-after-ms MS]
+```
+
+### update-end-plate
+
+write.
+
+```text
+update-end-plate --store ROOT --target UUID --extension-above MM --extension-below MM
+    [--op-id UUID] [--revision-id UUID] [--actor-id UUID] [--project-id UUID]
+    [--workspace-id UUID] [--timeout-ms MS] [--cancel-after-ms MS]
+```
+
 ### bolts
 
 read.
