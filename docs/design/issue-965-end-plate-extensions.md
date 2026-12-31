@@ -70,11 +70,10 @@ decides again on its own base, so a preview is never a promise.
 
 ## Relation to the catalog of #964
 
-This slice is complete on `master` by itself: it resolves the owner on the pinned base the way
-`update-bolt_group` does there. PR #975 moves that resolution of the layout edit into one
-function, `end_plate_owner` in `crates/commands/src/bolt.rs`. Once #975 is merged, this module
-takes that function in place of its own read of the record, so that one edit of an end plate has
-one owner resolution, and the branch is gated once more on that head.
+This slice shares `end_plate_owner` in `crates/commands/src/bolt.rs` with the layout edit
+introduced in PR #975. Both the preview and commit resolve the owner on their pinned base,
+using the same lookup as the catalog layout edit. The engine extension remains independent of
+the native window.
 
 ## Not in this slice
 

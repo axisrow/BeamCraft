@@ -796,6 +796,38 @@ fn base_plates(prims: &[Prim]) -> Result<Vec<Record>, Diagnostic> {
         .collect()
 }
 
+/// Whether a transaction places a bolt group: it replaces the authored inputs of one, or
+/// creates an element that carries them.
+fn places_group(changes: &[Change]) -> bool {
+    changes.iter().any(|change| match change {
+        Change::Discipline(hook) => hook.0.group_key() == "steel:bolt",
+        Change::Create(element) => matches!(
+            &element.shape,
+            Shape::Discipline(hook)
+                if hook.0.attributes().iter().any(|(name, _)| name.starts_with("steel:bolt:"))
+        ),
+        _ => false,
+    })
+}
+
+/// Whether a transaction places a bolt group and writes nothing to the column but its
+/// member-hole record and the mesh derived from it: those holes are the group's own output,
+/// whichever component of the column is bound first.
+fn drills_column(changes: &[Change], column: &str) -> bool {
+    let keys = changes
+        .iter()
+        .map(Change::key)
+        .collect::<std::collections::BTreeSet<_>>();
+    let on_column = || {
+        keys.iter()
+            .filter(|(id, _)| *id == column)
+            .map(|(_, key)| *key)
+    };
+    places_group(changes)
+        && on_column().any(|key| key == "steel:mhole")
+        && on_column().all(|key| matches!(key, "steel:mhole" | "derived"))
+}
+
 /// Refuse any independent rewrite of a bound base plate's plate, anchor group or column.
 /// A layout transaction of the owner may only regenerate the anchor group and the drilled
 /// plate. It stands beside the end plate guard and shares none of its code: the two
@@ -843,9 +875,14 @@ fn guard_base_plates(
             let identity = id.to_string();
             // The column may also carry an end plate. Its owner has already
             // passed the exact layout-key check (member holes and mesh only on
-            // this column). No direct shape, placement or lifecycle edit gains
-            // authority, and the base plate and its anchors remain guarded.
-            let shared_drilling = id == bp.column && end_plate_drilling_host == Some(id);
+            // this column). A group that is no owner's yet drills the column the
+            // same way, so the end plate of a column that was bound to its base
+            // plate first can still be created (issue 983): those holes are the
+            // group's own output, never an edit of the base plate. No direct
+            // shape, placement or lifecycle edit gains authority, and the base
+            // plate and its anchors remain guarded.
+            let shared_drilling = id == bp.column
+                && (end_plate_drilling_host == Some(id) || drills_column(changes, &identity));
             if writes.iter().any(|write| {
                 write.identity == identity
                     && !matches!(write.group, Group::Attributes | Group::Label)

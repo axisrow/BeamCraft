@@ -22,14 +22,43 @@ const EDIT: &str = "019a7bf0-0000-7000-8000-000000967114";
 const RESTORE: &str = "019a7bf0-0000-7000-8000-000000967115";
 const REOPEN: &str = "019a7bf0-0000-7000-8000-000000967116";
 
+/// The end plate joint of issue 960 on the same column (issue 983, the reverse creation order).
+const JOINT_BEAM: &str = "019a7bf0-0000-7000-8000-000000967301";
+const JOINT_PLATE: &str = "019a7bf0-0000-7000-8000-000000967302";
+const JOINT_WELD: &str = "019a7bf0-0000-7000-8000-000000967303";
+const JOINT_ROWS: &str = "019a7bf0-0000-7000-8000-000000967304";
+const JOINT_OWNER: &str = "019a7bf0-0000-7000-8000-000000967305";
+const JOINT_PLATE_OP: &str = "019a7bf0-0000-7000-8000-000000967311";
+const JOINT_WELD_OP: &str = "019a7bf0-0000-7000-8000-000000967312";
+const JOINT_DRILL: &str = "019a7bf0-0000-7000-8000-000000967313";
+const JOINT_BIND: &str = "019a7bf0-0000-7000-8000-000000967314";
+const JOINT_EDIT: &str = "019a7bf0-0000-7000-8000-000000967315";
+const BASE_EDIT: &str = "019a7bf0-0000-7000-8000-000000967316";
+
 /// The plate is 560 x 400 x 20 with its top face on `z = 0`, where the column starts.
 const PLATE_LINE: &str = "create-plate --name BP1 --material FixtureSteel --new-id {PLATE} --width 560 --length 400 --thickness 20 --thickness-side bottom --plane -280,-200,0,1,0,0,0,1,0";
 /// Four anchor rods: two stations 400 apart, 80 mm inside the long edges, and one gauge of
 /// 200 across, each 400 long from its top nut to the end of its rod.
 const ANCHOR_LINE: &str = "create-bolt-group --name AN1 --new-id {ANCHORS} --parts {PLATE} --designation ANCHOR-M30 --point1 -280,0,0 --point2 280,0,0 --plane-normal 0,0,-1 --offset-start 80 --count 2 --offset-end 80 --row-spacings 200 --length-mode fixed --length 400";
 
+/// The plate of the end plate joint, 20 thick against the flange face at `y = 150`.
+const JOINT_PLATE_LINE: &str = "create-plate --name PLT7 --material FixtureSteel --new-id {JOINT_PLATE} --width 210 --length 502.5 --thickness 20 --plane -105,170,295,1,0,0,0,0,1";
+/// The beam is welded to that plate in the workshop.
+const JOINT_WELD_LINE: &str = "create-weld --name W1 --new-id {JOINT_WELD} --main {JOINT_BEAM} --secondary {JOINT_PLATE} --location workshop --assemble auto --side arrow --type fillet --size 5 --path contact --all-around true";
+/// The column flange and the plate are drilled together: four stations, two rows 115 apart.
+const JOINT_ROWS_LINE: &str = "create-bolt-group --name BG1 --new-id {JOINT_ROWS} --parts {COLUMN},{JOINT_PLATE} --designation M20 --point1 0,170,295 --point2 0,170,797.5 --plane-normal 0,1,0 --offset-start 55 --count 4 --offset-end 55 --row-spacings 115 --cut-depth 80";
+const JOINT_BIND_LINE: &str = "record-create --name EP --kind end_plate_v1 --scope {COLUMN},{JOINT_BEAM},{JOINT_PLATE},{JOINT_WELD},{JOINT_ROWS} --new-id {JOINT_OWNER}";
+
 fn frame() -> Fixture {
-    let mut f = Fixture::new();
+    let mut f = column_frame("300");
+    f.fork();
+    f
+}
+
+/// The material, both fasteners of the thread and a 300 deep I-column of flange width `width`
+/// that starts at the origin. No workspace is forked yet.
+fn column_frame(width: &str) -> Fixture {
+    let f = Fixture::new();
     f.ok(&owned(
         "define-material",
         &["--name", "FixtureSteel", "--density", "7850"],
@@ -46,7 +75,7 @@ fn frame() -> Fixture {
     let profile = f.ok(&owned(
         "define-profile",
         &[
-            "--family", "i_shape", "--h", "300", "--b", "300", "--tw", "12", "--tf", "15", "--r",
+            "--family", "i_shape", "--h", "300", "--b", width, "--tw", "12", "--tf", "15", "--r",
             "0",
         ],
     ));
@@ -68,7 +97,6 @@ fn frame() -> Fixture {
             &digest,
         ],
     ));
-    f.fork();
     f
 }
 
@@ -270,6 +298,116 @@ fn gauge(target: &str, value: &str, op: &str) -> Vec<String> {
         "update-bolt-group",
         &["--target", target, "--row-spacings", value, "--op-id", op],
     )
+}
+
+/// The frame of the end plate joint on a column 320 wide, as in the forward-order test of
+/// #984, with the beam of that joint, which starts one plate thickness beyond the flange face
+/// at `y = 150`.
+fn joint_frame() -> Fixture {
+    let mut f = column_frame("320");
+    f.ok(&owned(
+        "define-fastener",
+        &["--fastener-library", DIN, "--designation", "M20"],
+    ));
+    let profile = f.ok(&owned(
+        "define-profile",
+        &[
+            "--family", "i_shape", "--h", "180", "--b", "100", "--tw", "8", "--tf", "12", "--r",
+            "0",
+        ],
+    ));
+    let digest = text(at(&profile, &["definition"]), "digest");
+    f.ok(&owned(
+        "create-member",
+        &[
+            "--new-id",
+            JOINT_BEAM,
+            "--kind",
+            "beam",
+            "--start",
+            "0,170,500",
+            "--end",
+            "0,1000,500",
+            "--material",
+            "FixtureSteel",
+            "--profile-digest",
+            &digest,
+        ],
+    ));
+    f.fork();
+    f
+}
+
+/// A joint line with its identities substituted.
+fn joint_line(line: &str) -> String {
+    [
+        ("{COLUMN}", COLUMN),
+        ("{JOINT_BEAM}", JOINT_BEAM),
+        ("{JOINT_PLATE}", JOINT_PLATE),
+        ("{JOINT_WELD}", JOINT_WELD),
+        ("{JOINT_ROWS}", JOINT_ROWS),
+        ("{JOINT_OWNER}", JOINT_OWNER),
+    ]
+    .into_iter()
+    .fold(line.to_owned(), |line, (from, to)| line.replace(from, to))
+}
+
+/// The joint's plate and its drilling of the column, in one revision and without an owner.
+fn drill_joint(f: &Fixture, base: &str) -> Vec<String> {
+    script(
+        f,
+        "joint-rows.json",
+        base,
+        [joint_line(JOINT_PLATE_LINE), joint_line(JOINT_ROWS_LINE)],
+        [JOINT_PLATE_OP, JOINT_DRILL],
+    )
+}
+
+/// The whole end plate joint in one revision: the plate and its drilling, the weld and the
+/// binding.
+fn place_joint(f: &Fixture, base: &str) -> Vec<String> {
+    script(
+        f,
+        "joint.json",
+        base,
+        [
+            joint_line(JOINT_PLATE_LINE),
+            joint_line(JOINT_WELD_LINE),
+            joint_line(JOINT_ROWS_LINE),
+            joint_line(JOINT_BIND_LINE),
+        ],
+        [JOINT_PLATE_OP, JOINT_WELD_OP, JOINT_DRILL, JOINT_BIND],
+    )
+}
+
+fn by_id<'a>(rows: &'a [Json], key: &str, id: &str) -> &'a Json {
+    rows.iter().find(|row| text(row, key) == id).unwrap()
+}
+
+/// The column of `state`: it keeps the pose and the section it had in `before`, because no
+/// joint edit moves or re-sections the base plate's column.
+fn column_unchanged<'a>(state: &'a State, before: &State) -> &'a Json {
+    let column = by_id(&state.members, "element_id", COLUMN);
+    let old = by_id(&before.members, "element_id", COLUMN);
+    for key in [
+        "axis_points_mm",
+        "placement",
+        "profile_digest",
+        "section_mm",
+    ] {
+        assert_eq!(column.get(key), old.get(key), "{key}");
+    }
+    column
+}
+
+/// The number of holes of a part, each of which is generated by `group`.
+fn holes_of(part: &Json, group: &str) -> usize {
+    let holes = list(part, "hole_records");
+    assert!(
+        holes.iter().all(|hole| text(hole, "generated_by") == group),
+        "{holes:?}"
+    );
+    holes.len()
 }
 
 #[test]
@@ -497,4 +635,335 @@ fn a_second_base_plate_on_a_bound_column_is_refused_atomically() {
     assert_eq!(edited.groups[1], both.groups[1]);
     assert_eq!(edited.plates[1], both.plates[1]);
     assert_eq!(edited.bindings, both.bindings);
+}
+
+/// Issue 983, the reverse creation order. The base plate is bound to its column first; the end
+/// plate joint is then created atomically on the same column. The group of that joint drills
+/// the column flange: those holes are the group's own output, never an edit of the base plate.
+#[test]
+fn the_end_plate_is_created_after_the_base_plate_of_its_column() {
+    const CLEAT: &str = "019a7bf0-0000-7000-8000-000000967401";
+    const OTHER: &str = "019a7bf0-0000-7000-8000-000000967402";
+    let f = joint_frame();
+    let different = f.ok(&owned(
+        "define-profile",
+        &[
+            "--family", "i_shape", "--h", "300", "--b", "320", "--tw", "14", "--tf", "15", "--r",
+            "0",
+        ],
+    ));
+    let different_section = text(at(&different, &["definition"]), "digest");
+    let base = text(&f.ok(&owned("open-revision", &[])), "manifest_digest");
+    f.ok(&apply(
+        &f,
+        &base,
+        &format!("{COLUMN},{PLATE},{ANCHORS}"),
+        ANCHOR_LINE,
+    ));
+    let bound = read(&f);
+    assert_eq!(bound.members.len(), 2);
+    assert_eq!(bound.bindings.len(), 1);
+
+    // Before the fix this script was refused at its bolt group: the base plate's guard took
+    // the joint's own drilling of the column for an edit of the base plate, and no part of
+    // the joint was written.
+    let base = text(&f.ok(&owned("open-revision", &[])), "manifest_digest");
+    let created = f.ok(&place_joint(&f, &base));
+    assert_eq!(text(&created, "outcome"), "batch_committed");
+    assert_eq!(created.get("commands").unwrap(), &Json::uint(4));
+    let both = read(&f);
+    assert_eq!(both.bindings.len(), 2);
+    let joint = by_id(&both.bindings, "id", JOINT_OWNER);
+    assert_eq!(text(joint, "kind"), "end_plate_v1");
+    assert_eq!(text(joint, "column"), COLUMN);
+    // The base plate is exactly as it was bound.
+    assert_eq!(
+        by_id(&both.bindings, "id", OWNER),
+        by_id(&bound.bindings, "id", OWNER)
+    );
+    assert_eq!(
+        by_id(&both.plates, "element_id", PLATE),
+        by_id(&bound.plates, "element_id", PLATE)
+    );
+    assert_eq!(
+        by_id(&both.groups, "id", ANCHORS),
+        by_id(&bound.groups, "id", ANCHORS)
+    );
+    assert_eq!(holes_of(column_unchanged(&both, &bound), JOINT_ROWS), 8);
+    assert_eq!(text(by_id(&both.groups, "id", JOINT_ROWS), "count"), "8");
+    let check = f.ok(&owned("check-model", &[]));
+    assert!(
+        matches!(text(&check, "status").as_str(), "green" | "unknown"),
+        "{check:?}"
+    );
+
+    // Every unrelated write is still refused, each without a revision.
+    for refused in [
+        owned(
+            "update-element",
+            &["--id", COLUMN, "--profile-digest", &different_section],
+        ),
+        owned(
+            "transform-elements",
+            &[
+                "--id",
+                COLUMN,
+                "--move-from",
+                "0,0,0",
+                "--move-to",
+                "10,0,0",
+            ],
+        ),
+        owned("update-element", &["--id", PLATE, "--thickness", "25"]),
+        owned(
+            "update-element",
+            &["--id", JOINT_PLATE, "--thickness", "25"],
+        ),
+        owned("delete-element", &["--id", COLUMN]),
+        owned("delete-element", &["--id", PLATE]),
+        owned("delete-element", &["--id", JOINT_PLATE]),
+        owned(
+            "update-bolt-group",
+            &["--target", ANCHORS, "--row-spacings", "160"],
+        ),
+        owned(
+            "update-bolt-group",
+            &["--target", JOINT_ROWS, "--row-spacings", "170"],
+        ),
+    ] {
+        assert_eq!(f.rejected(&refused), "DEPENDENCY_CONFLICT");
+    }
+    assert_eq!(read(&f), both);
+
+    // The admission opens nothing once the end plate is bound: its owner alone drills the
+    // column, so the mirror of the joint on the far flange meets the end plate's guard.
+    f.ok(&owned(
+        "create-plate",
+        &[
+            "--name",
+            "PLT8",
+            "--material",
+            "FixtureSteel",
+            "--new-id",
+            CLEAT,
+            "--width",
+            "210",
+            "--length",
+            "502.5",
+            "--thickness",
+            "20",
+            "--plane",
+            "105,-170,295,-1,0,0,0,0,1",
+        ],
+    ));
+    let with_cleat = read(&f);
+    let head = f.head();
+    let (code, body) = f.run(&owned(
+        "create-bolt-group",
+        &[
+            "--name",
+            "BG2",
+            "--new-id",
+            OTHER,
+            "--parts",
+            &format!("{COLUMN},{CLEAT}"),
+            "--designation",
+            "M20",
+            "--point1",
+            "0,-170,295",
+            "--point2",
+            "0,-170,797.5",
+            "--plane-normal",
+            "0,-1,0",
+            "--offset-start",
+            "55",
+            "--count",
+            "4",
+            "--offset-end",
+            "55",
+            "--row-spacings",
+            "115",
+            "--cut-depth",
+            "80",
+        ],
+    ));
+    assert_eq!(code, 2, "{body:?}");
+    assert_eq!(text(&body, "code"), "DEPENDENCY_CONFLICT");
+    assert!(
+        format!("{body:?}").contains("end plate is driven"),
+        "{body:?}"
+    );
+    assert_eq!(f.head(), head);
+    assert_eq!(read(&f), with_cleat);
+
+    // The end plate owner edits its layout as on any other column, and the base plate's
+    // plate and anchors do not move with it.
+    f.ok(&owned(
+        "update-bolt-group",
+        &[
+            "--target",
+            JOINT_OWNER,
+            "--count",
+            "6",
+            "--offset-end",
+            "55",
+            "--row-spacings",
+            "170",
+            "--op-id",
+            JOINT_EDIT,
+        ],
+    ));
+    let expanded = read(&f);
+    assert_eq!(expanded.bindings, both.bindings);
+    assert_eq!(
+        by_id(&expanded.plates, "element_id", PLATE),
+        by_id(&both.plates, "element_id", PLATE)
+    );
+    assert_eq!(
+        by_id(&expanded.groups, "id", ANCHORS),
+        by_id(&both.groups, "id", ANCHORS)
+    );
+    assert_eq!(
+        by_id(&expanded.plates, "element_id", CLEAT),
+        by_id(&with_cleat.plates, "element_id", CLEAT)
+    );
+    assert_eq!(
+        holes_of(column_unchanged(&expanded, &bound), JOINT_ROWS),
+        12
+    );
+    let rows = by_id(&expanded.groups, "id", JOINT_ROWS);
+    assert_eq!(text(rows, "count"), "12");
+    assert_eq!(strings(rows, "row_spacings_mm"), ["170"]);
+    f.undo();
+    assert_eq!(read(&f), with_cleat);
+    f.redo();
+    assert_eq!(read(&f), expanded);
+
+    // The reciprocal edit: the base plate owner re-spaces its anchors and touches neither
+    // the joint's group nor its drilling of the column.
+    f.ok(&gauge(OWNER, "160", BASE_EDIT));
+    let anchored = read(&f);
+    assert_eq!(anchored.bindings, both.bindings);
+    assert_eq!(
+        strings(by_id(&anchored.groups, "id", ANCHORS), "row_spacings_mm"),
+        ["160"]
+    );
+    assert_eq!(by_id(&anchored.groups, "id", JOINT_ROWS), rows);
+    assert_eq!(
+        by_id(&anchored.members, "element_id", COLUMN),
+        by_id(&expanded.members, "element_id", COLUMN)
+    );
+
+    // The joint stays one undo unit: with it undone, the column carries its base plate alone.
+    f.undo();
+    assert_eq!(read(&f), expanded);
+    f.undo();
+    assert_eq!(read(&f), with_cleat);
+    f.undo();
+    assert_eq!(read(&f), both);
+    f.undo();
+    assert_eq!(read(&f), bound);
+    f.redo();
+    assert_eq!(read(&f), both);
+}
+
+/// What the fix admits is one bolt group's own layout transaction, nothing wider. While only
+/// the base plate is bound, an ordinary group drills the column flange and is edited by its
+/// own id; the plate and the anchors stay guarded, and so does every other write to the column.
+#[test]
+fn an_ordinary_group_drills_the_column_of_a_bound_base_plate() {
+    const EDIT: &str = "019a7bf0-0000-7000-8000-000000967318";
+    let f = joint_frame();
+    let different = f.ok(&owned(
+        "define-profile",
+        &[
+            "--family", "i_shape", "--h", "300", "--b", "320", "--tw", "14", "--tf", "15", "--r",
+            "0",
+        ],
+    ));
+    let different_section = text(at(&different, &["definition"]), "digest");
+    let base = text(&f.ok(&owned("open-revision", &[])), "manifest_digest");
+    f.ok(&apply(
+        &f,
+        &base,
+        &format!("{COLUMN},{PLATE},{ANCHORS}"),
+        ANCHOR_LINE,
+    ));
+    let bound = read(&f);
+
+    let base = text(&f.ok(&owned("open-revision", &[])), "manifest_digest");
+    assert_eq!(
+        text(&f.ok(&drill_joint(&f, &base)), "outcome"),
+        "batch_committed"
+    );
+    let placed = read(&f);
+    assert_eq!(holes_of(column_unchanged(&placed, &bound), JOINT_ROWS), 8);
+    assert_eq!(
+        by_id(&placed.groups, "id", ANCHORS),
+        by_id(&bound.groups, "id", ANCHORS)
+    );
+    assert_eq!(
+        by_id(&placed.plates, "element_id", PLATE),
+        by_id(&bound.plates, "element_id", PLATE)
+    );
+    f.ok(&owned(
+        "update-bolt-group",
+        &[
+            "--target",
+            JOINT_ROWS,
+            "--row-spacings",
+            "100",
+            "--op-id",
+            EDIT,
+        ],
+    ));
+    let edited = read(&f);
+    assert_eq!(holes_of(column_unchanged(&edited, &bound), JOINT_ROWS), 8);
+    assert_eq!(
+        strings(by_id(&edited.groups, "id", JOINT_ROWS), "row_spacings_mm"),
+        ["100"]
+    );
+    assert_eq!(
+        by_id(&edited.groups, "id", ANCHORS),
+        by_id(&bound.groups, "id", ANCHORS)
+    );
+    assert_eq!(
+        by_id(&edited.plates, "element_id", PLATE),
+        by_id(&bound.plates, "element_id", PLATE)
+    );
+
+    // The group's holes open neither the base plate nor the rest of the column: the column
+    // neither moves nor changes its section, not even with the group that would follow it in
+    // the same transaction. Removing the group again is no layout transaction either: that
+    // stays refused, as it was before, and undo takes the group back.
+    for refused in [
+        owned(
+            "update-bolt-group",
+            &["--target", ANCHORS, "--row-spacings", "160"],
+        ),
+        owned("update-element", &["--id", PLATE, "--thickness", "25"]),
+        owned(
+            "transform-elements",
+            &[
+                "--id",
+                COLUMN,
+                "--move-from",
+                "0,0,0",
+                "--move-to",
+                "10,0,0",
+            ],
+        ),
+        owned(
+            "update-element",
+            &["--id", COLUMN, "--profile-digest", &different_section],
+        ),
+        owned("delete-element", &["--id", JOINT_ROWS]),
+    ] {
+        assert_eq!(f.rejected(&refused), "DEPENDENCY_CONFLICT");
+    }
+    assert_eq!(read(&f), edited);
+    f.undo();
+    assert_eq!(read(&f), placed);
+    f.undo();
+    assert_eq!(read(&f), bound);
 }

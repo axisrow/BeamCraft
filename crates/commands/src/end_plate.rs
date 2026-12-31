@@ -18,7 +18,7 @@
 //! writes nothing: a preview, never a promise, because the commit decides again on its own base.
 
 use crate::CommandContext;
-use crate::bolt::redrill_reshaped;
+use crate::bolt::{end_plate_owner, redrill_reshaped};
 use crate::plate::{check_footprint, decode, evaluate_decoded, prior_op_with, replay_summary};
 use crate::publication::{PublishRequest, changed_layers, publish_revision};
 use beamcraft_engine::footprint::Footprint;
@@ -31,7 +31,7 @@ use beamcraft_model::digest::{ContentDigest, Sha256};
 use beamcraft_model::error::ErrorCode;
 use beamcraft_model::id::{ElementId, OpId};
 use beamcraft_model::limits::MAX_BOLT_GROUP_SIZE;
-use beamcraft_model::record::{EndPlate, RecordPayload};
+use beamcraft_model::record::EndPlate;
 use session::Refusal;
 use session::pipeline::{
     Base, RevisionSummary, control, digest_of, host_uuid, integrity, load_base, open_base,
@@ -135,28 +135,6 @@ pub struct EndPlateExtensionsChange {
 
 fn unsupported(message: &'static str) -> Refusal {
     Refusal::new(ErrorCode::UnsupportedGeometry, message)
-}
-
-/// The `end_plate_v1` record `owner` names on the pinned base, with the prims of its roles.
-fn bound(
-    base_request: &beamcraft_layer_engine::OpenRequest,
-    control: &beamcraft_layer_engine::Control,
-    owner: ElementId,
-) -> Result<(EndPlate, Vec<beamcraft_layer_engine::Prim>), Refusal> {
-    let mut reader = Reader::default();
-    let opened = reader.open(base_request.clone(), control)?;
-    let prims = crate::assembly::read_prims(&reader, &opened.context, control)?;
-    for record in beamcraft_layer_engine::authored::record::read_records(&prims)? {
-        if record.id == owner
-            && let RecordPayload::EndPlate(end_plate) = record.payload
-        {
-            return Ok((end_plate, prims));
-        }
-    }
-    Err(Refusal::new(
-        ErrorCode::NotFound,
-        "no end plate record has this identity",
-    ))
 }
 
 /// The axis-aligned rectangle of a four-point contour in its own plane: its low and high
@@ -471,7 +449,10 @@ pub fn solve_end_plate_extensions(
     let control = control();
     let (_, base) = load_base(store, &context.project, &context.workspace)?;
     let base_request = open_base(&base)?;
-    let (end_plate, prims) = bound(&base_request, &control, request.owner)?;
+    let (end_plate, prims) =
+        end_plate_owner(&base_request, &control, request.owner)?.ok_or_else(|| {
+            Refusal::new(ErrorCode::NotFound, "no end plate record has this identity")
+        })?;
     let dependencies = crate::record::end_plate_reads(&prims, end_plate, request.owner)?;
     Ok(plan(
         &base_request,
@@ -510,7 +491,10 @@ pub fn update_end_plate_extensions(
         .collect();
     let base_request = open_base(&base)?;
     let op_host = host_uuid(&context.op_id.to_string())?;
-    let (end_plate, prims) = bound(&base_request, &control, request.owner)?;
+    let (end_plate, prims) =
+        end_plate_owner(&base_request, &control, request.owner)?.ok_or_else(|| {
+            Refusal::new(ErrorCode::NotFound, "no end plate record has this identity")
+        })?;
     let (prior, recorded) = prior_op_with(store, &op_host, || {
         digest_of(b"the accepted request is decided from the operation's revision")
     })?;

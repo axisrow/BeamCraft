@@ -32,7 +32,7 @@ The UI diff between these revisions only changes issue references in comments.
 |---|---|---|
 | Steel ribbon or Ctrl+K → Weld | [Weld panel](../../apps/beamcraft-ui/src/app/weld_panel.rs) picks main then secondary. For an automatic line the second pick submits immediately. The selected weld has its own Apply action. | The [worker client](../../crates/commands/src/worker/weld.rs) exposes `create_weld_at`, `update_weld_at` and `welds_at`. CLI equivalents are `create-weld`, `update-weld` and `welds`. A workshop weld can also create an assembly. |
 | Steel → Bolts or Bolt holes | [Bolt panel](../../apps/beamcraft-ui/src/app/bolt_panel.rs) takes the parts, Enter or middle click, then two points. It already draws a placement draft. | [Worker](../../crates/commands/src/worker/bolt.rs) exposes `bolt_groups_at` and `edit_bolt_group_at` for `bolts`, `create-bolt-group` and `update-bolt-group`. A group can own holes. |
-| Menu → Catalogs, Editors and the selection strip | [Menu routing](../../apps/beamcraft-ui/src/app/workbench.rs) leaves Component catalog and Custom component editor disabled. [Select components](../../apps/beamcraft-ui/src/app/switches.rs) has no selection class. | The search list has individual modelling tools. There is no component definition picker or typed component operation in the [worker](../../crates/commands/src/worker.rs). |
+| Menu → Catalogs, Editors and the selection strip | [Menu routing](../../apps/beamcraft-ui/src/app/workbench.rs) leaves Custom component editor disabled. [Component catalog](../../apps/beamcraft-ui/src/app/end_plates.rs) lists the saved end plate owners and edits the two values their owner takes, as described under [The shipped end plate owner edit](#the-shipped-end-plate-owner-edit). [Select components](../../apps/beamcraft-ui/src/app/switches.rs) has no selection class. | The [worker](../../crates/commands/src/worker/end_plate.rs) exposes `end_plates_at`, `end_plate_preview_at` and `edit_end_plate_at` for the built-in `end_plate_v1` record of [#960](issue-960-end-plate-ownership.md). There is no component definition picker: a joint is still created by the CLI's explicit commands. |
 
 Two names can lead to incorrect wiring.
 
@@ -259,3 +259,51 @@ and surrounding view navigation. Record the two native runs with the same camera
 input pacing. Count each target selection, continuous scroll, field focus, field edit,
 step or Apply as one action. Report edit time separately from reload and verification.
 Keep measurements relative to the two BeamCraft builds until the source comparison is possible.
+
+## The shipped end plate owner edit
+
+A second slice of this issue ships: editing the drilling of a saved end plate through its
+owner, in the native window, with the engine's solve shown before anything is written. It
+uses the one built-in record of [#960](issue-960-end-plate-ownership.md). Creating a
+component from selected roles, plate dimensions, haunches, stiffeners and base plates are not
+part of it: the engine has no operation for them.
+
+### Interaction and command boundary
+
+1. Open Menu → Catalogs → Component catalog, or Ctrl+K → component → Enter. With no
+   selection the dialog lists every saved owner by name and identity. With selected roles,
+   every picked identity must belong to one owner; an ambiguous or extra selection is refused
+   with the engine's code.
+2. With one owner on display the form holds the two values the owner edit takes, filled from
+   the stored record: the longitudinal station intervals in detailer notation and the single
+   gauge in millimetres. The intervals field takes the keyboard focus. A field that still
+   shows the stored text keeps the stored number at full precision.
+3. Preview, or Enter in either field, sends both values to the isolated worker. The worker
+   runs the owner resolution, the role-state check, the placement and the hole decisions that
+   `update-bolt-group --target <owner>` commits with, against the displayed revision, and
+   writes nothing. The dialog shows the station count, the expanded intervals, the holes per
+   host, the bolt length and the plate with the solved hole polygons. A refusal keeps the
+   typed values and shows its code. Editing a field drops the answer.
+4. Apply is enabled only when the values the engine just solved differ from the stored
+   layout: an unchanged edit would write a revision that alters nothing but the hole
+   identities. It submits them once as one owner edit, shows progress, and the dialog stays
+   open, with its other controls held, until the owner is read back from the revision it made.
+   When the reload shows another revision instead, the owner is read from that one and the note
+   says so; after a failed reload nothing is read and the catalog reports the mismatch. A
+   refusal keeps the form. A lost acknowledgement reloads the model and says so; nothing is
+   claimed about the outcome. The store watcher reloads the window for the catalog's own
+   commit as well, before its acknowledgement is polled and after the owner was read again, so
+   a reload in flight is never a changed model: only another revision landing on screen is,
+   and until then Preview and Apply stay closed.
+5. Cancel or Esc closes the dialog without a write. While the dialog's own write runs it does
+   not close.
+
+### What is not claimed
+
+The solve is not a reservation: the commit decides again on its own base. The window does not
+create a joint, move a plate edge or change anything but the two values. The real-CLI
+regression `an_owner_edit_previews_the_drilling_it_commits` in
+[bolt_groups/end_plate.rs](../../apps/beamcraft-cli/tests/bolt_groups/end_plate.rs) checks the
+worker contract: the solved polygons equal the committed ones, refusals write nothing, one
+undo unit returns the bound model. Native acceptance on the three platforms is recorded in the
+issue, not here.
