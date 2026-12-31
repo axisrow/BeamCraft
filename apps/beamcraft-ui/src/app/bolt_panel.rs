@@ -1117,7 +1117,7 @@ fn size_label(entry: &CatalogueFastener) -> String {
 
 /// Formats stored distances back into compact detailer notation, grouping equal consecutive
 /// distances as `n*v` (for example `[80.0, 80.0]` as `2*80`).
-fn format_distances(values: &[f64]) -> String {
+pub(super) fn format_distances(values: &[f64]) -> String {
     let mut parts: Vec<String> = Vec::new();
     let mut current: Option<(String, usize)> = None;
     let push_run = |parts: &mut Vec<String>, text: String, run: usize| {
@@ -1190,7 +1190,7 @@ fn count(label: &'static str, value: &str) -> Result<usize, String> {
 /// The `--spacings` list: comma-separated finite numbers.
 /// Parses a distance list as detailers type it: values separated by spaces or commas, and
 /// `n*v` for `n` equal distances `v` (`3*100 150`). At most 512 values.
-fn distances(label: &str, value: &str) -> Result<Vec<f64>, String> {
+pub(super) fn distances(label: &str, value: &str) -> Result<Vec<f64>, String> {
     let value = value.trim();
     if value.len() > 256 {
         return Err(format!("{label}: at most 256 characters"));
