@@ -297,5 +297,5 @@ fn every_shipped_entry_pins_its_predicted_digest() {
         }
     }
     let definitions = f.ok("definitions", &["--store", &f.store()]);
-    assert_eq!(num(&definitions, &["definition_count"]), 9.0);
+    assert_eq!(num(&definitions, &["definition_count"]), 10.0);
 }

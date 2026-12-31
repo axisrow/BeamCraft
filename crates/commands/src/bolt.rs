@@ -1654,6 +1654,7 @@ pub fn update_bolt_group(
     let mut authorized = None;
     let mut layout = command.clone();
     let mut bound = None;
+    let mut anchored = None;
     let mut dependencies = Footprint::default();
     if !model.groups.iter().any(|g| g.id == command.target_id) {
         let mut reader = Reader::default();
@@ -1685,6 +1686,34 @@ pub fn update_bolt_group(
                 bound = Some((ep, prims));
                 authorized = Some(record.id);
                 layout.target_id = ep.group;
+                layout.validate_arguments()?;
+                break;
+            }
+            if record.id == command.target_id
+                && let beamcraft_model::record::RecordPayload::BasePlate(bp) = record.payload
+            {
+                let group = model
+                    .groups
+                    .iter()
+                    .find(|g| g.id == bp.anchors)
+                    .ok_or_else(|| integrity("base plate lost its anchor group"))?;
+                let mut allowed = group
+                    .spec
+                    .stored_inputs(group.parts.clone(), &model.definitions)?;
+                allowed.spacing = command.inputs.spacing.clone();
+                allowed.row_spacings_mm = command.inputs.row_spacings_mm.clone();
+                if command.name.is_some()
+                    || allowed != command.inputs
+                    || allowed.row_spacings_mm.len() != 1
+                {
+                    return Err(Refusal::new(
+                        ErrorCode::InvalidArgument,
+                        "a base plate edit accepts only anchor station spacing and one gauge",
+                    ));
+                }
+                anchored = Some((bp, prims));
+                authorized = Some(record.id);
+                layout.target_id = bp.anchors;
                 layout.validate_arguments()?;
                 break;
             }
@@ -1769,6 +1798,9 @@ pub fn update_bolt_group(
     // of that operation into a refusal.
     if let Some((owner, (ep, prims))) = authorized.as_ref().zip(bound.as_ref()) {
         dependencies = crate::record::end_plate_reads(prims, *ep, *owner)?;
+    }
+    if let Some((owner, (bp, prims))) = authorized.as_ref().zip(anchored.as_ref()) {
+        dependencies = crate::record::base_plate_reads(prims, *bp, *owner)?;
     }
     let (placed, footprint) = model.parts.update_bolt_group_with_members(
         command,
