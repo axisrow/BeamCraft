@@ -220,8 +220,8 @@ fn part<'a>(inspected: &'a Json, key: &str, id: &str) -> &'a Json {
 }
 
 /// The plate and its drilling as the panel and the sheet of the clip show them, and the records
-/// that make the plate one component.
-fn drilled(f: &Demo, store: &str, shown: &Shown) {
+/// that make the plate one component. `check` is the answer `check-model` gives this joint.
+fn drilled(f: &Demo, store: &str, shown: &Shown, check: &str) {
     let inspected = f.ok_in(store, "inspect-elements", &[]);
     let (column, rafter, plate) = (
         part(&inspected, "members", COLUMN),
@@ -334,9 +334,11 @@ fn drilled(f: &Demo, store: &str, shown: &Shown) {
     assert_eq!(text(&welds[0], "main"), RAFTER);
     assert_eq!(text(&welds[0], "secondary"), PLATE);
     assert_eq!(text(&welds[0], "path_source"), "contact");
-    // No rule of the model check fails. The larger plate leaves the contact of the column and the
-    // plate undecided (`unknown`, as #961 records); nothing is red.
+    // The model check is a pinned answer, not a pass. With six holes per host it is green; with
+    // eight and with ten the contact of the column and the plate stays undecided (#961). No rule
+    // may fail.
     let checked = f.ok_in(store, "check-model", &[]);
+    assert_eq!(text(&checked, "status"), check, "{checked:?}");
     assert!(
         list(&checked, "findings")
             .iter()
@@ -371,7 +373,7 @@ fn the_plate_at_the_start_of_beam_24_hangs_from_the_rafter_and_refuses_a_resize(
     };
     let frame = supports(&f, &steel, &hea, &ipe, &shown);
     hang(&f, &frame, &steel, &shown);
-    drilled(&f, &frame.workspace, &shown);
+    drilled(&f, &frame.workspace, &shown, "unknown");
     // The same panel lists the rafter as 11877.1 mm long. Between the two points it gives the
     // rafter measures 12066.10: PARTIAL, the clip takes 189 mm off for joints it does not show,
     // and nothing here derives that.
@@ -429,7 +431,7 @@ fn the_plate_at_the_start_of_beam_6_keeps_its_first_bolt_and_is_rebuilt_for_the_
     let (steel, hea, ipe) = library(&f, "IPE400", &["M20", "M27"]);
     let frame = supports(&f, &steel, &hea, &ipe, &first);
     hang(&f, &frame, &steel, &first);
-    drilled(&f, &frame.workspace, &first);
+    drilled(&f, &frame.workspace, &first, "green");
     // Frames 1440 to 1620 (24.0 to 27.0 s): bolt 27 in a 29 hole and 5 rows are edited into the
     // same connection. Through its owner BeamCraft takes the station spacing and one gauge only:
     // the edit is refused and writes nothing, so the second state is a joint of its own.
@@ -468,5 +470,5 @@ fn the_plate_at_the_start_of_beam_6_keeps_its_first_bolt_and_is_rebuilt_for_the_
     let (steel, hea, ipe) = library(&g, "IPE400", &["M27"]);
     let frame = supports(&g, &steel, &hea, &ipe, &last);
     hang(&g, &frame, &steel, &last);
-    drilled(&g, &frame.workspace, &last);
+    drilled(&g, &frame.workspace, &last, "unknown");
 }

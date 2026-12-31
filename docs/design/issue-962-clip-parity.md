@@ -21,17 +21,18 @@ and nothing calls that a match.
 The clip gives lengths, not end points. The frame is the fixture's own: two naves whose rafters run
 from column top to ridge at the only slope the clip shows (frame 1980: 1261.25 over 12000).
 
-What is not matched there, and why nothing asserts it:
+What is not matched there:
 
 - **Column mass.** The clip weighs a column at its catalogue's nominal 125.0 kg/m, 750.0 kg.
   BeamCraft derives 124.815 kg/m from the section area, 748.89 kg. The suite allows the 1.11 kg per
-  column. The whole model weighs 29186.9 kg against 29206.7 kg.
-- **Area.** The `Area m²` of the clip is a surface area, 206.91 m² for eighteen columns. The
-  summary of `export-bom` sums section areas, 0.29 m² for the same columns.
-- **Marks.** The clip numbers the frame B1, B2 and B3, with 18, 12 and 12. `preview-numbering`
-  answers `C1` for the eighteen columns and `B1` to `B4`, six each: a rising and a falling rafter
-  of one length get a mark of their own. `export-bom` groups by kind, profile and material, which
-  gives two rows and not three.
+  column and nothing more: the whole model weighs 29186.9 kg against 29206.7 kg.
+- **Part list and marks.** The clip lists three marks, B1, B2 and B3 with 18, 12 and 12, each with
+  its length, a surface area (206.91 m² for eighteen columns) and a weight. BeamCraft answers from
+  two exports, and the suite records both answers as they are, not as a match. `export-bom` groups
+  by kind, profile and material: two rows, one of 24 IPE400 rafters of both lengths, with a sum of
+  section areas (0.29 m² for the columns) in place of a surface. `preview-numbering` gives the
+  columns `C1` and the rafters `B1` to `B4`, six each: a rising and a falling rafter of one length
+  get a mark of their own. The preview writes nothing.
 
 ## End plates
 
@@ -46,9 +47,10 @@ What is not matched there, and why nothing asserts it:
 Each joint is one atomic script, as [the ownership note](issue-960-end-plate-ownership.md)
 prescribes. The suite also reads one `end_plate_v1` record over the five parts, one workshop
 assembly with the rafter as its main part, one contact weld, and that no rule of `check-model`
-fails. This assertion accepts non-failing findings including `unknown`; it does not prove
-  a green model verdict or design adequacy. The independently measured `unknown` result of
-  the larger plate is recorded in [the matrix of #961](issue-961-end-plate-acceptance-matrix.md).
+fails. The answer of that check is pinned per joint as an answer and not as a pass, as
+[the matrix of #961](issue-961-end-plate-acceptance-matrix.md) pins it: `green` with the six holes
+per host of the first state of end plate 65, `unknown` with eight and with ten, where the contact
+of the column and the plate stays undecided. That says nothing about design adequacy.
 
 Three things there are the fixture's or remain unmatched:
 
