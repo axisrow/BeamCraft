@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 // SPDX-FileCopyrightText: 2026 Apibim
 
-use super::{Failure, Reply, Request, exchange, malformed};
+use super::{ChangedElement, Failure, Reply, Request, exchange, malformed, unknown_outcome};
 use beamcraft_host::control::Control;
+use beamcraft_host::revision::NoFault;
 use beamcraft_model::{ErrorCode, digest::ContentDigest, id::ElementId, record::RecordPayload};
 use serde::{Deserialize, Serialize};
 use session::Refusal;
@@ -164,4 +165,168 @@ pub(super) fn read(
         return Err(stale());
     }
     Ok((Reply::EndPlates(rows), Vec::new()))
+}
+
+/// The two values an end plate owner edit may change, in millimetres.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EndPlateValues {
+    /// Longitudinal distances between neighbouring stations along the row.
+    pub spacings_mm: Vec<f64>,
+    /// The single transverse distance between the two columns.
+    pub gauge_mm: f64,
+}
+
+/// One end plate edit addressed to its owner.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct EndPlateEdit {
+    /// Model store.
+    pub store: PathBuf,
+    /// Acting profile when supplied by the client.
+    pub actor: Option<String>,
+    /// Persistent record identity.
+    #[serde(with = "crate::view::identity")]
+    pub owner: ElementId,
+    /// The station intervals and gauge to store.
+    pub values: EndPlateValues,
+}
+
+/// One hole a plate would own: the plate and its clockwise polygon in the plate's local XY.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SolvedHole {
+    /// The plate that owns the record.
+    #[serde(with = "crate::view::identity")]
+    pub part: ElementId,
+    /// The round hole polygon, in millimetres.
+    pub polygon_mm: Vec<[f64; 2]>,
+}
+
+/// What an end plate owner edit would drill, as the engine decided it on one verified revision.
+/// Nothing is written; the commit decides again on its own base.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct EndPlatePreview {
+    /// Sequence of the revision the decision read.
+    pub sequence: u64,
+    /// Stations along the row.
+    pub stations: usize,
+    /// Columns across the row: two, one gauge apart.
+    pub columns: usize,
+    /// The expanded longitudinal intervals, in millimetres.
+    pub spacings_mm: Vec<f64>,
+    /// The resolved shank length, in millimetres.
+    pub length_mm: f64,
+    /// The holes the connected plates would own.
+    pub plate_holes: Vec<SolvedHole>,
+    /// How many holes the connected members would own.
+    pub member_holes: usize,
+}
+
+/// Decides one end plate owner edit on the displayed revision through the isolated worker.
+/// Reads only: the answer is what the supported edit would drill, or its typed refusal.
+pub fn end_plate_preview_at(
+    worker: &Path,
+    store: PathBuf,
+    manifest: ContentDigest,
+    owner: ElementId,
+    values: EndPlateValues,
+    control: &Control,
+) -> Result<EndPlatePreview, Failure> {
+    let request = Request::EndPlatePreview {
+        store,
+        manifest,
+        owner,
+        values,
+    };
+    match exchange(worker, request, Some(control))? {
+        (Reply::EndPlatePreview(preview), bundle) if bundle.is_empty() => Ok(preview),
+        _ => Err(malformed()),
+    }
+}
+
+/// Applies one end plate owner edit and its regenerated drilling in one revision.
+pub fn edit_end_plate_at(
+    worker: &Path,
+    request: EndPlateEdit,
+    control: &Control,
+) -> Result<ChangedElement, Failure> {
+    let owner = request.owner;
+    match exchange(
+        worker,
+        Request::EndPlateEdit(Box::new(request)),
+        Some(control),
+    )? {
+        (Reply::EndPlateChanged(change), bundle) if change.id == owner && bundle.is_empty() => {
+            Ok(change)
+        }
+        _ => Err(unknown_outcome()),
+    }
+}
+
+pub(super) fn solve(
+    store: &Path,
+    manifest: ContentDigest,
+    owner: ElementId,
+    values: EndPlateValues,
+) -> Result<(Reply, Vec<u8>), Refusal> {
+    steel::layer::install();
+    let store = crate::view::open_store(store)?;
+    let stale = || {
+        Refusal::new(
+            ErrorCode::BaseRevisionMismatch,
+            "the displayed model changed; reload the component catalog",
+        )
+    };
+    let revision = store.open()?;
+    let sequence = revision.info().sequence();
+    if revision.info().manifest_digest() != manifest {
+        return Err(stale());
+    }
+    drop(revision);
+    let context = super::element::mutation_context(None)?;
+    let solved =
+        crate::bolt::solve_end_plate(&store, &context, owner, values.spacings_mm, values.gauge_mm)?;
+    if store.open()?.info().manifest_digest() != manifest {
+        return Err(stale());
+    }
+    let plate_holes = solved
+        .plate_holes
+        .into_iter()
+        .map(|hole| SolvedHole {
+            part: hole.part,
+            polygon_mm: hole.polygon_mm,
+        })
+        .collect();
+    Ok((
+        Reply::EndPlatePreview(EndPlatePreview {
+            sequence,
+            stations: solved.stations,
+            columns: solved.columns,
+            spacings_mm: solved.spacings_mm,
+            length_mm: solved.length_mm,
+            plate_holes,
+            member_holes: solved.member_holes.len(),
+        }),
+        Vec::new(),
+    ))
+}
+
+pub(super) fn commit(request: EndPlateEdit) -> Result<(Reply, Vec<u8>), Refusal> {
+    steel::layer::install();
+    let store = crate::view::open_store(&request.store)?;
+    let context = super::element::mutation_context(request.actor.as_deref())?;
+    let change = crate::bolt::edit_end_plate(
+        &store,
+        &context,
+        request.owner,
+        request.values.spacings_mm,
+        request.values.gauge_mm,
+        &mut NoFault,
+    )?;
+    Ok((
+        Reply::EndPlateChanged(ChangedElement {
+            id: request.owner,
+            revision: (&change.revision).into(),
+            replayed: change.replayed,
+        }),
+        Vec::new(),
+    ))
 }
