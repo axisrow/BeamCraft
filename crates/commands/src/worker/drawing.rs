@@ -2,13 +2,15 @@
 // SPDX-FileCopyrightText: 2026 Apibim
 
 use super::{Failure, Reply, Request, exchange, malformed, unknown_outcome};
+use crate::drawing::archive::SourceArchive;
 use crate::drawing::document::{DocumentRevision, DocumentStore, State};
 use crate::drawing::operations::{
-    DocumentContext, DocumentEdit, Format, ViewOrigin, edit_drawing, inspect_drawing,
-    published_drawings, resolve_published, view_id,
+    DocumentContext, DocumentEdit, Format, ViewOrigin, capture_drawing, edit_drawing,
+    inspect_with_source, published_drawings, resolve_published, view_id,
 };
 use crate::project::creation::fresh_id;
 use beamcraft_engine::drawing::DrawingFont;
+use beamcraft_engine::drawing::projection::{self, MembersProjection};
 use beamcraft_host::{control::Control, revision::ExpectedBase};
 use beamcraft_model::ErrorCode;
 use beamcraft_model::drawing::Freshness;
@@ -139,6 +141,43 @@ pub struct PaperView {
     pub origin: [f64; 2],
 }
 
+/// A read-only preview of the primary and placed projections, never an export.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LivePreview {
+    /// Exact model manifest reviewed by the user.
+    pub manifest: String,
+    /// Edges in the same paper coordinates as the export.
+    pub edges: Vec<[[f64; 2]; 2]>,
+}
+
+fn preview(head: &DocumentRevision, source: &SourceArchive) -> Option<LivePreview> {
+    if head.source.pin().project != source.pin().project {
+        return None;
+    }
+    let snapshot = source.inspect().ok()?.snapshot;
+    let drawing = head.drawing.refreshed(source.pin());
+    let mut edges = Vec::new();
+    let placed = drawing.views().iter().filter(|_| drawing.sheet().is_some());
+    for view in std::iter::once(&drawing.spec().view).chain(placed) {
+        let MembersProjection::Resolved(bodies) =
+            projection::resolve_members(&drawing, view, &snapshot).ok()?
+        else {
+            return None;
+        };
+        for body in bodies {
+            // Keep the worker metadata bounded; never show a truncated view.
+            if edges.len().checked_add(body.edges.len())? > 32_768 {
+                return None;
+            }
+            edges.extend(body.edges.into_iter().map(|edge| edge.paper_mm));
+        }
+    }
+    Some(LivePreview {
+        manifest: source.pin().manifest.to_string(),
+        edges,
+    })
+}
+
 /// Drawing lifecycle summary and sheet layout at one verified head.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DrawingHead {
@@ -159,6 +198,9 @@ pub struct DrawingHead {
     /// Comparison with the requested live model.
     #[serde(with = "FreshnessWire")]
     pub freshness: Freshness,
+    /// Available only on a verified same-project live read.
+    #[serde(default)]
+    pub preview: Option<LivePreview>,
     /// Sheet furniture on a sheet document.
     pub furniture: Option<Paper>,
     /// Fixed primary projection.
@@ -189,6 +231,7 @@ impl DrawingHead {
             version: revision.version,
             latest_published: revision.latest_published,
             freshness,
+            preview: None,
             furniture: revision.drawing.sheet().map(Paper::from),
             primary: marker(
                 primary.id,
@@ -255,6 +298,13 @@ pub struct DrawingVersion {
 pub enum DrawingChange {
     /// Publishes the loaded head as a new version.
     Publish,
+    /// Recaptures the reviewed live source without changing drawing intent.
+    Refresh {
+        /// Live model directory.
+        store: PathBuf,
+        /// Model manifest shown in the preview.
+        manifest: String,
+    },
     /// Updates selected placements.
     MoveViews(Vec<ViewOrigin>),
     /// Applies a sheet, or removes it when absent.
@@ -355,11 +405,10 @@ pub(super) fn inspect(
 ) -> Result<(Reply, Vec<u8>), Refusal> {
     steel::layer::install();
     let store = DocumentStore::open(directory)?;
-    let (head, freshness) = inspect_drawing(&store, model_store)?;
-    Ok((
-        Reply::DrawingHead(Box::new(DrawingHead::read(&head, freshness)?)),
-        Vec::new(),
-    ))
+    let (head, freshness, source) = inspect_with_source(&store, model_store)?;
+    let mut summary = DrawingHead::read(&head, freshness)?;
+    summary.preview = source.as_ref().and_then(|live| preview(&head, live));
+    Ok((Reply::DrawingHead(Box::new(summary)), Vec::new()))
 }
 
 pub(super) fn versions(directory: &Path) -> Result<(Reply, Vec<u8>), Refusal> {
@@ -395,6 +444,27 @@ pub(super) fn commit(request: EditDrawing) -> Result<(Reply, Vec<u8>), Refusal> 
         },
     };
     let edit = match request.change {
+        DrawingChange::Refresh {
+            store: model,
+            manifest,
+        } => {
+            let previous = store.head()?;
+            let head = capture_drawing(&request.directory, &model, context, |pin| {
+                if pin.project != previous.source.pin().project
+                    || pin.manifest.to_string() != manifest
+                {
+                    return Err(Refusal::new(
+                        ErrorCode::BaseRevisionMismatch,
+                        "the model differs from the preview; reload the drawing",
+                    ));
+                }
+                Ok(previous.drawing.refreshed(pin))
+            })?;
+            return Ok((
+                Reply::DrawingHead(Box::new(DrawingHead::read(&head, Freshness::Unknown)?)),
+                Vec::new(),
+            ));
+        }
         DrawingChange::Publish => DocumentEdit::Publish(DocumentVersionId::from_uuid(fresh_id()?)),
         DrawingChange::MoveViews(origins) => DocumentEdit::Origins(origins),
         DrawingChange::Sheet(Some(paper)) => DocumentEdit::SetSheet(paper.into()),

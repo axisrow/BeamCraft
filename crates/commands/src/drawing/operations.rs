@@ -263,16 +263,25 @@ pub fn inspect_drawing(
     documents: &DocumentStore,
     model_store: Option<&Path>,
 ) -> Result<(DocumentRevision, Freshness), Refusal> {
+    let (current, freshness, _) = inspect_with_source(documents, model_store)?;
+    Ok((current, freshness))
+}
+
+/// Keep the same capture for the worker preview and freshness comparison.
+pub(crate) fn inspect_with_source(
+    documents: &DocumentStore,
+    model_store: Option<&Path>,
+) -> Result<(DocumentRevision, Freshness, Option<SourceArchive>), Refusal> {
     let current = documents.head()?;
+    let source = model_store.and_then(|path| SourceArchive::capture(path).ok());
     let live = match model_store {
         None => LiveSource::Unknown,
-        Some(path) => match SourceArchive::capture(path) {
-            Ok(source) => LiveSource::Available(source.pin()),
-            Err(_) => LiveSource::Unavailable,
-        },
+        Some(_) => source.as_ref().map_or(LiveSource::Unavailable, |archive| {
+            LiveSource::Available(archive.pin())
+        }),
     };
     let freshness = current.source.pin().freshness(live);
-    Ok((current, freshness))
+    Ok((current, freshness, source))
 }
 
 /// Reads every retained published revision in journal order.

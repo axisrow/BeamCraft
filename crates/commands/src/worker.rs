@@ -48,8 +48,8 @@ pub use bolt::{
 pub use contour::{EditContour, edit_contour_at};
 pub use definition::{NewProfile, define_profile_at};
 pub use drawing::{
-    DrawingChange, DrawingExport, DrawingHead, DrawingVersion, EditDrawing, Paper, PaperView,
-    drawing_at, drawing_versions_at, edit_drawing_at, export_drawing_at,
+    DrawingChange, DrawingExport, DrawingHead, DrawingVersion, EditDrawing, LivePreview, Paper,
+    PaperView, drawing_at, drawing_versions_at, edit_drawing_at, export_drawing_at,
 };
 pub use element::{
     ChangedElement, CopyPart, CopySelection, DeleteElement, DeleteSelection, SelectionCopied,
