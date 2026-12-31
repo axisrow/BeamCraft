@@ -916,8 +916,18 @@ pub(super) fn base_plate_links(prims: &[Prim]) -> Result<(), Diagnostic> {
         .iter()
         .filter_map(|p| Some((p.element_id.as_deref()?, p)))
         .collect();
+    let records = read_records(prims)?;
     let mut owned = std::collections::BTreeSet::new();
-    for record in read_records(prims)? {
+    // A component output has one owner across families, not merely within each family.
+    // An end plate's column is a drilling host, not its output; it may still host a base plate.
+    for record in &records {
+        match &record.payload {
+            RecordPayload::EndPlate(ep) => owned.extend([ep.plate, ep.weld, ep.group]),
+            RecordPayload::Rib(rib) => owned.extend([rib.plate, rib.weld]),
+            _ => {}
+        }
+    }
+    for record in records {
         let RecordPayload::BasePlate(bp) = record.payload else {
             continue;
         };
