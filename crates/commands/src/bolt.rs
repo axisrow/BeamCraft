@@ -1898,7 +1898,7 @@ pub fn update_bolt_group(
 }
 
 /// An `end_plate_v1` record read on the pinned base, with the prims of its roles.
-type BoundEndPlate = (
+pub(crate) type BoundEndPlate = (
     beamcraft_model::record::EndPlate,
     Vec<beamcraft_layer_engine::Prim>,
 );
@@ -1918,7 +1918,7 @@ struct OwnerLayout {
 
 /// Reads the `end_plate_v1` record `target` names on the pinned base, with the prims of its
 /// roles; `None` when no record of that kind carries the identity.
-fn end_plate_owner(
+pub(crate) fn end_plate_owner(
     base_request: &OpenRequest,
     control: &Control,
     target: ElementId,
@@ -2422,5 +2422,98 @@ pub(crate) fn follow_moved_part(
         changes,
         footprint,
         parts,
+    })
+}
+
+/// Re-places one bolt group with `inputs` over a plate the same command reshapes, and
+/// regenerates the group's holes on the plate's new outline: the drilling an owner edit of an
+/// end plate's extensions writes (issue 965). `reshaped` is the plate as that command rewrites
+/// it; the group's own records are dropped and every other record of the plate is kept. The
+/// placement and hole decisions read the reshaped plate before its holes, as a member is
+/// measured, so a station beyond the old outline finds the plate.
+pub(crate) fn redrill_reshaped(
+    base_request: &OpenRequest,
+    control: &Control,
+    op_id: OpId,
+    group: ElementId,
+    inputs: BoltGroupInputs,
+    reshaped: &steel::engine::command::AuthoredPlate,
+) -> Result<Followed, Refusal> {
+    let mut model = model_of(base_request, control)?;
+    let mesh = crate::plate::kernel_mesh(&steel::engine::command::evaluate_plate(reshaped)?.solid)?;
+    let mut geometry = Geometry {
+        bounds: std::mem::take(&mut model.bounds),
+        faces: std::mem::take(&mut model.faces),
+        placements: std::mem::take(&mut model.placements),
+        members: std::mem::take(&mut model.members),
+        slabs: std::mem::take(&mut model.slabs),
+        folded: std::mem::take(&mut model.folded),
+        member_inputs: std::mem::take(&mut model.member_inputs),
+    };
+    stage_plate(&mut geometry, reshaped, &Some(mesh), Framed::Refuse)?;
+    let Geometry {
+        bounds,
+        faces,
+        placements,
+        members,
+        slabs,
+        folded,
+        member_inputs,
+    } = geometry;
+    model.bounds = bounds;
+    model.faces = faces;
+    model.placements = placements;
+    model.members = members;
+    model.slabs = slabs;
+    model.folded = folded;
+    model.member_inputs = member_inputs;
+    let command = UpdateBoltGroup {
+        target_id: group,
+        name: None,
+        inputs,
+    };
+    let (placed, footprint) = model.parts.update_bolt_group_with_members(
+        &command,
+        &model.bounds,
+        &model.faces,
+        &model.member_inputs,
+    )?;
+    admit_drilled(&model.folded, &command.inputs)?;
+    let holes = steel::engine::bolt::generate_holes(
+        &command.inputs,
+        &placed.row(),
+        &model.slabs,
+        &model.placements,
+        &model.members,
+    )?;
+    let member_holes = steel::engine::bolt::generate_member_holes(
+        &command.inputs,
+        &placed.row(),
+        &placed.seats_mm,
+        &model.member_inputs,
+    )?;
+    let owned: Vec<_> = holes.iter().map(|hole| (group, hole)).collect();
+    let member_owned: Vec<_> = member_holes.iter().map(|hole| (group, hole)).collect();
+    let written = regenerated_holes(
+        op_id,
+        &owned,
+        &member_owned,
+        &BTreeSet::from([group]),
+        &|record: &HoleRecord| record.owner != Some(group),
+        &|record: &MemberHoleRecord| record.owner != Some(group),
+        base_request,
+        control,
+        footprint,
+        Some(reshaped),
+    )?;
+    let mut changes = vec![steel_layer::replace_bolt_group(
+        group.to_string(),
+        layer_group(&command.inputs, &placed),
+    )];
+    changes.extend(written.changes);
+    Ok(Followed {
+        changes,
+        footprint: written.footprint,
+        parts: written.parts,
     })
 }
