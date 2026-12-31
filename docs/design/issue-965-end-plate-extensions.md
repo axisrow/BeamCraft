@@ -18,9 +18,10 @@ beamcraft update-end-plate --store "$store" --target "$owner" \
 `update-end-plate` writes one revision and one undo unit through the owner. The plate's contour,
 its group, the generated holes of plate and column and the weld are one authored batch. The
 ownership guard of the layer engine admits a second exact set of keys for it: the layout's five,
-the plate's contour, and the line and the solid of the weld. Anything else is still
-`DEPENDENCY_CONFLICT`. `move-plate-edge` on the owned plate is refused as before: this operation
-does not go through the plain-plate edit.
+the plate's contour, and the line and the solid of the weld, both of them or neither of them. A
+batch that carries one weld key alone, the contour without the layout, or any other key is
+`DEPENDENCY_CONFLICT`, "incomplete end plate layout change". `move-plate-edge` on the owned
+plate is refused as before: this operation does not go through the plain-plate edit.
 
 ## What an extension is
 
@@ -52,7 +53,8 @@ counts with the clip is claimed.
 
 The weld is solved again in the same transaction. Its contact line is the outline of the beam's
 end, and the edit moves no part of the beam, so the line comes out the same while the beam's end
-still meets the plate whole.
+still meets the plate whole: neither key of the weld is written. The command writes the line and
+the solid of a weld together, never one alone, and the guard refuses a batch that carried one.
 
 ## Identity, replay and refusals
 

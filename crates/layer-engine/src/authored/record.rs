@@ -547,6 +547,49 @@ pub(super) fn end_plate_links(prims: &[Prim]) -> Result<(), Diagnostic> {
     Ok(())
 }
 
+/// The one change set an end plate owner may authorize, judged by its keys. A layout edit
+/// writes the group and the drilled hosts and nothing else. An extension edit of the plate
+/// (issue 965) adds the plate's contour, and the line and the solid of its weld together or
+/// neither: while the contact runs are the same the weld is not written at all. The contour
+/// without the layout, a weld key on its own and any other key are refused. Answers whether
+/// the batch is an extension edit.
+fn owner_edit(
+    keys: &std::collections::BTreeSet<(&str, &'static str)>,
+    layout: &[(&str, &'static str); 5],
+    contour: &(&str, &'static str),
+    weld: &[(&str, &'static str); 2],
+) -> Result<bool, Diagnostic> {
+    let incomplete = || {
+        fail(
+            ErrorCode::DependencyConflict,
+            "incomplete end plate layout change",
+        )
+    };
+    if !layout.iter().all(|key| keys.contains(key)) {
+        return Err(incomplete());
+    }
+    // Beyond the layout there is the contour, and the two weld keys or none of them.
+    let mut beyond = 0;
+    let mut welded = 0;
+    for key in keys {
+        if layout.contains(key) {
+            continue;
+        }
+        beyond += 1;
+        if weld.contains(key) {
+            welded += 1;
+        }
+    }
+    if beyond == 0 {
+        return Ok(false);
+    }
+    if keys.contains(contour) && welded != 1 && beyond == 1 + welded {
+        Ok(true)
+    } else {
+        Err(incomplete())
+    }
+}
+
 /// Refuse any independent rewrite of a bound output or its geometry inputs.
 /// A layout transaction may only regenerate the group and the drilled hosts. An extension
 /// transaction of the plate (issue 965) also rewrites the plate's contour, and the line and the
@@ -614,18 +657,7 @@ pub(super) fn guard_end_plates(
                 .iter()
                 .map(Change::key)
                 .collect::<std::collections::BTreeSet<_>>();
-            extensions = keys.contains(&contour);
-            if !layout.iter().all(|key| keys.contains(key))
-                || !keys.iter().all(|key| {
-                    layout.contains(key)
-                        || (extensions && (key == &contour || weld_writes.contains(key)))
-                })
-            {
-                return Err(fail(
-                    ErrorCode::DependencyConflict,
-                    "incomplete end plate layout change",
-                ));
-            }
+            extensions = owner_edit(&keys, &layout, &contour, &weld_writes)?;
         }
         for id in ep.roles().into_iter().chain([record.id, assembly]) {
             if editing && [ep.column, ep.plate, ep.group].contains(&id)
@@ -649,4 +681,80 @@ pub(super) fn guard_end_plates(
         return Err(fail(ErrorCode::NotFound, "end plate owner not found"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod owner_edit_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::{Diagnostic, owner_edit};
+    use beamcraft_model::error::ErrorCode;
+    use std::collections::BTreeSet;
+
+    type Key = (&'static str, &'static str);
+
+    const COLUMN: &str = "019a7bf0-0000-7000-8000-000000000101";
+    const BEAM: &str = "019a7bf0-0000-7000-8000-000000000102";
+    const PLATE: &str = "019a7bf0-0000-7000-8000-000000000103";
+    const WELD: &str = "019a7bf0-0000-7000-8000-000000000104";
+    const GROUP: &str = "019a7bf0-0000-7000-8000-000000000105";
+    const CONTOUR: Key = (PLATE, "steel:plate:contourPointsMm");
+    const WELD_LINE: Key = (WELD, "steel:weld");
+    const WELD_SOLID: Key = (WELD, "derived");
+
+    /// Judges the layout of one owner with `extra` keys beyond it. Without `whole`, one
+    /// drilling key of the column is missing from the layout.
+    fn judge(extra: &[Key], whole: bool) -> Result<bool, Diagnostic> {
+        let layout: [Key; 5] = [
+            (GROUP, "steel:bolt"),
+            (PLATE, "steel:hole"),
+            (PLATE, "derived"),
+            (COLUMN, "steel:mhole"),
+            (COLUMN, "derived"),
+        ];
+        let mut keys: BTreeSet<Key> = layout
+            .iter()
+            .filter(|key| whole || *key != &(COLUMN, "steel:mhole"))
+            .copied()
+            .collect();
+        keys.extend(extra.iter().copied());
+        owner_edit(&keys, &layout, &CONTOUR, &[WELD_LINE, WELD_SOLID])
+    }
+
+    /// The refusal keeps its own code and message: `DEPENDENCY_CONFLICT`, the incomplete
+    /// layout change, under no rule.
+    fn refused(result: Result<bool, Diagnostic>) {
+        let error = result.expect_err("refused");
+        assert_eq!(error.code, ErrorCode::DependencyConflict);
+        assert_eq!(error.message, "incomplete end plate layout change");
+        assert!(error.rule_id.is_none());
+    }
+
+    #[test]
+    fn a_layout_edit_or_a_whole_extension_edit_is_admitted() {
+        assert!(!judge(&[], true).unwrap(), "the layout alone");
+        assert!(judge(&[CONTOUR], true).unwrap(), "the weld keeps its line");
+        assert!(
+            judge(&[CONTOUR, WELD_LINE, WELD_SOLID], true).unwrap(),
+            "the line and the solid of the weld together"
+        );
+    }
+
+    #[test]
+    fn a_weld_key_on_its_own_is_refused_by_its_code_and_message() {
+        refused(judge(&[CONTOUR, WELD_LINE], true));
+        refused(judge(&[CONTOUR, WELD_SOLID], true));
+        // The weld without the contour is not an extension edit either.
+        refused(judge(&[WELD_LINE], true));
+        refused(judge(&[WELD_SOLID], true));
+        refused(judge(&[WELD_LINE, WELD_SOLID], true));
+    }
+
+    #[test]
+    fn any_other_key_or_a_missing_layout_key_is_refused() {
+        refused(judge(&[CONTOUR, (BEAM, "derived")], true));
+        refused(judge(&[CONTOUR, (PLATE, "steel:plate:thicknessMm")], true));
+        refused(judge(&[], false));
+        refused(judge(&[CONTOUR], false));
+    }
 }

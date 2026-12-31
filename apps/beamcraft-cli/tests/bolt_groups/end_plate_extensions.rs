@@ -2,13 +2,13 @@
 // SPDX-FileCopyrightText: 2026 Apibim
 
 //! Issue 965 through the real `beamcraft` binary: the extensions of a bound end plate change
-//! through its owner in one revision, and the owner, the plate, the weld, the group and the beam
-//! keep their identities. The joint is original and synthetic: an I-section beam, a plate
-//! 175 x 540 x 20 and M20 bolts in five stations at 70 with 130 to the plate's edges. The beam
-//! is 360 deep with 90 beyond it on both sides, or 457.2 deep with 41.4: a depth and extensions
-//! that f32 cannot hold exactly, which is what the operation is measured against. The pitch and
-//! the offsets are fixture values; no rule of a design product is reproduced and no parity is
-//! claimed.
+//! through its owner, one undo unit per edit, and the owner, the plate, the weld, the group and
+//! the beam keep their identities. The joint is original and synthetic: an I-section beam, a
+//! plate 175 x 540 x 20 and M20 bolts in five stations at 70 with 130 to the plate's edges. The
+//! beam is 360 deep with 90 beyond it on both sides, or 457.2 deep with 41.4: a depth and
+//! extensions that f32 cannot hold exactly, which is what the operation is measured against.
+//! The pitch and the offsets are fixture values; no rule of a design product is reproduced and
+//! no parity is claimed.
 
 use super::{Fixture, Json, owned, strings, strs};
 use crate::support::{at, list, text};
@@ -26,6 +26,7 @@ const WELD_OP: &str = "019a7bf0-0000-7000-8000-000000965008";
 const BIND_OP: &str = "019a7bf0-0000-7000-8000-000000965010";
 const DRILL: &str = "019a7bf0-0000-7000-8000-000000965113";
 const EDIT: &str = "019a7bf0-0000-7000-8000-000000965114";
+const EDIT2: &str = "019a7bf0-0000-7000-8000-000000965119";
 const EDGE: &str = "019a7bf0-0000-7000-8000-000000965115";
 const ONE_SIDE: &str = "019a7bf0-0000-7000-8000-000000965116";
 const APPROVE: &str = "019a7bf0-0000-7000-8000-000000965117";
@@ -229,20 +230,15 @@ fn edit(op: &str, above: &str, below: &str) -> Vec<String> {
 struct State {
     members: Vec<Json>,
     plates: Vec<Json>,
-    assemblies: Vec<Json>,
-    welds: Vec<Json>,
     groups: Vec<Json>,
 }
 
 /// Each call reopens the committed store in independent processes.
 fn read(f: &Fixture) -> State {
     let parts = f.ok(&strs("inspect-elements", &[]));
-    let records = |word: &str| list(&f.ok(&strs(word, &[])), word).to_vec();
     State {
         members: list(&parts, "members").to_vec(),
         plates: list(&parts, "plates").to_vec(),
-        assemblies: records("assemblies"),
-        welds: records("welds"),
         groups: f.groups(),
     }
 }
@@ -310,11 +306,13 @@ fn check(state: &State, length: f64, stations: usize, contour: [[f64; 2]; 4], en
 }
 
 #[test]
-fn extensions_follow_the_beam_through_the_owner_in_one_undo_unit() {
+fn two_extension_edits_grow_the_plate_in_two_undo_units_and_reopen() {
     let f = frame("360");
     let base = text(&f.ok(&owned("open-revision", &[])), "manifest_digest");
     let placed = f.ok(&joint(&f, &base));
     assert_eq!(text(&placed, "outcome"), "batch_committed");
+    // Every read below reopens the store in a process of its own. Bound as it is, the plate
+    // reaches 90 beyond the beam on both sides: 540 long, 5 rows, 10 holes.
     let first = read(&f);
     check(
         &first,
@@ -325,8 +323,11 @@ fn extensions_follow_the_beam_through_the_owner_in_one_undo_unit() {
     );
     let bindings = || list(&f.ok(&owned("record-list", &[])), "records").to_vec();
     let saved = bindings();
+    let workshop = |word: &str| list(&f.ok(&strs(word, &[])), word).to_vec();
+    let assembly_before = workshop("assemblies");
+    let weld_before = workshop("welds");
 
-    // The preview answers what the edit would write and writes nothing: the head stays.
+    // The preview answers what an edit of both extensions would write, and writes nothing.
     let head = f.head();
     let preview = f.ok(&owned(
         "preview-end-plate",
@@ -348,46 +349,65 @@ fn extensions_follow_the_beam_through_the_owner_in_one_undo_unit() {
     assert_eq!(text(solved, "member_holes"), "14");
     assert_eq!(f.head(), head, "a preview writes nothing");
 
-    // The typed edit of the reference: 90 to 160 on both sides, through the owner.
-    let changed = f.ok(&edit(EDIT, "160", "160"));
-    assert_eq!(text(&changed, "outcome"), "end_plate_extensions_committed");
-    assert_eq!(text(&changed, "owner"), OWNER);
-    let extended = read(&f);
+    // First edit: the top edge only. The bottom edge and the lower stations stay where they
+    // are, and one row is added above. 540 to 610, 5 to 6 rows, 10 to 12 holes.
+    let raised = f.ok(&edit(EDIT, "160", "90"));
+    assert_eq!(text(&raised, "outcome"), "end_plate_extensions_committed");
+    assert_eq!(text(&raised, "owner"), OWNER);
+    let middle = read(&f);
     check(
-        &extended,
+        &middle,
+        610.,
+        6,
+        [[0., 0.], [175., 0.], [175., 610.], [0., 610.]],
+        [[0., 170., 230.], [0., 170., 840.]],
+    );
+
+    // Second edit: the bottom edge now, and the top edge stays. 610 to 680, 6 to 7 rows,
+    // 12 to 14 holes.
+    let extended = f.ok(&edit(EDIT2, "160", "160"));
+    assert_eq!(text(&extended, "outcome"), "end_plate_extensions_committed");
+    let last = read(&f);
+    check(
+        &last,
         680.,
         7,
         [[0., -70.], [175., -70.], [175., 610.], [0., 610.]],
         [[0., 170., 160.], [0., 170., 840.]],
     );
     assert_eq!(bindings(), saved, "the owner and its roles are stable");
-    assert_eq!(extended.assemblies, first.assemblies);
-    assert_eq!(
-        extended.members[1], first.members[1],
-        "the beam is untouched"
-    );
-    // The contact line is the outline of the beam's end. The beam's end still meets the plate
-    // whole, so the weld is solved again and comes out the same line.
-    assert_eq!(text(&extended.welds[0], "id"), WELD);
-    assert_eq!(text(&extended.welds[0], "path_source"), "contact");
-    assert_eq!(
-        text(&extended.welds[0], "length_mm"),
-        text(&first.welds[0], "length_mm"),
-        "the weld keeps its line: the edit moves no part of the beam"
-    );
+    assert_eq!(last.members[1], first.members[1], "the beam is untouched");
 
-    // A verbatim retry replays; the same operation id with other values is reuse. Every
-    // refusal of `rejected` leaves the head where it was.
+    // Each edit is one operation: a verbatim retry of the second replays, and the same id with
+    // other values is reuse. Every refusal of `rejected` leaves the head where it was.
     let head = f.head();
-    let retry = f.ok(&edit(EDIT, "160", "160"));
+    let retry = f.ok(&edit(EDIT2, "160", "160"));
     assert_eq!(text(&retry, "outcome"), "end_plate_extensions_replayed");
     assert_eq!(f.head(), head);
-    assert_eq!(f.rejected(&edit(EDIT, "230", "230")), "OP_ID_REUSE");
+    assert_eq!(f.rejected(&edit(EDIT2, "230", "230")), "OP_ID_REUSE");
 
+    // Two undo units, each returned as a reopened store reads it, and redo walks them again.
+    f.undo();
+    assert_eq!(read(&f), middle);
     f.undo();
     assert_eq!(read(&f), first);
     f.redo();
-    assert_eq!(read(&f), extended);
+    assert_eq!(read(&f), middle);
+    f.redo();
+    assert_eq!(read(&f), last);
+
+    // The joint still has its one assembly and its one workshop weld, read back the same as
+    // before the edits: the contact line is the outline of the beam's end, which neither edit
+    // moves. The weld is solved again and comes out the same, so the guard sees neither of its
+    // keys.
+    assert_eq!(workshop("assemblies"), assembly_before);
+    let welds = workshop("welds");
+    assert_eq!(welds, weld_before);
+    assert_eq!(welds.len(), 1);
+    assert_eq!(text(&welds[0], "id"), WELD);
+    assert_eq!(text(&welds[0], "main"), BEAM);
+    assert_eq!(text(&welds[0], "secondary"), PLATE);
+    assert_eq!(text(&welds[0], "path_source"), "contact");
 }
 
 #[test]
