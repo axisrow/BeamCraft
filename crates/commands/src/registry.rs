@@ -1653,6 +1653,32 @@ pub const COMMANDS: &[Command] = &[
     entry(
         Route::Bolt,
         "bolt",
+        "preview-end-plate",
+        Access::Read,
+        Ids::Common,
+        &[
+            req("--store", "ROOT"),
+            req("--target", "UUID"),
+            req("--extension-above", "MM"),
+            req("--extension-below", "MM"),
+        ],
+    ),
+    entry(
+        Route::Bolt,
+        "bolt",
+        "update-end-plate",
+        Access::Write,
+        Ids::Common,
+        &[
+            req("--store", "ROOT"),
+            req("--target", "UUID"),
+            req("--extension-above", "MM"),
+            req("--extension-below", "MM"),
+        ],
+    ),
+    entry(
+        Route::Bolt,
+        "bolt",
         "bolts",
         Access::Read,
         Ids::None,

@@ -426,6 +426,12 @@ fn run(args: &[OsString], candidates: &mut Vec<Json>) -> Run<Json> {
             create_options.leak()
         }
         "bolts" => &["--store", "--offset", "--limit"],
+        "update-end-plate" | "preview-end-plate" => &[
+            "--store",
+            "--target",
+            "--extension-above",
+            "--extension-below",
+        ],
         _ => return Err(invalid("unknown command")),
     };
     if !tail.len().is_multiple_of(2) || tail.len() > 64 {
@@ -522,6 +528,10 @@ fn run(args: &[OsString], candidates: &mut Vec<Json>) -> Run<Json> {
         })
     };
     let given = |key: &str| options.get(key).copied();
+    // The end plate commands share this adapter and parse their own two extensions.
+    if matches!(*command, "update-end-plate" | "preview-end-plate") {
+        return crate::end_plate_cmd::run(&store, command, &options, &mut fresh);
+    }
     let required = |key: &str, missing: &'static str| given(key).ok_or_else(|| invalid(missing));
     let number = |key: &'static str, missing: &'static str| -> Run<f64> {
         required(key, missing)?

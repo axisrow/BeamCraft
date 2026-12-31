@@ -973,6 +973,17 @@ const RECIPES: &[Recipe] = &[
          --fastener-library {lib} --designation SYN-BOLT-12x50 --point1 0,50,10000 --point2 600,50,10000 \
          --plane-normal 0,0,1 --offset-start 100 --spacings 150", Bound),
     r("update-bolt-group", "update-bolt-group --target {bolts} --name G1b", Bound),
+    // An end plate of its own owner on a column of its own, clear of the seeded joint: the plate
+    // reaches 90 beyond a 420 beam on both sides, with seven stations at 60. The edit takes both
+    // extensions to 150, which is eight intervals.
+    r("update-end-plate",
+      "create-member --new-id 019a7bf0-0000-7000-8000-000000000c01 --name EColumn --kind column --start 40000,0,0 --end 40000,0,2000 --profile-digest {profile} --material-digest {steel} ;; \
+       create-member --new-id 019a7bf0-0000-7000-8000-000000000c02 --name EBeam --kind beam --start 40000,226,1000 --end 40000,1226,1000 --profile-digest {profile} --material-digest {steel} ;; \
+       create-plate --new-id 019a7bf0-0000-7000-8000-000000000c03 --name EPlate --width 210 --length 600 --thickness 16 --plane 39895,226,700,1,0,0,0,0,1 --material-digest {steel} ;; \
+       create-weld --new-id 019a7bf0-0000-7000-8000-000000000c04 --name W9 --main 019a7bf0-0000-7000-8000-000000000c02 --secondary 019a7bf0-0000-7000-8000-000000000c03 --size 5 --location workshop --side arrow --path contact --all-around true --assemble auto ;; \
+       create-bolt-group --new-id 019a7bf0-0000-7000-8000-000000000c05 --name G9 --parts 019a7bf0-0000-7000-8000-000000000c01,019a7bf0-0000-7000-8000-000000000c03 --fastener-library {lib} --designation SYN-BOLT-12x50 --point1 40000,226,700 --point2 40000,226,1300 --plane-normal 0,1,0 --offset-start 120 --count 7 --offset-end 120 --row-spacings 100 --cut-depth 80 ;; \
+       record-create --new-id 019a7bf0-0000-7000-8000-000000000c06 --kind end_plate_v1 --name EP9 --scope 019a7bf0-0000-7000-8000-000000000c01,019a7bf0-0000-7000-8000-000000000c02,019a7bf0-0000-7000-8000-000000000c03,019a7bf0-0000-7000-8000-000000000c04,019a7bf0-0000-7000-8000-000000000c05 ;; \
+       update-end-plate --target 019a7bf0-0000-7000-8000-000000000c06 --extension-above 150 --extension-below 150", Bound),
     // Levels, project descriptor, registries and connections.
     r("create-level", "create-level --name L2 --elevation 6000 --new-id 019a7bf0-0000-7000-8000-00000000020c", Bound),
     r("create-levels", "create-levels --elevations 9000,12000", Bound),
@@ -1629,6 +1640,7 @@ const NO_CASE: &[(&str, &str)] = &[
     ("update-weld", "a weld that is there already; the task names no weld"),
     ("create-bolt-group", "a bolt group over the spare plates; nothing required depends on bolts"),
     ("update-bolt-group", "a bolt group over the spare plates; nothing required depends on bolts"),
+    ("update-end-plate", "a plate its own owner binds as an end plate; nothing required depends on it"),
     ("create-level", "a level, which is not a part of the task"),
     ("create-levels", "levels, which are not parts of the task"),
     ("update-level", "a level, which is not a part of the task"),
