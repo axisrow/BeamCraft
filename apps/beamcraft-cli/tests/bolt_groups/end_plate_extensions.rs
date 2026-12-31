@@ -599,3 +599,39 @@ fn a_pitched_pattern_cannot_shrink_to_one_station_and_lose_its_pitch() {
     assert_eq!(f.rejected(&edit(EDIT, "40", "40")), "INVALID_ARGUMENT");
     assert_eq!(read(&f), before);
 }
+
+#[test]
+fn a_shared_canonical_plate_is_refused_by_preview_and_commit() {
+    let f = frame("360");
+    let base = text(&f.ok(&owned("open-revision", &[])), "manifest_digest");
+    f.ok(&joint(&f, &base));
+    let instance = "019a7bf0-0000-7000-8000-000000965230";
+    f.ok(&owned(
+        "copy-instance",
+        &["--id", PLATE, "--new-id", instance, "--offset", "1000,0,0"],
+    ));
+    let before = read(&f);
+    assert_eq!(before.plates.len(), 2);
+    assert_eq!(
+        f.rejected(&owned(
+            "preview-end-plate",
+            &[
+                "--target",
+                OWNER,
+                "--extension-above",
+                "160",
+                "--extension-below",
+                "90",
+            ]
+        )),
+        "UNSUPPORTED_GEOMETRY"
+    );
+    assert_eq!(f.rejected(&edit(EDIT, "160", "90")), "UNSUPPORTED_GEOMETRY");
+    assert_eq!(read(&f), before);
+    // The existing valid operation is still available once the shared instance is gone.
+    f.ok(&owned("delete-element", &["--id", instance]));
+    assert_eq!(
+        text(&f.ok(&edit(EDIT2, "160", "90")), "outcome"),
+        "end_plate_extensions_committed"
+    );
+}

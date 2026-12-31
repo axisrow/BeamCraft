@@ -597,3 +597,63 @@ fn a_rib_follows_its_owner_and_both_sides_of_a_joint_follow_one_edit() {
     assert_eq!(f.head(), approved);
     assert_eq!(Model::of(&f), frozen_model);
 }
+
+#[test]
+fn a_rib_binding_refuses_a_plate_with_a_shared_definition() {
+    let f = frame();
+    let store = f.workspace.as_deref().unwrap();
+    // The existing first joint and its workshop haunch, without a rib binding yet.
+    let script = Json::Array([
+        format!("create-plate --name EP1 --material FixtureSteel --new-id {PLATE} --width 180 --length 300 --thickness 12 --plane -90,162,350,1,0,0,0,0,1 --op-id {OP}01"),
+        format!("create-weld --name W1 --new-id {WELD} --main {BEAM} --secondary {PLATE} --location workshop --assemble auto --side arrow --type fillet --size 5 --path contact --all-around true --op-id {OP}02"),
+        format!("create-bolt-group --name BG1 --new-id {ROWS} --parts {COLUMN},{PLATE} --designation {WASHERED} --point1 0,162,350 --point2 0,162,650 --plane-normal 0,1,0 --offset-start 40 --count 2 --pitch 220 --row-spacings 130 --cut-depth 80 --op-id {OP}03"),
+        format!("create-plate --name H1 --material FixtureSteel --new-id {RIB} --contour 0,0;650,0;0,300 --thickness 12 --plane 6,162,410,0,1,0,0,0,-1 --op-id {OP}04"),
+        format!("create-weld --name HW1 --new-id {RIB_WELD} --main {BEAM} --secondary {RIB} --location workshop --assemble auto --side arrow --type fillet --size 5 --path contact --all-around true --op-id {OP}05"),
+        format!("record-create --name EP1 --kind end_plate_v1 --scope {COLUMN},{BEAM},{PLATE},{WELD},{ROWS} --new-id {OWNER} --op-id {OP}14"),
+    ].iter().map(|command| line(store, command)).collect());
+    let path = f.shared.root.join("rib-shared-definition.json");
+    fs::write(&path, script.encode(&Limits::DEFAULT).unwrap()).unwrap();
+    let base = text(&f.ok(&owned("open-revision", &[])), "manifest_digest");
+    assert_eq!(
+        text(
+            &f.ok(&owned(
+                "run-script",
+                &["--file", path.to_str().unwrap(), "--atomic-base", &base]
+            )),
+            "outcome"
+        ),
+        "batch_committed"
+    );
+    let instance = "019a7bf0-0000-7000-8000-000000966410";
+    f.ok(&owned(
+        "copy-instance",
+        &[
+            "--id",
+            RIB,
+            "--new-id",
+            instance,
+            "--offset",
+            "1000,0,0",
+            "--op-id",
+            &op(16),
+        ],
+    ));
+    let scope = format!("{OWNER},{RIB},{RIB_WELD}");
+    let binding = bind("H1", "rib_v1", &scope, RIB_RECORD, &op(17));
+    let before = f.ok(&owned("record-list", &[]));
+    assert_eq!(f.rejected(&binding), "DEPENDENCY_CONFLICT");
+    assert_eq!(f.ok(&owned("record-list", &[])), before);
+    // Removing only the copy leaves a valid, editable rib; no new binding restriction otherwise.
+    f.ok(&owned(
+        "delete-element",
+        &["--id", instance, "--op-id", &op(18)],
+    ));
+    assert_eq!(text(&f.ok(&binding), "outcome"), "record_created");
+    assert_eq!(
+        text(
+            &f.ok(&edit(RIB_RECORD, &["--length", "600"], &op(19))),
+            "outcome"
+        ),
+        "rib_committed"
+    );
+}
