@@ -87,6 +87,13 @@ attributes stay independent. A retry of an accepted edit replays; the same opera
 at the group instead of the owner is `OP_ID_REUSE` and writes nothing. After a numbering
 approval a fresh owner edit is refused while the accepted one still replays.
 
+The column is guarded for its identity, section and pose, not for its holes. The holes a bolt
+group drills into it belong to that group: the transaction that places the group writes the
+column's hole record and mesh with it and nothing else of the column, whichever component is
+bound first. An end plate can therefore be created on a column that already carries its base
+plate ([#983](https://github.com/axisrow/BeamCraft/issues/983)), and until an end plate is bound
+an ordinary group drills that column too. Removing such a group is not admitted.
+
 The base plate has its own guard beside the end plate's, and the end plate's code is not
 touched: a write that names an owner must be exactly one complete owner edit of that owner's
 component, and for the other component it is any other write.
@@ -112,6 +119,15 @@ M30 bolt in the anchors role, each without a write; edits the gauge through the 
 200 to 160 and back; refuses a gauge of 520 that falls outside the plate; proves the driven
 writes, the replay, `OP_ID_REUSE`, undo and redo, an edit from a fresh process, and a second
 base plate on the bound column. Every state is read back by independent processes.
+
+The same file holds the reverse creation order of issue 983. The column is 320 wide there,
+as in the forward-order test of #984. The base plate is bound first and the joint of
+[#960](https://github.com/axisrow/BeamCraft/issues/960) is then created in one revision: the
+test was refused at the joint's bolt group before the fix. It checks that the base plate is
+as it was bound, that every unrelated write is still refused, that a mirrored joint on the
+far flange meets the end plate's guard once the first is bound, that both owners edit their
+layouts, and that the joint is one undo unit. A second test places an ordinary group on the
+bound column, edits it by its own id and lists what stays refused around it.
 
 ## Outside this fork slice
 
