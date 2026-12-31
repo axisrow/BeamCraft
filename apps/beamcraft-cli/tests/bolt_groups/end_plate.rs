@@ -1006,6 +1006,192 @@ fn an_owner_edit_previews_the_drilling_it_commits() {
     assert_eq!(f.head(), frozen);
 }
 
+/// A base plate owns its plate and anchors, but its column is also an end plate's drilling
+/// host. Binding the base must not freeze the already-bound end plate's ordinary layout.
+#[test]
+fn base_plate_binding_keeps_the_end_plate_owner_editable() {
+    const BASE_PLATE: &str = "019a7bf0-0000-7000-8000-000000967102";
+    const ANCHORS: &str = "019a7bf0-0000-7000-8000-000000967103";
+    const BASE_OWNER: &str = "019a7bf0-0000-7000-8000-000000967104";
+    const BASE_EDIT: &str = "019a7bf0-0000-7000-8000-000000980015";
+    let f = owner_frame();
+    let library = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../environments/europe/din-fasteners.usda"
+    );
+    f.ok(&owned(
+        "define-fastener",
+        &["--fastener-library", library, "--designation", "ANCHOR-M30"],
+    ));
+    let profile = f.ok(&owned(
+        "define-profile",
+        &[
+            "--family", "i_shape", "--h", "300", "--b", "320", "--tw", "14", "--tf", "15", "--r",
+            "0",
+        ],
+    ));
+    let different_section = text(at(&profile, &["definition"]), "digest");
+    let base = text(&f.ok(&owned("open-revision", &[])), "manifest_digest");
+    f.ok(&place_owner(&f, &base, &binding()));
+
+    // Existing end plate first, then a different plate with anchor-only drilling underneath
+    // the same column. The base plate operations do not write the column.
+    let store = f.workspace.as_deref().unwrap();
+    let base = text(&f.ok(&owned("open-revision", &[])), "manifest_digest");
+    let lines = [
+        format!(
+            "create-plate --name BP1 --material FixtureSteel --new-id {BASE_PLATE} --width 560 --length 400 --thickness 20 --thickness-side bottom --plane -280,-200,0,1,0,0,0,1,0 --op-id 019a7bf0-0000-7000-8000-000000967111"
+        ),
+        format!(
+            "create-bolt-group --name AN1 --new-id {ANCHORS} --parts {BASE_PLATE} --designation ANCHOR-M30 --point1 -280,0,0 --point2 280,0,0 --plane-normal 0,0,-1 --offset-start 80 --count 2 --offset-end 80 --row-spacings 200 --length-mode fixed --length 400 --op-id 019a7bf0-0000-7000-8000-000000967112"
+        ),
+        format!(
+            "record-create --name BP --kind base_plate_v1 --scope {COLUMN},{BASE_PLATE},{ANCHORS} --new-id {BASE_OWNER} --op-id 019a7bf0-0000-7000-8000-000000967113"
+        ),
+    ];
+    let script = Json::Array(
+        lines
+            .iter()
+            .map(|line| {
+                Json::Array(
+                    line.split_whitespace()
+                        .chain(["--store", store])
+                        .map(Json::text)
+                        .collect(),
+                )
+            })
+            .collect(),
+    );
+    let path = f.shared.root.join("shared-column-base-plate.json");
+    fs::write(&path, script.encode(&Limits::DEFAULT).unwrap()).unwrap();
+    assert_eq!(
+        text(
+            &f.ok(&owned(
+                "run-script",
+                &["--file", path.to_str().unwrap(), "--atomic-base", &base]
+            )),
+            "outcome"
+        ),
+        "batch_committed"
+    );
+    fn by_id<'a>(rows: &'a [Json], key: &str, id: &str) -> &'a Json {
+        rows.iter().find(|row| text(row, key) == id).unwrap()
+    }
+    let bindings = || list(&f.ok(&owned("record-list", &[])), "records").to_vec();
+    let saved = bindings();
+    assert_eq!(saved.len(), 2);
+    assert_eq!(text(by_id(&saved, "id", OWNER), "column"), COLUMN);
+    assert_eq!(text(by_id(&saved, "id", BASE_OWNER), "column"), COLUMN);
+    let initial = read(&f);
+    let group = |s: &State, id: &str| by_id(&s.groups, "id", id).clone();
+    let plate = |s: &State, id: &str| by_id(&s.plates, "element_id", id).clone();
+    let member = |s: &State, id: &str| by_id(&s.members, "element_id", id).clone();
+    assert_eq!(strings(&group(&initial, ANCHORS), "parts"), [BASE_PLATE]);
+    assert_eq!(text(&group(&initial, ROWS), "count"), "8");
+
+    // Every ordinary independent mutation must still fail atomically. In particular
+    // a section or pose change is not the shared column's verified drilling write.
+    for refused in [
+        owned(
+            "update-element",
+            &["--id", COLUMN, "--profile-digest", &different_section],
+        ),
+        owned(
+            "transform-elements",
+            &[
+                "--id",
+                COLUMN,
+                "--move-from",
+                "0,0,0",
+                "--move-to",
+                "10,0,0",
+            ],
+        ),
+        owned("update-element", &["--id", BASE_PLATE, "--thickness", "25"]),
+        owned("update-element", &["--id", PLATE, "--thickness", "25"]),
+        owned("delete-element", &["--id", COLUMN]),
+        owned("delete-element", &["--id", BASE_PLATE]),
+        owned(
+            "update-bolt-group",
+            &["--target", ANCHORS, "--row-spacings", "160"],
+        ),
+        owned(
+            "update-bolt-group",
+            &["--target", ROWS, "--row-spacings", "170"],
+        ),
+    ] {
+        assert_eq!(f.rejected(&refused), "DEPENDENCY_CONFLICT");
+    }
+    assert_eq!(read(&f), initial);
+    assert_eq!(bindings(), saved);
+
+    // Prior to the fix the base plate's independent guard rejects this owner edit.
+    f.ok(&expand(OWNER, "170"));
+    let edited = read(&f);
+    assert_eq!(bindings(), saved);
+    assert_eq!(group(&edited, ANCHORS), group(&initial, ANCHORS));
+    assert_eq!(plate(&edited, BASE_PLATE), plate(&initial, BASE_PLATE));
+    assert_eq!(member(&edited, BEAM), member(&initial, BEAM));
+    assert_eq!(edited.welds, initial.welds);
+    assert_eq!(edited.assemblies, initial.assemblies);
+    let column = member(&edited, COLUMN);
+    let old_column = member(&initial, COLUMN);
+    for key in [
+        "axis_points_mm",
+        "placement",
+        "profile_digest",
+        "section_mm",
+    ] {
+        assert_eq!(column.get(key), old_column.get(key), "{key}");
+    }
+    assert_eq!(text(&group(&edited, ROWS), "count"), "12");
+    assert_eq!(strings(&group(&edited, ROWS), "row_spacings_mm"), ["170"]);
+    for part in [&column, &plate(&edited, PLATE)] {
+        let holes = list(part, "hole_records");
+        assert_eq!(holes.len(), 12);
+        assert!(holes.iter().all(|h| text(h, "generated_by") == ROWS));
+    }
+    let check = f.ok(&owned("check-model", &[]));
+    // The existing contact rule may be unknown for this synthetic end plate;
+    // no actual check failure is introduced by the shared-column owner edit.
+    assert!(
+        matches!(text(&check, "status").as_str(), "green" | "unknown"),
+        "{check:?}"
+    );
+    f.undo();
+    assert_eq!(read(&f), initial);
+    assert_eq!(bindings(), saved);
+    f.redo();
+    assert_eq!(read(&f), edited);
+
+    // The reciprocal base owner edit is still admitted, without touching the
+    // end plate's group or its drilling in the shared column.
+    f.ok(&owned(
+        "update-bolt-group",
+        &[
+            "--target",
+            BASE_OWNER,
+            "--row-spacings",
+            "160",
+            "--op-id",
+            BASE_EDIT,
+        ],
+    ));
+    let anchored = read(&f);
+    assert_eq!(bindings(), saved);
+    assert_eq!(member(&anchored, COLUMN), column);
+    assert_eq!(group(&anchored, ROWS), group(&edited, ROWS));
+    assert_eq!(plate(&anchored, PLATE), plate(&edited, PLATE));
+    assert_eq!(
+        strings(&group(&anchored, ANCHORS), "row_spacings_mm"),
+        ["160"]
+    );
+    let base_plate = plate(&anchored, BASE_PLATE);
+    let holes = list(&base_plate, "hole_records");
+    assert_eq!(holes.len(), 4);
+    assert!(holes.iter().all(|h| text(h, "generated_by") == ANCHORS));
+}
+
 /// A compatible joint on the far flange of the same column must not bind a second
 /// time: the shared drilling host would lock both owners' guards. The refusal is
 /// atomic, writes nothing, and the first owner stays editable.
