@@ -967,3 +967,69 @@ fn an_ordinary_group_drills_the_column_of_a_bound_base_plate() {
     f.undo();
     assert_eq!(read(&f), bound);
 }
+
+#[test]
+fn a_plate_cannot_be_an_output_of_both_end_and_base_plate_owners() {
+    for base_first in [false, true] {
+        let f = joint_frame();
+        let base = text(&f.ok(&owned("open-revision", &[])), "manifest_digest");
+        // Both independently valid, non-overlapping drilling patterns exist before either
+        // owner binds. The shared column is permitted; sharing the output plate is not.
+        let anchors = format!(
+            "create-bolt-group --name AN1 --new-id {ANCHORS} --parts {JOINT_PLATE} --designation ANCHOR-M30 --point1 0,170,295 --point2 0,170,797.5 --plane-normal 0,1,0 --offset-start 120 --count 2 --offset-end 120 --row-spacings 115 --length-mode fixed --length 400"
+        );
+        let result = f.ok(&script(
+            &f,
+            "shared-plate.json",
+            &base,
+            [
+                joint_line(JOINT_PLATE_LINE),
+                joint_line(JOINT_WELD_LINE),
+                joint_line(JOINT_ROWS_LINE),
+                anchors,
+            ],
+            [JOINT_PLATE_OP, JOINT_WELD_OP, JOINT_DRILL, DRILL],
+        ));
+        assert_eq!(text(&result, "outcome"), "batch_committed");
+        let end = owned(
+            "record-create",
+            &[
+                "--name",
+                "EP",
+                "--kind",
+                "end_plate_v1",
+                "--scope",
+                &format!("{COLUMN},{JOINT_BEAM},{JOINT_PLATE},{JOINT_WELD},{JOINT_ROWS}"),
+                "--new-id",
+                JOINT_OWNER,
+                "--op-id",
+                JOINT_BIND,
+            ],
+        );
+        let anchor = owned(
+            "record-create",
+            &[
+                "--name",
+                "BP",
+                "--kind",
+                "base_plate_v1",
+                "--scope",
+                &format!("{COLUMN},{JOINT_PLATE},{ANCHORS}"),
+                "--new-id",
+                OWNER,
+                "--op-id",
+                BIND,
+            ],
+        );
+        let (first, second) = if base_first {
+            (&anchor, &end)
+        } else {
+            (&end, &anchor)
+        };
+        assert_eq!(text(&f.ok(first), "outcome"), "record_created");
+        let before = read(&f);
+        assert_eq!(before.bindings.len(), 1);
+        assert_eq!(f.rejected(second), "DEPENDENCY_CONFLICT");
+        assert_eq!(read(&f), before);
+    }
+}
