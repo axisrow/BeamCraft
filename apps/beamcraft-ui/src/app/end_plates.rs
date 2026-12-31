@@ -214,6 +214,7 @@ pub(super) struct Catalog {
     cancel: Cancellation,
     state: State,
     listing: bool,
+    filter: String,
     focus: bool,
     /// The edit form of the single owner on display.
     form: Option<Form>,
@@ -414,6 +415,7 @@ impl App {
             cancel,
             state,
             listing,
+            filter: String::new(),
             focus: true,
             form: None,
             commit: None,
@@ -472,7 +474,11 @@ impl App {
             ));
             return;
         }
+        let Some(catalog) = &self.components else {
+            return;
+        };
         let request = EndPlateEdit {
+            manifest: catalog.manifest,
             store: self.source.store.clone(),
             actor: self.source.actor.clone(),
             owner,
@@ -567,6 +573,7 @@ impl App {
             manifest,
             state,
             listing,
+            filter,
             focus,
             form,
             commit,
@@ -630,8 +637,18 @@ impl App {
                             if rows.is_empty() {
                                 ui.label("No end plates in this revision.");
                             }
-                            for row in rows.iter() {
-                                let button = ui.button(format!("{}   {}", row.name, row.owner));
+                            crate::kit::prop_text(ui, "Name or role ID", filter);
+                            let needle = filter.trim().to_lowercase();
+                            let mut found = false;
+                            for row in rows.iter().filter(|row| matches_filter(row, &needle)) {
+                                found = true;
+                                let button = ui.add_enabled(
+                                    current && !busy,
+                                    egui::Button::new(format!(
+                                        "{}   {}\nBeam   {}\nColumn   {}\nPlate   {}",
+                                        row.name, row.owner, row.beam, row.column, row.plate
+                                    )),
+                                );
                                 if *focus {
                                     button.request_focus();
                                     *focus = false;
@@ -639,6 +656,9 @@ impl App {
                                 if button.clicked() {
                                     next = Some(EndPlateQuery::Owner(row.owner));
                                 }
+                            }
+                            if !found && !rows.is_empty() {
+                                ui.label("No matching end plates.");
                             }
                         }
                         State::Ready(Ok(rows)) => {
@@ -695,10 +715,12 @@ impl App {
         let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         if (close || escape || modal.should_close()) && !busy {
             self.components = None;
+            return;
         }
         let owner = self.components.as_ref().and_then(Catalog::owner);
         if let Some(query) = next {
             self.read_components(query, None);
+            return;
         }
         if let (Some(owner), Some(values)) = (owner, solve) {
             self.solve_end_plate(owner, values);
@@ -707,6 +729,22 @@ impl App {
             self.commit_end_plate(owner, values);
         }
     }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+struct GaugeClickProbe {
+    rect: egui::Rect,
+    clip: egui::Rect,
+    clicked: bool,
+    field: egui::Id,
+}
+
+#[cfg(test)]
+thread_local! {
+    static SOLVED_GAUGE_PROBE: std::cell::Cell<Option<GaugeClickProbe>> = const {
+        std::cell::Cell::new(None)
+    };
 }
 
 /// The two typed values, the Preview action and what the engine answered for them.
@@ -776,11 +814,37 @@ fn edit_form(
     }
     if let Some(preview) = form.solved() {
         ui.label(format!(
-            "Stations   {}   ·   {} columns   ·   intervals {} mm",
-            preview.stations,
-            preview.columns,
-            format_distances(&preview.spacings_mm)
+            "Stations   {}   ·   {} columns",
+            preview.stations, preview.columns
         ));
+        // Jump back to the original fields, not copies rounded for the schematic.
+        ui.horizontal_wrapped(|ui| {
+            for (label, field) in [
+                (
+                    format!(
+                        "Edit intervals · {} mm",
+                        format_distances(&preview.spacings_mm)
+                    ),
+                    &intervals,
+                ),
+                (format!("Edit gauge · {} mm", form.gauge), &gauge),
+            ] {
+                let button = ui.add_enabled(current && !busy, egui::Button::new(label));
+                if button.clicked() {
+                    field.request_focus();
+                    field.scroll_to_me(Some(egui::Align::Center));
+                }
+                #[cfg(test)]
+                if std::ptr::eq(field, &gauge) {
+                    SOLVED_GAUGE_PROBE.set(Some(GaugeClickProbe {
+                        rect: button.rect,
+                        clip: ui.clip_rect(),
+                        clicked: button.clicked(),
+                        field: field.id,
+                    }));
+                }
+            }
+        });
         ui.label(format!(
             "Holes   {} in the plate   ·   {} in the connected members",
             preview.plate_holes.len(),
@@ -870,6 +934,17 @@ fn schematic_point(
     )
 }
 
+// Filtering never resolves ownership: only an explicit row click submits its typed ID.
+fn matches_filter(row: &EndPlateView, needle: &str) -> bool {
+    needle.is_empty()
+        || row.name.to_lowercase().contains(needle)
+        || [
+            row.owner, row.column, row.beam, row.plate, row.weld, row.group,
+        ]
+        .iter()
+        .any(|id| id.to_string().to_lowercase().contains(needle))
+}
+
 fn properties(ui: &mut egui::Ui, row: &EndPlateView) {
     ui.strong(&row.name);
     egui::Grid::new("end-plate-roles").show(ui, |ui| {
@@ -924,6 +999,22 @@ mod tests {
             spacings_mm: vec![200.0],
             gauge_mm: 130.0,
         }
+    }
+
+    #[test]
+    fn catalog_filter_distinguishes_same_named_owners_on_a_shared_column() {
+        let first = row();
+        let mut second = row();
+        second.owner = id("019a7bf0-0000-7000-8000-000000964002");
+        second.beam = id("019a7bf0-0000-7000-8000-00000096400e");
+        for candidate in [&first, &second] {
+            assert!(matches_filter(candidate, "ep"));
+            assert!(matches_filter(candidate, &first.column.to_string()));
+        }
+        let beam = second.beam.to_string();
+        assert!(!matches_filter(&first, &beam));
+        assert!(matches_filter(&second, &beam));
+        assert!(!matches_filter(&second, OWNER));
     }
 
     fn preview() -> EndPlatePreview {
@@ -982,6 +1073,7 @@ mod tests {
             cancel: Cancellation::default(),
             state: State::Ready(Ok(vec![row()])),
             listing: false,
+            filter: String::new(),
             focus: false,
             form: None,
             commit: None,
@@ -1747,6 +1839,72 @@ mod tests {
         // The wait is over, so the dialog closes again.
         labels(&mut app, &ctx, vec![escape()]);
         assert!(app.components.is_none());
+    }
+
+    #[test]
+    fn choosing_the_solved_gauge_edits_only_that_field_and_requires_a_new_solve() {
+        let Some(mut app) = window() else {
+            return;
+        };
+        let ctx = egui::Context::default();
+        let catalog = app.components.as_mut().unwrap();
+        catalog.form.as_mut().unwrap().answer = Answer::Solved(Box::new(preview()));
+        // The modal and its scroll area can move while the first frames settle.
+        // Click the actual visible response rectangle once its layout is stable,
+        // not a painted text center from a prior frame.
+        let mut previous = None;
+        let mut stable = 0;
+        let mut button = None;
+        for _ in 0..20 {
+            SOLVED_GAUGE_PROBE.set(None);
+            let frame = app_frame(&mut app, &ctx, vec![]);
+            assert!(
+                frame
+                    .iter()
+                    .any(|(label, _)| label == "Edit gauge · 130 mm")
+            );
+            let probe = SOLVED_GAUGE_PROBE
+                .get()
+                .expect("gauge shortcut was not drawn");
+            let center = probe.rect.center();
+            if previous == Some(probe.rect) && probe.clip.contains(center) {
+                stable += 1;
+            } else {
+                stable = 0;
+            }
+            previous = Some(probe.rect);
+            if stable >= 2 {
+                button = Some(center);
+                break;
+            }
+        }
+        let button = button.expect("visible gauge shortcut did not settle");
+        SOLVED_GAUGE_PROBE.set(None);
+        app_frame(&mut app, &ctx, click(button));
+        let probe = SOLVED_GAUGE_PROBE
+            .get()
+            .expect("gauge shortcut was not drawn");
+        assert!(
+            probe.rect.contains(button) && probe.clip.contains(button),
+            "pointer {button:?} was not on the visible gauge shortcut: {probe:?}"
+        );
+        assert!(
+            probe.clicked,
+            "gauge shortcut did not receive click: {probe:?}"
+        );
+        assert_eq!(
+            ctx.memory(|memory| memory.focused()),
+            Some(probe.field),
+            "gauge shortcut clicked but its field did not take focus: {probe:?}"
+        );
+        labels(&mut app, &ctx, vec![egui::Event::Text("5".into())]);
+        let form = form_of(&app);
+        assert_ne!(form.gauge, "130");
+        assert_eq!(form.intervals, "200");
+        assert!(form.solved().is_none());
+        let catalog = app.components.as_ref().unwrap();
+        assert_eq!(catalog.owner(), Some(id(OWNER)));
+        assert!(catalog.commit.is_none());
     }
 
     #[test]

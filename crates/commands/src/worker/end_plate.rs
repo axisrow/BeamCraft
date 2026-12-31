@@ -179,6 +179,9 @@ pub struct EndPlateValues {
 /// One end plate edit addressed to its owner.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct EndPlateEdit {
+    /// Displayed revision on which the owner layout was solved.
+    #[serde(with = "crate::digest_wire")]
+    pub manifest: ContentDigest,
     /// Model store.
     pub store: PathBuf,
     /// Acting profile when supplied by the client.
@@ -316,6 +319,7 @@ pub(super) fn commit(request: EndPlateEdit) -> Result<(Reply, Vec<u8>), Refusal>
     let change = crate::bolt::edit_end_plate(
         &store,
         &context,
+        request.manifest,
         request.owner,
         request.values.spacings_mm,
         request.values.gauge_mm,
