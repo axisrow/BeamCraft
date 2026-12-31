@@ -2,7 +2,7 @@
   "schema": 1,
   "id": "video-947",
   "issue": 968,
-  "note": "Checkpoints of the owner's video 2, read from the authorized original by frame number (decoded frames from zero at 60 fps; the player drawn into the picture runs about 1.5 s behind). The clip itself, and every picture cut from it, stay local: none of it is committed. Observed values were read on full-size frames; a value that was not is left out. The native blockers were last checked against fork master 0f6cdc3c.",
+  "note": "Checkpoints of the owner's video 2, read from the authorized original by frame number (decoded frames from zero at 60 fps; the player drawn into the picture runs about 1.5 s behind). The clip itself, and every picture cut from it, stay local: none of it is committed. Observed values were read on full-size frames; a value that was not is left out. The native blockers were last checked against fork master 60f00155, which carries the base plate slice of #967 (#980) and the native catalog of #964 (#975).",
   "reference": {
     "sha256": "70846f18cdb2a2d8cb02183db833d84f1a7dad62a0d4793e6d7f8e1e0ce3f006",
     "fps": 60,
@@ -90,7 +90,7 @@
         "tolerance": 0.1
       },
       "native": {
-        "hold": "#965: no typed owner operation resizes a component-owned plate at fork master aec5c87f, and #964 (PR #975) is not merged"
+        "hold": "#965: no typed owner operation resizes a component-owned plate on fork master 60f00155; the owner edit that the native catalog applies (#964, #975) changes the bolt layout only"
       }
     },
     {
@@ -106,7 +106,7 @@
         "tolerance": 0.1
       },
       "native": {
-        "hold": "#965: no typed owner operation resizes a component-owned plate at fork master aec5c87f, and #964 (PR #975) is not merged"
+        "hold": "#965: no typed owner operation resizes a component-owned plate on fork master 60f00155; the owner edit that the native catalog applies (#964, #975) changes the bolt layout only"
       }
     },
     {
@@ -116,7 +116,7 @@
       "observed": {"thickness_mm": 20, "extension_above_mm": 160, "extension_below_mm": 160, "bolt": "M20", "bolt_class": "8.8", "rows": 7, "columns": 2, "weld_flange_mm": 7, "weld_web_mm": 5},
       "viewport": [528, 122, 864, 918],
       "native": {
-        "hold": "#964 (PR #975) is not merged: the native catalog on master is read-only, and there is no exact-SHA native executable (#974)"
+        "hold": "#964 is merged (#975): the native catalog previews and applies the owner's layout edit, which is a window path. There is no exact-SHA native executable (#974) and no window recording, so this checkpoint has no native frame"
       }
     },
     {
@@ -251,7 +251,7 @@
       "caption": "Open any joint. Change it.",
       "viewport": [528, 122, 864, 918],
       "native": {
-        "hold": "#964 (PR #975) is not merged: the native catalog on master is read-only, so a reopened joint cannot be edited in the window"
+        "hold": "#964 is merged (#975), so a reopened joint can be edited in the window; there is no exact-SHA native executable (#974) and no window recording"
       }
     }
   ]
