@@ -72,6 +72,8 @@ Outside this slice: a weld from the rib to the end plate, a flange plate on the 
 rows along the haunch, stiffeners inside the column, diagonal stiffeners, the thickness of a
 rib, adding or removing a stiffener through the owner, a check of the plate's orientation
 against the beam, more than two sides, a detach, and the window with its typed worker request.
+A second weld on a bound rib plate, to the end plate for example, is created by its own command
+because it writes no rib; it makes the next owner edit of that rib refuse until it is deleted.
 The [preview and apply of issue 964](issue-947-native-component-workflow.md) is the intended
 place of the window side.
 

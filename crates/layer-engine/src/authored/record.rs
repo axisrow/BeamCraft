@@ -827,6 +827,11 @@ pub(super) fn guard_end_plates(
     {
         return Err(fail(ErrorCode::DependencyConflict, "incomplete rib change"));
     }
+    // A sides record as owner edits the rib of each of its sides: a pair without a rib edits
+    // nothing, so nothing may be written in its name.
+    if pair.is_some() && allowed.is_empty() {
+        return Err(fail(ErrorCode::DependencyConflict, "incomplete rib change"));
+    }
     for (record, sides) in &family.sides {
         if owner != Some(*record)
             && [sides.first, sides.second, *record].into_iter().any(|id| {

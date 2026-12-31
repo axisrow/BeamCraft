@@ -317,7 +317,7 @@ pub fn create_record(
     {
         return Err(Refusal::new(
             ErrorCode::InvalidArgument,
-            "only end plate and base plate bindings can be created in a draft",
+            "only end plate, base plate, rib and sides bindings can be created in a draft",
         ));
     }
     derivation(&command.record).map_err(derivation_refused)?;
