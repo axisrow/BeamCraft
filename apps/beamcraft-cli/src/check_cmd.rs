@@ -227,6 +227,7 @@ fn inputs_of(revision: &Revision) -> Run<steel::engine::check::RecordedInputs> {
         let id = record.id;
         match record.payload {
             beamcraft_model::record::RecordPayload::EndPlate(_)
+            | beamcraft_model::record::RecordPayload::BasePlate(_)
             | beamcraft_model::record::RecordPayload::Review(_) => continue,
             beamcraft_model::record::RecordPayload::JointIntent(mut intent) => {
                 scope.append(&mut intent.scope);

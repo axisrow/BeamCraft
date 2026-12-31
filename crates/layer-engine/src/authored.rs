@@ -1042,7 +1042,7 @@ impl Author {
             ));
         }
         let (reads, writes) = validate::changes(&input, self.scope.as_ref(), &live.prims, b)?;
-        record::guard_end_plates(&live.prims, &writes, &input.changes, owner)?;
+        record::guard_owners(&live.prims, &writes, &input.changes, owner)?;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let (mut request, opinions) =
                 edit::apply(&self.request, &self.targets, &input, &live.prims, control)?;
