@@ -3,10 +3,12 @@
 
 //! Issue 965 through the real `beamcraft` binary: the extensions of a bound end plate change
 //! through its owner in one revision, and the owner, the plate, the weld, the group and the beam
-//! keep their identities. The joint is original and synthetic: an I-section beam 360 deep, a
-//! plate 175 x 540 x 20 reaching 90 beyond it on both sides, and M20 bolts in five stations at
-//! 70 with 130 to the plate's edges. The pitch and the offsets are fixture values; no rule of a
-//! design product is reproduced and no parity is claimed.
+//! keep their identities. The joint is original and synthetic: an I-section beam, a plate
+//! 175 x 540 x 20 and M20 bolts in five stations at 70 with 130 to the plate's edges. The beam
+//! is 360 deep with 90 beyond it on both sides, or 457.2 deep with 41.4: a depth and extensions
+//! that f32 cannot hold exactly, which is what the operation is measured against. The pitch and
+//! the offsets are fixture values; no rule of a design product is reproduced and no parity is
+//! claimed.
 
 use super::{Fixture, Json, owned, strings, strs};
 use crate::support::{at, list, text};
@@ -30,8 +32,8 @@ const APPROVE: &str = "019a7bf0-0000-7000-8000-000000965117";
 const FROZEN: &str = "019a7bf0-0000-7000-8000-000000965118";
 
 /// The frame of the joint in a personal workspace: the material, the European M20, a column
-/// and a beam 360 deep whose axis is 500 up.
-fn frame() -> Fixture {
+/// and a beam `depth` deep whose axis is 500 up.
+fn frame(depth: &str) -> Fixture {
     let mut f = Fixture::new();
     let library = concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -54,7 +56,7 @@ fn frame() -> Fixture {
             "beam",
             "0,170,500",
             "0,1000,500",
-            "360",
+            depth,
             "170",
             "8",
             "12.7",
@@ -90,7 +92,8 @@ fn frame() -> Fixture {
 }
 
 /// The plate, the workshop weld, the drilling group and the owner record, in one atomic draft.
-/// The plate spans 230 to 770: 90 below the beam's bottom (320) and 90 above its top (680).
+/// The plate spans 230 to 770 whatever the beam's depth: 90 beyond a beam 360 deep, 41.4 beyond
+/// one 457.2 deep.
 fn joint(f: &Fixture, base: &str) -> Vec<String> {
     let store = f.workspace.as_deref().unwrap();
     let line = |tokens: &[&str]| {
@@ -308,7 +311,7 @@ fn check(state: &State, length: f64, stations: usize, contour: [[f64; 2]; 4], en
 
 #[test]
 fn extensions_follow_the_beam_through_the_owner_in_one_undo_unit() {
-    let f = frame();
+    let f = frame("360");
     let base = text(&f.ok(&owned("open-revision", &[])), "manifest_digest");
     let placed = f.ok(&joint(&f, &base));
     assert_eq!(text(&placed, "outcome"), "batch_committed");
@@ -389,18 +392,21 @@ fn extensions_follow_the_beam_through_the_owner_in_one_undo_unit() {
 
 #[test]
 fn a_length_that_invents_a_row_is_refused_without_a_write() {
-    let f = frame();
+    // The beam is 457.2 deep: f32 holds 228.6 as 228.60000610351562. A reach read off the f32
+    // mesh is 1.2e-5 mm off, and a whole pitch of growth then no longer fits a 1e-6 tolerance.
+    // The reach is read off the body's own vertices, so the one-sided edit below commits.
+    let f = frame("457.2");
     let base = text(&f.ok(&owned("open-revision", &[])), "manifest_digest");
     f.ok(&joint(&f, &base));
     // Each `rejected` compares the head before and after its command.
     for (code, target, above, below) in [
-        // 550 long: 290 between the offsets is not a multiple of 70.
-        ("INVALID_ARGUMENT", OWNER, "100", "90"),
-        ("INVALID_ARGUMENT", OWNER, "0", "90"),
-        ("INVALID_ARGUMENT", OWNER, "-1", "90"),
-        ("INVALID_ARGUMENT", OWNER, "90", "90"),
-        ("NOT_FOUND", ROWS, "160", "160"),
-        ("NOT_FOUND", ABSENT, "160", "160"),
+        // 570 long: 310 between the offsets is not a multiple of 70.
+        ("INVALID_ARGUMENT", OWNER, "71.4", "41.4"),
+        ("INVALID_ARGUMENT", OWNER, "0", "41.4"),
+        ("INVALID_ARGUMENT", OWNER, "-1", "41.4"),
+        ("INVALID_ARGUMENT", OWNER, "41.4", "41.4"),
+        ("NOT_FOUND", ROWS, "111.4", "111.4"),
+        ("NOT_FOUND", ABSENT, "111.4", "111.4"),
     ] {
         let refused = f.rejected(&owned(
             "update-end-plate",
@@ -444,8 +450,9 @@ fn a_length_that_invents_a_row_is_refused_without_a_write() {
         "DEPENDENCY_CONFLICT"
     );
 
-    // Only the top edge moves: 610 takes one more station above, the lower ones stay.
-    let raised = f.ok(&edit(ONE_SIDE, "160", "90"));
+    // Only the top edge moves: 610 takes one more station above, the lower ones stay. On the
+    // f32 reach this is the edit that was refused as an invented row.
+    let raised = f.ok(&edit(ONE_SIDE, "111.4", "41.4"));
     assert_eq!(text(&raised, "outcome"), "end_plate_extensions_committed");
     let higher = read(&f);
     check(
@@ -474,7 +481,7 @@ fn a_length_that_invents_a_row_is_refused_without_a_write() {
     ));
     let approved = f.head();
     assert_eq!(
-        f.rejected(&edit(FROZEN, "160", "160")),
+        f.rejected(&edit(FROZEN, "111.4", "111.4")),
         "DEPENDENCY_CONFLICT"
     );
     assert_eq!(f.head(), approved);
