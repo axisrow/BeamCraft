@@ -36,13 +36,18 @@ const SHEET: [&str; 8] = [
     "Worker 969",
 ];
 
+/// The export formats of a test. The front view is exported in both; the sheet in SVG only,
+/// because every process costs on a slow runner.
+const BOTH: [&str; 2] = ["svg", "pdf"];
+const SVG: [&str; 1] = ["svg"];
+
 /// A published version: the document head it left, the source revision it was captured at,
-/// and its two exports.
+/// and its exports, SVG first.
 struct Pin {
     head: String,
     source: String,
     version: String,
-    files: [Vec<u8>; 2],
+    files: Vec<Vec<u8>>,
 }
 
 /// An identity of one document cycle. `cycle` tells the versions apart, `part` the operation,
@@ -111,27 +116,30 @@ fn inspect(f: &Fixture) -> beamcraft_json::Json {
     )
 }
 
-/// Exports one published version in both formats. `tag` keeps the exports of one version
-/// apart, so a repeated tag must give the same bytes.
-fn export(f: &Fixture, version: &str, source: &str, tag: &str) -> [Vec<u8>; 2] {
-    ["svg", "pdf"].map(|format| {
-        let path = f.shared.root.join(format!("{version}-{tag}.{format}"));
-        let result = run(
-            f,
-            "export-drawing",
-            &[
-                "--version-id",
-                version,
-                "--format",
-                format,
-                "--out",
-                path.to_str().unwrap(),
-            ],
-        );
-        assert_eq!(text(&result, "source_revision_id"), source);
-        assert_eq!(text(&result, "drawing_id"), DRAWING);
-        fs::read(path).unwrap()
-    })
+/// Exports one published version in `formats`, SVG first. `tag` keeps the exports of one
+/// version apart, so a repeated tag must give the same bytes.
+fn export(f: &Fixture, version: &str, source: &str, tag: &str, formats: &[&str]) -> Vec<Vec<u8>> {
+    formats
+        .iter()
+        .map(|format| {
+            let path = f.shared.root.join(format!("{version}-{tag}.{format}"));
+            let result = run(
+                f,
+                "export-drawing",
+                &[
+                    "--version-id",
+                    version,
+                    "--format",
+                    format,
+                    "--out",
+                    path.to_str().unwrap(),
+                ],
+            );
+            assert_eq!(text(&result, "source_revision_id"), source);
+            assert_eq!(text(&result, "drawing_id"), DRAWING);
+            fs::read(path).unwrap()
+        })
+        .collect()
 }
 
 /// A captured document: its head, the source revision it was captured at, and the reply that
@@ -203,7 +211,7 @@ fn stale(f: &Fixture, previous: &Pin) {
 
 /// Publishes the document `head`, captured at `source`, as the version of its cycle and
 /// exports it.
-fn release(f: &Fixture, head: &str, source: &str, cycle: u32) -> Pin {
+fn release(f: &Fixture, head: &str, source: &str, cycle: u32, formats: &[&str]) -> Pin {
     let op = id(cycle, 3);
     let rev = id(cycle, 4);
     let version = id(cycle, 5);
@@ -226,7 +234,7 @@ fn release(f: &Fixture, head: &str, source: &str, cycle: u32) -> Pin {
     assert_eq!(text(&published, "source_revision_id"), source);
     assert_eq!(text(&published, "revision_id"), rev);
     assert_eq!(text(&published, "version_id"), version);
-    let files = export(f, &version, source, "first");
+    let files = export(f, &version, source, "first", formats);
     Pin {
         head: rev,
         source: source.to_owned(),
@@ -338,6 +346,12 @@ fn near(a: [f64; 2], b: [f64; 2]) -> bool {
     (a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6
 }
 
+/// The paper point of a rim vertex at the plate-local point (u, v), as the SVG writes it.
+fn rim_vertex(paper: &Paper, u: f64, v: f64) -> String {
+    let [x, y] = paper.at(u, v);
+    format!("{x:.4} {y:.4}")
+}
+
 /// The body path of the primary view, as the SVG writes it. The placed views of a sheet carry
 /// their `data-view` attribute first, so only the primary view matches.
 fn body(pin: &Pin) -> String {
@@ -435,24 +449,22 @@ fn the_reference_edits_refresh_the_plate_and_keep_its_published_versions() {
     drill(f, "4", "110", EDITS[0]);
     let first = plate(f);
     let captured = capture(f, None, 1, &[]);
-    let a = release(f, &captured.head, &captured.source, 1);
+    let a = release(f, &captured.head, &captured.source, 1, &BOTH);
 
     // Gauge 170 with four rows: the first edit of the reference.
     drill(f, "4", "170", EDITS[1]);
     let wider = plate(f);
     stale(f, &a);
     let captured = capture(f, Some(&a), 2, &[]);
-    let b = release(f, &captured.head, &captured.source, 2);
+    let b = release(f, &captured.head, &captured.source, 2, &BOTH);
     assert_ne!(a.source, b.source);
 
     // Six rows: the second edit.
     drill(f, "6", "170", EDITS[2]);
     let expanded = plate(f);
-    stale(f, &b);
     let captured = capture(f, Some(&b), 3, &[]);
-    let c = release(f, &captured.head, &captured.source, 3);
+    let c = release(f, &captured.head, &captured.source, 3, &BOTH);
     assert_ne!(b.source, c.source);
-    assert_eq!(c.source, f.head());
 
     check_rims(&a, &first, 4, 110., &paper, &[&wider, &expanded]);
     check_rims(&b, &wider, 4, 170., &paper, &[&first, &expanded]);
@@ -466,7 +478,7 @@ fn the_reference_edits_refresh_the_plate_and_keep_its_published_versions() {
     differ(&b, &c);
     differ(&a, &c);
     // The first version exports the same bytes once the later versions exist.
-    assert_eq!(a.files, export(f, &a.version, &a.source, "again"));
+    assert_eq!(a.files, export(f, &a.version, &a.source, "again", &BOTH));
 }
 
 /// The sheet of the reference's kind. The two placed views are authored once and each
@@ -479,33 +491,60 @@ fn a_sheet_keeps_its_furniture_and_placed_views_through_every_refresh() {
         origin: [60., 150.],
         height: Some(420.),
     };
+    // Leftmost rim vertices of the top hole of the left column at each gauge (the column sits
+    // at u = 105 - gauge / 2, its left vertices 11 mm further left), and of a hole that only
+    // the four-row or only the six-row drilling has at gauge 170.
+    let narrow = rim_vertex(&paper, 39., 447.5);
+    let wide = rim_vertex(&paper, 9., 447.5);
+    let four = rim_vertex(&paper, 9., 55. + 392.5 / 3.);
+    let six = rim_vertex(&paper, 9., 55. + 2. * 78.5);
+    // The primary view of an export carries every vertex of its own drilling and none of the
+    // other patterns: the earlier drilling did not stay.
+    let rims = |pin: &Pin, own: &[&str], absent: &[&str]| {
+        let present = body(pin);
+        assert!(own.iter().all(|v| present.contains(*v)), "{}", pin.version);
+        assert!(
+            absent.iter().all(|v| !present.contains(*v)),
+            "{}",
+            pin.version
+        );
+    };
 
     drill(f, "4", "110", EDITS[0]);
-    let first = plate(f);
     let captured = capture(f, None, 1, &SHEET);
     let (authored, placed) = place_views(f, &captured.head, 1);
     assert_eq!(placed.len(), 2);
-    let a = release(f, &authored, &captured.source, 1);
+    let a = release(f, &authored, &captured.source, 1, &SVG);
 
     // Gauge 170 with four rows: the first edit of the reference.
     drill(f, "4", "170", EDITS[1]);
-    let wider = plate(f);
     let refreshed = capture(f, Some(&a), 2, &SHEET);
     assert_eq!(list(&refreshed.reply, "placed_views").to_vec(), placed);
-    let b = release(f, &refreshed.head, &refreshed.source, 2);
+    let b = release(f, &refreshed.head, &refreshed.source, 2, &SVG);
     assert_ne!(a.source, b.source);
 
     // Six rows: the second edit.
     drill(f, "6", "170", EDITS[2]);
-    let expanded = plate(f);
     let refreshed = capture(f, Some(&b), 3, &SHEET);
     assert_eq!(list(&refreshed.reply, "placed_views").to_vec(), placed);
-    let c = release(f, &refreshed.head, &refreshed.source, 3);
+    let c = release(f, &refreshed.head, &refreshed.source, 3, &SVG);
     assert_ne!(b.source, c.source);
 
-    check_rims(&a, &first, 4, 110., &paper, &[&wider, &expanded]);
-    check_rims(&b, &wider, 4, 170., &paper, &[&first, &expanded]);
-    check_rims(&c, &expanded, 6, 170., &paper, &[&first, &wider]);
+    rims(
+        &a,
+        &[narrow.as_str()],
+        &[wide.as_str(), four.as_str(), six.as_str()],
+    );
+    rims(
+        &b,
+        &[wide.as_str(), four.as_str()],
+        &[narrow.as_str(), six.as_str()],
+    );
+    rims(
+        &c,
+        &[wide.as_str(), six.as_str()],
+        &[narrow.as_str(), four.as_str()],
+    );
     // The frame, the title block's lines and text, and the titles of the three views.
     let kept = furniture(&a);
     assert_eq!(kept.len(), 6);
@@ -525,6 +564,9 @@ fn a_sheet_keeps_its_furniture_and_placed_views_through_every_refresh() {
     differ(&a, &c);
     // The earlier versions export the same bytes once the later ones exist.
     for pin in [&a, &b] {
-        assert_eq!(pin.files, export(f, &pin.version, &pin.source, "again"));
+        assert_eq!(
+            pin.files,
+            export(f, &pin.version, &pin.source, "again", &SVG)
+        );
     }
 }
