@@ -43,9 +43,10 @@ owner, or changing input placement independently is refused. Labels and user
 attributes remain independent.
 There is no detach, member-driven resize, formula language, automatic gauge selection,
 numbering reassignment or UI in this slice. Do not identify a component by its assembly
-or by proximity. The engine refuses a second binding whose column, plate, weld or group
-already has an owner, so one column hosts one component's drilling in this slice: a
-shared host would let each owner's guard reject the other's layout edits.
+or by proximity. The engine refuses a second binding whose plate, weld or group already has an
+owner. A column hosts the drilling of its two faces since
+[issue 966](issue-966-owned-ribs.md): the second end plate sits on the face opposite the
+first, and the layout edit of one side keeps the holes of the other.
 
 The M20 regression uses the project's European library, 22 mm holes, the owner's exact
 reference plate PL20*210 with a 502.5 mm length, 55 mm longitudinal end offsets, and

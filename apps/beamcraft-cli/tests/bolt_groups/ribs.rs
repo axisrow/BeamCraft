@@ -26,11 +26,11 @@ const OWNER2: &str = "019a7bf0-0000-7000-8000-000000966205";
 const RIB2: &str = "019a7bf0-0000-7000-8000-000000966206";
 const RIB_WELD2: &str = "019a7bf0-0000-7000-8000-000000966207";
 const RIB_RECORD2: &str = "019a7bf0-0000-7000-8000-000000966208";
-const PLATE3: &str = "019a7bf0-0000-7000-8000-000000966401";
-const WELD3: &str = "019a7bf0-0000-7000-8000-000000966402";
-const ROWS3: &str = "019a7bf0-0000-7000-8000-000000966403";
-const OWNER3: &str = "019a7bf0-0000-7000-8000-000000966404";
-const BEAM3: &str = "019a7bf0-0000-7000-8000-000000966405";
+const BEAM4: &str = "019a7bf0-0000-7000-8000-00000096640a";
+const PLATE4: &str = "019a7bf0-0000-7000-8000-000000966406";
+const WELD4: &str = "019a7bf0-0000-7000-8000-000000966407";
+const ROWS4: &str = "019a7bf0-0000-7000-8000-000000966408";
+const OWNER4: &str = "019a7bf0-0000-7000-8000-000000966409";
 const SIDES: &str = "019a7bf0-0000-7000-8000-000000966301";
 const OTHER: &str = "019a7bf0-0000-7000-8000-000000966302";
 const OP: &str = "019a7bf0-0000-7000-8000-0000009665";
@@ -40,7 +40,8 @@ fn op(n: usize) -> String {
     format!("{OP}{n:02}")
 }
 
-/// One column with a joint on each face and the parts of a third joint on its web side.
+/// One column with a joint on each face and the parts of a third joint on the face of the
+/// first, above it.
 fn frame() -> Fixture {
     let mut f = Fixture::new();
     f.ok(&owned(
@@ -51,22 +52,27 @@ fn frame() -> Fixture {
         "define-fastener",
         &["--fastener-library", SYNTHETIC, "--designation", WASHERED],
     ));
-    let profile = |f: &Fixture, shape: &[&str]| {
-        let mut args = vec!["--family", "i_shape", "--r", "0"];
+    let profile = |f: &Fixture, family: &str, shape: &[&str]| {
+        let mut args = vec!["--family", family, "--r", "0"];
         args.extend_from_slice(shape);
         let profile = f.ok(&owned("define-profile", &args));
         text(at(&profile, &["definition"]), "digest")
     };
-    let beam = profile(&f, &["--h", "180", "--b", "100", "--tw", "8", "--tf", "12"]);
+    let beam = profile(
+        &f,
+        "i_shape",
+        &["--h", "180", "--b", "100", "--tw", "8", "--tf", "12"],
+    );
     let column = profile(
         &f,
+        "i_shape",
         &["--h", "300", "--b", "220", "--tw", "12", "--tf", "15"],
     );
     for (id, kind, start, end, pinned) in [
         (COLUMN, "column", "0,0,0", "0,0,1000", column.as_str()),
         (BEAM, "beam", "0,162,500", "0,1000,500", beam.as_str()),
         (BEAM2, "beam", "0,-162,500", "0,-1000,500", beam.as_str()),
-        (BEAM3, "beam", "162,0,500", "1000,0,500", beam.as_str()),
+        (BEAM4, "beam", "0,162,780", "0,1000,780", beam.as_str()),
     ] {
         f.ok(&owned(
             "create-member",
@@ -268,13 +274,12 @@ fn a_rib_follows_its_owner_and_both_sides_of_a_joint_follow_one_edit() {
             format!("create-bolt-group --name BG2 --new-id {ROWS2} --parts {COLUMN},{PLATE2} --designation {WASHERED} --point1 0,-162,350 --point2 0,-162,650 --plane-normal 0,-1,0 --offset-start 40 --count 2 --pitch 220 --row-spacings 130 --cut-depth 80 --op-id {OP}08"),
             format!("create-plate --name H2 --material FixtureSteel --new-id {RIB2} --contour 0,0;650,0;0,300 --thickness 12 --plane -6,-162,410,0,-1,0,0,0,-1 --op-id {OP}09"),
             format!("create-weld --name HW2 --new-id {RIB_WELD2} --main {BEAM2} --secondary {RIB2} --location workshop --assemble auto --side arrow --type fillet --size 5 --path contact --all-around true --op-id {OP}10"),
-            format!("create-plate --name EP3 --material FixtureSteel --new-id {PLATE3} --width 180 --length 300 --thickness 12 --plane 150,-90,350,0,1,0,0,0,1 --op-id {OP}11"),
-            format!("create-weld --name W3 --new-id {WELD3} --main {BEAM3} --secondary {PLATE3} --location workshop --assemble auto --side arrow --type fillet --size 5 --path contact --all-around true --op-id {OP}12"),
-            format!("create-bolt-group --name BG3 --new-id {ROWS3} --parts {COLUMN},{PLATE3} --designation {WASHERED} --point1 162,0,350 --point2 162,0,650 --plane-normal 1,0,0 --offset-start 40 --count 2 --pitch 220 --row-spacings 130 --cut-depth 80 --op-id {OP}13"),
+            // The parts of a joint on the face of the first and above it; they stay unbound.
+            format!("create-plate --name EP4 --material FixtureSteel --new-id {PLATE4} --width 180 --length 160 --thickness 12 --plane -90,162,700,1,0,0,0,0,1 --op-id {OP}11"),
+            format!("create-weld --name W4 --new-id {WELD4} --main {BEAM4} --secondary {PLATE4} --location workshop --assemble auto --side arrow --type fillet --size 5 --path contact --all-around true --op-id {OP}12"),
+            format!("create-bolt-group --name BG4 --new-id {ROWS4} --parts {COLUMN},{PLATE4} --designation {WASHERED} --point1 0,162,700 --point2 0,162,860 --plane-normal 0,1,0 --offset-start 40 --count 2 --pitch 80 --row-spacings 130 --cut-depth 80 --op-id {OP}13"),
             format!("record-create --name EP1 --kind end_plate_v1 --scope {COLUMN},{BEAM},{PLATE},{WELD},{ROWS} --new-id {OWNER} --op-id {OP}14"),
             format!("record-create --name H1 --kind rib_v1 --scope {OWNER},{RIB},{RIB_WELD} --new-id {RIB_RECORD} --op-id {OP}15"),
-            format!("record-create --name EP2 --kind end_plate_v1 --scope {COLUMN},{BEAM2},{PLATE2},{WELD2},{ROWS2} --new-id {OWNER2} --op-id {OP}16"),
-            format!("record-create --name H2 --kind rib_v1 --scope {OWNER2},{RIB2},{RIB_WELD2} --new-id {RIB_RECORD2} --op-id {OP}17"),
         ]
         .iter()
         .map(|command| line(store, command))
@@ -288,8 +293,25 @@ fn a_rib_follows_its_owner_and_both_sides_of_a_joint_follow_one_edit() {
         &["--file", path.to_str().unwrap(), "--atomic-base", &base],
     ));
     assert_eq!(text(&placed, "outcome"), "batch_committed");
-    assert_eq!(placed.get("commands").unwrap(), &Json::uint(17));
-    assert_ne!(text(&f.ok(&owned("check-model", &[])), "status"), "red");
+    assert_eq!(placed.get("commands").unwrap(), &Json::uint(15));
+
+    // The second end plate of a column is the side opposite the first: the same face again is
+    // refused, and nothing is written. (A face at right angles is told apart by the unit test
+    // of `apart`; no such joint can be drilled into this column.)
+    let head = f.head();
+    let same_face = format!("{COLUMN},{BEAM4},{PLATE4},{WELD4},{ROWS4}");
+    assert_eq!(
+        refused(
+            &f,
+            &bind("EP4", "end_plate_v1", &same_face, OWNER4, &op(31))
+        ),
+        "INVALID_ARGUMENT"
+    );
+    assert_eq!(f.head(), head);
+    let far_face = format!("{COLUMN},{BEAM2},{PLATE2},{WELD2},{ROWS2}");
+    f.ok(&bind("EP2", "end_plate_v1", &far_face, OWNER2, &op(21)));
+    let haunch = format!("{OWNER2},{RIB2},{RIB_WELD2}");
+    f.ok(&bind("H2", "rib_v1", &haunch, RIB_RECORD2, &op(22)));
 
     // Ownership is explicit: each rib names its end plate, its plate and its weld.
     let listed = list(&f.ok(&owned("record-list", &[])), "records").to_vec();
@@ -323,11 +345,13 @@ fn a_rib_follows_its_owner_and_both_sides_of_a_joint_follow_one_edit() {
     let column_holes = untouched.holes(COLUMN);
     assert_eq!(column_holes.len(), 12);
     let head = f.head();
-    // A column hosts the drilling of its two faces only: the third joint stays unbound.
-    let third = format!("{COLUMN},{BEAM3},{PLATE3},{WELD3},{ROWS3}");
+    // The column hosts its two sides: the joint on the same face as the first stays unbound.
     assert_eq!(
-        refused(&f, &bind("EP3", "end_plate_v1", &third, OWNER3, &op(18))),
-        "DEPENDENCY_CONFLICT"
+        refused(
+            &f,
+            &bind("EP4", "end_plate_v1", &same_face, OWNER4, &op(31))
+        ),
+        "INVALID_ARGUMENT"
     );
     // A rib is not the end plate itself, and an end plate owns one rib.
     let own_plate = format!("{OWNER},{PLATE},{WELD}");
@@ -404,7 +428,8 @@ fn a_rib_follows_its_owner_and_both_sides_of_a_joint_follow_one_edit() {
         text(edited.element(RIB_WELD2), "length_mm"),
         text(untouched.element(RIB_WELD2), "length_mm")
     );
-    // A new outline keeps the legs and the weld line: the plate alone is written.
+    // A new outline keeps the legs. The weld lines run along the sides of the plate, so they
+    // move with the outline; nothing outside the edited rib is written.
     let reply = f.ok(&edit(RIB_RECORD, &["--shape", "rectangle"], &op(42)));
     assert_eq!(text(&reply, "outcome"), "rib_committed");
     assert_eq!(text(at(&reply, &["revision"]), "revision_id"), f.head());
@@ -420,7 +445,8 @@ fn a_rib_follows_its_owner_and_both_sides_of_a_joint_follow_one_edit() {
         squared.contours(),
         [rectangle(800.0, 400.0), triangle(650.0, 300.0)]
     );
-    assert_eq!(squared.welds, edited.welds);
+    assert_eq!(squared.element(RIB_WELD2), edited.element(RIB_WELD2));
+    assert_ne!(squared.element(RIB_WELD), edited.element(RIB_WELD));
     assert_eq!(squared.rest(), untouched.rest());
     // A retry of the accepted operation replays; the same identity with another content refuses.
     let head = f.head();

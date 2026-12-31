@@ -28,7 +28,7 @@ use beamcraft_model::digest::{ContentDigest, Sha256};
 use beamcraft_model::error::ErrorCode;
 use beamcraft_model::id::ElementId;
 use beamcraft_model::limits::PLATE_SIZE_CAP_MM;
-use beamcraft_model::record::{Record, RecordPayload, Rib, Sides};
+use beamcraft_model::record::{EndPlate, Record, RecordPayload, Rib, Sides};
 use session::Refusal;
 use session::pipeline::{
     base_of, control, digest_of, host_uuid, integrity, load_base, open_base, summarize,
@@ -38,6 +38,7 @@ use steel::engine::command::AuthoredPlate;
 use steel::engine::committed::{MemberRecord, PlateRecord};
 use steel::engine::part::PartRecord;
 use steel::engine::transaction::PriorOp;
+use steel::engine::transform::placement_to_world;
 use steel::layer as steel_layer;
 use steel::model::command::{
     ElementPatch, PlatePatch, WeldGeometry, WeldLine, WeldLocation, WeldSpec,
@@ -434,9 +435,102 @@ pub(crate) fn rib_reads(
     bound(&head, record, rib).map(|(_, reads)| reads)
 }
 
+/// Below this dot product two unit directions point opposite ways.
+const OPPOSITE: f64 = -1.0 + 1e-6;
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// The unit direction from the straight axis through `origin` along unit `axis` to a point,
+/// taken across the axis; zero for a point on the axis.
+fn across(origin: [f64; 3], axis: [f64; 3], point: [f64; 3]) -> [f64; 3] {
+    let offset = [
+        point[0] - origin[0],
+        point[1] - origin[1],
+        point[2] - origin[2],
+    ];
+    let along = dot(offset, axis);
+    let across = [
+        offset[0] - along * axis[0],
+        offset[1] - along * axis[1],
+        offset[2] - along * axis[2],
+    ];
+    let length = dot(across, across).sqrt();
+    if length > 0.0 {
+        across.map(|c| c / length)
+    } else {
+        [0.0; 3]
+    }
+}
+
+/// Whether two points lie on opposite faces of one straight axis: their directions from the
+/// axis, taken across it, point opposite ways. The same face, a face at right angles and a
+/// point on the axis itself are no pair of sides.
+fn apart(origin: [f64; 3], axis: [f64; 3], first: [f64; 3], second: [f64; 3]) -> bool {
+    dot(across(origin, axis, first), across(origin, axis, second)) < OPPOSITE
+}
+
+/// Whether two end plates sit on opposite faces of their column: seen from the column axis,
+/// the two plates lie in opposite directions. A plate on the same face, one on a face at right
+/// angles, a plate centred on the axis and a bent column are no pair of sides.
+pub(crate) fn opposite_faces(
+    request: &OpenRequest,
+    first: EndPlate,
+    second: EndPlate,
+) -> Result<bool, Refusal> {
+    let mut reader = Reader::default();
+    let opened = reader.open(request.clone(), &control())?;
+    let decoded = decode(&reader, &opened, &control())?;
+    let (plates, members) = evaluate_decoded(&decoded)?;
+    let Some(PartRecord::Member(column)) = PartRecord::find(&plates, &members, first.column) else {
+        return Ok(false);
+    };
+    let [start, end] = column.authored.axis_points_mm.as_slice() else {
+        return Ok(false);
+    };
+    let frame = &column.authored.placement;
+    let origin = placement_to_world(frame, *start);
+    let axis = placement_to_world(frame, *end);
+    let axis = [
+        axis[0] - origin[0],
+        axis[1] - origin[1],
+        axis[2] - origin[2],
+    ];
+    let length = dot(axis, axis).sqrt();
+    if length == 0.0 {
+        return Ok(false);
+    }
+    let axis = axis.map(|c| c / length);
+    // The world centre of the box around one end plate.
+    let centre = |ep: EndPlate| -> Result<[f64; 3], Refusal> {
+        let Some(PartRecord::Plate(plate)) = PartRecord::find(&plates, &members, ep.plate) else {
+            return Err(Refusal::new(
+                ErrorCode::UnsupportedGeometry,
+                "an end plate is a plate the engine evaluates",
+            ));
+        };
+        let mut low = [f64::MAX; 3];
+        let mut high = [f64::NEG_INFINITY; 3];
+        for point in &plate.authored.contour_points_mm {
+            for ((low, high), value) in low.iter_mut().zip(high.iter_mut()).zip(point) {
+                *low = low.min(*value);
+                *high = high.max(*value);
+            }
+        }
+        let mut centre = [0.0f64; 3];
+        for (centre, (low, high)) in centre.iter_mut().zip(low.iter().zip(high.iter())) {
+            *centre = (low + high) / 2.0;
+        }
+        Ok(placement_to_world(&plate.authored.placement, centre))
+    };
+    Ok(apart(origin, axis, centre(first)?, centre(second)?))
+}
+
 /// The footprint a sides record reads: both of its end plates through their own role-state
-/// check.
+/// check, on opposite faces of one column.
 pub(crate) fn sides_reads(
+    request: &OpenRequest,
     prims: &[Prim],
     records: &[Record],
     sides: Sides,
@@ -462,6 +556,12 @@ pub(crate) fn sides_reads(
         return Err(Refusal::new(
             ErrorCode::InvalidArgument,
             "the two sides of a joint share one column",
+        ));
+    }
+    if !opposite_faces(request, first, second)? {
+        return Err(Refusal::new(
+            ErrorCode::InvalidArgument,
+            "the two sides of a joint sit on opposite faces of their column",
         ));
     }
     let taken = records.iter().any(|r| {
@@ -735,7 +835,7 @@ mod tests {
     use super::*;
     use beamcraft_model::command::Placement;
 
-    const ID: &str = "019a7bf0-0000-7000-8000-000000966f1";
+    const ID: &str = "019a7bf0-0000-7000-8000-000000966f01";
 
     /// A flat 12 mm plate with the given contour and nothing else on it.
     fn plate(contour_points_mm: Vec<[f64; 3]>) -> AuthoredPlate {
@@ -846,5 +946,31 @@ mod tests {
             command.validate_arguments().expect_err("no change").field,
             "changes"
         );
+    }
+
+    #[test]
+    fn two_sides_are_opposite_faces_of_the_axis_and_nothing_else_is() {
+        let (origin, up) = ([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        // Opposite faces of a vertical column, whatever the height of each plate.
+        assert!(apart(origin, up, [0.0, 156.0, 500.0], [0.0, -150.0, 900.0]));
+        assert!(apart(origin, up, [150.0, 0.0, 500.0], [-156.0, 0.0, 500.0]));
+        // The same face again, the same plate, and a face at right angles.
+        assert!(!apart(origin, up, [0.0, 156.0, 500.0], [0.0, 162.0, 780.0]));
+        assert!(!apart(origin, up, [0.0, 156.0, 500.0], [0.0, 156.0, 500.0]));
+        assert!(!apart(origin, up, [0.0, 156.0, 500.0], [156.0, 0.0, 500.0]));
+        // A plate centred on the axis has no face.
+        assert!(!apart(origin, up, [0.0, 0.0, 500.0], [0.0, -150.0, 500.0]));
+        // A tilted axis is met across itself, not along world Z.
+        let (origin, tilted) = ([10.0, 0.0, 0.0], [0.6, 0.8, 0.0]);
+        let across_axis = [-0.8, 0.6, 0.0];
+        let side = |along: f64, face: f64| {
+            [
+                origin[0] + along * tilted[0] + face * across_axis[0],
+                origin[1] + along * tilted[1] + face * across_axis[1],
+                origin[2] + along * tilted[2] + face * across_axis[2],
+            ]
+        };
+        assert!(apart(origin, tilted, side(5.0, 100.0), side(-5.0, -100.0)));
+        assert!(!apart(origin, tilted, side(5.0, 100.0), side(-5.0, 100.0)));
     }
 }

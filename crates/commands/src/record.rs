@@ -373,6 +373,20 @@ pub fn create_record(
     let footprint = beamcraft_engine::record::create(command, &listed, &elements)?;
     let footprint = match command.record.payload {
         RecordPayload::EndPlate(ep) => {
+            // A column hosts the drilling of its two faces: a second end plate is the side
+            // opposite the first, or it is refused (issue 947.4).
+            let hosted = listed.iter().find_map(|record| match record.payload {
+                RecordPayload::EndPlate(other) if other.column == ep.column => Some(other),
+                _ => None,
+            });
+            if let Some(other) = hosted
+                && !crate::rib::opposite_faces(&request, other, ep)?
+            {
+                return Err(Refusal::new(
+                    ErrorCode::InvalidArgument,
+                    "a second end plate of a column sits on the face opposite the first",
+                ));
+            }
             footprint.union(end_plate_reads(&prims, ep, command.record.id)?)?
         }
         RecordPayload::Rib(rib) => footprint.union(crate::rib::rib_reads(
@@ -382,6 +396,7 @@ pub fn create_record(
             command.record.id,
         )?)?,
         RecordPayload::Sides(sides) => footprint.union(crate::rib::sides_reads(
+            &request,
             &prims,
             &listed,
             sides,
