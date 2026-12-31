@@ -131,8 +131,9 @@ pub fn of_plate(plate: &AuthoredPlate) -> Result<(RibShape, f64, f64), CommandEr
                 && zero(bz)
                 && zero(cz)
                 && zero(dz)
-                && zero(dy)
+                && zero(dx)
                 && cx == bx
+                && dy == cy
                 && leg(bx)
                 && leg(cy) =>
         {
@@ -162,7 +163,7 @@ impl EditRib {
     pub fn validate_arguments(&self) -> Result<(), CommandError> {
         for (field, value) in [("length_mm", self.length_mm), ("depth_mm", self.depth_mm)] {
             if let Some(value) = value
-                && !(0.0..=PLATE_SIZE_CAP_MM).contains(&value)
+                && !(value > 0.0 && value <= PLATE_SIZE_CAP_MM)
             {
                 return Err(CommandError::new(
                     ErrorCode::InvalidArgument,
@@ -265,6 +266,35 @@ impl Head {
             members,
             welds: crate::weld::welds_of(request, c)?,
         })
+    }
+
+    /// Read geometry independently of whether a fresh owner edit is permitted.
+    fn rib_views(&self) -> Result<Vec<RibView>, Refusal> {
+        let mut ribs = Vec::new();
+        for record in &self.records {
+            let RecordPayload::Rib(rib) = record.payload else {
+                continue;
+            };
+            let Some(PartRecord::Plate(stored)) =
+                PartRecord::find(&self.plates, &self.members, rib.plate)
+            else {
+                return Err(Refusal::new(
+                    ErrorCode::UnsupportedGeometry,
+                    "the bound rib is not a plate the engine evaluates",
+                ));
+            };
+            let (shape, length_mm, depth_mm) = of_plate(&stored.authored)?;
+            ribs.push(RibView {
+                id: record.id,
+                owner: rib.owner,
+                plate: rib.plate,
+                weld: rib.weld,
+                shape,
+                length_mm,
+                depth_mm,
+            });
+        }
+        Ok(ribs)
     }
 
     fn prim(&self, id: ElementId) -> Result<&Prim, Refusal> {
@@ -459,23 +489,7 @@ pub fn ribs_revision(
         read_prims(revision)?,
         &control(),
     )?;
-    let mut ribs = Vec::new();
-    for record in &head.records {
-        let RecordPayload::Rib(rib) = record.payload else {
-            continue;
-        };
-        let (bound, _) = bound(&head, record.id, rib)?;
-        ribs.push(RibView {
-            id: record.id,
-            owner: rib.owner,
-            plate: rib.plate,
-            weld: rib.weld,
-            shape: bound.shape,
-            length_mm: bound.length_mm,
-            depth_mm: bound.depth_mm,
-        });
-    }
-    Ok(ribs)
+    head.rib_views()
 }
 
 /// The prims of one already verified revision.
@@ -574,7 +588,7 @@ pub fn edit_rib(
             revision: replay_summary(&head, recorded)?,
             footprint: None,
             changed_layers: Vec::new(),
-            ribs: ribs_revision(&store.open()?)?,
+            ribs: model.rib_views()?,
         });
     }
     let materials = material_lookup(&model.decoded.definitions);
@@ -582,6 +596,9 @@ pub fn edit_rib(
     let mut footprint = Footprint::default();
     let mut changes = Vec::new();
     let mut patched = Vec::new();
+    // Validate the reply from the pinned head and the proposed plate records before
+    // publishing. A committed edit must not fail while reconstructing its reply.
+    let mut resulting_ribs = model.rib_views()?;
     for (record, rib) in ribs {
         let (bound, reads) = bound(&model, record, rib)?;
         footprint = footprint.union(reads)?;
@@ -632,6 +649,14 @@ pub fn edit_rib(
             return Err(integrity("a patched plate read back as another kind"));
         };
         let plate: &PlateRecord = plate;
+        let (shape, length_mm, depth_mm) = of_plate(&plate.authored)?;
+        let view = resulting_ribs
+            .iter_mut()
+            .find(|view| view.id == record)
+            .ok_or_else(|| integrity("the edited rib has no readback view"))?;
+        view.shape = shape;
+        view.length_mm = length_mm;
+        view.depth_mm = depth_mm;
         changes.push(steel_layer::contour(
             definition,
             plate.authored.contour_points_mm.clone(),
@@ -701,7 +726,7 @@ pub fn edit_rib(
         revision: summarize(&committed.info),
         footprint: Some(footprint),
         changed_layers,
-        ribs: ribs_revision(&store.open()?)?,
+        ribs: resulting_ribs,
     })
 }
 
@@ -773,6 +798,19 @@ mod tests {
             vec![[0.0, 0.0, 5.0], [650.0, 0.0, 5.0], [0.0, 300.0, 5.0]],
             // Without a leg.
             vec![[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 300.0, 0.0]],
+            // Fourth corner does not complete the axis-aligned rectangle.
+            vec![
+                [0.0, 0.0, 0.0],
+                [650.0, 0.0, 0.0],
+                [650.0, 300.0, 0.0],
+                [50.0, 300.0, 0.0],
+            ],
+            vec![
+                [0.0, 0.0, 0.0],
+                [650.0, 0.0, 0.0],
+                [650.0, 300.0, 0.0],
+                [0.0, 250.0, 0.0],
+            ],
         ] {
             assert_eq!(of_plate(&plate(contour)), Err(refused));
         }

@@ -405,7 +405,16 @@ fn a_rib_follows_its_owner_and_both_sides_of_a_joint_follow_one_edit() {
         text(untouched.element(RIB_WELD2), "length_mm")
     );
     // A new outline keeps the legs and the weld line: the plate alone is written.
-    f.ok(&edit(RIB_RECORD, &["--shape", "rectangle"], &op(42)));
+    let reply = f.ok(&edit(RIB_RECORD, &["--shape", "rectangle"], &op(42)));
+    assert_eq!(text(&reply, "outcome"), "rib_committed");
+    assert_eq!(text(at(&reply, &["revision"]), "revision_id"), f.head());
+    assert_eq!(
+        rows(&reply),
+        [
+            row(RIB_RECORD, "rectangle", "800", "400"),
+            row(RIB_RECORD2, "triangle", "650", "300")
+        ]
+    );
     let squared = Model::of(&f);
     assert_eq!(
         squared.contours(),
@@ -464,6 +473,16 @@ fn a_rib_follows_its_owner_and_both_sides_of_a_joint_follow_one_edit() {
         "DEPENDENCY_CONFLICT"
     );
     assert_eq!(f.head(), head);
+
+    // The first rib would change but the second rejects an unchanged leg. Neither
+    // side, the welds, nor the revision may be written on this refused edit.
+    let before_refusal = Model::of(&f);
+    assert_eq!(
+        refused(&f, &edit(SIDES, &["--length", "650"], &op(55))),
+        "INVALID_ARGUMENT"
+    );
+    assert_eq!(f.head(), head);
+    assert_eq!(Model::of(&f), before_refusal);
 
     // Pull one side, both follow: each rib takes the named leg in the same revision, and keeps
     // the legs and the outline the request does not name.
@@ -539,8 +558,16 @@ fn a_rib_follows_its_owner_and_both_sides_of_a_joint_follow_one_edit() {
         "DEPENDENCY_CONFLICT"
     );
     assert_eq!(f.head(), approved);
+    let frozen_model = Model::of(&f);
+    let replay = f.ok(&edit(SIDES, &["--depth", "450"], &op(54)));
+    assert_eq!(text(&replay, "outcome"), "rib_replayed");
     assert_eq!(
-        text(&f.ok(&edit(SIDES, &["--depth", "450"], &op(54))), "outcome"),
-        "rib_replayed"
+        rows(&replay),
+        [
+            row(RIB_RECORD, "rectangle", "750", "450"),
+            row(RIB_RECORD2, "triangle", "750", "450")
+        ]
     );
+    assert_eq!(f.head(), approved);
+    assert_eq!(Model::of(&f), frozen_model);
 }
