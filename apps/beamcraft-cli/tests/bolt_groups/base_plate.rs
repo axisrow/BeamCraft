@@ -3,7 +3,7 @@
 
 //! An original synthetic base plate made of existing records, with no connection generator.
 //! A column stands on a plate that a group of anchor rods holds down. Every dimension is a
-//! fixture value: the clip of issue 967 shows no base plate parameter (issue 961, O5).
+//! synthetic fixture value, not a dimension taken from a recording.
 
 use super::{Fixture, Json, Limits, at, fs, list, owned, strings, text};
 
@@ -564,13 +564,28 @@ fn a_base_plate_binds_its_anchors_and_keeps_its_identity_through_edits() {
         text(&restored.plates[0], "mesh_digest"),
         text(&placed.plates[0], "mesh_digest")
     );
-    // The saved revision opens and the component is found again by its generated output:
-    // a fresh process edits the owner once more without naming any role.
-    f.ok(&gauge(OWNER, "180", REOPEN));
+    // Resolve the saved owner from either output, not from the creation request.
+    let plate_owner = by_id(&restored.bindings, "plate", PLATE);
+    let anchor_owner = by_id(&restored.bindings, "anchors", ANCHORS);
+    assert_eq!(plate_owner, anchor_owner);
+    let owner = text(anchor_owner, "id");
+    assert_eq!(owner, OWNER);
+
+    // Refusing a direct edit must leave the revision and operation id available.
+    assert_eq!(
+        f.rejected(&gauge(ANCHORS, "180", REOPEN)),
+        "DEPENDENCY_CONFLICT"
+    );
+    assert_eq!(read(&f), restored);
+    f.ok(&gauge(&owner, "180", REOPEN));
     let reopened = read(&f);
     check(&reopened, REOPEN, 180.0);
     assert_eq!(reopened.bindings, placed.bindings);
     assert_eq!(reopened.members, placed.members);
+    f.undo();
+    assert_eq!(read(&f), restored);
+    f.redo();
+    assert_eq!(read(&f), reopened);
 }
 
 /// A second plate and anchor group cannot bind the same column: the refusal is atomic and
