@@ -393,6 +393,15 @@ fn bound(head: &Head, _record: ElementId, rib: Rib) -> Result<(Bound, Footprint)
             "the bound rib is not a plate the engine evaluates",
         ));
     };
+    // A rib binding and its later owner edit must both require a per-plate definition.
+    if head.decoded.instances.group_size(rib.plate)? > 1 {
+        return Err(CommandError::new(
+            ErrorCode::DependencyConflict,
+            "target_id",
+            "the rib plate shares an instance definition; an owner edit is per plate",
+        )
+        .into());
+    }
     let (shape, length_mm, depth_mm) = of_plate(&stored.authored)?;
     let mut entries = Vec::new();
     for id in [rib.plate, rib.weld] {
@@ -710,14 +719,6 @@ pub fn edit_rib(
                 ErrorCode::InvalidArgument,
                 "changes",
                 "the edit changes nothing",
-            )
-            .into());
-        }
-        if model.decoded.instances.group_size(rib.plate)? > 1 {
-            return Err(CommandError::new(
-                ErrorCode::DependencyConflict,
-                "target_id",
-                "the rib plate shares an instance definition; an owner edit is per plate",
             )
             .into());
         }

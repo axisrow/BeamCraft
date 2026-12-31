@@ -228,7 +228,7 @@ fn plan(
     let decoded = decode(&reader, &opened, control)?;
     let (plates, members) = evaluate_decoded(&decoded)?;
     let definition = decoded.instances.definition(end_plate.plate)?;
-    if definition != end_plate.plate {
+    if decoded.instances.group_size(end_plate.plate)? > 1 {
         return Err(unsupported(
             "a plate that shares its definition with another element",
         ));
