@@ -323,7 +323,8 @@ fn extensions_follow_the_beam_through_the_owner_in_one_undo_unit() {
     let bindings = || list(&f.ok(&owned("record-list", &[])), "records").to_vec();
     let saved = bindings();
 
-    // The preview answers what the edit would write and writes nothing.
+    // The preview answers what the edit would write and writes nothing: the head stays.
+    let head = f.head();
     let preview = f.ok(&owned(
         "preview-end-plate",
         &[
@@ -342,7 +343,7 @@ fn extensions_follow_the_beam_through_the_owner_in_one_undo_unit() {
     assert_eq!(text(solved, "pitch_mm"), "70");
     assert_eq!(text(solved, "plate_holes"), "14");
     assert_eq!(text(solved, "member_holes"), "14");
-    assert_eq!(read(&f), first, "a preview writes nothing");
+    assert_eq!(f.head(), head, "a preview writes nothing");
 
     // The typed edit of the reference: 90 to 160 on both sides, through the owner.
     let changed = f.ok(&edit(EDIT, "160", "160"));
@@ -372,13 +373,13 @@ fn extensions_follow_the_beam_through_the_owner_in_one_undo_unit() {
         "the weld keeps its line: the edit moves no part of the beam"
     );
 
-    // A verbatim retry replays; the same operation id with other values is reuse.
+    // A verbatim retry replays; the same operation id with other values is reuse. Every
+    // refusal of `rejected` leaves the head where it was.
     let head = f.head();
     let retry = f.ok(&edit(EDIT, "160", "160"));
     assert_eq!(text(&retry, "outcome"), "end_plate_extensions_replayed");
     assert_eq!(f.head(), head);
     assert_eq!(f.rejected(&edit(EDIT, "230", "230")), "OP_ID_REUSE");
-    assert_eq!(read(&f), extended);
 
     f.undo();
     assert_eq!(read(&f), first);
@@ -391,7 +392,7 @@ fn a_length_that_invents_a_row_is_refused_without_a_write() {
     let f = frame();
     let base = text(&f.ok(&owned("open-revision", &[])), "manifest_digest");
     f.ok(&joint(&f, &base));
-    let bound = read(&f);
+    // Each `rejected` compares the head before and after its command.
     for (code, target, above, below) in [
         // 550 long: 290 between the offsets is not a multiple of 70.
         ("INVALID_ARGUMENT", OWNER, "100", "90"),
@@ -416,7 +417,6 @@ fn a_length_that_invents_a_row_is_refused_without_a_write() {
         ));
         assert_eq!(refused, code, "{target} {above} {below}");
     }
-    assert_eq!(read(&f), bound);
     // The plain-plate and group paths are still refused on a bound plate.
     assert_eq!(
         f.rejected(&owned(
@@ -443,7 +443,6 @@ fn a_length_that_invents_a_row_is_refused_without_a_write() {
         )),
         "DEPENDENCY_CONFLICT"
     );
-    assert_eq!(read(&f), bound);
 
     // Only the top edge moves: 610 takes one more station above, the lower ones stay.
     let raised = f.ok(&edit(ONE_SIDE, "160", "90"));
@@ -456,9 +455,16 @@ fn a_length_that_invents_a_row_is_refused_without_a_write() {
         [[0., 0.], [175., 0.], [175., 610.], [0., 610.]],
         [[0., 170., 230.], [0., 170., 840.]],
     );
-    assert_eq!(higher.members[1], bound.members[1]);
     f.undo();
-    assert_eq!(read(&f), bound);
+    let bound = read(&f);
+    check(
+        &bound,
+        540.,
+        5,
+        [[0., 0.], [175., 0.], [175., 540.], [0., 540.]],
+        [[0., 170., 230.], [0., 170., 770.]],
+    );
+    assert_eq!(higher.members[1], bound.members[1], "the beam is untouched");
 
     // An approved numbering freezes the joint, as it freezes the layout edit.
     let token = text(&f.ok(&owned("preview-numbering", &[])), "preview_token");

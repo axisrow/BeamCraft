@@ -30,6 +30,7 @@ use beamcraft_model::command::CommandError;
 use beamcraft_model::digest::{ContentDigest, Sha256};
 use beamcraft_model::error::ErrorCode;
 use beamcraft_model::id::{ElementId, OpId};
+use beamcraft_model::limits::MAX_BOLT_GROUP_SIZE;
 use beamcraft_model::record::{EndPlate, RecordPayload};
 use session::Refusal;
 use session::pipeline::{
@@ -193,19 +194,48 @@ fn rectangle(contour: &[[f64; 3]]) -> Option<[[f64; 2]; 2]> {
         .then_some([[u0, v0], [u1, v1]])
 }
 
+/// The stations a row of the stored `pitch` takes on `span` millimetres between its two end
+/// offsets. Only a whole number of intervals: any other span would need an invented row, and
+/// the count stays within what a group may hold.
+fn stations(span_mm: f64, pitch_mm: Option<f64>) -> Result<usize, Refusal> {
+    let invented = || {
+        Refusal::new(
+            ErrorCode::InvalidArgument,
+            "the new plate length does not fit the stored pitch and end offsets: rows would be invented",
+        )
+    };
+    if !span_mm.is_finite() || span_mm < -FIT_MM {
+        return Err(invented());
+    }
+    let Some(pitch) = pitch_mm else {
+        return Ok(1);
+    };
+    // A zero, negative or non-finite pitch divides no span into rows.
+    if !pitch.is_finite() || pitch <= 0.0 {
+        return Err(invented());
+    }
+    let exact = span_mm / pitch;
+    let whole = exact.round();
+    if whole + 1.0 > MAX_BOLT_GROUP_SIZE as f64 || (exact - whole).abs() * pitch > FIT_MM {
+        return Err(invented());
+    }
+    Ok(whole as usize + 1)
+}
+
 /// Decides one extension edit against the pinned base: what it would write, the changes and
-/// the footprint. Both the solve and the commit run this; they differ in writing only.
+/// the footprint. Both the solve and the commit run this; they differ in writing only. `prims`
+/// are the pinned base's, already read to resolve the owner.
 fn plan(
     base_request: &beamcraft_layer_engine::OpenRequest,
     control: &beamcraft_layer_engine::Control,
     op_id: OpId,
     request: &EndPlateExtensions,
     end_plate: EndPlate,
+    prims: &[beamcraft_layer_engine::Prim],
     dependencies: Footprint,
 ) -> Result<(EndPlateExtensionsSolved, Vec<Change>, Footprint), Refusal> {
     let mut reader = Reader::default();
     let opened = reader.open(base_request.clone(), control)?;
-    let prims = crate::assembly::read_prims(&reader, &opened.context, control)?;
     let decoded = decode(&reader, &opened, control)?;
     let (plates, members) = evaluate_decoded(&decoded)?;
     let definition = decoded.instances.definition(end_plate.plate)?;
@@ -254,20 +284,16 @@ fn plan(
     };
 
     // The beam's reach along the plate's long axis, measured on its stored body.
-    let mesh = crate::plate::kernel_mesh(&beam.body.solid)?;
-    let Some(mesh) = crate::plate::published_mesh(&mesh) else {
-        return Err(unsupported("a beam without a stored body"));
-    };
     let mut beam_low = f64::INFINITY;
     let mut beam_high = f64::NEG_INFINITY;
-    for [x, y, z] in mesh.points {
-        let world = placement_to_world(
-            &beam.authored.placement,
-            [f64::from(x), f64::from(y), f64::from(z)],
-        );
+    for &[x, y, z] in beam.body.solid.vertices() {
+        let world = placement_to_world(&beam.authored.placement, [x, y, z]);
         let [_, v, _] = placement_to_local(&authored.placement, world);
         beam_low = beam_low.min(v);
         beam_high = beam_high.max(v);
+    }
+    if !beam_low.is_finite() || !beam_high.is_finite() {
+        return Err(unsupported("a beam without a stored body"));
     }
     // The beam is square to the plate: its axis is the plate's normal.
     let [first, last]: [&[f64; 3]; 2] = match beam.authored.axis_points_mm.as_slice() {
@@ -311,7 +337,7 @@ fn plan(
         .collect();
 
     // The stored row: it runs up the plate's long axis at equal intervals.
-    let group = crate::bolt::records_of(&prims)?
+    let group = crate::bolt::records_of(prims)?
         .2
         .into_iter()
         .find(|group| group.id == end_plate.group)
@@ -349,20 +375,7 @@ fn plan(
     // The new length must take a whole number of the stored intervals between the same end
     // offsets; otherwise a row would be invented, and nothing is written.
     let span = (new_v1 - new_v0) - below - above;
-    let stations = match pitch {
-        None => 1,
-        Some(pitch) => {
-            let exact = span / pitch;
-            let whole = exact.round();
-            if span < -FIT_MM || whole < 0.0 || (exact - whole).abs() * pitch > FIT_MM {
-                return Err(Refusal::new(
-                    ErrorCode::InvalidArgument,
-                    "the new plate length does not fit the stored pitch and end offsets: rows would be invented",
-                ));
-            }
-            whole as usize + 1
-        }
-    };
+    let stations = stations(span, pitch)?;
     // Each end of the row travels with the edge its stations keep their offset from.
     inputs.point1_mm = placement_to_world(
         &authored.placement,
@@ -466,6 +479,7 @@ pub fn solve_end_plate_extensions(
         context.op_id,
         request,
         end_plate,
+        &prims,
         dependencies,
     )?
     .0)
@@ -529,6 +543,7 @@ pub fn update_end_plate_extensions(
         context.op_id,
         request,
         end_plate,
+        &prims,
         dependencies,
     )?;
     let Base {
@@ -585,9 +600,48 @@ pub fn update_end_plate_extensions(
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::indexing_slicing)]
+    #![allow(clippy::indexing_slicing, clippy::unwrap_used)]
 
-    use super::rectangle;
+    use super::{rectangle, stations};
+    use beamcraft_model::error::ErrorCode;
+    use beamcraft_model::limits::MAX_BOLT_GROUP_SIZE;
+
+    #[test]
+    fn a_row_keeps_its_pitch_and_refuses_every_other_span() {
+        // Four and six intervals of 70, and the single station of a spanless row.
+        assert_eq!(stations(280., Some(70.)).unwrap(), 5);
+        assert_eq!(stations(420., Some(70.)).unwrap(), 7);
+        assert_eq!(stations(0., Some(70.)).unwrap(), 1);
+        for span in [290., -1., 35., 140.01, f64::NAN] {
+            assert_eq!(
+                stations(span, Some(70.)).unwrap_err().code,
+                ErrorCode::InvalidArgument,
+                "{span}"
+            );
+        }
+        // A row of one station stays one station on any span but a negative one.
+        assert_eq!(stations(140., None).unwrap(), 1);
+        assert_eq!(
+            stations(-1., None).unwrap_err().code,
+            ErrorCode::InvalidArgument
+        );
+        // A pitch that divides nothing and a count past what a group may hold are refused,
+        // never allocated.
+        for pitch in [0., -70., f64::NAN] {
+            assert_eq!(
+                stations(70., Some(pitch)).unwrap_err().code,
+                ErrorCode::InvalidArgument,
+                "{pitch}"
+            );
+        }
+        let last = (MAX_BOLT_GROUP_SIZE - 1) as f64 * 70.;
+        let past = MAX_BOLT_GROUP_SIZE as f64 * 70.;
+        assert_eq!(stations(last, Some(70.)).unwrap(), MAX_BOLT_GROUP_SIZE);
+        assert_eq!(
+            stations(past, Some(70.)).unwrap_err().code,
+            ErrorCode::InvalidArgument
+        );
+    }
 
     #[test]
     fn a_rectangle_is_told_from_any_other_four_point_contour() {

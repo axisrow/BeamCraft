@@ -39,9 +39,10 @@ is `UNSUPPORTED_GEOMETRY` and nothing is written.
 The row must run up the plate's long axis at equal stored intervals; its pitch and its two end
 offsets from the plate's edges are kept. The stations are solved again from the new edges. Rows
 are added or removed only when the new length takes a whole number of the stored pitch between
-the same two offsets, to 1e-6 mm. Any other length is `INVALID_ARGUMENT` and nothing is written:
-the operation never invents a row. Each end of the row travels with the edge its stations keep
-their offset from, so an edit of one edge leaves the stations of the other edge where they were.
+the same two offsets, to 1e-6 mm, and the count stays within what a group may hold. Any other
+length is `INVALID_ARGUMENT` and nothing is written: the operation never invents a row. Each end
+of the row travels with the edge its stations keep their offset from, so an edit of one edge
+leaves the stations of the other edge where they were.
 
 The pitch and the offsets are read from the model. The clip's own rule is not known, so the
 regression uses synthetic values: five stations at 70 with 130 to each edge. No parity of row
@@ -64,6 +65,14 @@ place of the owner, or a missing owner, is `NOT_FOUND`. The stored values themse
 
 The preview decides the same edit against one verified head and writes nothing. The commit
 decides again on its own base, so a preview is never a promise.
+
+## Relation to the catalog of #964
+
+This slice is complete on `master` by itself: it resolves the owner on the pinned base the way
+`update-bolt_group` does there. PR #975 moves that resolution of the layout edit into one
+function, `end_plate_owner` in `crates/commands/src/bolt.rs`. Once #975 is merged, this module
+takes that function in place of its own read of the record, so that one edit of an end plate has
+one owner resolution, and the branch is gated once more on that head.
 
 ## Not in this slice
 
