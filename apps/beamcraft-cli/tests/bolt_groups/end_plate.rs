@@ -1472,25 +1472,48 @@ fn place_source_owner(f: &Fixture, base: &str, binding: &str) -> Vec<String> {
     )
 }
 
-/// The geometry acceptance matrix read from the reference clip of #961, in the order the clip
-/// shows it: gauge 110 with four rows, gauge 170 with four rows, then gauge 170 with six rows.
-/// Only the owner is edited, so the joint keeps its plate, weld, assembly and record, and the
-/// holes of both hosts follow the dimension chains of the clip's part sheet.
+/// #961 / #946: observed end-plate states, in seconds. Dimensions are W × L × T in mm.
+/// Run from the repository root with the native prerequisites:
+/// cargo test -p beamcraft-cli --test bolt_groups clip_matrix_runs_gauge_then_rows_through_the_owner
+/// cargo test -p beamcraft-cli --test video1 end_plates::
 ///
-/// `check-model` is read, not assumed. On this plate the kernel cannot decide the contact between
-/// the column and the plate in any of the three states: the answer is `unknown`, with that single
-/// finding and no failure. The test pins exactly that, so the answer is never taken for a green
-/// result.
+/// Plate 65, beam 6: 180 × 437.9 × 15, automatic gauge 110, end distance 50.
+/// See video1/end_plates.rs (beam_6): separate atomic creations, NOT an owner edit.
+/// - 22: M20/Ø22, auto 3 rows → 6 holes, 9.0 kg; fixture expects green.
+/// - 24: M22/Ø24, 5 rows → 10 holes, 8.7 kg; absent from Europe DIN library.
+/// - 27: M27/Ø29, 5 rows → 10 holes, 8.5 kg; explicit 2 mm clearance, unknown.
+/// The rafter slope there fits the displayed length; it is not measured from the clip.
+///
+/// Plate 25, beam 24: 210 × 502.5 × 20, M20/Ø22, end distance 55. This test
+/// uses synthetic supports and a fixture weld, not inferred hidden joint dimensions.
+/// The masses below are panel readings; video1/end_plates.rs (beam_24) checks the
+/// initial mass on the library rafter. This fixture checks geometry, not mass.
+/// - 47: atomic plate + contact weld + group + end_plate_v1; 110 × 4 → 8 holes, 16.1 kg.
+/// - 49: owner row-spacings 160, 4 rows → 8 holes, 16.1 kg.
+/// - 50–51: owner row-spacings 170, 4 rows → 8 holes, 16.1 kg.
+/// - 52: owner count 6, gauge still 170 → 12 holes, 15.9 kg.
+/// - 56: up/down 90 → 210 × 632.5 × 20, 12 holes, 20.1 kg.
+/// - 56.75: sides 28 → 246 × 632.5 × 20, 12 holes, 23.7 kg.
+/// Last two states are observation only: the separate end_plate_extensions tests
+/// do not establish this combined resize. No live sheet or full frame is asserted.
+/// The original 47/50/52 fixture verdict is one unknown column/plate clash, not green.
 #[test]
 fn clip_matrix_runs_gauge_then_rows_through_the_owner() {
+    const MID_OP: &str = "019a7bf0-0000-7000-8000-000000960045";
     const GAUGE_OP: &str = "019a7bf0-0000-7000-8000-000000960041";
     const ROWS_OP: &str = "019a7bf0-0000-7000-8000-000000960042";
     const OUTSIDE_OP: &str = "019a7bf0-0000-7000-8000-000000960043";
     const GROUP_OP: &str = "019a7bf0-0000-7000-8000-000000960044";
     let f = owner_frame();
     let store = f.workspace.as_deref().unwrap();
-    let base = text(&f.ok(&owned("open-revision", &[])), "manifest_digest");
-    f.ok(&place_source_owner(&f, &base, &binding()));
+    let revision = || f.ok(&owned("open-revision", &[]));
+    let sequence = |reply: &Json| text(reply, "sequence").parse::<u64>().unwrap();
+    let initial = revision();
+    let base = text(&initial, "manifest_digest");
+    let start = sequence(&initial);
+    let placed = f.ok(&place_source_owner(&f, &base, &binding()));
+    assert_eq!(text(&placed, "outcome"), "batch_committed");
+    assert_eq!(sequence(&revision()), start + 1);
     let bindings = || list(&f.ok(&owned("record-list", &[])), "records").to_vec();
     let saved = bindings();
     assert_eq!(saved.len(), 1);
@@ -1554,8 +1577,14 @@ fn clip_matrix_runs_gauge_then_rows_through_the_owner() {
             );
         }
     };
-    let undecided = || {
+    let check_contact = |gauge: f64| {
         let report = f.ok(&owned("check-model", &[]));
+        // The intermediate 49 s sample has no recorded native verdict. Allow a clean
+        // result there, otherwise require the same single unresolved contact.
+        if (gauge - 160.0).abs() < 1e-8 && text(&report, "status") == "green" {
+            assert!(list(&report, "findings").is_empty());
+            return;
+        }
         assert_eq!(text(&report, "status"), "unknown");
         assert_eq!(report.get("findings_total").unwrap().unsigned().unwrap(), 1);
         let findings = list(&report, "findings");
@@ -1574,7 +1603,23 @@ fn clip_matrix_runs_gauge_then_rows_through_the_owner() {
     let state = |columns: [f64; 2], rows: usize, gauge: f64| -> State {
         let s = read(&f);
         assert_eq!(bindings(), saved);
+        assert_eq!(s.groups.len(), 1);
+        assert_eq!(s.welds.len(), 1);
+        assert_eq!(s.assemblies.len(), 1);
+        assert_eq!(s.plates.len(), 1);
+        assert_eq!(s.members.len(), 2);
+        assert_eq!(text(&s.plates[0], "element_id"), PLATE);
+        assert_eq!(text(&s.members[0], "element_id"), COLUMN);
+        assert_eq!(text(&s.members[1], "element_id"), BEAM);
+        assert_eq!(text(&s.assemblies[0], "main"), BEAM);
+        assert_eq!(strings(&s.assemblies[0], "parts"), [BEAM, PLATE]);
+        let weld = &s.welds[0];
+        assert_eq!(text(weld, "id"), WELD);
+        assert_eq!(text(weld, "main"), BEAM);
+        assert_eq!(text(weld, "secondary"), PLATE);
+        assert_eq!(text(weld, "path_source"), "contact");
         let group = &s.groups[0];
+        assert_eq!(strings(group, "parts"), [COLUMN, PLATE]);
         assert_eq!(text(group, "id"), ROWS);
         assert_eq!(text(group, "count"), (2 * rows).to_string());
         assert_eq!(strings(group, "row_spacings_mm"), [gauge.to_string()]);
@@ -1612,10 +1657,7 @@ fn clip_matrix_runs_gauge_then_rows_through_the_owner() {
             column.authored.axis_points_mm,
             [[0.0, 0.0, 0.0], [0.0, 0.0, 1000.0]]
         );
-        let mut stations = Vec::new();
-        // Holes on the negative and on the positive side of the axis, and the section coordinate
-        // they share: the middle of the drilled flange.
-        let mut sides = [0usize; 2];
+        let mut cutters = Vec::new();
         let mut flange: Option<f64> = None;
         for hole in &column.authored.hole_records {
             assert_eq!(hole.owner.unwrap().to_string(), ROWS);
@@ -1634,7 +1676,6 @@ fn clip_matrix_runs_gauge_then_rows_through_the_owner() {
                 hole.axis_point_mm,
                 gauge / 2.0
             );
-            sides[usize::from(across > 0.0)] += 1;
             if let Some(seen) = flange {
                 assert!(
                     (seen - through).abs() < 1e-8,
@@ -1646,25 +1687,17 @@ fn clip_matrix_runs_gauge_then_rows_through_the_owner() {
             assert!(hole.axis_direction[2].abs() < 1e-9);
             // The straight vertical column's member-axis coordinate is world Z. The plate spans
             // [295, 797.5], so both hosts are read against the same line.
-            stations.push(w - 295.0);
+            // Match side and station together: independent counts miss two holes
+            // on the same side at one station compensated by the opposite side elsewhere.
+            cutters.push([columns[usize::from(across > 0.0)], w - 295.0]);
         }
-        assert_eq!(sides, [rows; 2], "the column must carry both hole columns");
-        stations.sort_by(f64::total_cmp);
-        // Two holes share every station, so both sides are compared sorted.
-        let mut along: Vec<f64> = want.iter().map(|centre| centre[1]).collect();
-        along.sort_by(f64::total_cmp);
-        assert_eq!(stations.len(), along.len(), "column holes");
-        for (station, expected) in stations.iter().zip(&along) {
-            assert!(
-                (station - expected).abs() < 1e-6,
-                "column station {station} is not {expected}"
-            );
-        }
-        undecided();
+        cutters.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
+        near(&cutters, &want, "column holes");
+        check_contact(gauge);
         s
     };
 
-    // The second edit of the clip, six rows: sent once, then sent again for the replay.
+    // The final drilling edit of the clip, six rows: sent once, then sent again for the replay.
     let rows = || {
         owned(
             "update-bolt-group",
@@ -1681,22 +1714,23 @@ fn clip_matrix_runs_gauge_then_rows_through_the_owner() {
         )
     };
     let narrow = state([50.0, 160.0], 4, 110.0);
-    f.ok(&owned(
-        "update-bolt-group",
-        &[
-            "--target",
-            OWNER,
-            "--row-spacings",
-            "170",
-            "--op-id",
-            GAUGE_OP,
-        ],
-    ));
+    let set_gauge = |mm: &str, op: &str| {
+        f.ok(&owned(
+            "update-bolt-group",
+            &["--target", OWNER, "--row-spacings", mm, "--op-id", op],
+        ));
+    };
+    set_gauge("160", MID_OP);
+    assert_eq!(sequence(&revision()), start + 2);
+    let intermediate = state([25.0, 185.0], 4, 160.0);
+    set_gauge("170", GAUGE_OP);
+    assert_eq!(sequence(&revision()), start + 3);
     let wide = state([20.0, 190.0], 4, 170.0);
     f.ok(&rows());
+    assert_eq!(sequence(&revision()), start + 4);
     let six = state([20.0, 190.0], 6, 170.0);
     // Only the drilling moved: the weld, the assembly and the beam are the same records.
-    for other in [&wide, &six] {
+    for other in [&intermediate, &wide, &six] {
         assert_eq!(other.assemblies, narrow.assemblies);
         assert_eq!(other.welds, narrow.welds);
         assert_eq!(other.members[1], narrow.members[1]);
@@ -1763,7 +1797,11 @@ fn clip_matrix_runs_gauge_then_rows_through_the_owner() {
     f.undo();
     assert_eq!(read(&f), wide);
     f.undo();
+    assert_eq!(read(&f), intermediate);
+    f.undo();
     assert_eq!(read(&f), narrow);
+    f.redo();
+    assert_eq!(read(&f), intermediate);
     f.redo();
     assert_eq!(read(&f), wide);
     f.redo();
