@@ -57,8 +57,8 @@ pub use element::{
     transform_parts_at,
 };
 pub use end_plate::{
-    EndPlateEdit, EndPlatePreview, EndPlateQuery, EndPlateValues, EndPlateView, SolvedHole,
-    edit_end_plate_at, end_plate_preview_at, end_plates_at,
+    EndPlateEdit, EndPlatePreview, EndPlateQuery, EndPlateValues, EndPlateView, RibEdit, RibSize,
+    SolvedHole, edit_end_plate_at, edit_rib_at, end_plate_preview_at, end_plates_at,
 };
 pub use fabrication::{
     CuttingLine, CuttingPlane, CuttingPolygon, EdgeChamfer, FabricatePart, FabricationEdit,
@@ -178,6 +178,7 @@ enum Request {
         values: EndPlateValues,
     },
     EndPlateEdit(Box<EndPlateEdit>),
+    RibEdit(Box<RibEdit>),
     ListBoltGroups {
         store: PathBuf,
     },
@@ -488,6 +489,7 @@ fn exchange(
             | Request::DefineProfile(_)
             | Request::EditBoltGroup(_)
             | Request::EndPlateEdit(_)
+            | Request::RibEdit(_)
             | Request::CutByPass(_)
             | Request::PropertyBatch(_)
             | Request::EditDrawing(_)
@@ -1021,6 +1023,7 @@ pub fn serve(input: impl Read, mut output: impl Write) -> io::Result<()> {
             owner,
             values,
         } => end_plate::solve(&store, manifest, owner, values),
+        Request::RibEdit(request) => end_plate::commit_rib(*request),
         Request::EndPlateEdit(request) => end_plate::commit(*request),
         Request::ListBoltGroups { store } => bolt::list_groups(&store),
         Request::EditBoltGroup(request) => bolt::commit(*request),

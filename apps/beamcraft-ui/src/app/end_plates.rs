@@ -3,14 +3,15 @@
 
 //! Inspect saved end plate owners without entering the bolt editing bench, and edit the two
 //! values the supported owner edit takes. The engine solves them on the displayed revision
-//! before anything is written.
+//! before drilling. A separate single-rib edit changes only its contour and following weld.
 
 use super::App;
 use super::bolt_panel::{distances, format_distances, number};
 use crate::{command, edit::mm_text, tools::ToolError};
+use beamcraft_commands::rib::EditRib;
 use beamcraft_commands::worker::{
     self, ChangedElement, EndPlateEdit, EndPlatePreview, EndPlateQuery, EndPlateValues,
-    EndPlateView,
+    EndPlateView, RibEdit, RibSize,
 };
 use beamcraft_engine::ViewSnapshot;
 use beamcraft_host::control::Cancellation;
@@ -39,8 +40,66 @@ enum Answer {
     Refused(ToolError),
 }
 
+enum Write {
+    Drilling(EndPlateValues),
+    Rib(ContentDigest, EditRib),
+}
+
+struct RibDraft {
+    length: String,
+    depth: String,
+}
+
+impl RibDraft {
+    fn stored(rib: &RibSize) -> Self {
+        Self {
+            length: rib.length_mm.to_string(),
+            depth: rib.depth_mm.to_string(),
+        }
+    }
+
+    fn show(&mut self, ui: &mut egui::Ui, rib: &RibSize) -> Option<EditRib> {
+        ui.heading(format!("Owned rib · {}", rib.shape));
+        ui.label(format!("{} · This side only", rib.id));
+        ui.label("Length, mm");
+        ui.text_edit_singleline(&mut self.length);
+        ui.label("Depth, mm");
+        ui.text_edit_singleline(&mut self.depth);
+        let edit = match self.edit(rib) {
+            Ok(edit) => edit,
+            Err(message) => {
+                ui.colored_label(crate::theme::Palette::current(ui).error, message);
+                None
+            }
+        };
+        if ui.add_enabled(edit.is_some(), egui::Button::new("Apply rib")).clicked() {
+            edit
+        } else {
+            None
+        }
+    }
+
+    fn edit(&self, rib: &RibSize) -> Result<Option<EditRib>, String> {
+        let length = number("Length", &self.length)?;
+        let depth = number("Depth", &self.depth)?;
+        let edit = EditRib {
+            target_id: rib.id,
+            length_mm: (length != rib.length_mm).then_some(length),
+            depth_mm: (depth != rib.depth_mm).then_some(depth),
+            shape: None,
+        };
+        if edit.length_mm.is_none() && edit.depth_mm.is_none() {
+            return Ok(None);
+        }
+        edit.validate_arguments()
+            .map_err(|_| "Enter positive rib dimensions within the plate size limit.".to_owned())?;
+        Ok(Some(edit))
+    }
+}
+
 /// The two typed values of the owner on display.
 struct Form {
+    rib: Option<RibDraft>,
     intervals: String,
     gauge: String,
     /// The stored layout the fields were filled with, at the record's full precision.
@@ -56,6 +115,7 @@ impl Form {
     /// The form filled with the stored layout of `row`.
     fn stored(row: &EndPlateView) -> Self {
         Self {
+            rib: None,
             intervals: format_distances(&row.spacings_mm),
             gauge: mm_text(row.gauge_mm),
             stored: EndPlateValues {
@@ -465,19 +525,15 @@ impl App {
     }
 
     /// Starts the owner's write: one revision through the supported owner edit.
-    fn commit_end_plate(&mut self, owner: ElementId, values: EndPlateValues) {
+    fn commit_end_plate(&mut self, owner: ElementId, write: Write) {
         if self.other_command_running() {
             self.component_note(Err(
                 "Another command is running; wait for it to finish.".into()
             ));
             return;
         }
-        let request = EndPlateEdit {
-            store: self.source.store.clone(),
-            actor: self.source.actor.clone(),
-            owner,
-            values,
-        };
+        let store = self.source.store.clone();
+        let actor = self.source.actor.clone();
         let (tx, rx) = channel();
         let job = std::thread::Builder::new()
             .name("beamcraft-end-plate-write".into())
@@ -485,7 +541,29 @@ impl App {
                 let result: Committing = (|| {
                     let worker = command::model_worker()?;
                     let control = command::control_for(Cancellation::default())?;
-                    Ok(worker::edit_end_plate_at(&worker, request, &control)?)
+                    match write {
+                        Write::Drilling(values) => {
+                            let request = EndPlateEdit {
+                                store,
+                                actor,
+                                owner,
+                                values,
+                            };
+                            Ok(worker::edit_end_plate_at(&worker, request, &control)?)
+                        }
+                        Write::Rib(manifest, edit) => {
+                            let request = RibEdit {
+                                store,
+                                actor,
+                                owner,
+                                manifest,
+                                rib: edit.target_id,
+                                length_mm: edit.length_mm,
+                                depth_mm: edit.depth_mm,
+                            };
+                            Ok(worker::edit_rib_at(&worker, request, &control)?)
+                        }
+                    }
                 })();
                 let _ = tx.send(result);
             });
@@ -582,6 +660,8 @@ impl App {
             ui.heading("Component catalog");
             ui.label(if *listing {
                 "End plates  ·  Saved properties  ·  Read only"
+            } else if form.as_ref().is_some_and(|form| form.rib.is_some()) {
+                "Owned rib  ·  The plate contour and its contact weld change together"
             } else {
                 "End plates  ·  Station intervals and gauge  ·  Solved before it is written"
             });
@@ -645,9 +725,30 @@ impl App {
                             if let [row] = rows.as_slice() {
                                 properties(ui, row);
                                 if let Some(form) = form {
-                                    edit_form(
-                                        ui, form, row.plate, snapshot, busy, current, &mut solve,
-                                    );
+                                    if let (Some(rib), Some(draft)) = (&row.rib, &mut form.rib) {
+                                        ui.add_enabled_ui(current && !busy, |ui| {
+                                            if let Some(edit) = draft.show(ui, rib) {
+                                                apply = Some(Write::Rib(*manifest, edit));
+                                            }
+                                        });
+                                    } else {
+                                        if let Some(rib) = &row.rib {
+                                            let clean =
+                                                form.values().is_ok_and(|v| v == form.stored);
+                                            let button = egui::Button::new("Edit owned rib");
+                                            let enabled = current && !busy && clean;
+                                            if ui.add_enabled(enabled, button).clicked() {
+                                                form.edited();
+                                                form.rib = Some(RibDraft::stored(rib));
+                                            }
+                                        }
+                                        if form.rib.is_none() {
+                                            edit_form(
+                                                ui, form, row.plate, snapshot, busy, current,
+                                                &mut solve,
+                                            );
+                                        }
+                                    }
                                 }
                             } else {
                                 ui.colored_label(
@@ -675,7 +776,7 @@ impl App {
                         egui::Button::new(if *listing { "Close" } else { "Cancel" }),
                     )
                     .clicked();
-                if let Some(form) = form.as_mut() {
+                if let Some(form) = form.as_mut().filter(|form| form.rib.is_none()) {
                     // Only values that differ from the stored layout are applied.
                     let ready = current && !busy && form.solved().is_some() && form.changed();
                     let button = ui.add_enabled(ready, egui::Button::new("Apply"));
@@ -685,7 +786,7 @@ impl App {
                     if button.clicked()
                         && let Ok(values) = form.values()
                     {
-                        apply = Some(values);
+                        apply = Some(Write::Drilling(values));
                     }
                 }
             });
@@ -695,6 +796,7 @@ impl App {
         let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         if (close || escape || modal.should_close()) && !busy {
             self.components = None;
+            return;
         }
         let owner = self.components.as_ref().and_then(Catalog::owner);
         if let Some(query) = next {
@@ -914,6 +1016,7 @@ mod tests {
 
     fn row() -> EndPlateView {
         EndPlateView {
+            rib: None,
             owner: id(OWNER),
             name: "EP".into(),
             column: id("019a7bf0-0000-7000-8000-00000096400a"),
@@ -923,6 +1026,28 @@ mod tests {
             group: id("019a7bf0-0000-7000-8000-00000096400d"),
             spacings_mm: vec![200.0],
             gauge_mm: 130.0,
+        }
+    }
+
+    #[test]
+    fn rib_edits_keep_the_other_leg_and_shape_and_reject_bad_sizes() {
+        let rib = RibSize {
+            id: id("019a7bf0-0000-7000-8000-000000966001"),
+            shape: "triangle".into(),
+            length_mm: 625.0,
+            depth_mm: 300.000_123,
+        };
+        let mut draft = RibDraft::stored(&rib);
+        assert_eq!(draft.edit(&rib), Ok(None));
+        draft.length = "800".into();
+        let edit = draft.edit(&rib).unwrap().unwrap();
+        assert_eq!(edit.target_id, rib.id);
+        assert_eq!(edit.length_mm, Some(800.0));
+        assert_eq!(edit.depth_mm, None);
+        assert_eq!(edit.shape, None);
+        for bad in ["0", "-1", "NaN", "1e90", ""] {
+            draft.depth = bad.into();
+            assert!(draft.edit(&rib).is_err());
         }
     }
 
@@ -1367,6 +1492,35 @@ mod tests {
 
     fn form_of(app: &App) -> &Form {
         app.components.as_ref().unwrap().form.as_ref().unwrap()
+    }
+
+    #[test]
+    fn escape_drops_a_changed_rib_without_dispatch() {
+        let Some(mut app) = window() else {
+            return;
+        };
+        let ctx = egui::Context::default();
+        let shown = on_screen(&app);
+        let reloads = app.reloads;
+        let catalog = app.components.as_mut().unwrap();
+        let mut row = row();
+        row.rib = Some(RibSize {
+            id: id("019a7bf0-0000-7000-8000-000000966001"),
+            shape: "triangle".into(),
+            length_mm: 650.,
+            depth_mm: 300.,
+        });
+        catalog.state = State::Ready(Ok(vec![row]));
+        catalog.form.as_mut().unwrap().rib = Some(RibDraft {
+            length: "800".into(),
+            depth: "400".into(),
+        });
+        labels(&mut app, &ctx, vec![]);
+        assert!(app.components.as_ref().unwrap().commit.is_none());
+        labels(&mut app, &ctx, vec![escape()]);
+        assert!(app.components.is_none());
+        assert_eq!(on_screen(&app), shown);
+        assert_eq!(app.reloads, reloads);
     }
 
     #[test]

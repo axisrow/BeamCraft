@@ -31,6 +31,8 @@ pub struct EndPlateView {
     pub owner: ElementId,
     /// Display label, never used for matching.
     pub name: String,
+    /// Single owned rib, read only for a detailed query.
+    pub rib: Option<RibSize>,
     /// Supporting column.
     #[serde(with = "crate::view::identity")]
     pub column: ElementId,
@@ -103,7 +105,7 @@ pub(super) fn read(
     }
     let (records, prims) = crate::record::records_and_prims(&revision)?;
     let mut matches = Vec::new();
-    for record in records {
+    for record in &records {
         let RecordPayload::EndPlate(ep) = record.payload else {
             continue;
         };
@@ -125,7 +127,7 @@ pub(super) fn read(
                     "more than 200 end plates; select a bound part first",
                 ));
             }
-            matches.push((record.id, record.name, ep));
+            matches.push((record.id, record.name.clone(), ep));
         }
     }
     if matches.is_empty() && !matches!(query, EndPlateQuery::Catalog) {
@@ -142,6 +144,25 @@ pub(super) fn read(
             .map(|g| (g.id, g.spec))
             .collect();
         for (owner, name, ep) in matches {
+            let has_rib = !matches!(query, EndPlateQuery::Catalog)
+                && records.iter().any(|record| {
+                    matches!(record.payload, RecordPayload::Rib(rib) if rib.owner == owner)
+                });
+            let ribs = if has_rib {
+                crate::rib::ribs_revision(&revision)?
+            } else {
+                Vec::new()
+            };
+            let mut owned = ribs.iter().filter(|rib| rib.owner == owner);
+            let rib = match (owned.next(), owned.next()) {
+                (Some(r), None) => Some(RibSize {
+                    id: r.id,
+                    shape: r.shape.token().into(),
+                    length_mm: r.length_mm,
+                    depth_mm: r.depth_mm,
+                }),
+                _ => None,
+            };
             let spec = groups.get(&ep.group).ok_or_else(|| {
                 Refusal::new(ErrorCode::NotFound, "the bound bolt group is missing")
             })?;
@@ -149,6 +170,7 @@ pub(super) fn read(
                 return Err(Refusal::invalid("an end plate needs exactly one gauge"));
             };
             rows.push(EndPlateView {
+                rib,
                 owner,
                 name,
                 column: ep.column,
@@ -320,6 +342,83 @@ pub(super) fn commit(request: EndPlateEdit) -> Result<(Reply, Vec<u8>), Refusal>
         request.values.spacings_mm,
         request.values.gauge_mm,
         &mut NoFault,
+    )?;
+    Ok((
+        Reply::EndPlateChanged(ChangedElement {
+            id: request.owner,
+            revision: (&change.revision).into(),
+            replayed: change.replayed,
+        }),
+        Vec::new(),
+    ))
+}
+
+/// Stored contour of an existing rib, not inferred from a mesh.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RibSize {
+    /// Rib record, not the plate.
+    #[serde(with = "crate::view::identity")]
+    pub id: ElementId,
+    /// Stored shape token.
+    pub shape: String,
+    /// First leg.
+    pub length_mm: f64,
+    /// Second leg.
+    pub depth_mm: f64,
+}
+
+/// Change only the named legs on the displayed revision.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RibEdit {
+    /// Project store.
+    pub store: PathBuf,
+    /// Acting profile.
+    pub actor: Option<String>,
+    /// Revision displayed in the catalog.
+    #[serde(with = "crate::digest_wire")]
+    pub manifest: ContentDigest,
+    /// End plate record.
+    #[serde(with = "crate::view::identity")]
+    pub owner: ElementId,
+    /// Bound rib record.
+    #[serde(with = "crate::view::identity")]
+    pub rib: ElementId,
+    /// New length if changed.
+    pub length_mm: Option<f64>,
+    /// New depth if changed.
+    pub depth_mm: Option<f64>,
+}
+
+/// Run the existing owner command in the isolated worker.
+pub fn edit_rib_at(
+    worker: &Path,
+    request: RibEdit,
+    control: &Control,
+) -> Result<ChangedElement, Failure> {
+    let owner = request.owner;
+    match exchange(worker, Request::RibEdit(Box::new(request)), Some(control))? {
+        (Reply::EndPlateChanged(change), bundle) if change.id == owner && bundle.is_empty() => {
+            Ok(change)
+        }
+        _ => Err(unknown_outcome()),
+    }
+}
+
+pub(super) fn commit_rib(request: RibEdit) -> Result<(Reply, Vec<u8>), Refusal> {
+    steel::layer::install();
+    let store = crate::view::open_store(&request.store)?;
+    let context = super::element::mutation_context(request.actor.as_deref())?;
+    let change = crate::rib::edit_on(
+        &store,
+        &context,
+        &crate::rib::EditRib {
+            target_id: request.rib,
+            length_mm: request.length_mm,
+            depth_mm: request.depth_mm,
+            shape: None,
+        },
+        &mut NoFault,
+        Some((request.manifest, request.owner)),
     )?;
     Ok((
         Reply::EndPlateChanged(ChangedElement {
