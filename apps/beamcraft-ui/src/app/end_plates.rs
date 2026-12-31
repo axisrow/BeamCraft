@@ -1849,11 +1849,32 @@ mod tests {
         let ctx = egui::Context::default();
         let catalog = app.components.as_mut().unwrap();
         catalog.form.as_mut().unwrap().answer = Answer::Solved(Box::new(preview()));
-        labels(&mut app, &ctx, vec![]);
-        let (_, button) = app_frame(&mut app, &ctx, vec![])
-            .into_iter()
-            .find(|(label, _)| label == "Edit gauge · 130 mm")
-            .unwrap();
+        // The modal and its scroll area can move while the first frames settle.
+        // Click the actual visible response rectangle once its layout is stable,
+        // not a painted text center from a prior frame.
+        let mut previous = None;
+        let mut stable = 0;
+        let mut button = None;
+        for _ in 0..20 {
+            SOLVED_GAUGE_PROBE.set(None);
+            let frame = app_frame(&mut app, &ctx, vec![]);
+            assert!(frame.iter().any(|(label, _)| label == "Edit gauge · 130 mm"));
+            let probe = SOLVED_GAUGE_PROBE
+                .get()
+                .expect("gauge shortcut was not drawn");
+            let center = probe.rect.center();
+            if previous == Some(probe.rect) && probe.clip.contains(center) {
+                stable += 1;
+            } else {
+                stable = 0;
+            }
+            previous = Some(probe.rect);
+            if stable >= 2 {
+                button = Some(center);
+                break;
+            }
+        }
+        let button = button.expect("visible gauge shortcut did not settle");
         SOLVED_GAUGE_PROBE.set(None);
         app_frame(&mut app, &ctx, click(button));
         let probe = SOLVED_GAUGE_PROBE
