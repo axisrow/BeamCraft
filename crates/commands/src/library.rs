@@ -3273,11 +3273,12 @@ mod tests {
         assert_eq!(environment.sources[0].library.entries.len(), 207);
         assert_eq!(environment.sources[1].library.entries.len(), 52);
         // The DIN fastener set rides the same environment, admitted with declared provenance;
-        // the pack carries the M12-30 designations since the EN 1090-2 hole-series rows.
+        // the pack carries the M12-30 designations since the EN 1090-2 hole-series rows and,
+        // since issue 967, one anchor rod.
         assert_eq!(environment.fastener_sources.len(), 1);
         let bolts = &environment.fastener_sources[0];
         assert_eq!(bolts.library.info.id, "beamcraft-din-fasteners");
-        assert_eq!(bolts.library.entries.len(), 6);
+        assert_eq!(bolts.library.entries.len(), 7);
         assert!(bolts.library.rejected.is_empty());
         assert!(
             bolts
@@ -3299,6 +3300,35 @@ mod tests {
         let m12 = lookup.find("M12").unwrap().1;
         assert!(
             matches!(&m12.record, DefinitionRecord::Fastener { spec } if spec.nominal_diameter_mm == 12.0 && spec.lengths_mm.contains(&80.0))
+        );
+        // The anchor rod is its own kind beside the bolts of its thread: the M30 nut is its
+        // head value and the nut at its embedded end, in an oversize hole.
+        let anchor = &lookup.find("ANCHOR-M30").unwrap().1.record;
+        let DefinitionRecord::Fastener { spec } = anchor else {
+            panic!("ANCHOR-M30 is a fastener definition");
+        };
+        assert_eq!(spec.kind, FastenerKind::Anchor);
+        assert_eq!(spec.nominal_diameter_mm, 30.0);
+        assert_eq!(
+            (spec.head_across_flats_mm, spec.head_height_mm),
+            (46.0, 25.6)
+        );
+        assert_eq!(
+            (spec.nut_across_flats_mm, spec.nut_height_mm),
+            (Some(46.0), Some(25.6))
+        );
+        assert_eq!(spec.hole_clearance_mm, 6.0);
+        assert_eq!(spec.lengths_mm, [300.0, 400.0, 500.0, 600.0]);
+        assert!(spec.grade.is_none());
+        let bolt = &lookup.find("M30").unwrap().1.record;
+        let DefinitionRecord::Fastener { spec } = bolt else {
+            panic!("M30 is a fastener definition");
+        };
+        assert_eq!((spec.kind, spec.head_height_mm), (FastenerKind::Bolt, 18.7));
+        assert_ne!(
+            anchor.resource().unwrap().digest,
+            bolt.resource().unwrap().digest,
+            "an anchor and a bolt of one thread are two definitions"
         );
         // A designation the set does not publish is NOT_FOUND, never a near match.
         for absent in ["M36", "M12x80", "m12"] {
