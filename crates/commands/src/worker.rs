@@ -56,7 +56,10 @@ pub use element::{
     TransformParts, copy_part_at, copy_selection_at, delete_element_at, delete_selection_at,
     transform_parts_at,
 };
-pub use end_plate::{EndPlateQuery, EndPlateView, end_plates_at};
+pub use end_plate::{
+    EndPlateEdit, EndPlatePreview, EndPlateQuery, EndPlateValues, EndPlateView, SolvedHole,
+    edit_end_plate_at, end_plate_preview_at, end_plates_at,
+};
 pub use fabrication::{
     CuttingLine, CuttingPlane, CuttingPolygon, EdgeChamfer, FabricatePart, FabricationEdit,
     FittingLine, HoleInput, PartFabrication, fabricate_part_at,
@@ -165,6 +168,16 @@ enum Request {
         manifest: beamcraft_model::digest::ContentDigest,
         query: EndPlateQuery,
     },
+    /// Decides an end plate owner edit on the displayed revision; reads only.
+    EndPlatePreview {
+        store: PathBuf,
+        #[serde(with = "crate::digest_wire")]
+        manifest: beamcraft_model::digest::ContentDigest,
+        #[serde(with = "crate::view::identity")]
+        owner: ElementId,
+        values: EndPlateValues,
+    },
+    EndPlateEdit(Box<EndPlateEdit>),
     ListBoltGroups {
         store: PathBuf,
     },
@@ -254,6 +267,8 @@ enum Reply {
     FastenerCatalogue(Vec<CatalogueFastener>),
     PinnedFastener(Box<crate::bolt::PinnedFastener>),
     EndPlates(Vec<EndPlateView>),
+    EndPlatePreview(EndPlatePreview),
+    EndPlateChanged(ChangedElement),
     BoltGroups(bolt::BoltGroupListing),
     BoltGroupChanged(ChangedElement),
     PassCut(PassCut),
@@ -472,6 +487,7 @@ fn exchange(
             | Request::ApproveNumbering(_)
             | Request::DefineProfile(_)
             | Request::EditBoltGroup(_)
+            | Request::EndPlateEdit(_)
             | Request::CutByPass(_)
             | Request::PropertyBatch(_)
             | Request::EditDrawing(_)
@@ -999,6 +1015,13 @@ pub fn serve(input: impl Read, mut output: impl Write) -> io::Result<()> {
             manifest,
             query,
         } => end_plate::read(&store, manifest, query),
+        Request::EndPlatePreview {
+            store,
+            manifest,
+            owner,
+            values,
+        } => end_plate::solve(&store, manifest, owner, values),
+        Request::EndPlateEdit(request) => end_plate::commit(*request),
         Request::ListBoltGroups { store } => bolt::list_groups(&store),
         Request::EditBoltGroup(request) => bolt::commit(*request),
         Request::CutByPass(request) => pass::commit(*request),
