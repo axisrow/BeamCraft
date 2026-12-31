@@ -33,6 +33,7 @@ mod construction_cmd;
 mod coordination_cmd;
 mod coordinator_cmd;
 mod drawing_cmd;
+mod end_plate_cmd;
 mod export_cmd;
 mod fastener_cmd;
 mod filters_cmd;
