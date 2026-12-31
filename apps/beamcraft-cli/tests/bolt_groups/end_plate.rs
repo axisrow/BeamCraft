@@ -1172,24 +1172,42 @@ fn clip_matrix_runs_gauge_then_rows_through_the_owner() {
             [[0.0, 0.0, 0.0], [0.0, 0.0, 1000.0]]
         );
         let mut stations = Vec::new();
+        // Holes on the negative and on the positive side of the axis, and the section coordinate
+        // they share: the middle of the drilled flange.
+        let mut sides = [0usize; 2];
+        let mut flange: Option<f64> = None;
         for hole in &column.authored.hole_records {
             assert_eq!(hole.owner.unwrap().to_string(), ROWS);
             assert!(hole.polygon_mm.len() >= 3);
             for [x, y] in &hole.polygon_mm {
                 assert!((x.hypot(*y) - 11.0).abs() < 1e-8);
             }
-            // One section coordinate of the member frame is the hole's column.
+            // One section coordinate of the member frame is the hole's column; the other is the
+            // flange, the same for every hole.
             let [u, v, w] = hole.axis_point_mm;
+            let (across, through) =
+                [(u, v), (v, u)][usize::from((u.abs() - gauge / 2.0).abs() >= 1e-8)];
             assert!(
-                (u.abs() - gauge / 2.0).abs() < 1e-8 || (v.abs() - gauge / 2.0).abs() < 1e-8,
+                (across.abs() - gauge / 2.0).abs() < 1e-8,
                 "{:?} is not in a column at {}",
                 hole.axis_point_mm,
                 gauge / 2.0
             );
+            sides[usize::from(across > 0.0)] += 1;
+            if let Some(seen) = flange {
+                assert!(
+                    (seen - through).abs() < 1e-8,
+                    "{through} is not the flange of the other column holes, {seen}"
+                );
+            }
+            flange = Some(through);
+            // A bolt through a flange is square to the member axis.
+            assert!(hole.axis_direction[2].abs() < 1e-9);
             // The straight vertical column's member-axis coordinate is world Z. The plate spans
             // [295, 797.5], so both hosts are read against the same line.
             stations.push(w - 295.0);
         }
+        assert_eq!(sides, [rows; 2], "the column must carry both hole columns");
         stations.sort_by(f64::total_cmp);
         // Two holes share every station, so both sides are compared sorted.
         let mut along: Vec<f64> = want.iter().map(|centre| centre[1]).collect();
