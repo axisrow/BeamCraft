@@ -1063,6 +1063,18 @@ const RECIPES: &[Recipe] = &[
     // by a second call that follows a dry run.
     r("annotation-create", "annotation-create --name M1 --kind leader --new-id 019a7bf0-0000-7000-8000-00000000060a --anchor fid1:{base}:plate:v.x1.y1.z1 --text Note --end 100,100,100", Bound),
     r("record-create", "record-create --new-id 019a7bf0-0000-7000-8000-00000000060c --kind joint_intent --name Intent --scope {base},{column}", Bound),
+    // An owned rib of its own, far from the seeded parts: an end plate bound to its owner, its
+    // haunch bound to the owner as a rib, then the owner edit of the haunch.
+    r("edit-rib", "create-member --new-id 019a7bf0-0000-7000-8000-000000966d01 --name C9 --kind column --start 60000,0,0 --end 60000,0,3000 --profile-digest {profile} --material-digest {steel} ;; \
+         create-member --new-id 019a7bf0-0000-7000-8000-000000966d02 --name B9 --kind beam --start 60000,222,1500 --end 60000,4000,1500 --profile-digest {profile} --material-digest {steel} ;; \
+         create-plate --new-id 019a7bf0-0000-7000-8000-000000966d03 --name EP9 --width 180 --length 300 --thickness 12 --plane 59910,222,1350,1,0,0,0,0,1 --material-digest {steel} ;; \
+         create-weld --name W9 --main 019a7bf0-0000-7000-8000-000000966d02 --secondary 019a7bf0-0000-7000-8000-000000966d03 --size 5 --location workshop --side arrow --type fillet --path contact --all-around true --new-id 019a7bf0-0000-7000-8000-000000966d04 ;; \
+         create-bolt-group --name G9 --new-id 019a7bf0-0000-7000-8000-000000966d05 --parts 019a7bf0-0000-7000-8000-000000966d01,019a7bf0-0000-7000-8000-000000966d03 --fastener-library {lib} --designation SYN-BOLT-12x50 --point1 60000,222,1350 --point2 60000,222,1650 --plane-normal 0,1,0 --offset-start 40 --count 2 --pitch 220 --row-spacings 130 --cut-depth 80 ;; \
+         record-create --name EP9 --kind end_plate_v1 --scope 019a7bf0-0000-7000-8000-000000966d01,019a7bf0-0000-7000-8000-000000966d02,019a7bf0-0000-7000-8000-000000966d03,019a7bf0-0000-7000-8000-000000966d04,019a7bf0-0000-7000-8000-000000966d05 --new-id 019a7bf0-0000-7000-8000-000000966d06 ;; \
+         create-plate --new-id 019a7bf0-0000-7000-8000-000000966d07 --name H9 --contour 0,0;650,0;0,300 --thickness 12 --plane 60006,222,1290,0,1,0,0,0,-1 --material-digest {steel} ;; \
+         create-weld --name HW9 --main 019a7bf0-0000-7000-8000-000000966d02 --secondary 019a7bf0-0000-7000-8000-000000966d07 --size 5 --location workshop --side arrow --type fillet --path contact --all-around true --new-id 019a7bf0-0000-7000-8000-000000966d08 ;; \
+         record-create --name H9 --kind rib_v1 --scope 019a7bf0-0000-7000-8000-000000966d06,019a7bf0-0000-7000-8000-000000966d07,019a7bf0-0000-7000-8000-000000966d08 --new-id 019a7bf0-0000-7000-8000-000000966d09 ;; \
+         edit-rib --target 019a7bf0-0000-7000-8000-000000966d09 --length 700", Bound),
     r("compact-history", "compact-history --keep-head --dry-run ;; compact-history --keep-head --yes --no-backup --no-workspaces", NO_REVISION),
     // View exports, BOM, schedules and drawings. The window program renders the PNG, and
     // a drawing's revision belongs to its document. Every drawing anchors the section of
@@ -1676,6 +1688,7 @@ const NO_CASE: &[(&str, &str)] = &[
     ("remove-preset", "a preset file; the store does not change"),
     ("apply-preset", "a view file; the store does not change"),
     ("annotation-create", "an annotation, which is not a part of the task"),
+    ("edit-rib", "the contour of a haunch of a joint of its own, far from the sample; no case is exercised against a part of the sample"),
     ("compact-history", "the history; the head and its content stay"),
     ("export-view", "a byte stream; the store does not change"),
     ("screenshot-view", "a picture; the store does not change"),

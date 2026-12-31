@@ -9,7 +9,7 @@ use beamcraft_model::prim::DefinitionCategory;
 use beamcraft_model::record::{
     BasePlate, ConnectionKind, CornerCutRequirement, CutPurpose, DeclaredConnection,
     DerivedMeasure, DerivedRequirement, ExtentAxis, GapRequirement, JointIntent, MAX_CONNECTIONS,
-    MAX_DERIVED_INPUTS, MAX_SCOPE, PointOf, Record, RecordPayload, UpperBound,
+    MAX_DERIVED_INPUTS, MAX_SCOPE, PointOf, Record, RecordPayload, Rib, Sides, UpperBound,
 };
 use openusd::sdf;
 
@@ -65,6 +65,8 @@ pub(super) fn author(data: &mut sdf::Data, path: &str, r: &Record) -> Result<(),
     let pair = |c: &DeclaredConnection| format!("{}|{}|{}", c.a, c.b, c.kind.token());
     match &r.payload {
         RecordPayload::EndPlate(ep) => strings(data, path, "bim:record:scope", &ep.roles())?,
+        RecordPayload::Rib(rib) => strings(data, path, "bim:record:scope", &rib.roles())?,
+        RecordPayload::Sides(sides) => strings(data, path, "bim:record:scope", &sides.roles())?,
         RecordPayload::BasePlate(bp) => strings(data, path, "bim:record:scope", &bp.roles())?,
         RecordPayload::Review(r) => strings(data, path, "bim:record:reviewV1", &r.fields())?,
         RecordPayload::JointIntent(intent) => {
@@ -380,6 +382,27 @@ pub fn read(p: &Prim) -> Result<Record, Diagnostic> {
                 group: element(group)?,
             })
         }
+        "rib_v1" => {
+            let fields = strings_of(p, "bim:record:scope")?;
+            let [owner, plate, weld] = fields.as_slice() else {
+                return Err(invalid());
+            };
+            RecordPayload::Rib(Rib {
+                owner: element(owner)?,
+                plate: element(plate)?,
+                weld: element(weld)?,
+            })
+        }
+        "end_plate_sides_v1" => {
+            let fields = strings_of(p, "bim:record:scope")?;
+            let [first, second] = fields.as_slice() else {
+                return Err(invalid());
+            };
+            RecordPayload::Sides(Sides {
+                first: element(first)?,
+                second: element(second)?,
+            })
+        }
         "base_plate_v1" => {
             let fields = strings_of(p, "bim:record:scope")?;
             let [column, plate, anchors] = fields.as_slice() else {
@@ -499,61 +522,148 @@ pub fn read_records(prims: &[Prim]) -> Result<Vec<Record>, Diagnostic> {
     Ok(out)
 }
 
-/// An end plate is an explicit binding, never inferred from names. Check the
-/// relationship graph on reopen as well as on candidate validation.
-pub(super) fn end_plate_links(prims: &[Prim]) -> Result<(), Diagnostic> {
-    if !prims
-        .iter()
-        .any(|p| text(p, "bim:record:type", "token").ok() == Some("end_plate_v1"))
-    {
-        return Ok(());
+/// The most end plates whose drilling one column hosts: the two faces of a joint.
+const COLUMN_HOSTS: usize = 2;
+
+/// The records of the built-in end plate family of one snapshot: the end plates by record
+/// identity, and the ribs and the sides in identity order.
+struct Family {
+    plates: BTreeMap<ElementId, beamcraft_model::record::EndPlate>,
+    ribs: Vec<(ElementId, Rib)>,
+    sides: Vec<(ElementId, Sides)>,
+}
+
+/// The family of a snapshot; `None` when it holds no end plate, rib or sides record.
+fn family(prims: &[Prim]) -> Result<Option<Family>, Diagnostic> {
+    let mut family = Family {
+        plates: BTreeMap::new(),
+        ribs: Vec::new(),
+        sides: Vec::new(),
+    };
+    for p in prims.iter().filter(|p| {
+        !p.sources.is_empty()
+            && p.sources.iter().all(|s| s.owned)
+            && matches!(
+                text(p, "bim:record:type", "token").ok(),
+                Some("end_plate_v1" | "rib_v1" | "end_plate_sides_v1")
+            )
+    }) {
+        let record = read(p)?;
+        let id = record.id;
+        match record.payload {
+            RecordPayload::EndPlate(ep) => {
+                family.plates.insert(id, ep);
+            }
+            RecordPayload::Rib(rib) => family.ribs.push((id, rib)),
+            RecordPayload::Sides(sides) => family.sides.push((id, sides)),
+            _ => return Err(invalid()),
+        }
     }
+    family.ribs.sort_by_key(|(id, _)| *id);
+    family.sides.sort_by_key(|(id, _)| *id);
+    Ok(
+        (!family.plates.is_empty() || !family.ribs.is_empty() || !family.sides.is_empty())
+            .then_some(family),
+    )
+}
+
+/// An end plate is an explicit binding, never inferred from names. Check the
+/// relationship graph on reopen as well as on candidate validation; the rib an end plate
+/// owns and the two sides of a column are checked the same way.
+pub(super) fn end_plate_links(prims: &[Prim]) -> Result<(), Diagnostic> {
+    let Some(family) = family(prims)? else {
+        return Ok(());
+    };
     let by_id: BTreeMap<_, _> = prims
         .iter()
         .filter_map(|p| Some((p.element_id.as_deref()?, p)))
         .collect();
+    let get = |id: ElementId, kind: &str| {
+        let p = by_id
+            .get(id.to_string().as_str())
+            .copied()
+            .ok_or_else(invalid)?;
+        if p.sources.is_empty()
+            || !p.sources.iter().all(|s| s.owned)
+            || text(p, "bim:elementKind", "token")? != kind
+        {
+            return Err(invalid());
+        }
+        Ok(p)
+    };
+    // A connection joins the main part to the plate, in that order.
+    let joins = |id: ElementId, main: &Prim, plate: &Prim| -> Result<(), Diagnostic> {
+        let connection = get(id, "connection")?;
+        let targets = connection
+            .relationships
+            .iter()
+            .find(|r| r.name == "bim:connects")
+            .ok_or_else(invalid)?;
+        if !matches!(targets.targets.as_slice(), [a, b] if *a == main.path && *b == plate.path) {
+            return Err(invalid());
+        }
+        Ok(())
+    };
     let mut owned = std::collections::BTreeSet::new();
-    for record in read_records(prims)? {
-        let RecordPayload::EndPlate(ep) = record.payload else {
-            continue;
-        };
-        let get = |id: ElementId, kind: &str| {
-            let p = by_id
-                .get(id.to_string().as_str())
-                .copied()
-                .ok_or_else(invalid)?;
-            if p.sources.is_empty()
-                || !p.sources.iter().all(|s| s.owned)
-                || text(p, "bim:elementKind", "token")? != kind
-            {
-                return Err(invalid());
-            }
-            Ok(p)
-        };
+    let mut hosted: BTreeMap<ElementId, usize> = BTreeMap::new();
+    for ep in family.plates.values() {
         let column = get(ep.column, "column")?;
         let beam = get(ep.beam, "beam")?;
         let plate = get(ep.plate, "plate")?;
-        for (id, main) in [(ep.weld, beam), (ep.group, column)] {
-            let connection = get(id, "connection")?;
-            let targets = connection
-                .relationships
-                .iter()
-                .find(|r| r.name == "bim:connects")
-                .ok_or_else(invalid)?;
-            if !matches!(targets.targets.as_slice(),[a,b] if *a==main.path && *b==plate.path) {
-                return Err(invalid());
-            }
-        }
-        // The column is a drilling host, so its holes belong to one owner in this
-        // slice: a second binding on the same column would lock both layouts,
-        // because each owner's guard refuses the shared host rewrite.
-        if ![ep.column, ep.plate, ep.weld, ep.group]
+        joins(ep.weld, beam, plate)?;
+        joins(ep.group, column, plate)?;
+        if ![ep.plate, ep.weld, ep.group]
             .into_iter()
             .all(|id| owned.insert(id))
         {
             return Err(fail(
                 ErrorCode::DependencyConflict,
-                "an end plate output or its drilling host already has an owner",
+                "an end plate output already has an owner",
+            ));
+        }
+        // A column is a drilling host. Its two faces carry the two sides of a joint: the
+        // layout edit of one side rewrites the host's holes and keeps the other side's. A
+        // third owner would have no face of its own.
+        let hosts = hosted.entry(ep.column).or_default();
+        if *hosts == COLUMN_HOSTS {
+            return Err(fail(
+                ErrorCode::DependencyConflict,
+                "a column hosts the drilling of at most two end plates",
+            ));
+        }
+        *hosts += 1;
+    }
+    let mut owners = std::collections::BTreeSet::new();
+    for rib in family.ribs.iter().map(|(_, rib)| *rib) {
+        let Some(ep) = family.plates.get(&rib.owner) else {
+            return Err(invalid());
+        };
+        joins(rib.weld, get(ep.beam, "beam")?, get(rib.plate, "plate")?)?;
+        if !owned.insert(rib.plate) || !owned.insert(rib.weld) || !owners.insert(rib.owner) {
+            return Err(fail(
+                ErrorCode::DependencyConflict,
+                "a rib output already has an owner, or its end plate owns a rib already",
+            ));
+        }
+    }
+    let mut paired = std::collections::BTreeSet::new();
+    for sides in family.sides.iter().map(|(_, sides)| *sides) {
+        let (Some(first), Some(second)) = (
+            family.plates.get(&sides.first),
+            family.plates.get(&sides.second),
+        ) else {
+            return Err(invalid());
+        };
+        if first.column != second.column {
+            return Err(fail(
+                ErrorCode::DependencyConflict,
+                "the two sides of a joint share one column",
+            ));
+        }
+        if !paired.insert(sides.first) || !paired.insert(sides.second) {
+            return Err(fail(
+                ErrorCode::DependencyConflict,
+                "an end plate has one other side",
             ));
         }
     }
@@ -607,23 +717,25 @@ fn owner_edit(
 /// A layout transaction may only regenerate the group and the drilled hosts. An extension
 /// transaction of the plate (issue 965) also rewrites the plate's contour, and the line and the
 /// solid of its weld, and nothing else.
+/// A rib or sides edit may only rewrite each edited rib's contour and body and the
+/// line and solid of its weld.
 pub(super) fn guard_end_plates(
     prims: &[Prim],
     writes: &std::collections::BTreeSet<Footprint>,
     changes: &[Change],
     owner: Option<ElementId>,
 ) -> Result<Option<ElementId>, Diagnostic> {
-    let mut found = owner.is_none();
-    let mut drilling_host = None;
-    for p in prims.iter().filter(|p| {
-        !p.sources.is_empty()
-            && p.sources.iter().all(|s| s.owned)
-            && text(p, "bim:record:type", "token").ok() == Some("end_plate_v1")
-    }) {
-        let record = read(p)?;
-        let RecordPayload::EndPlate(ep) = record.payload else {
-            return Err(invalid());
+    let not_found = || fail(ErrorCode::NotFound, "end plate owner not found");
+    let Some(family) = family(prims)? else {
+        return if owner.is_none() {
+            Ok(None)
+        } else {
+            Err(not_found())
         };
+    };
+    let mut drilling_host = None;
+    let mut found = owner.is_none();
+    for (record, ep) in &family.plates {
         // Every owner edit reads the joint's workshop assembly: its main part must
         // stay the beam, and no detach exists in this slice. An independent rewrite
         // of the assembly would brick the owner, so it is guarded like a role.
@@ -646,7 +758,7 @@ pub(super) fn guard_end_plates(
             .and_then(|q| q.element_id.as_deref())
             .ok_or_else(invalid)
             .and_then(element)?;
-        let editing = owner == Some(record.id);
+        let editing = owner == Some(*record);
         found |= editing;
         // An extension edit (issue 965) rewrites the plate's contour and its weld besides the
         // layout; the contour change it carries is what tells it from a layout edit.
@@ -677,10 +789,20 @@ pub(super) fn guard_end_plates(
             // writes the same two keys on the column, so it shares the same way.
             drilling_host = Some(ep.column);
         }
-        for id in ep.roles().into_iter().chain([record.id, assembly]) {
+        // The other side of the same column: the layout edit of the editing owner rewrites
+        // the drilling host they share and keeps this side's holes. Nothing else of this
+        // side moves with it.
+        let shared = !editing
+            && owner
+                .and_then(|owner| family.plates.get(&owner))
+                .is_some_and(|other| other.column == ep.column);
+        for id in ep.roles().into_iter().chain([*record, assembly]) {
             if editing && [ep.column, ep.plate, ep.group].contains(&id)
                 || (extensions && id == ep.weld)
             {
+                continue;
+            }
+            if shared && id == ep.column {
                 continue;
             }
             let identity = id.to_string();
@@ -695,8 +817,86 @@ pub(super) fn guard_end_plates(
             }
         }
     }
+    found |= family.ribs.iter().any(|(id, _)| owner == Some(*id))
+        || family.sides.iter().any(|(id, _)| owner == Some(*id));
+    // The written keys of the whole transaction, and the keys the edited ribs may write.
+    let keys = changes
+        .iter()
+        .map(Change::key)
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut allowed: Vec<(String, &'static str)> = Vec::new();
+    // A sides record edits the rib of each of its two owners in the same transaction.
+    let pair = owner
+        .and_then(|owner| family.sides.iter().find(|(id, _)| *id == owner))
+        .map(|(_, sides)| *sides);
+    for (record, rib) in &family.ribs {
+        let edits = owner == Some(*record)
+            || pair.is_some_and(|pair| [pair.first, pair.second].contains(&rib.owner));
+        if !edits {
+            let written = |id: ElementId| {
+                writes.iter().any(|write| {
+                    write.identity == id.to_string()
+                        && !matches!(write.group, Group::Attributes | Group::Label)
+                })
+            };
+            if [rib.owner, rib.plate, rib.weld, *record]
+                .into_iter()
+                .any(written)
+            {
+                return Err(fail(
+                    ErrorCode::DependencyConflict,
+                    "rib is driven: edit it through its owner record",
+                ));
+            }
+            continue;
+        }
+        let plate = rib.plate.to_string();
+        let weld = rib.weld.to_string();
+        let has = |id: &str, group: &str| keys.contains(&(id, group));
+        // The contour and the body of every edited rib are rewritten; its weld changes
+        // with its line, which is written whole or not at all.
+        if !has(&plate, "steel:plate:contourPointsMm")
+            || !has(&plate, "derived")
+            || has(&weld, "steel:weld") != has(&weld, "derived")
+        {
+            return Err(fail(ErrorCode::DependencyConflict, "incomplete rib change"));
+        }
+        allowed.extend([
+            (plate.clone(), "steel:plate:contourPointsMm"),
+            (plate, "derived"),
+            (weld.clone(), "steel:weld"),
+            (weld, "derived"),
+        ]);
+    }
+    if !allowed.is_empty()
+        && !keys
+            .iter()
+            .all(|key| allowed.iter().any(|k| k.0 == key.0 && k.1 == key.1))
+    {
+        return Err(fail(ErrorCode::DependencyConflict, "incomplete rib change"));
+    }
+    // A sides record as owner edits the rib of each of its sides: a pair without a rib edits
+    // nothing, so nothing may be written in its name.
+    if pair.is_some() && allowed.is_empty() {
+        return Err(fail(ErrorCode::DependencyConflict, "incomplete rib change"));
+    }
+    for (record, sides) in &family.sides {
+        if owner != Some(*record)
+            && [sides.first, sides.second, *record].into_iter().any(|id| {
+                writes.iter().any(|write| {
+                    write.identity == id.to_string()
+                        && !matches!(write.group, Group::Attributes | Group::Label)
+                })
+            })
+        {
+            return Err(fail(
+                ErrorCode::DependencyConflict,
+                "the sides of a joint are declared; there is no detach",
+            ));
+        }
+    }
     if !found {
-        return Err(fail(ErrorCode::NotFound, "end plate owner not found"));
+        return Err(not_found());
     }
     Ok(drilling_host)
 }

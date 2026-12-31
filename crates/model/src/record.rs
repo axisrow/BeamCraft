@@ -334,6 +334,44 @@ impl EndPlate {
     }
 }
 
+/// One plate a bound end plate owns and drives (issue 947.4): the haunch under the beam, or a
+/// stiffener plate. The owner is an [`EndPlate`] record. No size lives here: the plate keeps its
+/// own contour, a right triangle or a rectangle with its right angle at the plate's origin, and
+/// the weld keeps its contact line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rib {
+    /// The end plate record that owns the rib.
+    pub owner: ElementId,
+    /// The driven plate.
+    pub plate: ElementId,
+    /// The driven workshop weld from the owner's beam to the plate.
+    pub weld: ElementId,
+}
+
+impl Rib {
+    /// Stable v1 wire order.
+    pub fn roles(self) -> [ElementId; 3] {
+        [self.owner, self.plate, self.weld]
+    }
+}
+
+/// The two end plates of one column declared the two sides of one joint (issue 947.4). An edit
+/// through this record reaches the rib of each side in the same revision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sides {
+    /// The end plate record of the first side.
+    pub first: ElementId,
+    /// The end plate record of the second side.
+    pub second: ElementId,
+}
+
+impl Sides {
+    /// Stable v1 wire order.
+    pub fn roles(self) -> [ElementId; 2] {
+        [self.first, self.second]
+    }
+}
+
 /// The fixed role order of the built-in base plate: a column standing on an owned plate that
 /// an owned anchor group holds down. Geometry and parameters are authoritative on the bound
 /// elements, never duplicated as editable metadata.
@@ -359,6 +397,10 @@ impl BasePlate {
 pub enum RecordPayload {
     /// Explicit ownership of a built-in end plate.
     EndPlate(EndPlate),
+    /// One plate a bound end plate drives.
+    Rib(Rib),
+    /// The two sides of one joint.
+    Sides(Sides),
     /// Explicit ownership of a built-in base plate.
     BasePlate(BasePlate),
     /// A review thread or status event, never a geometric requirement.
@@ -667,6 +709,12 @@ fn admit_derived(derived: &DerivedRequirement) -> Result<(), CommandError> {
     Ok(())
 }
 
+/// Whether the record and its roles name each identity once.
+fn distinct(record: ElementId, roles: impl IntoIterator<Item = ElementId>) -> bool {
+    let mut ids = std::collections::BTreeSet::from([record]);
+    roles.into_iter().all(|id| ids.insert(id))
+}
+
 impl Record {
     /// Admits the label and the payload, in that order.
     pub fn validate(&self) -> Result<(), CommandError> {
@@ -686,6 +734,26 @@ impl Record {
                         ErrorCode::InvalidArgument,
                         "scope",
                         "end plate roles and owner must be distinct",
+                    ));
+                }
+                Ok(())
+            }
+            RecordPayload::Rib(rib) => {
+                if !distinct(self.id, rib.roles()) {
+                    return Err(CommandError::new(
+                        ErrorCode::InvalidArgument,
+                        "scope",
+                        "rib roles and owner must be distinct",
+                    ));
+                }
+                Ok(())
+            }
+            RecordPayload::Sides(sides) => {
+                if !distinct(self.id, sides.roles()) {
+                    return Err(CommandError::new(
+                        ErrorCode::InvalidArgument,
+                        "scope",
+                        "the sides of a joint and their record must be distinct",
                     ));
                 }
                 Ok(())
@@ -713,6 +781,8 @@ impl Record {
     pub const fn payload_token(&self) -> &'static str {
         match &self.payload {
             RecordPayload::EndPlate(_) => "end_plate_v1",
+            RecordPayload::Rib(_) => "rib_v1",
+            RecordPayload::Sides(_) => "end_plate_sides_v1",
             RecordPayload::BasePlate(_) => "base_plate_v1",
             RecordPayload::Review(r) => r.kind(),
             RecordPayload::JointIntent(_) => "joint_intent",
@@ -764,6 +834,18 @@ impl CreateRecord {
             RecordPayload::EndPlate(ep) => {
                 bytes.extend_from_slice(b"end_plate_v1:");
                 for id in ep.roles() {
+                    bytes.extend_from_slice(id.to_string().as_bytes());
+                }
+            }
+            RecordPayload::Rib(rib) => {
+                bytes.extend_from_slice(b"rib_v1:");
+                for id in rib.roles() {
+                    bytes.extend_from_slice(id.to_string().as_bytes());
+                }
+            }
+            RecordPayload::Sides(sides) => {
+                bytes.extend_from_slice(b"end_plate_sides_v1:");
+                for id in sides.roles() {
                     bytes.extend_from_slice(id.to_string().as_bytes());
                 }
             }

@@ -17,6 +17,7 @@
 mod base_plate;
 mod end_plate;
 mod end_plate_extensions;
+mod ribs;
 
 use crate::support::{StoreFixture, at, list, text};
 

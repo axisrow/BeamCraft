@@ -605,6 +605,11 @@ pub fn welds_revision(
     Ok(model_of(&open_base(&base_of(revision)?)?, &control())?.welds)
 }
 
+/// The welds of the head an open request pins, draft included.
+pub(crate) fn welds_of(request: &OpenRequest, control: &Control) -> Result<Vec<WeldView>, Refusal> {
+    Ok(model_of(request, control)?.welds)
+}
+
 /// The weld `id` before and after the operation committed at `sequence`; `None` when the weld is
 /// not in both revisions, so the operation did not edit it.
 fn edited_by(

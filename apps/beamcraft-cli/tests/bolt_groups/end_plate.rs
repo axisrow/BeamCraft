@@ -1192,11 +1192,11 @@ fn base_plate_binding_keeps_the_end_plate_owner_editable() {
     assert!(holes.iter().all(|h| text(h, "generated_by") == ANCHORS));
 }
 
-/// A compatible joint on the far flange of the same column must not bind a second
-/// time: the shared drilling host would lock both owners' guards. The refusal is
-/// atomic, writes nothing, and the first owner stays editable.
+/// A compatible joint on the far flange of the same column binds as the other side of the
+/// column (issue 947.4): its outputs stay its own, and the layout edit of the first side
+/// rewrites the drilling host they share while it keeps this side's holes.
 #[test]
-fn a_second_joint_on_a_bound_column_is_refused_atomically() {
+fn a_second_joint_on_a_bound_column_is_the_other_side() {
     const BEAM2: &str = "019a7bf0-0000-7000-8000-000000946201";
     const PLATE2: &str = "019a7bf0-0000-7000-8000-000000946202";
     const WELD2: &str = "019a7bf0-0000-7000-8000-000000946203";
@@ -1392,11 +1392,12 @@ fn a_second_joint_on_a_bound_column_is_refused_atomically() {
     let saved = bindings(&f);
     assert_eq!(saved.len(), 1);
     assert_eq!(text(&saved[0], "id"), OWNER);
-    let head = f.head();
-    assert_eq!(f.rejected(&bind_second), "DEPENDENCY_CONFLICT");
-    assert_eq!(f.head(), head);
+    // Binding the second side regenerates no geometry.
+    f.ok(&bind_second);
     assert_eq!(read(&f), first);
-    assert_eq!(bindings(&f), saved);
+    let both = bindings(&f);
+    assert_eq!(both.len(), 2);
+    assert_eq!(text(&both[1], "id"), OWNER2);
     // The first owner still drives its layout on the shared column.
     f.ok(&owned(
         "update-bolt-group",
@@ -1416,7 +1417,21 @@ fn a_second_joint_on_a_bound_column_is_refused_atomically() {
     assert_eq!(text(&edited.groups[0], "count"), "4");
     assert_eq!(edited.groups[1], first.groups[1]);
     assert_eq!(edited.plates[1], first.plates[1]);
-    assert_eq!(bindings(&f), saved);
+    // The column keeps the holes of the side that did not edit, by their owner.
+    let owners = |state: &State| {
+        let mut owners: Vec<String> = list(&state.members[0], "hole_records")
+            .iter()
+            .map(|hole| text(hole, "generated_by"))
+            .collect();
+        owners.sort();
+        owners
+    };
+    assert_eq!(owners(&edited), owners(&first));
+    assert_eq!(
+        owners(&edited),
+        [ROWS, ROWS, ROWS, ROWS, GROUP2, GROUP2, GROUP2, GROUP2]
+    );
+    assert_eq!(bindings(&f), both);
 }
 
 /// The first state of the reference clip of #961: the joint of [`place_owner`] with its bolt

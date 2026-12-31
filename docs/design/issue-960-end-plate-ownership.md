@@ -44,9 +44,12 @@ attributes remain independent.
 There is no detach, member-driven resize, formula language, automatic gauge selection,
 numbering reassignment or UI beyond the two typed values below in this slice. Do not
 identify a component by its assembly or by proximity. The engine refuses a second binding
-whose column, plate, weld or group already has an owner, so one column hosts one component's
-drilling in this slice: a shared host would let each owner's guard reject the other's layout
-edits.
+whose plate, weld or group already has an owner. A column hosts the drilling of its two
+faces since [issue 966](issue-966-owned-ribs.md): the second end plate sits on the face
+opposite the first, and the layout edit of one side keeps the holes of the other.
+Both joints and their bolt groups must exist unbound before binding either side; creating
+the second bolt group after the first binding is a refused write to the driven column.
+A selection of a shared role alone does not identify a unique owner.
 
 In the native window, Menu → Catalogs → Component catalog (or Ctrl+K → component) lists the
 saved owners, or resolves one from the selected roles. With one owner on display the form

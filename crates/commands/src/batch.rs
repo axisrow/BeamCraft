@@ -195,11 +195,15 @@ pub fn batchable(route: crate::registry::Route, word: &str) -> bool {
     batchable_with_kind(route, word, None)
 }
 
-/// Only an explicit component binding (an end plate or a base plate) is a draftable record.
+/// Only an explicit binding of a built-in component is a draftable record.
 pub fn batchable_with_kind(route: crate::registry::Route, word: &str, kind: Option<&str>) -> bool {
     use crate::registry::Route;
     if route == Route::Record {
-        return word == "record-create" && matches!(kind, Some("end_plate_v1" | "base_plate_v1"));
+        return word == "record-create"
+            && matches!(
+                kind,
+                Some("end_plate_v1" | "base_plate_v1" | "rib_v1" | "end_plate_sides_v1")
+            );
     }
     if WORKSPACE_WORDS.contains(&word) {
         return false;
