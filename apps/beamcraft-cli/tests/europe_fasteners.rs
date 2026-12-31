@@ -297,10 +297,10 @@ fn assert_series_row(entry: &Json, designation: &str, facts: [f64; 8], expected:
 fn the_europe_environment_lists_the_en_1090_2_hole_series_rows() {
     let f = Fixture::new();
 
-    // The pack now carries the six designations of the DIN set: the three original rows and
-    // the EN 1090-2 hole-series follow-up rows M24, M27 and M30.
+    // The pack carries the six designations of the DIN set — the three original rows and the
+    // EN 1090-2 hole-series follow-up rows M24, M27 and M30 — and one anchor rod.
     let pack = f.ok(&["list-library", "--fastener-library", LIBRARY]);
-    assert_eq!(num(&pack, &["entry_count"]), 6.0);
+    assert_eq!(num(&pack, &["entry_count"]), 7.0);
     assert_eq!(num(&pack, &["rejected_count"]), 0.0);
     let designations: Vec<String> = at(&pack, &["entries"])
         .array()
@@ -308,7 +308,55 @@ fn the_europe_environment_lists_the_en_1090_2_hole_series_rows() {
         .iter()
         .map(|e| text(e, "designation"))
         .collect();
-    assert_eq!(designations, ["M12", "M16", "M20", "M24", "M27", "M30"]);
+    assert_eq!(
+        designations,
+        ["ANCHOR-M30", "M12", "M16", "M20", "M24", "M27", "M30"]
+    );
+
+    // The anchor rod is its own kind, never an M30 bolt: the M30 nut at both ends, the M30
+    // washer, an oversize hole and the long lengths of a cast-in anchor.
+    let anchor_shown = f.ok(&[
+        "show-library",
+        "--fastener-library",
+        LIBRARY,
+        "--designation",
+        "ANCHOR-M30",
+    ]);
+    let anchor = at(&anchor_shown, &["entry"]);
+    assert_eq!(text(anchor, "fastener_kind"), "anchor");
+    assert_eq!(text(anchor, "head_kind"), "hex");
+    assert_eq!(num(anchor, &["nominal_diameter_mm"]), 30.0);
+    assert_eq!(num(anchor, &["head_across_flats_mm"]), 46.0);
+    assert_eq!(num(anchor, &["nut_across_flats_mm"]), 46.0);
+    assert_eq!(num(anchor, &["head_height_mm"]), 25.6);
+    assert_eq!(num(anchor, &["nut_height_mm"]), 25.6);
+    assert_eq!(num(anchor, &["washer_outer_diameter_mm"]), 56.0);
+    assert_eq!(num(anchor, &["washer_inner_diameter_mm"]), 31.0);
+    assert_eq!(num(anchor, &["washer_thickness_mm"]), 4.0);
+    assert_eq!(num(anchor, &["hole_clearance_mm"]), 6.0);
+    assert_eq!(lengths(anchor), [300.0, 400.0, 500.0, 600.0]);
+    assert_eq!(text(anchor, "hole_mode"), "generate");
+    assert_eq!(
+        anchor.get("grade").unwrap(),
+        &Json::Null,
+        "the anchor rod declares no grade"
+    );
+    // The M30 bolt beside it keeps its head and its standard hole.
+    let m30_bolt = f.ok(&[
+        "show-library",
+        "--fastener-library",
+        LIBRARY,
+        "--designation",
+        "M30",
+    ]);
+    let m30_entry = at(&m30_bolt, &["entry"]);
+    assert_eq!(text(m30_entry, "fastener_kind"), "bolt");
+    assert_eq!(num(m30_entry, &["head_height_mm"]), 18.7);
+    assert_ne!(
+        text(anchor, "digest"),
+        text(m30_entry, "digest"),
+        "an anchor and a bolt of one size are two definitions"
+    );
 
     // Every follow-up row field by field: the DIN EN ISO 4014 head and the DIN EN ISO 4032
     // nut, the DIN EN ISO 7089 washer and the EN 1090-2 hole series (26/30/33, the +2 up to

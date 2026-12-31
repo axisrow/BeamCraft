@@ -724,12 +724,12 @@ fn place(
         ));
     }
     if washer_under_nut
-        && spec.is_some_and(|spec| spec.washer.is_none() || spec.kind != FastenerKind::Bolt)
+        && spec.is_some_and(|spec| spec.washer.is_none() || spec.kind == FastenerKind::Screw)
     {
         return Err(CommandError::new(
             ErrorCode::InvalidArgument,
             "washer_under_nut",
-            "a washer under the nut needs a washer and a bolt",
+            "a washer under the nut needs a washer and a nut",
         ));
     }
     let chord = chord_of(inputs.point1_mm, inputs.point2_mm);

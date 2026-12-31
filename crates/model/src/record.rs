@@ -334,11 +334,33 @@ impl EndPlate {
     }
 }
 
+/// The fixed role order of the built-in base plate: a column standing on an owned plate that
+/// an owned anchor group holds down. Geometry and parameters are authoritative on the bound
+/// elements, never duplicated as editable metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BasePlate {
+    /// Supported column.
+    pub column: ElementId,
+    /// Owned plate.
+    pub plate: ElementId,
+    /// Owned anchor group.
+    pub anchors: ElementId,
+}
+
+impl BasePlate {
+    /// Stable v1 wire order.
+    pub fn roles(self) -> [ElementId; 3] {
+        [self.column, self.plate, self.anchors]
+    }
+}
+
 /// What one record stores.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RecordPayload {
     /// Explicit ownership of a built-in end plate.
     EndPlate(EndPlate),
+    /// Explicit ownership of a built-in base plate.
+    BasePlate(BasePlate),
     /// A review thread or status event, never a geometric requirement.
     Review(review::Review),
     /// The declared joint intent.
@@ -668,6 +690,17 @@ impl Record {
                 }
                 Ok(())
             }
+            RecordPayload::BasePlate(bp) => {
+                let mut ids = std::collections::BTreeSet::from([self.id]);
+                if !bp.roles().into_iter().all(|id| ids.insert(id)) {
+                    return Err(CommandError::new(
+                        ErrorCode::InvalidArgument,
+                        "scope",
+                        "base plate roles and owner must be distinct",
+                    ));
+                }
+                Ok(())
+            }
             RecordPayload::Review(r) => r.validate(),
             RecordPayload::JointIntent(intent) => admit_intent(intent),
             RecordPayload::GapRequirement(gap) => admit_gap(gap),
@@ -680,6 +713,7 @@ impl Record {
     pub const fn payload_token(&self) -> &'static str {
         match &self.payload {
             RecordPayload::EndPlate(_) => "end_plate_v1",
+            RecordPayload::BasePlate(_) => "base_plate_v1",
             RecordPayload::Review(r) => r.kind(),
             RecordPayload::JointIntent(_) => "joint_intent",
             RecordPayload::GapRequirement(_) => "gap_requirement",
@@ -730,6 +764,12 @@ impl CreateRecord {
             RecordPayload::EndPlate(ep) => {
                 bytes.extend_from_slice(b"end_plate_v1:");
                 for id in ep.roles() {
+                    bytes.extend_from_slice(id.to_string().as_bytes());
+                }
+            }
+            RecordPayload::BasePlate(bp) => {
+                bytes.extend_from_slice(b"base_plate_v1:");
+                for id in bp.roles() {
                     bytes.extend_from_slice(id.to_string().as_bytes());
                 }
             }
@@ -878,6 +918,66 @@ mod tests {
                 "{input} is admitted"
             );
         }
+    }
+
+    #[test]
+    fn a_base_plate_binds_three_distinct_roles_and_fingerprints_them() {
+        const OWNER: &str = "019a7bf0-0000-7000-8000-0000000000a1";
+        const COLUMN: &str = "019a7bf0-0000-7000-8000-0000000000a2";
+        const PLATE: &str = "019a7bf0-0000-7000-8000-0000000000a3";
+        const ANCHORS: &str = "019a7bf0-0000-7000-8000-0000000000a4";
+        const OTHER: &str = "019a7bf0-0000-7000-8000-0000000000a5";
+        let base_plate = |anchors: &str| CreateRecord {
+            record: Record {
+                id: id(OWNER),
+                name: "BP1".to_owned(),
+                payload: RecordPayload::BasePlate(BasePlate {
+                    column: id(COLUMN),
+                    plate: id(PLATE),
+                    anchors: id(anchors),
+                }),
+            },
+        };
+        let bound = base_plate(ANCHORS);
+        assert!(bound.validate_arguments().is_ok());
+        assert_eq!(bound.record.payload_token(), "base_plate_v1");
+        assert_eq!(
+            bound.record.payload,
+            RecordPayload::BasePlate(BasePlate {
+                column: id(COLUMN),
+                plate: id(PLATE),
+                anchors: id(ANCHORS),
+            })
+        );
+        // A role that repeats the owner or another role is refused.
+        for repeated in [OWNER, COLUMN, PLATE] {
+            assert!(
+                base_plate(repeated).validate_arguments().is_err(),
+                "{repeated}"
+            );
+        }
+        // The fingerprint follows the roles: another anchor group is another request.
+        assert_ne!(
+            bound.content_fingerprint().unwrap(),
+            base_plate(OTHER).content_fingerprint().unwrap()
+        );
+        // And it is not the fingerprint of an end plate binding the same owner.
+        let end_plate = CreateRecord {
+            record: Record {
+                payload: RecordPayload::EndPlate(EndPlate {
+                    column: id(COLUMN),
+                    beam: id(PLATE),
+                    plate: id(ANCHORS),
+                    weld: id(OTHER),
+                    group: id(OWNER),
+                }),
+                ..bound.record.clone()
+            },
+        };
+        assert_ne!(
+            bound.content_fingerprint().unwrap(),
+            end_plate.content_fingerprint().unwrap()
+        );
     }
 
     #[test]
