@@ -43,7 +43,9 @@ pub struct DocumentContext {
     pub actor: ActorId,
 }
 
-/// Captures the exact model revision and saves newly admitted drawing intent.
+/// Captures the exact model revision and saves newly admitted drawing intent. A refresh keeps
+/// the paper objects of the document head where they are: the placed views, sections and
+/// details, the layers and the drawn objects.
 pub fn capture_drawing(
     document_dir: &Path,
     model_store: &Path,
@@ -62,10 +64,18 @@ pub fn capture_drawing(
         None
     } else {
         let head = documents.head()?;
-        drawing = drawing.with_drafting(
-            head.drawing.layers().to_vec(),
-            head.drawing.drafting().to_vec(),
-        )?;
+        // The placements belong to the document as its layers and drawn objects do: a refresh
+        // rebinds them to the new source and keeps them where they were, which is the
+        // retention `Drawing::refreshed` gives every object. A detail names a placed view as
+        // its parent, so the views come first.
+        drawing = drawing
+            .with_views(head.drawing.views().to_vec())?
+            .with_sections(head.drawing.sections().to_vec())?
+            .with_details(head.drawing.details().to_vec())?
+            .with_drafting(
+                head.drawing.layers().to_vec(),
+                head.drawing.drafting().to_vec(),
+            )?;
         match documents.query(&context.operation)? {
             Some(previous) => previous.latest_published,
             None => head.latest_published,

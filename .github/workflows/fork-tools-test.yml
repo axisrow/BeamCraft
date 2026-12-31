@@ -14,6 +14,9 @@ on:
       - tools/test-attribution-merge.sh
       - tools/pr-overlap.sh
       - tools/test-pr-overlap.sh
+      - tools/parity.sh
+      - tools/test-parity.sh
+      - tools/parity/video-947.json
   workflow_dispatch:
 
 permissions:
@@ -22,10 +25,16 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    # The parity suite also runs itself against seven broken copies of its tool and once
+    # more under another jq, when the image has one.
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Test the ATTRIBUTION.md merge rule
         run: bash tools/test-attribution-merge.sh
       - name: Test the pull request overlap check
         run: bash tools/test-pr-overlap.sh
+      - name: Install ffmpeg for the viewport parity harness test
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg
+      - name: Test the viewport parity harness
+        run: bash tools/test-parity.sh

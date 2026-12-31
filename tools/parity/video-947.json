@@ -1,0 +1,258 @@
+{
+  "schema": 1,
+  "id": "video-947",
+  "issue": 968,
+  "note": "Checkpoints of the owner's video 2, read from the authorized original by frame number (decoded frames from zero at 60 fps; the player drawn into the picture runs about 1.5 s behind). The clip itself, and every picture cut from it, stay local: none of it is committed. Observed values were read on full-size frames; a value that was not is left out. The native blockers were last checked against fork master a3f06b88, which carries the owner's end plate resize (#965, #979), the native catalog (#964, #975) and the base plate slice of #967 (#980).",
+  "reference": {
+    "sha256": "70846f18cdb2a2d8cb02183db833d84f1a7dad62a0d4793e6d7f8e1e0ce3f006",
+    "fps": 60,
+    "size": [1920, 1080]
+  },
+  "segments": [
+    {"caption": "Intro: a third-party feed, then the clash-check captions", "from": 0, "to": 452},
+    {"caption": "Connected. No clashes.", "from": 453, "to": 574},
+    {"caption": "Pick a type.", "from": 575, "to": 678},
+    {"caption": "Pull the plate.", "from": 679, "to": 896},
+    {"caption": "Type the size.", "from": 897, "to": 1150},
+    {"caption": "Add a bolt.", "from": 1151, "to": 1346},
+    {"caption": "Bigger bolts.", "from": 1347, "to": 1618},
+    {"caption": "Pull the haunch.", "from": 1619, "to": 1762},
+    {"caption": "Longer. Deeper.", "from": 1763, "to": 2014},
+    {"caption": "No stiffeners.", "from": 2015, "to": 2062},
+    {"caption": "Add one.", "from": 2063, "to": 2174},
+    {"caption": "Add more.", "from": 2175, "to": 2404},
+    {"caption": "Change them.", "from": 2405, "to": 2650},
+    {"caption": "Stiffeners. Your way.", "from": 2651, "to": 2878},
+    {"caption": "Pull one side. Both sides follow.", "from": 2879, "to": 3130},
+    {"caption": "Look inside.", "from": 3131, "to": 3264},
+    {"caption": "Edit in any view.", "from": 3265, "to": 3670},
+    {"caption": "Base plate?", "from": 3671, "to": 3722},
+    {"caption": "Pull the plate.", "from": 3723, "to": 3966},
+    {"caption": "Add anchors.", "from": 3967, "to": 4114},
+    {"caption": "Move them.", "from": 4115, "to": 4274},
+    {"caption": "Make them bigger.", "from": 4275, "to": 4606},
+    {"caption": "The whole hall.", "from": 4607, "to": 4782},
+    {"caption": "Open any joint. Change it.", "from": 4783, "to": 5220},
+    {"caption": "Want a demo? Message me.", "from": 5221, "to": 5513}
+  ],
+  "checkpoints": [
+    {
+      "id": "plate-extended-90",
+      "frame": 690,
+      "caption": "Pull the plate.",
+      "observed": {
+        "type": "End plate, extended",
+        "plate_width_mm": 175,
+        "thickness_mm": 20,
+        "extension_above_mm": 90,
+        "extension_below_mm": 90,
+        "beam": "IPE 360",
+        "bolt": "M20",
+        "bolt_class": "8.8",
+        "rows": 5,
+        "columns": 2,
+        "weld_flange_mm": 7,
+        "weld_web_mm": 5
+      },
+      "note": "The starting state of the plate workflow. The native frame is the offscreen viewport of a synthetic frame with the same plate, beam and bolt layout; it carries geometry only, not the dialog, the selection colour or the handles. The column of the frame is HEB 300 and the bolt gauge 110: fixture choices, not values read at this frame.",
+      "viewport": [528, 230, 507, 790],
+      "measure": {
+        "key": {"r": [100, 200], "g": [60, 140], "b": [20, 90], "r_minus_b": [70, 255]},
+        "roi": [100, 100, 307, 560],
+        "expect_mm": [175, 540],
+        "tolerance": 0.1
+      },
+      "native": {
+        "recipe": [
+          ["create-project", "--parent", "{lab}/models", "--name", "video-947 frame", "--actor-id", "019a7bf0-0000-7000-8000-0000009680ff", "--config-dir", "{config}", "--environment", "europe"],
+          ["create-member", "--store", "{store}", "--kind", "column", "--start", "0,0,0", "--end", "0,0,3000", "--profile", "HEB300", "--material", "Steel", "--name", "Column", "--new-id", "019a7bf0-0000-7000-8000-000000968001", "--op-id", "019a7bf0-0000-7000-8000-0000009680a1"],
+          ["create-member", "--store", "{store}", "--kind", "beam", "--start", "0,170,500", "--end", "0,1500,500", "--profile", "IPE360", "--material", "Steel", "--name", "Beam", "--new-id", "019a7bf0-0000-7000-8000-000000968002", "--op-id", "019a7bf0-0000-7000-8000-0000009680a2"],
+          ["create-plate", "--store", "{store}", "--name", "End plate", "--width", "175", "--length", "540", "--thickness", "20", "--plane", "-87.5,170,230,1,0,0,0,0,1", "--material", "Steel", "--new-id", "019a7bf0-0000-7000-8000-000000968003", "--op-id", "019a7bf0-0000-7000-8000-0000009680a3"],
+          ["create-weld", "--store", "{store}", "--name", "W1", "--main", "019a7bf0-0000-7000-8000-000000968002", "--secondary", "019a7bf0-0000-7000-8000-000000968003", "--location", "workshop", "--assemble", "auto", "--side", "arrow", "--type", "fillet", "--size", "5", "--path", "contact", "--all-around", "true", "--new-id", "019a7bf0-0000-7000-8000-000000968004", "--op-id", "019a7bf0-0000-7000-8000-0000009680a4"],
+          ["create-bolt-group", "--store", "{store}", "--name", "BG1", "--new-id", "019a7bf0-0000-7000-8000-000000968005", "--parts", "019a7bf0-0000-7000-8000-000000968001,019a7bf0-0000-7000-8000-000000968003", "--designation", "M20", "--point1", "0,170,300", "--point2", "0,170,700", "--plane-normal", "0,1,0", "--offset-start", "15", "--spacings", "92.5,92.5,92.5,92.5", "--row-spacings", "110", "--cut-depth", "80", "--op-id", "019a7bf0-0000-7000-8000-0000009680a5"],
+          ["record-create", "--store", "{store}", "--name", "EP175", "--kind", "end_plate_v1", "--scope", "019a7bf0-0000-7000-8000-000000968001,019a7bf0-0000-7000-8000-000000968002,019a7bf0-0000-7000-8000-000000968003,019a7bf0-0000-7000-8000-000000968004,019a7bf0-0000-7000-8000-000000968005", "--new-id", "019a7bf0-0000-7000-8000-000000968006", "--op-id", "019a7bf0-0000-7000-8000-0000009680a6"]
+        ],
+        "pose": {"width": 507, "height": 790, "yaw": 0.73, "pitch": 0.33, "projection": "perspective", "zoom": 1.77, "pan": "-325,-938"},
+        "key": {"r": [90, 145], "g": [75, 125], "b": [20, 60]},
+        "align": {"centroid_px": 20, "scale": 0.08}
+      }
+    },
+    {
+      "id": "plate-above-160",
+      "frame": 890,
+      "caption": "Pull the plate.",
+      "observed": {"plate_width_mm": 175, "extension_above_mm": 160, "extension_below_mm": 90},
+      "viewport": [528, 122, 864, 918],
+      "measure": {
+        "key": {"r": [100, 200], "g": [60, 140], "b": [20, 90], "r_minus_b": [70, 255]},
+        "roi": [80, 60, 420, 820],
+        "expect_mm": [175, 610],
+        "tolerance": 0.1
+      },
+      "native": {
+        "hold": "#965 slice (#979) is in master: update-end-plate sets the two extensions through the owner. The native recipe of this checkpoint is not written and has not run on an exact-SHA build (#974)"
+      }
+    },
+    {
+      "id": "plate-below-160",
+      "frame": 1080,
+      "caption": "Type the size.",
+      "observed": {"plate_width_mm": 175, "extension_above_mm": 160, "extension_below_mm": 160},
+      "viewport": [528, 122, 864, 918],
+      "measure": {
+        "key": {"r": [100, 200], "g": [60, 140], "b": [20, 90], "r_minus_b": [70, 255]},
+        "roi": [80, 60, 420, 820],
+        "expect_mm": [175, 680],
+        "tolerance": 0.1
+      },
+      "native": {
+        "hold": "#965 slice (#979) is in master: update-end-plate sets the two extensions through the owner. The native recipe of this checkpoint is not written and has not run on an exact-SHA build (#974)"
+      }
+    },
+    {
+      "id": "plate-dialog-160-rows-7",
+      "frame": 1140,
+      "caption": "Type the size.",
+      "observed": {"thickness_mm": 20, "extension_above_mm": 160, "extension_below_mm": 160, "bolt": "M20", "bolt_class": "8.8", "rows": 7, "columns": 2, "weld_flange_mm": 7, "weld_web_mm": 5},
+      "viewport": [528, 122, 864, 918],
+      "native": {
+        "hold": "#964 is merged (#975): the native catalog previews and applies the owner's layout edit, which is a window path. There is no exact-SHA native executable (#974) and no window recording, so this checkpoint has no native frame"
+      }
+    },
+    {
+      "id": "bolt-rows-4",
+      "frame": 1320,
+      "caption": "Add a bolt.",
+      "viewport": [528, 122, 864, 918],
+      "native": {
+        "hold": "#963 is merged (PR #954); a native run needs an exact-SHA native executable (#974) and a window recording, neither of which exists"
+      }
+    },
+    {
+      "id": "bolt-size-changed",
+      "frame": 1500,
+      "caption": "Bigger bolts.",
+      "viewport": [528, 122, 864, 918],
+      "native": {
+        "hold": "#963 is merged (PR #954); a native run needs an exact-SHA native executable (#974) and a window recording, neither of which exists"
+      }
+    },
+    {
+      "id": "haunch-pulled",
+      "frame": 1740,
+      "caption": "Pull the haunch.",
+      "viewport": [528, 122, 864, 918],
+      "native": {
+        "hold": "#966: no typed haunch operation exists in the engine"
+      }
+    },
+    {
+      "id": "haunch-longer-deeper",
+      "frame": 1920,
+      "caption": "Longer. Deeper.",
+      "viewport": [528, 122, 864, 918],
+      "native": {
+        "hold": "#966: no typed haunch operation exists in the engine"
+      }
+    },
+    {
+      "id": "stiffener-added",
+      "frame": 2160,
+      "caption": "Add one.",
+      "viewport": [528, 122, 864, 918],
+      "native": {
+        "hold": "#966: no typed stiffener operation exists in the engine"
+      }
+    },
+    {
+      "id": "stiffener-triangle",
+      "frame": 2640,
+      "caption": "Change them.",
+      "viewport": [528, 122, 864, 918],
+      "native": {
+        "hold": "#966: no typed stiffener operation exists in the engine"
+      }
+    },
+    {
+      "id": "haunch-both-sides",
+      "frame": 3000,
+      "caption": "Pull one side. Both sides follow.",
+      "viewport": [528, 122, 864, 918],
+      "native": {
+        "hold": "#966: no typed haunch operation, so no synchronized sides"
+      }
+    },
+    {
+      "id": "edge-side-changed",
+      "frame": 3540,
+      "caption": "Edit in any view.",
+      "viewport": [528, 122, 864, 918],
+      "native": {
+        "hold": "#965 and #966: the edge distance is not an owner parameter of the end plate"
+      }
+    },
+    {
+      "id": "base-plate-pulled",
+      "frame": 3780,
+      "caption": "Pull the plate.",
+      "viewport": [528, 122, 864, 918],
+      "native": {
+        "hold": "#967 slice 1 (#980, in master) binds a plate, its column and an anchor group as base_plate_v1, but the plate's size and thickness stay on the plate: no owner edit changes them, and there is no native window"
+      }
+    },
+    {
+      "id": "base-plate-resized",
+      "frame": 3960,
+      "caption": "Pull the plate.",
+      "viewport": [528, 122, 864, 918],
+      "native": {
+        "hold": "#967 slice 1 (#980, in master) binds a plate, its column and an anchor group as base_plate_v1, but the plate's size and thickness stay on the plate: no owner edit changes them, and there is no native window"
+      }
+    },
+    {
+      "id": "anchors-added",
+      "frame": 4080,
+      "caption": "Add anchors.",
+      "viewport": [528, 122, 864, 918],
+      "native": {
+        "hold": "#967 slice 1 (#980, in master) ships one anchor definition, ANCHOR-M30, and the base_plate_v1 binding; this checkpoint's recipe is not written and there is no native window"
+      }
+    },
+    {
+      "id": "anchors-moved",
+      "frame": 4200,
+      "caption": "Move them.",
+      "viewport": [528, 122, 864, 918],
+      "native": {
+        "hold": "#967 slice 1 (#980, in master) lets the owner edit the stations along the row and one gauge; this checkpoint's recipe is not written and there is no native window"
+      }
+    },
+    {
+      "id": "anchors-bigger",
+      "frame": 4440,
+      "caption": "Make them bigger.",
+      "viewport": [528, 122, 864, 918],
+      "native": {
+        "hold": "#967 slice 1 (#980, in master) ships ANCHOR-M30 only; an anchor size change through the owner is outside that slice, and there is no native window"
+      }
+    },
+    {
+      "id": "whole-hall",
+      "frame": 4680,
+      "caption": "The whole hall.",
+      "viewport": [528, 122, 864, 918],
+      "native": {
+        "hold": "context shot of many joints: no hall-sized fixture, and one column hosts one component's drilling in the current engine"
+      }
+    },
+    {
+      "id": "joint-reopened",
+      "frame": 5100,
+      "caption": "Open any joint. Change it.",
+      "viewport": [528, 122, 864, 918],
+      "native": {
+        "hold": "#964 is merged (#975), so a reopened joint can be edited in the window; there is no exact-SHA native executable (#974) and no window recording"
+      }
+    }
+  ]
+}

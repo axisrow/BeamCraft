@@ -16,7 +16,9 @@ its own basis (front/top/right), scale denominator and paper origin, admitted by
 same bounds as the primary view. Nothing is placed automatically: a created or
 refreshed document carries exactly the views its caller named, and placement changes
 only through a whole-document intent operation (`Drawing::with_views`, the CLI
-`edit-views`), never as a side effect of model or drafting edits.
+`edit-views`), never as a side effect of model or drafting edits. An explicit refresh
+keeps the placed views the document has, at their positions, as it keeps the drawn
+objects.
 
 Identity discipline mirrors the drawn objects: view UUIDs are pairwise distinct and
 distinct from the document objects and drawn objects, checked in both replacement
