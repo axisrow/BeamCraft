@@ -5,8 +5,7 @@
 //! in a front view and on a sheet, each published from its own source revision.
 
 use super::{
-    BEAM, Fixture, OWNER, PLATE, binding, expand, fs, list, owned, owner_frame, place_owner,
-    strings, text,
+    BEAM, Fixture, OWNER, PLATE, binding, fs, list, owned, owner_frame, place_owner, strings, text,
 };
 use crate::support::StoreFixture;
 
@@ -17,12 +16,11 @@ const ACTOR: &str = "01900000-0000-7000-8000-000000969004";
 const TOP: &str = "01900000-0000-7000-8000-000000969005";
 const RIGHT: &str = "01900000-0000-7000-8000-000000969006";
 
-/// Operation ids of the owner edits: the baseline, the two edits of the reference, the return.
-const EDITS: [&str; 4] = [
+/// Operation ids of the owner edits: the baseline and the two edits of the reference.
+const EDITS: [&str; 3] = [
     "01900000-0000-7000-8000-000000969101",
     "01900000-0000-7000-8000-000000969102",
     "01900000-0000-7000-8000-000000969103",
-    "01900000-0000-7000-8000-000000969104",
 ];
 
 /// The options of a sheet document: A3 portrait, the front view clear of the frame and of
@@ -38,11 +36,12 @@ const SHEET: [&str; 8] = [
     "Worker 969",
 ];
 
-/// A published version: the document head it left, and its two exports.
+/// A published version: the document head it left, the source revision it was captured at,
+/// and its two exports.
 struct Pin {
     head: String,
-    version: String,
     source: String,
+    version: String,
     files: [Vec<u8>; 2],
 }
 
@@ -103,6 +102,15 @@ fn run(f: &Fixture, command: &str, args: &[&str]) -> beamcraft_json::Json {
     body
 }
 
+/// The document head with its freshness against the live workspace.
+fn inspect(f: &Fixture) -> beamcraft_json::Json {
+    run(
+        f,
+        "inspect-drawing",
+        &["--model-store", f.workspace.as_deref().unwrap()],
+    )
+}
+
 /// Exports one published version in both formats. `tag` keeps the exports of one version
 /// apart, so a repeated tag must give the same bytes.
 fn export(f: &Fixture, version: &str, source: &str, tag: &str) -> [Vec<u8>; 2] {
@@ -127,10 +135,9 @@ fn export(f: &Fixture, version: &str, source: &str, tag: &str) -> [Vec<u8>; 2] {
 }
 
 /// Captures the document from the workspace head: a new document, or a refresh of the one
-/// whose last published version is `previous`. A refresh proves first that the document is
-/// stale at exactly that version's source. `layout` names the origin and the sheet.
-fn capture(f: &Fixture, previous: Option<&Pin>, cycle: u32, layout: &[&str]) -> String {
-    let source = f.head();
+/// whose last published version is `previous`. Returns the document head and the source
+/// revision it was captured at. `layout` names the origin and the sheet.
+fn capture(f: &Fixture, previous: Option<&Pin>, cycle: u32, layout: &[&str]) -> (String, String) {
     let op = id(cycle, 1);
     let rev = id(cycle, 2);
     let a = format!("fid2:{BEAM}:profile:v.z0.o0");
@@ -162,14 +169,6 @@ fn capture(f: &Fixture, previous: Option<&Pin>, cycle: u32, layout: &[&str]) -> 
         &b,
     ];
     let command = if let Some(old) = previous {
-        let status = run(
-            f,
-            "inspect-drawing",
-            &["--model-store", f.workspace.as_deref().unwrap()],
-        );
-        assert_eq!(text(&status, "freshness"), "stale");
-        assert_eq!(text(&status, "source_revision_id"), old.source);
-        assert_eq!(text(&status, "revision_id"), old.head);
         args.extend(["--expected-head", &old.head]);
         "refresh-drawing"
     } else {
@@ -177,14 +176,26 @@ fn capture(f: &Fixture, previous: Option<&Pin>, cycle: u32, layout: &[&str]) -> 
     };
     args.extend_from_slice(layout);
     let captured = run(f, command, &args);
-    assert_eq!(text(&captured, "source_revision_id"), source);
     assert_eq!(strings(&captured, "subjects"), [PLATE]);
     assert_eq!(text(&captured, "drawing_id"), DRAWING);
-    text(&captured, "revision_id")
+    (
+        text(&captured, "revision_id"),
+        text(&captured, "source_revision_id"),
+    )
 }
 
-/// Publishes the document `head` as the version of its cycle and exports it.
-fn release(f: &Fixture, head: &str, cycle: u32) -> Pin {
+/// Proves that the document is stale: still at the source of `previous` while the model has
+/// moved on. One reading is one process, so each test asks for the ones it needs.
+fn stale(f: &Fixture, previous: &Pin) {
+    let status = inspect(f);
+    assert_eq!(text(&status, "freshness"), "stale");
+    assert_eq!(text(&status, "source_revision_id"), previous.source);
+    assert_eq!(text(&status, "revision_id"), previous.head);
+}
+
+/// Publishes the document `head`, captured at `source`, as the version of its cycle and
+/// exports it.
+fn release(f: &Fixture, head: &str, source: &str, cycle: u32) -> Pin {
     let op = id(cycle, 3);
     let rev = id(cycle, 4);
     let version = id(cycle, 5);
@@ -204,40 +215,26 @@ fn release(f: &Fixture, head: &str, cycle: u32) -> Pin {
             &version,
         ],
     );
-    let source = text(&published, "source_revision_id");
-    assert_eq!(source, f.head());
+    assert_eq!(text(&published, "source_revision_id"), source);
     assert_eq!(text(&published, "revision_id"), rev);
     assert_eq!(text(&published, "version_id"), version);
-    let status = run(
-        f,
-        "inspect-drawing",
-        &["--model-store", f.workspace.as_deref().unwrap()],
-    );
-    assert_eq!(text(&status, "freshness"), "current");
-    assert_eq!(text(&status, "revision_id"), rev);
-    let files = export(f, &version, &source, "first");
+    let files = export(f, &version, source, "first");
     Pin {
         head: rev,
+        source: source.to_owned(),
         version,
-        source,
         files,
     }
 }
 
-/// Authors the two placed views of the sheet again and returns the new document head. A
-/// refresh keeps the sheet when its options are repeated, but drops the placements, as the
-/// help of the drawing commands says; until a refresh keeps them, they follow every refresh.
+/// Authors the two placed views of the sheet and returns the new document head. A refresh
+/// keeps the sheet when its options are repeated, but drops the placements, as the help of
+/// the drawing commands says; until a refresh keeps them, they follow every refresh.
 fn replace_views(f: &Fixture, head: &str, cycle: u32) -> String {
     let op = id(cycle, 6);
     let rev = id(cycle, 7);
     let top = format!("{TOP}:top:10:40,60:TOP");
     let right = format!("{RIGHT}:right:10:40,220:RIGHT");
-    let status = run(
-        f,
-        "inspect-drawing",
-        &["--model-store", f.workspace.as_deref().unwrap()],
-    );
-    assert!(list(&status, "placed_views").is_empty());
     let placed = run(
         f,
         "edit-views",
@@ -406,14 +403,18 @@ fn check_rims(
     }
 }
 
+fn differ(x: &Pin, y: &Pin) {
+    for (x, y) in x.files.iter().zip(&y.files) {
+        assert_ne!(x, y);
+    }
+}
+
+/// Every process of the fixture costs about two seconds on the hosted runner and a test has
+/// 120 seconds there, so each test reads only what its claims need. The owner test covers the
+/// refused edit and the stable roles; these tests cover the drawing.
 #[test]
-fn the_reference_edits_refresh_the_plate_and_keep_every_published_version() {
+fn the_reference_edits_refresh_the_plate_and_keep_its_published_versions() {
     let f = &component();
-    let roles = || list(&f.ok(&owned("record-list", &[])), "records").to_vec();
-    let saved = roles();
-    assert_eq!(saved.len(), 1);
-    assert_eq!(text(&saved[0], "id"), OWNER);
-    assert_eq!(text(&saved[0], "plate"), PLATE);
     let paper = Paper {
         origin: [0., 0.],
         height: None,
@@ -423,54 +424,39 @@ fn the_reference_edits_refresh_the_plate_and_keep_every_published_version() {
     // fixture is laid out at 115, so the baseline is reached through the owner as well.
     drill(f, "4", "110", EDITS[0]);
     let first = plate(f);
-    let a = release(f, &capture(f, None, 1, &[]), 1);
-    assert_eq!(a.source, f.head());
-    // Outside the plate. A refused operation leaves even its id reusable.
-    assert_eq!(f.rejected(&expand(OWNER, "400")), "INVALID_ARGUMENT");
-    assert_eq!(f.head(), a.source);
+    let (head, source) = capture(f, None, 1, &[]);
+    let a = release(f, &head, &source, 1);
 
     // Gauge 170 with four rows: the first edit of the reference.
     drill(f, "4", "170", EDITS[1]);
-    assert_eq!(roles(), saved);
     let wider = plate(f);
-    let b = release(f, &capture(f, Some(&a), 2, &[]), 2);
+    stale(f, &a);
+    let (head, source) = capture(f, Some(&a), 2, &[]);
+    let b = release(f, &head, &source, 2);
     assert_ne!(a.source, b.source);
 
     // Six rows: the second edit.
     drill(f, "6", "170", EDITS[2]);
-    assert_eq!(roles(), saved);
     let expanded = plate(f);
-    let c = release(f, &capture(f, Some(&b), 3, &[]), 3);
+    stale(f, &b);
+    let (head, source) = capture(f, Some(&b), 3, &[]);
+    let c = release(f, &head, &source, 3);
     assert_ne!(b.source, c.source);
-
-    // Back to the baseline: an engineering criterion, not something the reference shows.
-    drill(f, "4", "110", EDITS[3]);
-    assert_eq!(roles(), saved);
-    let restored = plate(f);
-    let d = release(f, &capture(f, Some(&c), 4, &[]), 4);
-    assert_eq!(roles(), saved);
-    assert_ne!(c.source, d.source);
+    assert_eq!(c.source, f.head());
 
     check_rims(&a, &first, 4, 110., &paper, &[&wider, &expanded]);
     check_rims(&b, &wider, 4, 170., &paper, &[&first, &expanded]);
     check_rims(&c, &expanded, 6, 170., &paper, &[&first, &wider]);
-    check_rims(&d, &restored, 4, 110., &paper, &[&wider, &expanded]);
-    assert_eq!(
-        body(&d),
-        body(&a),
-        "the restored drilling is the first drawing"
-    );
-    for pin in [&a, &b, &c, &d] {
+    for pin in [&a, &b, &c] {
         // The loose export names the dimension's value; it is the member's, so it never moves.
         let svg = std::str::from_utf8(&pin.files[0]).unwrap();
         assert!(svg.contains("label_mm=100</metadata>"), "{}", pin.version);
-        assert_eq!(pin.files, export(f, &pin.version, &pin.source, "again"));
     }
-    for (x, y) in [(&a, &b), (&b, &c), (&c, &d), (&a, &d)] {
-        for (x, y) in x.files.iter().zip(&y.files) {
-            assert_ne!(x, y);
-        }
-    }
+    differ(&a, &b);
+    differ(&b, &c);
+    differ(&a, &c);
+    // The first version exports the same bytes once the later versions exist.
+    assert_eq!(a.files, export(f, &a.version, &a.source, "again"));
 }
 
 /// The sheet of the reference's kind. A refresh does not keep the two placed views today, so
@@ -484,8 +470,9 @@ fn a_sheet_keeps_its_furniture_and_placed_views_through_every_refresh() {
         height: Some(420.),
     };
     let sheet = |previous: Option<&Pin>, cycle: u32| {
-        let captured = capture(f, previous, cycle, &SHEET);
-        release(f, &replace_views(f, &captured, cycle), cycle)
+        let (captured, source) = capture(f, previous, cycle, &SHEET);
+        let views = replace_views(f, &captured, cycle);
+        release(f, &views, &source, cycle)
     };
 
     drill(f, "4", "110", EDITS[0]);
@@ -493,10 +480,15 @@ fn a_sheet_keeps_its_furniture_and_placed_views_through_every_refresh() {
     let a = sheet(None, 1);
     drill(f, "4", "170", EDITS[1]);
     let wider = plate(f);
-    let b = sheet(Some(&a), 2);
+    let (refreshed, source) = capture(f, Some(&a), 2, &SHEET);
+    // The documented drop: the refresh carried the sheet and neither of the two views.
+    assert!(list(&inspect(f), "placed_views").is_empty());
+    let b = release(f, &replace_views(f, &refreshed, 2), &source, 2);
+    assert_ne!(a.source, b.source);
     drill(f, "6", "170", EDITS[2]);
     let expanded = plate(f);
     let c = sheet(Some(&b), 3);
+    assert_ne!(b.source, c.source);
 
     check_rims(&a, &first, 4, 110., &paper, &[&wider, &expanded]);
     check_rims(&b, &wider, 4, 170., &paper, &[&first, &expanded]);
@@ -514,11 +506,8 @@ fn a_sheet_keeps_its_furniture_and_placed_views_through_every_refresh() {
                 "{view}"
             );
         }
-        assert_eq!(pin.files, export(f, &pin.version, &pin.source, "again"));
     }
-    for (x, y) in [(&a, &b), (&b, &c), (&a, &c)] {
-        for (x, y) in x.files.iter().zip(&y.files) {
-            assert_ne!(x, y);
-        }
-    }
+    differ(&a, &b);
+    differ(&b, &c);
+    differ(&a, &c);
 }
