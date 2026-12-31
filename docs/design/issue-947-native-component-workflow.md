@@ -291,7 +291,10 @@ part of it: the engine has no operation for them.
    When the reload shows another revision instead, the owner is read from that one and the note
    says so; after a failed reload nothing is read and the catalog reports the mismatch. A
    refusal keeps the form. A lost acknowledgement reloads the model and says so; nothing is
-   claimed about the outcome.
+   claimed about the outcome. The store watcher reloads the window for the catalog's own
+   commit as well, before its acknowledgement is polled and after the owner was read again, so
+   a reload in flight is never a changed model: only another revision landing on screen is,
+   and until then Preview and Apply stay closed.
 5. Cancel or Esc closes the dialog without a write. While the dialog's own write runs it does
    not close.
 

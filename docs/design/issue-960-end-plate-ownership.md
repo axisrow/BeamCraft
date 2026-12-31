@@ -57,7 +57,9 @@ sends only the solved values as one owner edit and reads the owner back from the
 made. The reply names that revision by its manifest digest. If the reload shows another one,
 because the model moved on or was undone meanwhile, the owner is read from the revision on
 screen and the note says so: values are never passed off as the ones the edit stored. After a
-failed reload nothing is read and the catalog reports the mismatch. Apply is offered only when
+failed reload nothing is read and the catalog reports the mismatch. The store watcher reloads
+the window for the catalog's own commit too, so a reload in flight is never read as a changed
+model: only another revision landing on screen is. Apply is offered only when
 the solved values differ from the stored layout, and a field that still shows the stored text
 keeps the stored number at its full precision. Cancel or Esc
 discards the form; the dialog stays, with every control that would replace it, while its own
