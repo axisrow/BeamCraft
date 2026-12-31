@@ -1858,7 +1858,11 @@ mod tests {
         for _ in 0..20 {
             SOLVED_GAUGE_PROBE.set(None);
             let frame = app_frame(&mut app, &ctx, vec![]);
-            assert!(frame.iter().any(|(label, _)| label == "Edit gauge · 130 mm"));
+            assert!(
+                frame
+                    .iter()
+                    .any(|(label, _)| label == "Edit gauge · 130 mm")
+            );
             let probe = SOLVED_GAUGE_PROBE
                 .get()
                 .expect("gauge shortcut was not drawn");
