@@ -148,7 +148,7 @@ pub struct ImportOutcome {
     pub bytes: u64,
     /// The declared `FILE_SCHEMA` token.
     pub schema: Option<String>,
-    /// Beams, columns and plates seen, including products skipped with a loss.
+    /// Beams, columns, plates, assemblies and proxies seen, including skipped products.
     pub products: u64,
     /// Members authored (or re-derived, on a replay).
     pub imported: usize,
@@ -996,7 +996,7 @@ fn outcome(
         imported: derived.planned.len(),
         beams: derived.beams,
         columns: derived.columns,
-        // Every beam, column or plate seen either imported or was skipped:
+        // Every counted product either imported or was skipped:
         // the reader's own refusals and the mapping's skips both land here, and their
         // loss entries say which.
         skipped: members

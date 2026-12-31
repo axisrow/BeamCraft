@@ -192,7 +192,8 @@ pub struct Members {
     /// The declared project length unit in metres per file unit, as the study scan
     /// resolves it. Without it no member is read: the millimetre contract cannot be honoured.
     pub length_unit: Option<UnitsReading>,
-    /// Beam and column products seen. [`read_for_import`] also counts skipped plates.
+    /// Beam and column products seen. [`read_for_import`] also counts skipped plates,
+    /// assemblies and proxies.
     pub product_count: u64,
     /// The member candidates read, capped at [`MAX_MEMBERS`].
     pub members: Vec<MemberCandidate>,
@@ -230,7 +231,7 @@ pub fn read(bytes: &[u8]) -> Result<Members, ReadError> {
 }
 
 /// Reads the same candidates as [`read()`], also accounting for products and features
-/// omitted by the editable import. Skipped plates do not change member ordinals.
+/// omitted by the editable import. Skipped products do not change member ordinals.
 pub fn read_for_import(bytes: &[u8]) -> Result<Members, ReadError> {
     read_members(bytes, true)
 }
@@ -333,8 +334,8 @@ impl<'a> Scan<'a> {
         }
     }
 
-    /// Plates are skipped products. A material assignment or a fabrication loss does
-    /// not skip a product. List each affected member once, even with multiple openings.
+    /// Plates, assemblies and proxies are skipped products. A material assignment or
+    /// a fabrication loss does not skip a product. List each affected member once, even with multiple openings.
     fn import_losses(&mut self, indexed: &[(u64, String, &str)]) {
         let mut pending: BTreeSet<_> = self.out.members.iter().map(|m| m.instance).collect();
         let sets = operation_sets(indexed);
@@ -346,6 +347,18 @@ impl<'a> Scan<'a> {
                         "PLATE_NOT_IMPORTED",
                         format!("#{id} (IFCPLATE) and any holes in it are not imported"),
                     );
+                    continue;
+                }
+                "IFCELEMENTASSEMBLY" | "IFCBUILDINGELEMENTPROXY" => {
+                    // E01 §2.2 also emits these products. The parts of an assembly
+                    // are separate products and keep their own import outcomes.
+                    self.out.product_count += 1;
+                    let code = if name == "IFCELEMENTASSEMBLY" {
+                        "ASSEMBLY_NOT_IMPORTED"
+                    } else {
+                        "PROXY_NOT_IMPORTED"
+                    };
+                    self.loss(code, format!("#{id} ({name}) is not imported"));
                     continue;
                 }
                 "IFCRELASSOCIATESMATERIAL" => {

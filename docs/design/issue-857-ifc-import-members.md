@@ -44,6 +44,10 @@ also accounts for what the editable import omits.
 - **A plate is a skipped product** (`PLATE_NOT_IMPORTED`). Every `IfcPlate` counts in
   `product_count` like a beam or a column, whether or not the loss list has room for it; the
   plate and any holes in it are not imported. Plates never change member ordinals.
+- **Assemblies and proxies are skipped products.** Each `IfcElementAssembly` and
+  `IfcBuildingElementProxy` (E01 §2.2) adds one to `products` and `skipped`, with a loss of
+  `ASSEMBLY_NOT_IMPORTED` or `PROXY_NOT_IMPORTED`. The parts of an assembly import
+  independently. The `IfcRelAggregates` relationship adds no product.
 - **A material assignment is a loss, not a skip** (`MATERIAL_NOT_IMPORTED`). Every
   `IfcRelAssociatesMaterial` is listed; the member it names still imports, without a material
   binding.
@@ -96,8 +100,8 @@ also accounts for what the editable import omits.
   material binding, which shows up as unknown mass like any material-less member, and every
   material assignment is a listed loss (`MATERIAL_NOT_IMPORTED`). Mapping materials is
   slice 3.
-- **`skipped` counts products, not omissions.** `products` counts every beam, column and
-  plate seen; `skipped` counts the products not imported. A plate is a skipped product. An
+- **`skipped` counts products, not omissions.** `products` counts every beam, column,
+  plate, assembly and proxy seen. `skipped` counts the products omitted from the store. An
   omitted feature — holes or cuts on a member, a material assignment — is a loss that leaves
   the member imported and does not add to `skipped`.
 

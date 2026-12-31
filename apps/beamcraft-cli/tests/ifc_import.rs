@@ -183,6 +183,47 @@ fn a_refused_member_is_a_listed_loss_and_the_rest_imports() {
 }
 
 #[test]
+fn skipped_assembly_and_proxy_leave_their_members_importable() {
+    let fixture = StoreFixture::new("ifc-import-assembly");
+    // E01 §2.2 and §5.1: an assembly groups two parts, and a proxy stands for
+    // an element outside the writer's named kinds. The relationship is not a product.
+    let delivery = steel_file().replace(
+        "ENDSEC;\nEND-ISO-10303-21;",
+        "#40=IFCELEMENTASSEMBLY('0Anr5VMOX0PO8jvHqZabcd',*,'A-1',$,$,$,$,$,$,.RIGID_FRAME.);\n\
+         #41=IFCRELAGGREGATES('0Bnr5VMOX0PO8jvHqZabcd',*,$,$,#40,(#20,#30));\n\
+         #42=IFCBUILDINGELEMENTPROXY('0Cnr5VMOX0PO8jvHqZabcd',*,'P-1',$,$,$,$,$,.NOTDEFINED.);\n\
+         ENDSEC;\nEND-ISO-10303-21;",
+    );
+    let source = write_source(&fixture, "steel.ifc", &delivery);
+    let (code, body) = run(&[
+        "import-ifc",
+        "--source",
+        &source,
+        "--parent",
+        fixture.root.to_str().unwrap(),
+        "--name",
+        "steel",
+    ]);
+    assert_eq!(code, 0, "{body:?}");
+    assert_eq!(number(&body, &["counts", "imported"]), "2");
+    let losses = at(&body, &["losses"]).array().unwrap();
+    assert_eq!(losses.len(), 2, "{body:?}");
+    assert_eq!(number(&body, &["counts", "products"]), "4");
+    assert_eq!(number(&body, &["counts", "skipped"]), "2");
+    for (code, instance) in [
+        ("ASSEMBLY_NOT_IMPORTED", "#40"),
+        ("PROXY_NOT_IMPORTED", "#42"),
+    ] {
+        assert!(
+            losses.iter().any(|loss| {
+                text(loss, &["code"]) == code && text(loss, &["detail"]).contains(instance)
+            }),
+            "{losses:?}"
+        );
+    }
+}
+
+#[test]
 fn the_destination_options_stay_exclusive() {
     let fixture = StoreFixture::new("ifc-import-dest");
     let source = write_source(&fixture, "steel.ifc", &steel_file());
