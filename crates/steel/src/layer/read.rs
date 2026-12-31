@@ -1132,7 +1132,8 @@ pub(super) fn bolt_group_values(b: &BoltGroup) -> Result<(), Diagnostic> {
 
 /// Consistency of a stored A14.3 group with its pinned definition (bolt amendment sections 2
 /// and 4): the resolved length is one of the definition's standard lengths, a washer switch is
-/// true only for a washer the definition carries, and under a nut only for a bolt.
+/// true only for a washer the definition carries, and under a nut only where the definition
+/// has a nut (a bolt, an anchor).
 pub(super) fn bolt_group_against(spec: &FastenerSpec, b: &BoltGroup) -> Result<(), Diagnostic> {
     if !spec.lengths_mm.contains(&b.length_mm) {
         return Err(invalid());
@@ -1140,7 +1141,7 @@ pub(super) fn bolt_group_against(spec: &FastenerSpec, b: &BoltGroup) -> Result<(
     if b.washer_under_head && spec.washer.is_none() {
         return Err(invalid());
     }
-    if b.washer_under_nut && (spec.washer.is_none() || spec.kind != FastenerKind::Bolt) {
+    if b.washer_under_nut && (spec.washer.is_none() || spec.kind == FastenerKind::Screw) {
         return Err(invalid());
     }
     Ok(())

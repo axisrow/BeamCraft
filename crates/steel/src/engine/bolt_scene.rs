@@ -23,7 +23,7 @@
 
 use crate::engine::bolt::BoltGroupPlaced;
 use crate::kernel::fastener::{self, FastenerFailure};
-use crate::model::fastener::FastenerSpec;
+use crate::model::fastener::{FastenerKind, FastenerSpec};
 use beamcraft_engine::element::ElementKind;
 use beamcraft_engine::scene::SceneElement;
 use beamcraft_engine::solid::SolidMesh;
@@ -52,7 +52,9 @@ const BEARING_FACE_LIFT_MM: f64 = 0.05;
 /// its washer then seat on that face and the length the standard size adds past the joint
 /// shows as protrusion beyond the nut; a fastener without a measured face, or one whose face
 /// lies past the tip-hung nut, keeps the prototype's stack (issue 562 item 5: a rounded-up
-/// length floated the nut washer off the far plate on bare shank).
+/// length floated the nut washer off the far plate on bare shank). An anchor keeps its stack
+/// whatever was measured: the foundation it is embedded in is no clamped face, so its nut
+/// stays at the end of its rod.
 pub fn scene_element(
     id: ElementId,
     placed: &BoltGroupPlaced,
@@ -97,6 +99,7 @@ pub fn scene_element(
             .get(index)
             .copied()
             .flatten()
+            .filter(|_| spec.kind != FastenerKind::Anchor)
             .filter(|face| face.is_finite() && stack_base.is_finite())
             .map(|face| face - stack_base)
             .filter(|delta| *delta < 0.0)
@@ -395,6 +398,54 @@ mod tests {
         assert!((seated[0] + 2.0).abs() < 1e-9, "{seated:?}");
         assert!((seated[1] + 0.8).abs() < 1e-9, "{seated:?}");
         assert!((seated[2] + 0.8).abs() < 1e-9, "{seated:?}");
+    }
+
+    #[test]
+    fn an_anchor_keeps_its_embedded_nut_at_the_end_of_its_rod() {
+        // A 400 mm anchor through a plate: the underside of the plate is its measured far
+        // face at 20. A bolt's nut stack would seat there; the anchor's stays at the rod's end.
+        let anchor = FastenerSpec {
+            kind: FastenerKind::Anchor,
+            nominal_diameter_mm: 30.0,
+            head_across_flats_mm: 46.0,
+            head_height_mm: 25.6,
+            nut_across_flats_mm: Some(46.0),
+            nut_height_mm: Some(25.6),
+            washer: Some(WasherSpec {
+                outer_diameter_mm: 56.0,
+                inner_diameter_mm: 31.0,
+                thickness_mm: 4.0,
+            }),
+            hole_clearance_mm: 6.0,
+            lengths_mm: vec![400.0],
+            thread_protrusion_mm: 9.0,
+            ..bolt()
+        };
+        let id = ElementId::parse("019a7bf0-0000-7000-8000-000000710001").unwrap();
+        let stack_low = |spec: &FastenerSpec, far_faces: &[Option<f64>], above: f64| {
+            let mut stored = placed();
+            stored.length_mm = 400.0;
+            let (element, _) = scene_element(id, &stored, spec, far_faces).unwrap();
+            element
+                .full
+                .vertices
+                .iter()
+                .map(|v| v.z)
+                .filter(|z| *z > above)
+                .fold(f64::MAX, f64::min)
+        };
+        // Without a measured face, and with the plate's underside measured three times: the
+        // washer of the embedded nut stays where the rod's end puts it.
+        for far in [&[][..], &[Some(20.0), Some(20.0), Some(20.0)][..]] {
+            assert!(
+                (stack_low(&anchor, far, 300.0) - 331.8).abs() < 1e-9,
+                "{far:?}"
+            );
+        }
+        // The same measurement seats a bolt's nut stack on the plate's underside.
+        assert!(
+            (stack_low(&bolt(), &[Some(20.0), Some(20.0), Some(20.0)], 19.0) - 20.0).abs() < 1e-9
+        );
     }
 
     #[test]
