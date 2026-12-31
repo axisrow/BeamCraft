@@ -1637,10 +1637,30 @@ pub fn update_bolt_group(
     definition: Option<&crate::definition::DefinitionRecord>,
     hook: &mut dyn CommitHook,
 ) -> Result<GroupChange, Refusal> {
+    update_bolt_group_on(store, context, command, definition, None, hook)
+}
+
+fn update_bolt_group_on(
+    store: &RevisionStore,
+    context: &BoltContext,
+    command: &UpdateBoltGroup,
+    definition: Option<&crate::definition::DefinitionRecord>,
+    expected: Option<ContentDigest>,
+    hook: &mut dyn CommitHook,
+) -> Result<GroupChange, Refusal> {
     command.validate_arguments()?;
     let resource = definition_resource(definition, &command.inputs)?;
     let control = control();
     let (head, base) = load_base(store, &context.project, &context.workspace)?;
+    // Compare the preview pin on the very base whose expected head guards publication.
+    if let Some(expected) = expected
+        && head.as_ref().map(|r| r.info().manifest_digest()) != Some(expected)
+    {
+        return Err(Refusal::new(
+            ErrorCode::BaseRevisionMismatch,
+            "the model changed since preview; reopen the component",
+        ));
+    }
     let before: BTreeMap<String, _> = base
         .assets
         .iter()
@@ -1991,6 +2011,7 @@ fn owned_inputs(
 pub fn edit_end_plate(
     store: &RevisionStore,
     context: &BoltContext,
+    manifest: ContentDigest,
     owner: ElementId,
     spacings_mm: Vec<f64>,
     gauge_mm: f64,
@@ -2022,7 +2043,14 @@ pub fn edit_end_plate(
             gauge_mm,
         )?,
     };
-    update_bolt_group(store, context, &command, definition.as_ref(), hook)
+    update_bolt_group_on(
+        store,
+        context,
+        &command,
+        definition.as_ref(),
+        Some(manifest),
+        hook,
+    )
 }
 
 /// What an end plate owner edit would drill, decided on one verified head and not written.

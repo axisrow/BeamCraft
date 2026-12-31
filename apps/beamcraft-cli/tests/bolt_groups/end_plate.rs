@@ -920,9 +920,25 @@ fn an_owner_edit_previews_the_drilling_it_commits() {
     assert_eq!(f.head(), head);
     assert_eq!(read(&f), bound);
     // The edit commits what the solve showed, as one revision.
+    // A valid edit cannot be rebased silently onto a different revision.
+    let stale = edit_end_plate_at(
+        &worker,
+        EndPlateEdit {
+            manifest: before_binding,
+            store: store.clone(),
+            actor: None,
+            owner,
+            values: twelve.clone(),
+        },
+        &control(),
+    )
+    .expect_err("stale edit");
+    assert_eq!(stale.code, ErrorCode::BaseRevisionMismatch);
+    assert_eq!(tree(&f.shared.root), bytes);
     let refused = edit_end_plate_at(
         &worker,
         EndPlateEdit {
+            manifest: shown,
             store: store.clone(),
             actor: None,
             owner,
@@ -937,6 +953,7 @@ fn an_owner_edit_previews_the_drilling_it_commits() {
     let applied = edit_end_plate_at(
         &worker,
         EndPlateEdit {
+            manifest: shown,
             store: store.clone(),
             actor: None,
             owner,
