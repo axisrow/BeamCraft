@@ -1655,7 +1655,7 @@ pub const COMMANDS: &[Command] = &[
         "bolt",
         "preview-end-plate",
         Access::Read,
-        Ids::None,
+        Ids::Common,
         &[
             req("--store", "ROOT"),
             req("--target", "UUID"),

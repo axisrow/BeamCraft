@@ -916,7 +916,8 @@ read.
 
 ```text
 preview-end-plate --store ROOT --target UUID --extension-above MM --extension-below MM
-    [--timeout-ms MS] [--cancel-after-ms MS]
+    [--op-id UUID] [--revision-id UUID] [--actor-id UUID] [--project-id UUID]
+    [--workspace-id UUID] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ### update-end-plate
