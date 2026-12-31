@@ -622,9 +622,28 @@ pub fn edit_rib(
     command: &EditRib,
     hook: &mut dyn CommitHook,
 ) -> Result<RibChange, Refusal> {
+    edit_on(store, context, command, hook, None)
+}
+
+/// The catalog edits only a single rib of the displayed owner, never a sides record.
+pub(crate) fn edit_on(
+    store: &RevisionStore,
+    context: &RibContext,
+    command: &EditRib,
+    hook: &mut dyn CommitHook,
+    displayed: Option<(ContentDigest, ElementId)>,
+) -> Result<RibChange, Refusal> {
     command.validate_arguments()?;
     let control = control();
     let (head, base) = load_base(store, &context.project, &context.workspace)?;
+    if let Some((manifest, _)) = displayed
+        && head.as_ref().map(|r| r.info().manifest_digest()) != Some(manifest)
+    {
+        return Err(Refusal::new(
+            ErrorCode::BaseRevisionMismatch,
+            "the displayed model changed; reload the rib",
+        ));
+    }
     let before: BTreeMap<String, _> = base
         .assets
         .iter()
@@ -638,6 +657,14 @@ pub fn edit_rib(
         crate::assembly::read_prims(&reader, &opened.context, &control)?,
         &control,
     )?;
+    if let Some((_, owner)) = displayed
+        && !model.records.iter().any(|record| {
+            record.id == command.target_id
+                && matches!(record.payload, RecordPayload::Rib(rib) if rib.owner == owner)
+        })
+    {
+        return Err(Refusal::invalid("select a rib bound to this end plate"));
+    }
     // The target is one rib, or the rib of each side of a joint.
     let ribs: Vec<(ElementId, Rib)> = match model.records.iter().find(|r| r.id == command.target_id)
     {

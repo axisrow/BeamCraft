@@ -254,8 +254,7 @@ impl Model {
     }
 }
 
-#[test]
-fn a_rib_follows_its_owner_and_both_sides_of_a_joint_follow_one_edit() {
+fn bound_frame() -> Fixture {
     let f = frame();
     let store = f.workspace.as_deref().unwrap();
     // Both joints, both haunches and the parts of the third joint land unbound in one revision,
@@ -313,6 +312,86 @@ fn a_rib_follows_its_owner_and_both_sides_of_a_joint_follow_one_edit() {
     let haunch = format!("{OWNER2},{RIB2},{RIB_WELD2}");
     f.ok(&bind("H2", "rib_v1", &haunch, RIB_RECORD2, &op(22)));
 
+    f
+}
+
+#[test]
+fn catalog_edit_is_pinned_to_one_rib_and_reopens_through_the_cli() {
+    use beamcraft_commands::worker::{EndPlateQuery, RibEdit, edit_rib_at, end_plates_at};
+    use beamcraft_host::control::{Cancellation, Control};
+    use beamcraft_model::{ErrorCode, digest::ContentDigest, id::ElementId};
+    use std::path::{Path, PathBuf};
+
+    let f = bound_frame();
+    let store = PathBuf::from(f.workspace.as_deref().unwrap());
+    let worker = Path::new(env!("CARGO_BIN_EXE_beamcraft")).with_file_name(format!(
+        "beamcraft-usd-worker{}",
+        std::env::consts::EXE_SUFFIX
+    ));
+    let control = || Control::new(None, Cancellation::default()).unwrap();
+    let pin = || {
+        text(&f.ok(&owned("open-revision", &[])), "manifest_digest")
+            .parse::<ContentDigest>()
+            .unwrap()
+    };
+    let owner = ElementId::parse(OWNER).unwrap();
+    let read = || {
+        end_plates_at(
+            &worker,
+            store.clone(),
+            pin(),
+            EndPlateQuery::Owner(owner),
+            &control(),
+        )
+        .unwrap()
+        .pop()
+        .unwrap()
+        .rib
+        .unwrap()
+    };
+    let shown = pin();
+    let rib = read();
+    assert_eq!(rib.id, ElementId::parse(RIB_RECORD).unwrap());
+    assert_eq!((rib.length_mm, rib.depth_mm), (650., 300.));
+    let before = Model::of(&f);
+    let apply = |target, length| {
+        edit_rib_at(
+            &worker,
+            RibEdit {
+                store: store.clone(),
+                actor: None,
+                manifest: shown,
+                owner,
+                rib: target,
+                length_mm: Some(length),
+                depth_mm: None,
+            },
+            &control(),
+        )
+    };
+    for (target, length) in [(rib.id, -1.), (ElementId::parse(RIB_RECORD2).unwrap(), 800.)] {
+        assert_eq!(apply(target, length).unwrap_err().code, ErrorCode::InvalidArgument);
+        assert_eq!(pin(), shown);
+    }
+    let change = apply(rib.id, 800.).unwrap();
+    assert_eq!(change.id, owner);
+    assert_eq!(change.revision.id, f.head());
+    let edited = Model::of(&f);
+    assert_eq!(edited.contours(), [triangle(800., 300.), triangle(650., 300.)]);
+    assert_eq!(edited.rest(), before.rest());
+    assert_ne!(edited.element(RIB_WELD), before.element(RIB_WELD));
+    assert_eq!(edited.element(RIB_WELD2), before.element(RIB_WELD2));
+    assert_eq!(read().length_mm, 800.);
+    assert_eq!(apply(rib.id, 700.).unwrap_err().code, ErrorCode::BaseRevisionMismatch);
+    assert_eq!(change.revision.id, f.head());
+    f.undo();
+    assert_eq!(Model::of(&f), before);
+    assert_eq!(read().length_mm, 650.);
+}
+
+#[test]
+fn a_rib_follows_its_owner_and_both_sides_of_a_joint_follow_one_edit() {
+    let f = bound_frame();
     // Ownership is explicit: each rib names its end plate, its plate and its weld.
     let listed = list(&f.ok(&owned("record-list", &[])), "records").to_vec();
     assert_eq!(listed.len(), 4);
