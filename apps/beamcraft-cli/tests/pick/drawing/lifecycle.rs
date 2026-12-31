@@ -248,11 +248,12 @@ fn document_cli_creates_publishes_inspects_and_lists_versions() {
     assert_eq!(&final_versions[..2], list(&before_history, "versions"));
 }
 
-/// A refresh recaptures the source pin and re-authors the primary intent, but the drawn
-/// objects and their layers are the document's own (D07) and survive it, while the placed
-/// views drop: a refreshed document carries only the views its caller named (d01 §3, §6b).
+/// A refresh recaptures the source pin and re-authors the primary intent, but the paper
+/// objects are the document's own and survive it: the drawn objects with their layers (D07)
+/// and the placed views, where `edit-views` put them (d01 §6b: nothing is placed
+/// automatically, and no placement changes as a side effect of a model edit).
 #[test]
-fn a_refresh_carries_drawn_objects_and_layers_and_drops_placements() {
+fn a_refresh_carries_drawn_objects_layers_and_placements() {
     let f = Fixture::new();
     f.model();
     let document_dir = f.shared.root.join("refresh-doc");
@@ -335,8 +336,8 @@ fn a_refresh_carries_drawn_objects_and_layers_and_drops_placements() {
     assert_eq!(list(&seen, "layers").len(), 1);
     assert_eq!(list(&seen, "placed_views").len(), 1);
 
-    // The refresh re-authors the primary intent (a new scale and title take effect) and the
-    // reply already reports the carried paper families and the dropped placements.
+    // The refresh re-authors the primary intent (a new scale and title take effect) and
+    // carries the paper families over: the drawn objects, the layers and the placements.
     let mut refresh_args = vec!["--document-dir", document_path, "--expected-head", &head];
     refresh_args.extend_from_slice(&intent[..intent.len() - 6]);
     refresh_args.extend_from_slice(&[
@@ -357,12 +358,19 @@ fn a_refresh_carries_drawn_objects_and_layers_and_drops_placements() {
     assert_eq!(text(&refreshed, "state"), "draft");
     assert_eq!(list(&refreshed, "drafting").len(), 3);
     assert_eq!(list(&refreshed, "layers").len(), 1);
-    assert_eq!(list(&refreshed, "placed_views").len(), 0);
+    // The placed view is where edit-views put it: same identity, basis, scale and origin.
+    assert_eq!(
+        list(&refreshed, "placed_views").to_vec(),
+        list(&placed, "placed_views").to_vec()
+    );
     assert_eq!(text(at(&refreshed, &["view"]), "title"), "BEAM B1 REV 2");
     let document = f.ok("inspect-drawing", &["--document-dir", document_path]);
     assert_eq!(list(&document, "drafting").len(), 3);
     assert_eq!(list(&document, "layers").len(), 1);
-    assert_eq!(list(&document, "placed_views").len(), 0);
+    assert_eq!(
+        list(&document, "placed_views").to_vec(),
+        list(&placed, "placed_views").to_vec()
+    );
     let kinds: Vec<String> = list(&document, "drafting")
         .iter()
         .map(|entity| text(entity, "kind"))
