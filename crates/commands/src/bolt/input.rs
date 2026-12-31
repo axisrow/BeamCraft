@@ -406,3 +406,83 @@ mod hole_type_wire {
             .transpose()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The anchor rod the European set ships, as a committed group pins it.
+    fn anchor() -> FastenerSpec {
+        FastenerSpec {
+            designation: Some("ANCHOR-M30".into()),
+            standard: None,
+            grade: None,
+            display_name: None,
+            kind: FastenerKind::Anchor,
+            head_kind: HeadKind::Hex,
+            nominal_diameter_mm: 30.0,
+            head_across_flats_mm: 46.0,
+            head_height_mm: 25.6,
+            nut_across_flats_mm: Some(46.0),
+            nut_height_mm: Some(25.6),
+            washer: Some(WasherSpec {
+                outer_diameter_mm: 56.0,
+                inner_diameter_mm: 31.0,
+                thickness_mm: 4.0,
+            }),
+            hole_clearance_mm: 6.0,
+            lengths_mm: vec![300.0, 400.0, 500.0, 600.0],
+            thread_protrusion_mm: 9.0,
+            mass_each_kg: None,
+            washer_under_head: true,
+            washer_under_nut: true,
+            hole_mode: HoleMode::Generate,
+        }
+    }
+
+    fn wire(spec: FastenerSpec) -> (String, String) {
+        let pinned = PinnedFastener {
+            digest: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                .parse()
+                .unwrap(),
+            spec,
+        };
+        let text = serde_json::to_string(&pinned).unwrap();
+        let read = serde_json::from_str::<PinnedFastener>(&text).unwrap();
+        (text, format!("{read:?}"))
+    }
+
+    #[test]
+    fn the_worker_wire_carries_the_anchor_as_its_own_kind() {
+        let (text, read) = wire(anchor());
+        // The kind travels under its own name: the window's bench never reads an anchor
+        // as the bolt of its thread.
+        assert!(text.contains(r#""kind":"Anchor""#), "{text}");
+        assert!(read.contains("Anchor"), "{read}");
+        assert!(read.contains("head_height_mm: 25.6"), "{read}");
+        // A kind this build does not know is refused by the reader, never read as a bolt.
+        let forged = text.replace(r#""kind":"Anchor""#, r#""kind":"Stud""#);
+        assert!(
+            serde_json::from_str::<PinnedFastener>(&forged).is_err(),
+            "{forged}"
+        );
+    }
+
+    #[test]
+    fn a_bolt_and_a_screw_keep_their_names_on_the_same_wire() {
+        let (bolt, _) = wire(FastenerSpec {
+            kind: FastenerKind::Bolt,
+            head_height_mm: 18.7,
+            ..anchor()
+        });
+        assert!(bolt.contains(r#""kind":"Bolt""#), "{bolt}");
+        let (screw, _) = wire(FastenerSpec {
+            kind: FastenerKind::Screw,
+            nut_across_flats_mm: None,
+            nut_height_mm: None,
+            washer_under_nut: false,
+            ..anchor()
+        });
+        assert!(screw.contains(r#""kind":"Screw""#), "{screw}");
+    }
+}
