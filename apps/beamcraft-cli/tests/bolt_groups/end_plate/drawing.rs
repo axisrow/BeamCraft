@@ -570,3 +570,111 @@ fn a_sheet_keeps_its_furniture_and_placed_views_through_every_refresh() {
         );
     }
 }
+
+/// The native window reads a live wireframe before saving anything. The old published
+/// head stays intact until an explicit refresh accepts the reviewed model manifest.
+#[test]
+fn live_worker_preview_follows_the_owner_and_refresh_keeps_the_sheet() {
+    use beamcraft_commands::worker::{self, DrawingChange, EditDrawing};
+    use beamcraft_host::control::{Cancellation, Control};
+    use beamcraft_model::{ErrorCode, drawing::Freshness};
+    use std::path::{Path, PathBuf};
+
+    let f = &component();
+    let store = PathBuf::from(f.workspace.as_deref().unwrap());
+    let directory = f.shared.root.join("drawing");
+    let worker = Path::new(env!("CARGO_BIN_EXE_beamcraft")).with_file_name(format!(
+        "beamcraft-usd-worker{}",
+        std::env::consts::EXE_SUFFIX
+    ));
+    let control = || Control::new(None, Cancellation::default()).unwrap();
+    let read = || {
+        worker::drawing_at(&worker, directory.clone(), Some(store.clone()), &control()).unwrap()
+    };
+    let edit = |expected, change| {
+        worker::edit_drawing_at(
+            &worker,
+            EditDrawing {
+                directory: directory.clone(),
+                expected,
+                actor: None,
+                change,
+            },
+            &control(),
+        )
+    };
+    let refresh = |manifest| DrawingChange::Refresh {
+        store: store.clone(),
+        manifest,
+    };
+
+    drill(f, "4", "110", EDITS[0]);
+    let captured = capture(f, None, 1, &SHEET);
+    let (authored, _) = place_views(f, &captured.head, 1);
+    let first = release(f, &authored, &captured.source, 1, &SVG);
+    let initial = read();
+    assert_eq!(initial.placed.len(), 2);
+    let mut published = initial.revision_id;
+    let mut preview = initial.preview.unwrap();
+    // Leftmost point of each 22 mm rim in the front view at 1:10, paper origin (60,150).
+    let vertices = |rows: usize, gauge: f64| {
+        let mut points = Vec::new();
+        for x in [-gauge / 2., gauge / 2.] {
+            for i in 0..rows {
+                let z = 350. + i as f64 * 392.5 / (rows - 1) as f64;
+                points.push([60. + (x - 11.) / 10., 150. + z / 10.]);
+            }
+        }
+        points
+    };
+    let mut previous = vertices(4, 110.);
+    for point in &previous {
+        assert!(preview.edges.iter().flatten().any(|p| near(*p, *point)));
+    }
+    for (count, rows, op) in [("4", 4, EDITS[1]), ("6", 6, EDITS[2])] {
+        drill(f, count, "170", op);
+        let live = read();
+        assert_eq!(live.revision_id, published);
+        assert_eq!(live.freshness, Freshness::Stale);
+        let after = live.preview.unwrap();
+        let present = |point| after.edges.iter().flatten().any(|p| near(*p, point));
+        let current = vertices(rows, 170.);
+        assert!(current.iter().all(|p| present(*p)));
+        for old in previous {
+            if !current.iter().any(|p| near(*p, old)) {
+                assert!(!present(old));
+            }
+        }
+        let refused = edit(published, refresh(preview.manifest)).unwrap_err();
+        assert_eq!(refused.code, ErrorCode::BaseRevisionMismatch);
+        assert_eq!(read().revision_id, published);
+        let draft = edit(published, refresh(after.manifest.clone())).unwrap();
+        assert_eq!(draft.furniture, initial.furniture);
+        assert_eq!(draft.primary, initial.primary);
+        assert_eq!(draft.placed, initial.placed);
+        let reopened = read();
+        assert_eq!(reopened.freshness, Freshness::Current);
+        assert_eq!(reopened.preview.as_ref(), Some(&after));
+        let next = edit(draft.revision_id, DrawingChange::Publish).unwrap();
+        assert_ne!(next.version, live.latest_published);
+        let version = next.version.unwrap().to_string();
+        let source = f.head();
+        let pin = Pin {
+            head: next.revision_id.to_string(),
+            files: export(f, &version, &source, "first", &SVG),
+            version,
+            source,
+        };
+        assert_eq!(furniture(&pin), furniture(&first));
+        for [x, y] in &current {
+            assert!(body(&pin).contains(&format!("{x:.4} {:.4}", 420. - y)));
+        }
+        published = next.revision_id;
+        previous = current;
+        preview = after;
+    }
+    assert_eq!(
+        first.files,
+        export(f, &first.version, &first.source, "again", &SVG)
+    );
+}

@@ -5078,6 +5078,8 @@ impl eframe::App for App {
             self.show_bolt_catalog(&ctx);
             self.publish_dialog(&ctx);
             self.sheet_editor.window(&ctx, self.source.actor.as_deref());
+            self.drawing_manager
+                .observe_model(self.loaded.as_ref().map(|loaded| loaded.snapshot.pin()));
             self.drawing_manager.window(
                 &ctx,
                 Some(self.source.store.as_path()),
