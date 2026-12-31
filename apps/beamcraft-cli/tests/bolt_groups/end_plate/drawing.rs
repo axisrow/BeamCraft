@@ -27,7 +27,7 @@ const EDITS: [&str; 4] = [
 
 /// The options of a sheet document: A3 portrait, the front view clear of the frame and of
 /// the title block.
-const SHEET: [&str; 10] = [
+const SHEET: [&str; 8] = [
     "--origin",
     "60,150",
     "--sheet-size",
@@ -331,10 +331,10 @@ fn near(a: [f64; 2], b: [f64; 2]) -> bool {
     (a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6
 }
 
-/// The body path of the primary view, as the SVG writes it.
+/// The body path of the primary view, as the SVG writes it. The placed views of a sheet carry
+/// their `data-view` attribute first, so only the primary view matches.
 fn body(pin: &Pin) -> String {
     let svg = std::str::from_utf8(&pin.files[0]).unwrap();
-    assert!(svg.contains("label_mm=100</metadata>"));
     assert!(svg.contains("<path class=\"label\" d=\"M"));
     svg.split_once("<path class=\"body\" d=\"")
         .unwrap()
@@ -461,6 +461,9 @@ fn the_reference_edits_refresh_the_plate_and_keep_every_published_version() {
         "the restored drilling is the first drawing"
     );
     for pin in [&a, &b, &c, &d] {
+        // The loose export names the dimension's value; it is the member's, so it never moves.
+        let svg = std::str::from_utf8(&pin.files[0]).unwrap();
+        assert!(svg.contains("label_mm=100</metadata>"), "{}", pin.version);
         assert_eq!(pin.files, export(f, &pin.version, &pin.source, "again"));
     }
     for (x, y) in [(&a, &b), (&b, &c), (&c, &d), (&a, &d)] {
