@@ -20,19 +20,25 @@ use beamcraft_model::limits::{DIMENSION_CAP_MM, MAX_FASTENER_LENGTHS, MAX_FASTEN
 pub enum FastenerKind {
     /// Runs through the parts; the nut tightens at the far end.
     Bolt,
-    /// Threaded fastener without a nut (a screw, a stud, an anchor).
+    /// Threaded fastener without a nut (a screw, a stud).
     Screw,
+    /// Cast-in anchor rod of a base plate: a nut and a washer above the plate, the rod
+    /// embedded below it and a second nut at its end. It has no head: the head values
+    /// of its definition are its top nut, which is the nut at its embedded end. Its
+    /// length is fixed, never derived from the parts it crosses.
+    Anchor,
 }
 
 impl FastenerKind {
-    /// Every kind, in token order.
-    pub const ALL: [Self; 2] = [Self::Bolt, Self::Screw];
+    /// Every kind, the two of the first slice first.
+    pub const ALL: [Self; 3] = [Self::Bolt, Self::Screw, Self::Anchor];
 
     /// Stable schema token.
     pub const fn token(self) -> &'static str {
         match self {
             Self::Bolt => "bolt",
             Self::Screw => "screw",
+            Self::Anchor => "anchor",
         }
     }
 
@@ -248,11 +254,13 @@ pub struct FastenerSpec {
     pub head_kind: HeadKind,
     /// Shank diameter in millimetres.
     pub nominal_diameter_mm: f64,
-    /// Width across the head flats in millimetres.
+    /// Width across the head flats in millimetres; for an anchor, across the flats of its
+    /// top nut.
     pub head_across_flats_mm: f64,
-    /// Head height in millimetres.
+    /// Head height in millimetres; for an anchor, the height of its top nut.
     pub head_height_mm: f64,
-    /// Width across the nut flats in millimetres; absent for a [`FastenerKind::Screw`].
+    /// Width across the nut flats in millimetres; absent for a [`FastenerKind::Screw`], the
+    /// nut at an anchor's embedded end.
     pub nut_across_flats_mm: Option<f64>,
     /// Nut height in millimetres; absent for a [`FastenerKind::Screw`].
     pub nut_height_mm: Option<f64>,
@@ -303,9 +311,10 @@ fn dimension(value: f64, field: &'static str, message: &'static str) -> Result<(
 
 impl FastenerSpec {
     /// Admits every value with the F04 codes and caps, then the definition's own consistency
-    /// rules: a bolt carries a nut, a screw none; a washer switch is only true for a washer the
-    /// definition carries (and under a nut only for a bolt); the head and nut clear the shank;
-    /// the standard lengths ascend strictly.
+    /// rules: a bolt and an anchor carry a nut, a screw none; a washer switch is only true for
+    /// a washer the definition carries (and under a nut only where there is a nut); the head
+    /// and nut clear the shank; an anchor's head values are its nut; the standard lengths
+    /// ascend strictly.
     pub fn validate(&self) -> Result<(), CommandError> {
         for (value, field) in [
             (&self.designation, "designation"),
@@ -343,12 +352,23 @@ impl FastenerSpec {
                 "the head does not clear the shank",
             ));
         }
-        if self.kind == FastenerKind::Bolt {
+        if self.kind == FastenerKind::Screw {
+            if self.nut_across_flats_mm.is_some() || self.nut_height_mm.is_some() {
+                return Err(invalid(
+                    "nut_across_flats_mm",
+                    "a screw definition carries no nut",
+                ));
+            }
+        } else {
             let (across, height) = (self.nut_across_flats_mm, self.nut_height_mm);
             let (Some(across), Some(height)) = (across, height) else {
                 return Err(invalid(
                     "nut_across_flats_mm",
-                    "a bolt definition carries a nut",
+                    if self.kind == FastenerKind::Bolt {
+                        "a bolt definition carries a nut"
+                    } else {
+                        "an anchor definition carries the nut at its embedded end"
+                    },
                 ));
             };
             dimension(
@@ -367,11 +387,16 @@ impl FastenerSpec {
                     "the nut does not clear the shank",
                 ));
             }
-        } else if self.nut_across_flats_mm.is_some() || self.nut_height_mm.is_some() {
-            return Err(invalid(
-                "nut_across_flats_mm",
-                "a screw definition carries no nut",
-            ));
+            // An anchor has no head: its top nut is the head of the stack and is the nut
+            // at its embedded end, so the two are one definition value.
+            if self.kind == FastenerKind::Anchor
+                && (self.head_across_flats_mm != across || self.head_height_mm != height)
+            {
+                return Err(invalid(
+                    "head_across_flats_mm",
+                    "an anchor has no head: its head values are its nut",
+                ));
+            }
         }
         if let Some(washer) = &self.washer {
             washer.validate(self.nominal_diameter_mm)?;
@@ -382,7 +407,7 @@ impl FastenerSpec {
                 "the definition carries no washer to place under the head",
             ));
         }
-        if self.washer_under_nut && (self.washer.is_none() || self.kind != FastenerKind::Bolt) {
+        if self.washer_under_nut && (self.washer.is_none() || self.kind == FastenerKind::Screw) {
             return Err(invalid(
                 "washer_under_nut",
                 "a washer under the nut needs a washer and a bolt",
@@ -530,6 +555,52 @@ mod tests {
             ..bolt()
         };
         assert_eq!(code(&screw), Ok(()));
+    }
+
+    #[test]
+    fn an_anchor_carries_one_nut_for_both_ends_and_no_head() {
+        // The M30 anchor of the European set: the nut of its embedded end is its top nut too.
+        let anchor = FastenerSpec {
+            kind: FastenerKind::Anchor,
+            nominal_diameter_mm: 30.0,
+            head_across_flats_mm: 46.0,
+            head_height_mm: 25.6,
+            nut_across_flats_mm: Some(46.0),
+            nut_height_mm: Some(25.6),
+            washer: Some(WasherSpec {
+                outer_diameter_mm: 56.0,
+                inner_diameter_mm: 31.0,
+                thickness_mm: 4.0,
+            }),
+            hole_clearance_mm: 6.0,
+            lengths_mm: vec![300.0, 400.0],
+            thread_protrusion_mm: 9.0,
+            ..bolt()
+        };
+        assert_eq!(code(&anchor), Ok(()));
+        // A top nut of another size is a head the anchor does not have.
+        let other_top_nut = FastenerSpec {
+            head_height_mm: 18.7,
+            ..anchor.clone()
+        };
+        assert_eq!(
+            other_top_nut.validate().map_err(|e| e.field),
+            Err("head_across_flats_mm")
+        );
+        // Without its embedded nut the definition names the nut it lacks.
+        let no_nut = FastenerSpec {
+            nut_across_flats_mm: None,
+            nut_height_mm: None,
+            ..anchor
+        };
+        assert_eq!(
+            no_nut.validate().map_err(|e| e.field),
+            Err("nut_across_flats_mm")
+        );
+        assert_eq!(
+            FastenerKind::from_token("anchor"),
+            Some(FastenerKind::Anchor)
+        );
     }
 
     #[test]

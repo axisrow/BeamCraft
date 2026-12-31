@@ -320,14 +320,24 @@ fn every_namespace_lists_and_searches_through_one_command() {
     assert_eq!(text(hit, "layer"), "project");
     assert_eq!(text(hit, "library_id"), "europe-en-10365-profiles");
 
-    // Fasteners: the shipped DIN set and the firm bolt, every entry a fastener definition, from
-    // the project copy and the firm layer.
+    // Fasteners: the shipped DIN set with its anchor rod and the firm bolt, every entry a
+    // fastener definition, from the project copy and the firm layer.
     let bolts = f.listing(&store, &["--namespace", "fastener"]);
     assert_eq!(
         designations(&bolts),
         [
-            "FIRM-M16", "ISO-M12", "ISO-M16", "ISO-M20", "ISO-M24", "M12", "M16", "M20", "M24",
-            "M27", "M30",
+            "ANCHOR-M30",
+            "FIRM-M16",
+            "ISO-M12",
+            "ISO-M16",
+            "ISO-M20",
+            "ISO-M24",
+            "M12",
+            "M16",
+            "M20",
+            "M24",
+            "M27",
+            "M30",
         ]
     );
     for bolt in list(&bolts, "entries") {

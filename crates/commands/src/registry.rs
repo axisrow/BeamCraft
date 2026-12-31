@@ -2676,7 +2676,7 @@ pub const COMMANDS: &[Command] = &[
             req("--name", "TEXT"),
             req(
                 "--kind",
-                "end_plate_v1|joint_intent|gap_requirement|corner_cut|derived_requirement|review_note|missing_input|review_status",
+                "end_plate_v1|base_plate_v1|joint_intent|gap_requirement|corner_cut|derived_requirement|review_note|missing_input|review_status",
             ),
             req("--new-id", "UUID"),
             opt("--scope", "UUID,UUID,..."),

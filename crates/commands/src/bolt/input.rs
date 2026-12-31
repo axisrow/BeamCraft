@@ -289,6 +289,7 @@ mod mode_wire {
 enum KindWire {
     Bolt,
     Screw,
+    Anchor,
 }
 
 #[derive(Serialize, Deserialize)]

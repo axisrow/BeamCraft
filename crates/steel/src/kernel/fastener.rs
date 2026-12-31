@@ -35,13 +35,13 @@ pub const CHORD_RULE: CurveSpec = CurveSpec {
 pub enum ComponentKind {
     /// The washer under the head.
     WasherHead,
-    /// The head.
+    /// The head; the top nut of an anchor, which has no head of its own.
     Head,
-    /// The shank.
+    /// The shank; the rod of an anchor.
     Shank,
-    /// The nut (a bolt only).
+    /// The nut (a bolt only; the nut at an anchor's embedded end).
     Nut,
-    /// The washer under the nut (a bolt only).
+    /// The washer under the nut (a bolt only; under an anchor's embedded nut).
     WasherNut,
 }
 
@@ -218,10 +218,10 @@ pub fn build(
             "the definition carries no washer to place under the head",
         ));
     }
-    if washer_under_nut && (spec.washer.is_none() || spec.kind != FastenerKind::Bolt) {
+    if washer_under_nut && (spec.washer.is_none() || spec.kind == FastenerKind::Screw) {
         return Err(refused(
             "washer_under_nut",
-            "a washer under the nut needs a washer and a bolt",
+            "a washer under the nut needs a washer and a nut",
         ));
     }
     let nut = (spec.nut_across_flats_mm, spec.nut_height_mm);
@@ -295,11 +295,12 @@ pub fn build(
         extrude(&outer, &[], shank_height),
         Some(approximation),
     )?;
-    if spec.kind == FastenerKind::Bolt {
+    // A bolt's nut and an anchor's embedded nut close the stack; a screw has none.
+    if spec.kind != FastenerKind::Screw {
         let (Some(across), Some(height)) = nut else {
             return Err(refused(
                 "nut_across_flats_mm",
-                "a bolt definition carries a nut",
+                "a bolt or an anchor definition carries a nut",
             ));
         };
         // The nut stack hangs downward from the thread tip: the tip protrudes past the nut,
@@ -490,6 +491,52 @@ mod tests {
         assert_eq!(of(&build, ComponentKind::Shank).height_mm, 40.0);
         assert_eq!(of(&build, ComponentKind::Nut).z_offset_mm, 20.2);
         assert_eq!(build.components.len(), 3);
+    }
+
+    #[test]
+    fn an_anchor_is_a_rod_between_two_nuts() {
+        // The M30 anchor of the European set at a fixed 400 mm length.
+        let anchor = FastenerSpec {
+            kind: FastenerKind::Anchor,
+            nominal_diameter_mm: 30.0,
+            head_across_flats_mm: 46.0,
+            head_height_mm: 25.6,
+            nut_across_flats_mm: Some(46.0),
+            nut_height_mm: Some(25.6),
+            washer: Some(WasherSpec {
+                outer_diameter_mm: 56.0,
+                inner_diameter_mm: 31.0,
+                thickness_mm: 4.0,
+            }),
+            hole_clearance_mm: 6.0,
+            lengths_mm: vec![300.0, 400.0],
+            thread_protrusion_mm: 9.0,
+            ..bolt()
+        };
+        let build = build(&anchor, 400.0, true, true).unwrap();
+        assert_eq!(build.components.len(), 5);
+        // Stack positions are sums of the definition's dimensions: compare within rounding.
+        let at = |component: ComponentKind, want: f64| {
+            let got = of(&build, component).z_offset_mm;
+            assert!((got - want).abs() < 1e-9, "{got} against {want}");
+        };
+        // Above the bearing plane: the top washer on the plate, the top nut on the washer.
+        at(ComponentKind::WasherHead, -4.0);
+        at(ComponentKind::Head, -29.6);
+        // The rod runs from the top washer to the tip 400 mm under the top nut's far face.
+        at(ComponentKind::Shank, -4.0);
+        assert!((of(&build, ComponentKind::Shank).height_mm - 374.4).abs() < 1e-9);
+        // The embedded nut and its washer close the rod at its end, the thread protruding.
+        at(ComponentKind::Nut, 335.8);
+        at(ComponentKind::WasherNut, 331.8);
+        // Both hexagons are the nut, 25.6 high: no M30 head (18.7) is anywhere in the stack.
+        for component in [ComponentKind::Head, ComponentKind::Nut] {
+            let volume = of(&build, component).solid.volume_mm3();
+            assert!(
+                (volume - hexagon_area(46.0) * 25.6).abs() < 1e-6,
+                "{volume}"
+            );
+        }
     }
 
     #[test]
