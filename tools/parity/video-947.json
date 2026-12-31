@@ -2,7 +2,7 @@
   "schema": 1,
   "id": "video-947",
   "issue": 968,
-  "note": "Checkpoints of the owner's video 2, read from the authorized original by frame number (decoded frames from zero at 60 fps; the player drawn into the picture runs about 1.5 s behind). The clip itself, and every picture cut from it, stay local: none of it is committed. Observed values were read on full-size frames; a value that was not is left out. The native blockers were last checked against fork master 60f00155, which carries the base plate slice of #967 (#980) and the native catalog of #964 (#975).",
+  "note": "Checkpoints of the owner's video 2, read from the authorized original by frame number (decoded frames from zero at 60 fps; the player drawn into the picture runs about 1.5 s behind). The clip itself, and every picture cut from it, stay local: none of it is committed. Observed values were read on full-size frames; a value that was not is left out. The native blockers were last checked against fork master a3f06b88, which carries the owner's end plate resize (#965, #979), the native catalog (#964, #975) and the base plate slice of #967 (#980).",
   "reference": {
     "sha256": "70846f18cdb2a2d8cb02183db833d84f1a7dad62a0d4793e6d7f8e1e0ce3f006",
     "fps": 60,
@@ -90,7 +90,7 @@
         "tolerance": 0.1
       },
       "native": {
-        "hold": "#965: no typed owner operation resizes a component-owned plate on fork master 60f00155; the owner edit that the native catalog applies (#964, #975) changes the bolt layout only"
+        "hold": "#965 slice (#979) is in master: update-end-plate sets the two extensions through the owner. The native recipe of this checkpoint is not written and has not run on an exact-SHA build (#974)"
       }
     },
     {
@@ -106,7 +106,7 @@
         "tolerance": 0.1
       },
       "native": {
-        "hold": "#965: no typed owner operation resizes a component-owned plate on fork master 60f00155; the owner edit that the native catalog applies (#964, #975) changes the bolt layout only"
+        "hold": "#965 slice (#979) is in master: update-end-plate sets the two extensions through the owner. The native recipe of this checkpoint is not written and has not run on an exact-SHA build (#974)"
       }
     },
     {
