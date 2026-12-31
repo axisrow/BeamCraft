@@ -390,7 +390,9 @@ fn run(args: &[OsString]) -> Result<Json, Step> {
     let missing_options: &[&str] = &["--scope", "--missing", "--source", "--reason", "--elements"];
     let status_options: &[&str] = &["--thread", "--previous", "--status", "--evidence"];
     let specific = match kind {
-        "end_plate_v1" | "rib_v1" | "end_plate_sides_v1" => Some(&["--scope"][..]),
+        "end_plate_v1" | "base_plate_v1" | "rib_v1" | "end_plate_sides_v1" => {
+            Some(&["--scope"][..])
+        }
         "review_note" => Some(note_options),
         "missing_input" => Some(missing_options),
         "review_status" => Some(status_options),
@@ -482,6 +484,20 @@ fn run(args: &[OsString]) -> Result<Json, Step> {
                 "the sides of a joint need --scope OWNER,OWNER",
             )?;
             RecordPayload::Sides(Sides { first, second })
+        }
+        "base_plate_v1" => {
+            let roles = required("--scope")?
+                .split(',')
+                .map(|value| ElementId::parse(value.trim()).map_err(id_error))
+                .collect::<Run<Vec<_>>>()?;
+            let &[column, plate, anchors] = roles.as_slice() else {
+                return Err(refuse("base plate needs --scope COLUMN,PLATE,ANCHORS"));
+            };
+            RecordPayload::BasePlate(beamcraft_model::record::BasePlate {
+                column,
+                plate,
+                anchors,
+            })
         }
         "joint_intent" => {
             let scope = given("--scope")
@@ -796,6 +812,13 @@ fn list_json(stored: &[Record]) -> Run<Json> {
                     RecordPayload::Sides(sides) => {
                         fields.push(("kind", Json::text(record.payload_token())));
                         for (key, id) in ["first", "second"].into_iter().zip(sides.roles()) {
+                            fields.push((key, Json::text(id.to_string())));
+                        }
+                    }
+                    RecordPayload::BasePlate(bp) => {
+                        fields.push(("kind", Json::text(record.payload_token())));
+                        for (key, id) in ["column", "plate", "anchors"].into_iter().zip(bp.roles())
+                        {
                             fields.push((key, Json::text(id.to_string())));
                         }
                     }

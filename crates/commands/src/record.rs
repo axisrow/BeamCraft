@@ -309,12 +309,15 @@ pub fn create_record(
     if session::draft::is_open()
         && !matches!(
             command.record.payload,
-            RecordPayload::EndPlate(_) | RecordPayload::Rib(_) | RecordPayload::Sides(_)
+            RecordPayload::EndPlate(_)
+                | RecordPayload::Rib(_)
+                | RecordPayload::Sides(_)
+                | RecordPayload::BasePlate(_)
         )
     {
         return Err(Refusal::new(
             ErrorCode::InvalidArgument,
-            "only end plate bindings can be created in a draft",
+            "only end plate and base plate bindings can be created in a draft",
         ));
     }
     derivation(&command.record).map_err(derivation_refused)?;
@@ -384,6 +387,9 @@ pub fn create_record(
             sides,
             command.record.id,
         )?)?,
+        RecordPayload::BasePlate(bp) => {
+            footprint.union(base_plate_reads(&prims, bp, command.record.id)?)?
+        }
         _ => footprint,
     };
     let schema = schema_identity()?;
@@ -504,6 +510,59 @@ pub(crate) fn end_plate_reads(
     }
     let mut reads = Vec::new();
     for id in ep.roles().into_iter().chain([owner, assembly_id]) {
+        for group in [
+            Group::Lifecycle,
+            Group::ShapeInputs,
+            Group::Placement,
+            Group::Relationship,
+            Group::Mark,
+        ] {
+            reads.push(Entry {
+                target: Target::Element(id),
+                group,
+            });
+        }
+    }
+    Footprint::from_entries(&reads, &[]).map_err(Into::into)
+}
+
+/// Validate the fixed base plate against the same pinned snapshot that will be edited.
+/// The role links and the anchor kind of the group are the layer's own check, on this
+/// snapshot as on every reopen; here the pattern must drill and no role may be approved.
+pub(crate) fn base_plate_reads(
+    prims: &[Prim],
+    bp: beamcraft_model::record::BasePlate,
+    owner: ElementId,
+) -> Result<Footprint, Refusal> {
+    use crate::plate::{property, text};
+    use beamcraft_engine::footprint::{Entry, Group, Target};
+    let conflict = || {
+        Refusal::new(
+            ErrorCode::DependencyConflict,
+            "base plate requires an unapproved plate and a drilling anchor pattern of one gauge",
+        )
+    };
+    let find = |id: ElementId| {
+        let id = id.to_string();
+        prims
+            .iter()
+            .find(|p| p.element_id.as_deref() == Some(&id))
+            .ok_or_else(|| Refusal::new(ErrorCode::NotFound, "base plate role does not exist"))
+    };
+    let column = find(bp.column)?;
+    let plate = find(bp.plate)?;
+    let group = find(bp.anchors)?;
+    if property(group, "steel:bolt:holeMode").and_then(text) != Some("generate")
+        || property(group, "steel:bolt:fastener").is_none()
+        || !matches!(property(group,"steel:bolt:rowSpacingsMm"), Some(beamcraft_layer_engine::Value::Array(v)) if v.len()==1)
+        || [column, plate]
+            .iter()
+            .any(|p| property(p, beamcraft_layer_engine::authored::MARK_BASIS).is_some())
+    {
+        return Err(conflict());
+    }
+    let mut reads = Vec::new();
+    for id in bp.roles().into_iter().chain([owner]) {
         for group in [
             Group::Lifecycle,
             Group::ShapeInputs,
