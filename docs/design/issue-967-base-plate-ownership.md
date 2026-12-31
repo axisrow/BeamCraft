@@ -87,8 +87,9 @@ attributes stay independent. A retry of an accepted edit replays; the same opera
 at the group instead of the owner is `OP_ID_REUSE` and writes nothing. After a numbering
 approval a fresh owner edit is refused while the accepted one still replays.
 
-The end plate and the base plate share one guard in the layer engine: each record lists what
-an owner edit may rewrite, and a write that names an owner must be exactly that set.
+The base plate has its own guard beside the end plate's, and the end plate's code is not
+touched: a write that names an owner must be exactly one complete owner edit of that owner's
+component, and for the other component it is any other write.
 
 ## The fixture
 

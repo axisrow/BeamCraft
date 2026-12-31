@@ -499,76 +499,6 @@ pub fn read_records(prims: &[Prim]) -> Result<Vec<Record>, Diagnostic> {
     Ok(out)
 }
 
-/// The built-in component one binding record owns.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Component {
-    /// A beam-end plate welded to the beam and bolted to a column.
-    EndPlate,
-    /// A plate under a column, held down by anchor rods.
-    BasePlate,
-}
-
-impl Component {
-    /// The messages of its guard: an incomplete owner edit, then an independent write.
-    fn words(self) -> (&'static str, &'static str) {
-        match self {
-            Self::EndPlate => (
-                "incomplete end plate layout change",
-                "end plate is driven: edit the owner layout",
-            ),
-            Self::BasePlate => (
-                "incomplete base plate layout change",
-                "base plate is driven: edit the owner layout",
-            ),
-        }
-    }
-}
-
-/// The binding records of a stage, in stage order.
-fn bound(prims: &[Prim]) -> Result<Vec<Record>, Diagnostic> {
-    prims
-        .iter()
-        .filter(|p| {
-            !p.sources.is_empty()
-                && p.sources.iter().all(|s| s.owned)
-                && text(p, "bim:schemaVersion", "string").ok() == Some("0.1.0")
-                && matches!(
-                    text(p, "bim:record:type", "token").ok(),
-                    Some("end_plate_v1" | "base_plate_v1")
-                )
-        })
-        .map(read)
-        .collect()
-}
-
-/// The owned prim of one element of a stage, and its element kind.
-fn part<'a>(
-    by_id: &BTreeMap<&str, &'a Prim>,
-    id: ElementId,
-    kind: &str,
-) -> Result<&'a Prim, Diagnostic> {
-    let p = by_id
-        .get(id.to_string().as_str())
-        .copied()
-        .ok_or_else(invalid)?;
-    if p.sources.is_empty()
-        || !p.sources.iter().all(|s| s.owned)
-        || text(p, "bim:elementKind", "token")? != kind
-    {
-        return Err(invalid());
-    }
-    Ok(p)
-}
-
-/// The targets of a connection's one `bim:connects` relationship.
-fn connects(p: &Prim) -> Result<&[String], Diagnostic> {
-    p.relationships
-        .iter()
-        .find(|r| r.name == "bim:connects")
-        .map(|r| r.targets.as_slice())
-        .ok_or_else(invalid)
-}
-
 /// An end plate is an explicit binding, never inferred from names. Check the
 /// relationship graph on reopen as well as on candidate validation.
 pub(super) fn end_plate_links(prims: &[Prim]) -> Result<(), Diagnostic> {
@@ -587,12 +517,30 @@ pub(super) fn end_plate_links(prims: &[Prim]) -> Result<(), Diagnostic> {
         let RecordPayload::EndPlate(ep) = record.payload else {
             continue;
         };
-        let column = part(&by_id, ep.column, "column")?;
-        let beam = part(&by_id, ep.beam, "beam")?;
-        let plate = part(&by_id, ep.plate, "plate")?;
+        let get = |id: ElementId, kind: &str| {
+            let p = by_id
+                .get(id.to_string().as_str())
+                .copied()
+                .ok_or_else(invalid)?;
+            if p.sources.is_empty()
+                || !p.sources.iter().all(|s| s.owned)
+                || text(p, "bim:elementKind", "token")? != kind
+            {
+                return Err(invalid());
+            }
+            Ok(p)
+        };
+        let column = get(ep.column, "column")?;
+        let beam = get(ep.beam, "beam")?;
+        let plate = get(ep.plate, "plate")?;
         for (id, main) in [(ep.weld, beam), (ep.group, column)] {
-            let connection = part(&by_id, id, "connection")?;
-            if !matches!(connects(connection)?, [a, b] if *a == main.path && *b == plate.path) {
+            let connection = get(id, "connection")?;
+            let targets = connection
+                .relationships
+                .iter()
+                .find(|r| r.name == "bim:connects")
+                .ok_or_else(invalid)?;
+            if !matches!(targets.targets.as_slice(),[a,b] if *a==main.path && *b==plate.path) {
                 return Err(invalid());
             }
         }
@@ -608,6 +556,95 @@ pub(super) fn end_plate_links(prims: &[Prim]) -> Result<(), Diagnostic> {
                 "an end plate output or its drilling host already has an owner",
             ));
         }
+    }
+    Ok(())
+}
+
+/// Refuse any independent rewrite of a bound output or its geometry inputs.
+/// A layout transaction may only regenerate the group and the drilled hosts.
+pub(super) fn guard_end_plates(
+    prims: &[Prim],
+    writes: &std::collections::BTreeSet<Footprint>,
+    changes: &[Change],
+    owner: Option<ElementId>,
+) -> Result<(), Diagnostic> {
+    let mut found = owner.is_none();
+    for p in prims.iter().filter(|p| {
+        !p.sources.is_empty()
+            && p.sources.iter().all(|s| s.owned)
+            && text(p, "bim:record:type", "token").ok() == Some("end_plate_v1")
+    }) {
+        let record = read(p)?;
+        let RecordPayload::EndPlate(ep) = record.payload else {
+            return Err(invalid());
+        };
+        // Every owner edit reads the joint's workshop assembly: its main part must
+        // stay the beam, and no detach exists in this slice. An independent rewrite
+        // of the assembly would brick the owner, so it is guarded like a role.
+        let beam = prims
+            .iter()
+            .find(|q| q.element_id.as_deref() == Some(ep.beam.to_string().as_str()))
+            .ok_or_else(invalid)?;
+        let targets = beam
+            .relationships
+            .iter()
+            .find(|r| r.name == "bim:partOf")
+            .map(|r| r.targets.as_slice())
+            .ok_or_else(invalid)?;
+        let [parent] = targets else {
+            return Err(invalid());
+        };
+        let assembly = prims
+            .iter()
+            .find(|q| q.path == *parent)
+            .and_then(|q| q.element_id.as_deref())
+            .ok_or_else(invalid)
+            .and_then(element)?;
+        let editing = owner == Some(record.id);
+        found |= editing;
+        if editing {
+            // A caller cannot use an owner id to authorize a move, deletion,
+            // different host or partial replacement of the pattern.
+            let column = ep.column.to_string();
+            let plate = ep.plate.to_string();
+            let group = ep.group.to_string();
+            let keys = changes
+                .iter()
+                .map(Change::key)
+                .collect::<std::collections::BTreeSet<_>>();
+            if keys
+                != std::collections::BTreeSet::from([
+                    (group.as_str(), "steel:bolt"),
+                    (plate.as_str(), "steel:hole"),
+                    (plate.as_str(), "derived"),
+                    (column.as_str(), "steel:mhole"),
+                    (column.as_str(), "derived"),
+                ])
+            {
+                return Err(fail(
+                    ErrorCode::DependencyConflict,
+                    "incomplete end plate layout change",
+                ));
+            }
+        }
+        for id in ep.roles().into_iter().chain([record.id, assembly]) {
+            if editing && [ep.column, ep.plate, ep.group].contains(&id) {
+                continue;
+            }
+            let identity = id.to_string();
+            if writes.iter().any(|write| {
+                write.identity == identity
+                    && !matches!(write.group, Group::Attributes | Group::Label)
+            }) {
+                return Err(fail(
+                    ErrorCode::DependencyConflict,
+                    "end plate is driven: edit the owner layout",
+                ));
+            }
+        }
+    }
+    if !found {
+        return Err(fail(ErrorCode::NotFound, "end plate owner not found"));
     }
     Ok(())
 }
@@ -632,10 +669,30 @@ pub(super) fn base_plate_links(prims: &[Prim]) -> Result<(), Diagnostic> {
         let RecordPayload::BasePlate(bp) = record.payload else {
             continue;
         };
-        part(&by_id, bp.column, "column")?;
-        let plate = part(&by_id, bp.plate, "plate")?;
-        let group = part(&by_id, bp.anchors, "connection")?;
-        if !matches!(connects(group)?, [a] if *a == plate.path) || !places_anchors(group, prims)? {
+        let get = |id: ElementId, kind: &str| {
+            let p = by_id
+                .get(id.to_string().as_str())
+                .copied()
+                .ok_or_else(invalid)?;
+            if p.sources.is_empty()
+                || !p.sources.iter().all(|s| s.owned)
+                || text(p, "bim:elementKind", "token")? != kind
+            {
+                return Err(invalid());
+            }
+            Ok(p)
+        };
+        get(bp.column, "column")?;
+        let plate = get(bp.plate, "plate")?;
+        let group = get(bp.anchors, "connection")?;
+        let targets = group
+            .relationships
+            .iter()
+            .find(|r| r.name == "bim:connects")
+            .ok_or_else(invalid)?;
+        if !matches!(targets.targets.as_slice(), [a] if *a == plate.path)
+            || !places_anchors(group, prims)?
+        {
             return Err(fail(
                 ErrorCode::InvalidArgument,
                 "the anchors of a base plate are anchor rods that drill the plate alone",
@@ -674,128 +731,60 @@ fn places_anchors(group: &Prim, prims: &[Prim]) -> Result<bool, Diagnostic> {
     Ok(text(definition, "steel:fastener:kind", "token")? == "anchor")
 }
 
-/// What one bound component owns: what no independent write may touch, and the pattern with
-/// its drilled hosts that an owner edit rewrites.
-struct Driven {
-    /// The record itself.
-    owner: ElementId,
-    /// Which built-in component.
-    component: Component,
-    /// Every role, the record and the joint's workshop assembly.
-    guarded: Vec<ElementId>,
-    /// The owned pattern.
-    group: ElementId,
-    /// The plates the pattern drills.
-    plates: Vec<ElementId>,
-    /// The members the pattern drills.
-    members: Vec<ElementId>,
+/// The base plate binding records of a stage.
+fn base_plates(prims: &[Prim]) -> Result<Vec<Record>, Diagnostic> {
+    prims
+        .iter()
+        .filter(|p| {
+            !p.sources.is_empty()
+                && p.sources.iter().all(|s| s.owned)
+                && text(p, "bim:record:type", "token").ok() == Some("base_plate_v1")
+        })
+        .map(read)
+        .collect()
 }
 
-impl Driven {
-    /// The change keys of one complete owner edit.
-    fn edit_keys(&self) -> std::collections::BTreeSet<(String, &'static str)> {
-        let mut keys = std::collections::BTreeSet::from([(self.group.to_string(), "steel:bolt")]);
-        for (id, holes) in self
-            .plates
-            .iter()
-            .map(|id| (id, "steel:hole"))
-            .chain(self.members.iter().map(|id| (id, "steel:mhole")))
-        {
-            keys.insert((id.to_string(), holes));
-            keys.insert((id.to_string(), "derived"));
-        }
-        keys
-    }
-
-    /// Whether an owner edit may write this element.
-    fn editable(&self, id: ElementId) -> bool {
-        id == self.group || self.plates.contains(&id) || self.members.contains(&id)
-    }
-}
-
-/// Reads one binding record against its stage.
-fn driven(record: &Record, prims: &[Prim]) -> Result<Driven, Diagnostic> {
-    let (component, mut guarded, group, plates, members) = match record.payload {
-        RecordPayload::EndPlate(ep) => (
-            Component::EndPlate,
-            ep.roles().to_vec(),
-            ep.group,
-            vec![ep.plate],
-            vec![ep.column],
-        ),
-        RecordPayload::BasePlate(bp) => (
-            Component::BasePlate,
-            bp.roles().to_vec(),
-            bp.anchors,
-            vec![bp.plate],
-            Vec::new(),
-        ),
-        _ => return Err(invalid()),
-    };
-    // Every end plate owner edit reads the joint's workshop assembly: its main part must
-    // stay the beam, and no detach exists in this slice. An independent rewrite of the
-    // assembly would brick the owner, so it is guarded like a role.
-    if let RecordPayload::EndPlate(ep) = record.payload {
-        let beam = prims
-            .iter()
-            .find(|q| q.element_id.as_deref() == Some(ep.beam.to_string().as_str()))
-            .ok_or_else(invalid)?;
-        let targets = beam
-            .relationships
-            .iter()
-            .find(|r| r.name == "bim:partOf")
-            .map(|r| r.targets.as_slice())
-            .ok_or_else(invalid)?;
-        let [parent] = targets else {
-            return Err(invalid());
-        };
-        let assembly = prims
-            .iter()
-            .find(|q| q.path == *parent)
-            .and_then(|q| q.element_id.as_deref())
-            .ok_or_else(invalid)
-            .and_then(element)?;
-        guarded.push(assembly);
-    }
-    guarded.push(record.id);
-    Ok(Driven {
-        owner: record.id,
-        component,
-        guarded,
-        group,
-        plates,
-        members,
-    })
-}
-
-/// Refuse any independent rewrite of a bound output or its geometry inputs.
-/// A layout transaction may only regenerate the group and the drilled hosts.
-pub(super) fn guard_owners(
-    prims: &[Prim],
+/// Refuse any independent rewrite of a bound base plate's plate, anchor group or column.
+/// A layout transaction of the owner may only regenerate the anchor group and the drilled
+/// plate. It stands beside the end plate guard and shares none of its code: the two
+/// components are guarded apart.
+fn guard_base_plates(
+    records: &[Record],
     writes: &std::collections::BTreeSet<Footprint>,
     changes: &[Change],
     owner: Option<ElementId>,
 ) -> Result<(), Diagnostic> {
     let mut found = owner.is_none();
-    for record in bound(prims)? {
-        let driven = driven(&record, prims)?;
-        let editing = owner == Some(driven.owner);
+    for record in records {
+        let RecordPayload::BasePlate(bp) = record.payload else {
+            return Err(invalid());
+        };
+        let editing = owner == Some(record.id);
         found |= editing;
-        let (incomplete, independent) = driven.component.words();
         if editing {
-            // A caller cannot use an owner id to authorize a move, deletion,
-            // different host or partial replacement of the pattern.
+            // A caller cannot use an owner id to authorize a move, deletion, a different
+            // host or a partial replacement of the pattern.
+            let plate = bp.plate.to_string();
+            let anchors = bp.anchors.to_string();
             let keys = changes
                 .iter()
                 .map(Change::key)
-                .map(|(id, group)| (id.to_string(), group))
                 .collect::<std::collections::BTreeSet<_>>();
-            if keys != driven.edit_keys() {
-                return Err(fail(ErrorCode::DependencyConflict, incomplete));
+            if keys
+                != std::collections::BTreeSet::from([
+                    (anchors.as_str(), "steel:bolt"),
+                    (plate.as_str(), "steel:hole"),
+                    (plate.as_str(), "derived"),
+                ])
+            {
+                return Err(fail(
+                    ErrorCode::DependencyConflict,
+                    "incomplete base plate layout change",
+                ));
             }
         }
-        for id in &driven.guarded {
-            if editing && driven.editable(*id) {
+        for id in bp.roles().into_iter().chain([record.id]) {
+            if editing && [bp.plate, bp.anchors].contains(&id) {
                 continue;
             }
             let identity = id.to_string();
@@ -803,12 +792,44 @@ pub(super) fn guard_owners(
                 write.identity == identity
                     && !matches!(write.group, Group::Attributes | Group::Label)
             }) {
-                return Err(fail(ErrorCode::DependencyConflict, independent));
+                return Err(fail(
+                    ErrorCode::DependencyConflict,
+                    "base plate is driven: edit the owner layout",
+                ));
             }
         }
     }
     if !found {
-        return Err(fail(ErrorCode::NotFound, "component owner not found"));
+        return Err(fail(ErrorCode::NotFound, "base plate owner not found"));
     }
     Ok(())
+}
+
+/// Refuse every independent write to a driven component, and check that a write naming an
+/// owner is one complete owner edit of that owner's component.
+pub(super) fn guard_owners(
+    prims: &[Prim],
+    writes: &std::collections::BTreeSet<Footprint>,
+    changes: &[Change],
+    owner: Option<ElementId>,
+) -> Result<(), Diagnostic> {
+    // The owner of a base plate edit writes no end plate role, so for the end plate guard the
+    // edit is any other write. An owner that is no record at all is refused there, as before.
+    let records = base_plates(prims)?;
+    let base_plate = owner.is_some_and(|id| records.iter().any(|record| record.id == id));
+    guard_end_plates(
+        prims,
+        writes,
+        changes,
+        if base_plate { None } else { owner },
+    )?;
+    if records.is_empty() {
+        return Ok(());
+    }
+    guard_base_plates(
+        &records,
+        writes,
+        changes,
+        if base_plate { owner } else { None },
+    )
 }
