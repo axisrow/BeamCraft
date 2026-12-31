@@ -1,17 +1,18 @@
 // SPDX-License-Identifier: MPL-2.0
 // SPDX-FileCopyrightText: 2026 Apibim
 
-//! Q03 headless commands: `record-create` and `record-list`. They call the engine API
-//! through `beamcraft_commands::record` and print one JSON object with the same error
-//! shape and exit codes as the annotation commands. A derived requirement (issue 858) — a
-//! size of the target's body, or a point of it — is checked by the calculator before it is
-//! stored, and the calculator's refusal is the reply's own message.
+//! Q03 headless commands: `record-create`, `record-list` and `edit-rib`. They call the engine API
+//! through `beamcraft_commands::record` and `beamcraft_commands::rib` and print one JSON object
+//! with the same error shape and exit codes as the annotation commands. A derived requirement
+//! (issue 858) — a size of the target's body, or a point of it — is checked by the calculator
+//! before it is stored, and the calculator's refusal is the reply's own message.
 
 use crate::command_context::{self, CONTEXT_OPTIONS};
 use crate::plate_cmd::{check_project_option, footprint_json, id_error, revision_json};
 use beamcraft_commands::record::{
     RecordChange, RecordContext, camera_json, create_record, note, review_report,
 };
+use beamcraft_commands::rib::{EditRib, RibShape, edit_rib};
 use beamcraft_host::{
     ids::IdSource,
     revision::{NoFault, RevisionStore},
@@ -24,7 +25,7 @@ use beamcraft_model::record::review::{Review, Status};
 use beamcraft_model::record::{
     ConnectionKind, CornerCutRequirement, CutPurpose, DeclaredConnection, DerivedMeasure,
     DerivedRequirement, ExtentAxis, GapRequirement, JointIntent, MAX_DERIVED_INPUTS, PointOf,
-    Record, RecordPayload,
+    Record, RecordPayload, Rib, Sides,
 };
 use session::Refusal;
 use std::collections::BTreeMap;
@@ -58,6 +59,85 @@ fn invalid(message: &'static str) -> Refusal {
         code: ErrorCode::InvalidArgument,
         message,
     }
+}
+
+/// The `--scope` of a binding of the end plate family: exactly `N` element ids.
+fn scope<const N: usize>(text: &str, usage: &'static str) -> Run<[ElementId; N]> {
+    let roles = text
+        .split(',')
+        .map(|value| ElementId::parse(value.trim()).map_err(id_error))
+        .collect::<Run<Vec<_>>>()?;
+    <[ElementId; N]>::try_from(roles).map_err(|_| invalid(usage))
+}
+
+/// `edit-rib`: one typed owner edit of a rib, or of the rib of each side of a joint.
+fn edit_rib_command(
+    store: &RevisionStore,
+    options: &BTreeMap<&str, &str>,
+    context: &RecordContext,
+) -> Result<Json, Step> {
+    let target_id = ElementId::parse(
+        options
+            .get("--target")
+            .ok_or_else(|| invalid("--target is required"))?,
+    )
+    .map_err(id_error)?;
+    let leg = |key: &'static str| -> Run<Option<f64>> {
+        options
+            .get(key)
+            .map(|text| {
+                text.parse::<f64>()
+                    .map_err(|_| invalid("a rib leg is a number"))
+            })
+            .transpose()
+    };
+    let shape = match options.get("--shape") {
+        None => None,
+        Some(token) => Some(
+            RibShape::of_token(token).ok_or_else(|| invalid("--shape is triangle or rectangle"))?,
+        ),
+    };
+    let command = EditRib {
+        target_id,
+        length_mm: leg("--length")?,
+        depth_mm: leg("--depth")?,
+        shape,
+    };
+    let change = edit_rib(store, context, &command, &mut NoFault)?;
+    let ribs = change
+        .ribs
+        .iter()
+        .map(|rib| {
+            Json::object([
+                ("id", Json::text(rib.id.to_string())),
+                ("owner", Json::text(rib.owner.to_string())),
+                ("plate", Json::text(rib.plate.to_string())),
+                ("weld", Json::text(rib.weld.to_string())),
+                ("shape", Json::text(rib.shape.token())),
+                ("length_mm", Json::text(rib.length_mm.to_string())),
+                ("depth_mm", Json::text(rib.depth_mm.to_string())),
+            ])
+        })
+        .collect();
+    Ok(Json::object([
+        (
+            "outcome",
+            Json::text(if change.replayed {
+                "rib_replayed"
+            } else {
+                "rib_committed"
+            }),
+        ),
+        ("op_id", Json::text(context.op_id.to_string())),
+        ("element_id", Json::text(target_id.to_string())),
+        (
+            "changed_layers",
+            Json::Array(change.changed_layers.iter().map(Json::text).collect()),
+        ),
+        ("ribs", Json::Array(ribs)),
+        ("revision", revision_json(&change.revision)),
+        ("footprint", footprint_json(change.footprint.as_ref())),
+    ]))
 }
 
 /// The same refusal where the command's step is the error.
@@ -125,6 +205,7 @@ fn run(args: &[OsString]) -> Result<Json, Step> {
             "--evidence",
         ],
         "record-list" => &["--store", "--scope", "--elements"],
+        "edit-rib" => &["--store", "--target", "--length", "--depth", "--shape"],
         _ => return Err(refuse("unknown command")),
     };
     // `--input` repeats, once per input of a derived requirement.
@@ -287,6 +368,9 @@ fn run(args: &[OsString]) -> Result<Json, Step> {
         project: common.project,
         workspace: common.workspace,
     };
+    if *command == "edit-rib" {
+        return edit_rib_command(&store, &options, &context);
+    }
     let new_id = match given("--new-id") {
         Some(text) => ElementId::parse(text).map_err(id_error)?,
         None => ElementId::from_uuid(crate::command_context::default_id(
@@ -306,7 +390,7 @@ fn run(args: &[OsString]) -> Result<Json, Step> {
     let missing_options: &[&str] = &["--scope", "--missing", "--source", "--reason", "--elements"];
     let status_options: &[&str] = &["--thread", "--previous", "--status", "--evidence"];
     let specific = match kind {
-        "end_plate_v1" => Some(&["--scope"][..]),
+        "end_plate_v1" | "rib_v1" | "end_plate_sides_v1" => Some(&["--scope"][..]),
         "review_note" => Some(note_options),
         "missing_input" => Some(missing_options),
         "review_status" => Some(status_options),
@@ -386,6 +470,18 @@ fn run(args: &[OsString]) -> Result<Json, Step> {
                 weld,
                 group,
             })
+        }
+        "rib_v1" => {
+            let [owner, plate, weld] =
+                scope(required("--scope")?, "a rib needs --scope OWNER,PLATE,WELD")?;
+            RecordPayload::Rib(Rib { owner, plate, weld })
+        }
+        "end_plate_sides_v1" => {
+            let [first, second] = scope(
+                required("--scope")?,
+                "the sides of a joint need --scope OWNER,OWNER",
+            )?;
+            RecordPayload::Sides(Sides { first, second })
         }
         "joint_intent" => {
             let scope = given("--scope")
@@ -688,6 +784,18 @@ fn list_json(stored: &[Record]) -> Run<Json> {
                             .into_iter()
                             .zip(ep.roles())
                         {
+                            fields.push((key, Json::text(id.to_string())));
+                        }
+                    }
+                    RecordPayload::Rib(rib) => {
+                        fields.push(("kind", Json::text(record.payload_token())));
+                        for (key, id) in ["owner", "plate", "weld"].into_iter().zip(rib.roles()) {
+                            fields.push((key, Json::text(id.to_string())));
+                        }
+                    }
+                    RecordPayload::Sides(sides) => {
+                        fields.push(("kind", Json::text(record.payload_token())));
+                        for (key, id) in ["first", "second"].into_iter().zip(sides.roles()) {
                             fields.push((key, Json::text(id.to_string())));
                         }
                     }

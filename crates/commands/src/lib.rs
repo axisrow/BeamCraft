@@ -64,6 +64,7 @@ pub mod record;
 pub mod reference;
 mod reference_view;
 pub mod registry;
+pub mod rib;
 pub mod scope;
 pub mod source_file;
 pub mod store_schema;

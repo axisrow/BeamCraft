@@ -1613,7 +1613,7 @@ write.
 
 ```text
 record-create --store ROOT --name TEXT
-    --kind end_plate_v1|joint_intent|gap_requirement|corner_cut|derived_requirement|review_note|missing_input|review_status
+    --kind end_plate_v1|rib_v1|end_plate_sides_v1|joint_intent|gap_requirement|corner_cut|derived_requirement|review_note|missing_input|review_status
     --new-id UUID [--scope UUID,UUID,...] [--connection UUID:WELD|CONTACT:UUID] [--gap-a UUID]
     [--gap-b UUID] [--gap-min MM] [--gap-max MM] [--gap-tolerance MM] [--target UUID]
     [--neighbours UUID,UUID] [--required-mm MM|X,Y,Z] [--tolerance-mm MM] [--upper-bound-mm MM]
@@ -1633,6 +1633,16 @@ read.
 ```text
 record-list --store ROOT [--scope TEXT] [--elements UUID,UUID,...] [--timeout-ms MS]
     [--cancel-after-ms MS]
+```
+
+### edit-rib
+
+write.
+
+```text
+edit-rib --store ROOT --target UUID [--length MM] [--depth MM] [--shape triangle|rectangle]
+    [--op-id UUID] [--revision-id UUID] [--actor-id UUID] [--project-id UUID]
+    [--workspace-id UUID] [--timeout-ms MS] [--cancel-after-ms MS]
 ```
 
 ## history

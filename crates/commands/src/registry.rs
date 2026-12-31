@@ -2650,7 +2650,7 @@ pub const COMMANDS: &[Command] = &[
             req("--name", "TEXT"),
             req(
                 "--kind",
-                "end_plate_v1|joint_intent|gap_requirement|corner_cut|derived_requirement|review_note|missing_input|review_status",
+                "end_plate_v1|rib_v1|end_plate_sides_v1|joint_intent|gap_requirement|corner_cut|derived_requirement|review_note|missing_input|review_status",
             ),
             req("--new-id", "UUID"),
             opt("--scope", "UUID,UUID,..."),
@@ -2696,6 +2696,20 @@ pub const COMMANDS: &[Command] = &[
             req("--store", "ROOT"),
             opt("--scope", "TEXT"),
             opt("--elements", "UUID,UUID,..."),
+        ],
+    ),
+    entry(
+        Route::Record,
+        "record",
+        "edit-rib",
+        Access::Write,
+        Ids::Common,
+        &[
+            req("--store", "ROOT"),
+            req("--target", "UUID"),
+            opt("--length", "MM"),
+            opt("--depth", "MM"),
+            opt("--shape", "triangle|rectangle"),
         ],
     ),
     entry(

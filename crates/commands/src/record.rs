@@ -306,7 +306,12 @@ pub fn create_record(
     hook: &mut dyn CommitHook,
 ) -> Result<RecordChange, Refusal> {
     command.validate_arguments()?;
-    if session::draft::is_open() && !matches!(command.record.payload, RecordPayload::EndPlate(_)) {
+    if session::draft::is_open()
+        && !matches!(
+            command.record.payload,
+            RecordPayload::EndPlate(_) | RecordPayload::Rib(_) | RecordPayload::Sides(_)
+        )
+    {
         return Err(Refusal::new(
             ErrorCode::InvalidArgument,
             "only end plate bindings can be created in a draft",
@@ -363,10 +368,23 @@ pub fn create_record(
         .collect::<Result<BTreeSet<_>, _>>()
         .map_err(|_| integrity("invalid element identity"))?;
     let footprint = beamcraft_engine::record::create(command, &listed, &elements)?;
-    let footprint = if let RecordPayload::EndPlate(ep) = command.record.payload {
-        footprint.union(end_plate_reads(&prims, ep, command.record.id)?)?
-    } else {
-        footprint
+    let footprint = match command.record.payload {
+        RecordPayload::EndPlate(ep) => {
+            footprint.union(end_plate_reads(&prims, ep, command.record.id)?)?
+        }
+        RecordPayload::Rib(rib) => footprint.union(crate::rib::rib_reads(
+            &request,
+            &prims,
+            rib,
+            command.record.id,
+        )?)?,
+        RecordPayload::Sides(sides) => footprint.union(crate::rib::sides_reads(
+            &prims,
+            &listed,
+            sides,
+            command.record.id,
+        )?)?,
+        _ => footprint,
     };
     let schema = schema_identity()?;
     let (mut author, opened) = crate::scope::open_author(store, request, false, schema, &c)?;
