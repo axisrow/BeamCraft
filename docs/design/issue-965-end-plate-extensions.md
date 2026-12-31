@@ -45,6 +45,10 @@ length is `INVALID_ARGUMENT` and nothing is written: the operation never invents
 of the row travels with the edge its stations keep their offset from, so an edit of one edge
 leaves the stations of the other edge where they were.
 
+A single station without a stored pitch is accepted only when both end offsets can still be kept.
+A pitched row cannot shrink to a single station, because that would discard the stored pitch.
+Both refusals leave the model unchanged.
+
 The pitch and the offsets are read from the model. The clip's own rule is not known, so the
 regression uses synthetic values: five stations at 70 with 130 to each edge. No parity of row
 counts with the clip is claimed.

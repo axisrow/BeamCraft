@@ -96,6 +96,10 @@ fn frame(depth: &str) -> Fixture {
 /// The plate spans 230 to 770 whatever the beam's depth: 90 beyond a beam 360 deep, 41.4 beyond
 /// one 457.2 deep.
 fn joint(f: &Fixture, base: &str) -> Vec<String> {
+    joint_with(f, base, false, false)
+}
+
+fn joint_with(f: &Fixture, base: &str, single: bool, update_in_draft: bool) -> Vec<String> {
     let store = f.workspace.as_deref().unwrap();
     let line = |tokens: &[&str]| {
         Json::Array(
@@ -107,7 +111,40 @@ fn joint(f: &Fixture, base: &str) -> Vec<String> {
                 .collect(),
         )
     };
-    let script = Json::Array(vec![
+    let parts = format!("{COLUMN},{PLATE}");
+    let mut group = vec![
+        "create-bolt-group",
+        "--name",
+        "BG9",
+        "--new-id",
+        ROWS,
+        "--parts",
+        &parts,
+        "--designation",
+        "M20",
+        "--point1",
+        "0,170,230",
+        "--point2",
+        "0,170,770",
+        "--plane-normal",
+        "0,1,0",
+        "--offset-start",
+        "130",
+    ];
+    if single {
+        group.extend(["--spacings", "none"]);
+    } else {
+        group.extend(["--count", "5", "--offset-end", "130"]);
+    }
+    group.extend([
+        "--row-spacings",
+        "90",
+        "--cut-depth",
+        "80",
+        "--op-id",
+        DRILL,
+    ]);
+    let mut lines = vec![
         line(&[
             "create-plate",
             "--name",
@@ -154,35 +191,7 @@ fn joint(f: &Fixture, base: &str) -> Vec<String> {
             "--op-id",
             WELD_OP,
         ]),
-        line(&[
-            "create-bolt-group",
-            "--name",
-            "BG9",
-            "--new-id",
-            ROWS,
-            "--parts",
-            &format!("{COLUMN},{PLATE}"),
-            "--designation",
-            "M20",
-            "--point1",
-            "0,170,230",
-            "--point2",
-            "0,170,770",
-            "--plane-normal",
-            "0,1,0",
-            "--offset-start",
-            "130",
-            "--count",
-            "5",
-            "--offset-end",
-            "130",
-            "--row-spacings",
-            "90",
-            "--cut-depth",
-            "80",
-            "--op-id",
-            DRILL,
-        ]),
+        line(&group),
         line(&[
             "record-create",
             "--name",
@@ -196,7 +205,19 @@ fn joint(f: &Fixture, base: &str) -> Vec<String> {
             "--op-id",
             BIND_OP,
         ]),
-    ]);
+    ];
+    if update_in_draft {
+        lines.push(line(&[
+            "update-bolt-group",
+            "--target",
+            OWNER,
+            "--row-spacings",
+            "100",
+            "--op-id",
+            EDIT,
+        ]));
+    }
+    let script = Json::Array(lines);
     let path = f.shared.root.join("end-plate-extensions.json");
     fs::write(
         &path,
@@ -505,4 +526,76 @@ fn a_length_that_invents_a_row_is_refused_without_a_write() {
         "DEPENDENCY_CONFLICT"
     );
     assert_eq!(f.head(), approved);
+}
+
+#[test]
+fn a_bound_owner_is_visible_to_a_later_command_in_the_same_atomic_batch() {
+    let f = frame("360");
+    let base = text(&f.ok(&owned("open-revision", &[])), "manifest_digest");
+    let result = f.ok(&joint_with(&f, &base, false, true));
+    assert_eq!(text(&result, "outcome"), "batch_committed");
+    let groups = f.groups();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(text(&groups[0], "id"), ROWS);
+    assert_eq!(strings(&groups[0], "row_spacings_mm"), ["100"]);
+    assert_eq!(strings(&groups[0], "spacings_mm"), ["70", "70", "70", "70"]);
+    assert_eq!(text(&groups[0], "count"), "10");
+}
+
+#[test]
+fn an_extension_of_a_single_station_cannot_change_a_claimed_preserved_offset() {
+    let f = frame("360");
+    let base = text(&f.ok(&owned("open-revision", &[])), "manifest_digest");
+    f.ok(&joint_with(&f, &base, true, false));
+    let before = read(&f);
+    assert_eq!(
+        strings(&before.groups[0], "spacings_mm"),
+        Vec::<String>::new()
+    );
+    assert_eq!(text(&before.groups[0], "count"), "2");
+    assert_eq!(
+        f.rejected(&owned(
+            "preview-end-plate",
+            &[
+                "--target",
+                OWNER,
+                "--extension-above",
+                "160",
+                "--extension-below",
+                "90",
+            ]
+        )),
+        "INVALID_ARGUMENT"
+    );
+    assert_eq!(f.rejected(&edit(EDIT, "160", "90")), "INVALID_ARGUMENT");
+    assert_eq!(read(&f), before);
+}
+
+#[test]
+fn a_pitched_pattern_cannot_shrink_to_one_station_and_lose_its_pitch() {
+    let f = frame("180");
+    let base = text(&f.ok(&owned("open-revision", &[])), "manifest_digest");
+    f.ok(&joint(&f, &base));
+    let before = read(&f);
+    assert_eq!(
+        strings(&before.groups[0], "spacings_mm"),
+        ["70", "70", "70", "70"]
+    );
+    assert_eq!(text(&before.groups[0], "count"), "10");
+    assert_eq!(
+        f.rejected(&owned(
+            "preview-end-plate",
+            &[
+                "--target",
+                OWNER,
+                "--extension-above",
+                "40",
+                "--extension-below",
+                "40",
+            ]
+        )),
+        "INVALID_ARGUMENT"
+    );
+    assert_eq!(f.rejected(&edit(EDIT, "40", "40")), "INVALID_ARGUMENT");
+    assert_eq!(read(&f), before);
 }

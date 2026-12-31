@@ -73,6 +73,20 @@ pub fn records(store: &RevisionStore) -> Result<Vec<Record>, Refusal> {
     records_revision(&revision)
 }
 
+/// Records on the same base that a modelling edit uses, including an accumulated batch.
+/// Unlike `records`, this is an edit adapter lookup, not a committed-head listing.
+pub fn records_for_edit(
+    store: &RevisionStore,
+    context: &RecordContext,
+) -> Result<Vec<Record>, Refusal> {
+    if !session::draft::is_open() {
+        return records(store);
+    }
+    let (_, base) = load_base(store, &context.project, &context.workspace)?;
+    let prims = snapshot(open_base(&base)?, &control())?;
+    read_records(&prims)
+}
+
 /// The records of one already verified revision, without reopening the head.
 pub fn records_revision(
     revision: &beamcraft_host::revision::Revision,

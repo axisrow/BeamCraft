@@ -186,7 +186,12 @@ fn stations(span_mm: f64, pitch_mm: Option<f64>) -> Result<usize, Refusal> {
         return Err(invented());
     }
     let Some(pitch) = pitch_mm else {
-        return Ok(1);
+        // A single station can keep both end offsets only when its new span is zero.
+        return if span_mm.abs() <= FIT_MM {
+            Ok(1)
+        } else {
+            Err(invented())
+        };
     };
     // A zero, negative or non-finite pitch divides no span into rows.
     if !pitch.is_finite() || pitch <= 0.0 {
@@ -196,6 +201,12 @@ fn stations(span_mm: f64, pitch_mm: Option<f64>) -> Result<usize, Refusal> {
     let whole = exact.round();
     if whole + 1.0 > MAX_BOLT_GROUP_SIZE as f64 || (exact - whole).abs() * pitch > FIT_MM {
         return Err(invented());
+    }
+    if whole < 1.0 {
+        return Err(Refusal::new(
+            ErrorCode::InvalidArgument,
+            "reducing the pattern to one station would discard the stored pitch",
+        ));
     }
     Ok(whole as usize + 1)
 }
@@ -592,23 +603,24 @@ mod tests {
 
     #[test]
     fn a_row_keeps_its_pitch_and_refuses_every_other_span() {
-        // Four and six intervals of 70, and the single station of a spanless row.
+        // Four and six intervals of 70; a pitched row must keep at least one interval.
         assert_eq!(stations(280., Some(70.)).unwrap(), 5);
         assert_eq!(stations(420., Some(70.)).unwrap(), 7);
-        assert_eq!(stations(0., Some(70.)).unwrap(), 1);
-        for span in [290., -1., 35., 140.01, f64::NAN] {
+        for span in [0., 290., -1., 35., 140.01, f64::NAN] {
             assert_eq!(
                 stations(span, Some(70.)).unwrap_err().code,
                 ErrorCode::InvalidArgument,
                 "{span}"
             );
         }
-        // A row of one station stays one station on any span but a negative one.
-        assert_eq!(stations(140., None).unwrap(), 1);
-        assert_eq!(
-            stations(-1., None).unwrap_err().code,
-            ErrorCode::InvalidArgument
-        );
+        // Without pitch, there is no interval between the two preserved end offsets.
+        assert_eq!(stations(0., None).unwrap(), 1);
+        for span in [-1., 140.] {
+            assert_eq!(
+                stations(span, None).unwrap_err().code,
+                ErrorCode::InvalidArgument
+            );
+        }
         // A pitch that divides nothing and a count past what a group may hold are refused,
         // never allocated.
         for pitch in [0., -70., f64::NAN] {
