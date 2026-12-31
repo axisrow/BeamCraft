@@ -46,15 +46,17 @@ What is not matched there, and why nothing asserts it:
 Each joint is one atomic script, as [the ownership note](issue-960-end-plate-ownership.md)
 prescribes. The suite also reads one `end_plate_v1` record over the five parts, one workshop
 assembly with the rafter as its main part, one contact weld, and that no rule of `check-model`
-fails. On the larger plate that check answers `unknown`, as [the matrix of #961](issue-961-end-plate-acceptance-matrix.md)
-records; on the smaller one it answers `green`.
+fails. This assertion accepts non-failing findings including `unknown`; it does not prove
+  a green model verdict or design adequacy. The independently measured `unknown` result of
+  the larger plate is recorded in [the matrix of #961](issue-961-end-plate-acceptance-matrix.md).
 
 Three things there are the fixture's or remain unmatched:
 
 - The rafter runs along +Y. Beam 5 of the clip runs along +X, but an unrolled HEA400 column
   presents its flange to +Y and a rolled member cannot be drilled (`UNSUPPORTED_GEOMETRY`).
 - The length of beam 5 is not matched. The clip lists 11877.1 mm; 12066.10 mm lie between the two
-  points its own panel gives, so the clip takes 189 mm off for joints it does not show.
+  points its own panel gives. The approximately 189 mm difference might reflect an unseen
+  joint allowance, but its cause is not established by the clip or this suite.
 - The stations of end plate 65 follow the rule of the drawn plate: the clip draws no sheet of
   that one.
 
@@ -66,8 +68,10 @@ Three things there are the fixture's or remain unmatched:
   #969, tested by `bolt_groups::end_plate::drawing`.
 - A single-part sheet of the plate, dimensions on the holes and the gauge, an isometric view and
   DXF: not offered.
-- A base plate under every column, bolts through the rafters, the round tie, and one command for
-  all beams or all columns: no component contract.
+- Placement under every column of the reference model is not tested here. [#967](issue-967-base-plate-ownership.md)
+  now provides a scoped `base_plate_v1` and `ANCHOR-M30` contract using a synthetic fixture
+  (#980), not native or whole-model parity. Bolts through the rafters, the round tie, and one
+  command for all beams or all columns remain outside this suite.
 - The native application.
 
 ## Where it is tested
