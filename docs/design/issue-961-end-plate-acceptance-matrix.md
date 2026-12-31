@@ -68,17 +68,19 @@ check and says nothing about design adequacy.
 
 ## Outside this matrix
 
-- **Blocker: bolt M27 in a Ø29 hole.** The second end plate of the clip uses a 27 mm bolt in a
-  29 mm hole. The European library gives M27 a 3 mm clearance, the normal hole of EN 1090-2 from
-  M27, so BeamCraft drills Ø30. No test reproduces that plate.
+- **Bolt M27 in a Ø29 hole.** The second end plate of the clip uses a 27 mm bolt in a 29 mm hole.
+  The European library gives M27 a 3 mm clearance, the normal hole of EN 1090-2 from M27, so a
+  group left to the library drills Ø30. Created with `--hole-clearance 2` it drills the Ø29 of the
+  clip: [the parity suite of #962](issue-962-clip-parity.md) builds that plate. Changing the bolt
+  of an existing plate through its owner is still refused.
 - Plate width, length and position are supplied by the caller: no operation derives them from the
   member and its extensions, and the plate is a rectangular box. In the clip the top and bottom
   edges follow the sloped rafter flanges, and the clip edits the extensions through the component.
   An outline edit through the owner is #965.
-- The supports of the committed fixture are synthetic (column I 300 × 320, beam I 180 × 100,
-  horizontal). The same four lines were also run with library profiles, an IPE450 rafter at the
-  slope of the clip with a plane-cut end against an HEA400 column, and gave the same holes; that
-  is recorded evidence of #961, not a committed fixture.
+- The supports of this fixture are synthetic (column I 300 × 320, beam I 180 × 100, horizontal).
+  The same four lines on library profiles, an IPE450 rafter at the slope of the clip with a plumb
+  end against an HEA400 column, are a committed fixture since
+  [#962](issue-962-clip-parity.md); they gave the same holes.
 - There is no edge-distance parameter and no automatic gauge or row count: offsets are given
   explicitly.
 - The base plates, the cleat bolts and the round tie of the clip have no component contract.
