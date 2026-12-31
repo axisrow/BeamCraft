@@ -588,9 +588,8 @@ fn live_worker_preview_follows_the_owner_and_refresh_keeps_the_sheet() {
         std::env::consts::EXE_SUFFIX
     ));
     let control = || Control::new(None, Cancellation::default()).unwrap();
-    let read = || {
-        worker::drawing_at(&worker, directory.clone(), Some(store.clone()), &control()).unwrap()
-    };
+    let read =
+        || worker::drawing_at(&worker, directory.clone(), Some(store.clone()), &control()).unwrap();
     let edit = |expected, change| {
         worker::edit_drawing_at(
             &worker,

@@ -339,8 +339,8 @@ fn wireframe(ui: &mut egui::Ui, preview: &worker::LivePreview) {
     let size = egui::vec2(ui.available_width().clamp(200.0, 800.0), 240.0);
     let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
     let painter = ui.painter_at(rect);
-    let scale = ((size.x - 16.0) / bounds.width().max(1.0))
-        .min((size.y - 16.0) / bounds.height().max(1.0));
+    let scale =
+        ((size.x - 16.0) / bounds.width().max(1.0)).min((size.y - 16.0) / bounds.height().max(1.0));
     let screen = |p| rect.center() + (point(p) - bounds.center()) * scale;
     let stroke = egui::Stroke::new(1.0, ui.visuals().text_color());
     for edge in &preview.edges {
