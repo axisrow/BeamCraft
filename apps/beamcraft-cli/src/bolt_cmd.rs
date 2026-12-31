@@ -726,7 +726,7 @@ fn run(args: &[OsString], candidates: &mut Vec<Json>) -> Run<Json> {
     let groups = bolt_groups(&store)?;
     let mut current = groups.iter().find(|g| g.id == target).cloned();
     if current.is_none() {
-        for record in beamcraft_commands::record::records(&store)? {
+        for record in beamcraft_commands::record::records_for_edit(&store, &context)? {
             if record.id == target {
                 let group = match record.payload {
                     beamcraft_model::record::RecordPayload::EndPlate(ep) => ep.group,
