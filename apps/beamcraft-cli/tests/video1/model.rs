@@ -9,7 +9,8 @@ use crate::support::{list, script_lines, text};
 
 use beamcraft_json::Json;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 
 /// The clip prints a mass to 0.1 kg.
 const SHOWN_KG: f64 = 0.05;
@@ -210,4 +211,73 @@ fn the_frame_and_its_five_copies_match_the_part_list() {
         .map(|member| text(member, "element_id"))
         .collect();
     assert_eq!(distinct.len(), 42, "no copy is duplicated and none is lost");
+
+    // Not parity: the answers of the two exports the clip's part list would come from. The clip
+    // lists three marks, B1, B2 and B3 with 18, 12 and 12, each with its length, a surface area
+    // and a weight (frame 930). `export-bom` groups by kind, profile and material, so one row
+    // holds both rafter lengths, and its area is a sum of section areas, not a surface.
+    let (elements, summary) = (
+        f.shared.root.join("bom.csv"),
+        f.shared.root.join("bom-summary.csv"),
+    );
+    f.ok(
+        "export-bom",
+        &[
+            "--out",
+            elements.to_str().unwrap(),
+            "--summary",
+            summary.to_str().unwrap(),
+        ],
+    );
+    let listed = fs::read_to_string(&summary).unwrap();
+    assert_eq!(listed.trim().lines().count(), 3, "{listed}");
+    for (prefix, count, length_mm, area_m2, mass_kg) in [
+        ("beam,IPE400,S355J2,", 24u64, 236902.8, 0.2027, 15706.92),
+        ("column,HEA400,S355J2,", 18, 108000.0, 0.2862, 13480.02),
+    ] {
+        let line = listed
+            .lines()
+            .find(|line| line.starts_with(prefix))
+            .unwrap();
+        let fields: Vec<&str> = line.split(',').collect();
+        assert_eq!(fields[3].parse::<u64>().unwrap(), count, "{line}");
+        assert!(
+            (fields[4].parse::<f64>().unwrap() - length_mm).abs() < 0.1,
+            "{line}"
+        );
+        assert!(
+            (fields[5].parse::<f64>().unwrap() - area_m2).abs() < 0.0001,
+            "{line}"
+        );
+        assert!(
+            (fields[7].parse::<f64>().unwrap() - mass_kg).abs() < SHOWN_KG,
+            "{line}"
+        );
+    }
+    // `preview-numbering` gives the eighteen columns one mark and a rising and a falling rafter
+    // of one length a mark each, four of six. It writes nothing.
+    let before = text(&f.ok("open-revision", &[]), "revision_id");
+    let preview = f.ok("preview-numbering", &[]);
+    let marks: BTreeMap<String, u64> = list(&preview, "groups")
+        .iter()
+        .map(|group| {
+            (
+                text(group, "position"),
+                group.get("count").unwrap().unsigned().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        marks,
+        [
+            ("B1".to_owned(), 6),
+            ("B2".to_owned(), 6),
+            ("B3".to_owned(), 6),
+            ("B4".to_owned(), 6),
+            ("C1".to_owned(), 18)
+        ]
+        .into_iter()
+        .collect()
+    );
+    assert_eq!(text(&f.ok("open-revision", &[]), "revision_id"), before);
 }

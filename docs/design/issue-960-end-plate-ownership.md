@@ -47,6 +47,8 @@ identify a component by its assembly or by proximity. The engine refuses a secon
 whose plate, weld or group already has an owner. A column hosts the drilling of its two
 faces since [issue 966](issue-966-owned-ribs.md): the second end plate sits on the face
 opposite the first, and the layout edit of one side keeps the holes of the other.
+Both joints and their bolt groups must exist unbound before binding either side; creating
+the second bolt group after the first binding is a refused write to the driven column.
 A selection of a shared role alone does not identify a unique owner.
 
 In the native window, Menu → Catalogs → Component catalog (or Ctrl+K → component) lists the

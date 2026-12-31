@@ -50,7 +50,10 @@ rewrites the drilling host they share and keeps the holes of the other side. The
 from the model: the centres of the two plates, seen from the column axis and taken across it,
 must point opposite ways. The same face again, a face at right angles and a plate centred on
 the axis are refused with `INVALID_ARGUMENT`. The structural cap of two end plates per column
-stays in the layer engine as the backstop. A base plate ([issue 967](issue-967-base-plate-ownership.md))
+stays in the layer engine as the backstop. Both opposite joints, including their bolt groups,
+must exist unbound before the first side is bound. Creating the second side's bolt group after
+binding the first is refused with `DEPENDENCY_CONFLICT` (the column is driven by its owner).
+A base plate ([issue 967](issue-967-base-plate-ownership.md))
 is guarded apart and is not changed here.
 
 ## Supported, refused and outside
