@@ -612,8 +612,9 @@ pub(super) fn guard_end_plates(
     writes: &std::collections::BTreeSet<Footprint>,
     changes: &[Change],
     owner: Option<ElementId>,
-) -> Result<(), Diagnostic> {
+) -> Result<Option<ElementId>, Diagnostic> {
     let mut found = owner.is_none();
+    let mut drilling_host = None;
     for p in prims.iter().filter(|p| {
         !p.sources.is_empty()
             && p.sources.iter().all(|s| s.owned)
@@ -671,6 +672,10 @@ pub(super) fn guard_end_plates(
                 .map(Change::key)
                 .collect::<std::collections::BTreeSet<_>>();
             extensions = owner_edit(&keys, &layout, &contour, &weld_writes)?;
+            // Only a complete, validated layout transaction may share its
+            // column's drilling write with another component guard. An extension edit
+            // writes the same two keys on the column, so it shares the same way.
+            drilling_host = Some(ep.column);
         }
         for id in ep.roles().into_iter().chain([record.id, assembly]) {
             if editing && [ep.column, ep.plate, ep.group].contains(&id)
@@ -693,7 +698,7 @@ pub(super) fn guard_end_plates(
     if !found {
         return Err(fail(ErrorCode::NotFound, "end plate owner not found"));
     }
-    Ok(())
+    Ok(drilling_host)
 }
 
 /// A base plate is an explicit binding, never inferred from names: the column is a column,
@@ -800,6 +805,7 @@ fn guard_base_plates(
     writes: &std::collections::BTreeSet<Footprint>,
     changes: &[Change],
     owner: Option<ElementId>,
+    end_plate_drilling_host: Option<ElementId>,
 ) -> Result<(), Diagnostic> {
     let mut found = owner.is_none();
     for record in records {
@@ -835,9 +841,16 @@ fn guard_base_plates(
                 continue;
             }
             let identity = id.to_string();
+            // The column may also carry an end plate. Its owner has already
+            // passed the exact layout-key check (member holes and mesh only on
+            // this column). No direct shape, placement or lifecycle edit gains
+            // authority, and the base plate and its anchors remain guarded.
+            let shared_drilling = id == bp.column && end_plate_drilling_host == Some(id);
             if writes.iter().any(|write| {
                 write.identity == identity
                     && !matches!(write.group, Group::Attributes | Group::Label)
+                    && !(shared_drilling
+                        && matches!(write.group, Group::ShapeInputs | Group::Derived))
             }) {
                 return Err(fail(
                     ErrorCode::DependencyConflict,
@@ -864,7 +877,7 @@ pub(super) fn guard_owners(
     // edit is any other write. An owner that is no record at all is refused there, as before.
     let records = base_plates(prims)?;
     let base_plate = owner.is_some_and(|id| records.iter().any(|record| record.id == id));
-    guard_end_plates(
+    let end_plate_drilling_host = guard_end_plates(
         prims,
         writes,
         changes,
@@ -878,6 +891,7 @@ pub(super) fn guard_owners(
         writes,
         changes,
         if base_plate { owner } else { None },
+        end_plate_drilling_host,
     )
 }
 
