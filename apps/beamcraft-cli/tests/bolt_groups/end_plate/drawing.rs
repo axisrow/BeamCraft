@@ -134,10 +134,17 @@ fn export(f: &Fixture, version: &str, source: &str, tag: &str) -> [Vec<u8>; 2] {
     })
 }
 
+/// A captured document: its head, the source revision it was captured at, and the reply that
+/// reports both and the document's paper objects.
+struct Captured {
+    head: String,
+    source: String,
+    reply: beamcraft_json::Json,
+}
+
 /// Captures the document from the workspace head: a new document, or a refresh of the one
-/// whose last published version is `previous`. Returns the document head and the source
-/// revision it was captured at. `layout` names the origin and the sheet.
-fn capture(f: &Fixture, previous: Option<&Pin>, cycle: u32, layout: &[&str]) -> (String, String) {
+/// whose last published version is `previous`. `layout` names the origin and the sheet.
+fn capture(f: &Fixture, previous: Option<&Pin>, cycle: u32, layout: &[&str]) -> Captured {
     let op = id(cycle, 1);
     let rev = id(cycle, 2);
     let a = format!("fid2:{BEAM}:profile:v.z0.o0");
@@ -178,10 +185,11 @@ fn capture(f: &Fixture, previous: Option<&Pin>, cycle: u32, layout: &[&str]) -> 
     let captured = run(f, command, &args);
     assert_eq!(strings(&captured, "subjects"), [PLATE]);
     assert_eq!(text(&captured, "drawing_id"), DRAWING);
-    (
-        text(&captured, "revision_id"),
-        text(&captured, "source_revision_id"),
-    )
+    Captured {
+        head: text(&captured, "revision_id"),
+        source: text(&captured, "source_revision_id"),
+        reply: captured,
+    }
 }
 
 /// Proves that the document is stale: still at the source of `previous` while the model has
@@ -227,15 +235,14 @@ fn release(f: &Fixture, head: &str, source: &str, cycle: u32) -> Pin {
     }
 }
 
-/// Authors the two placed views of the sheet and returns the new document head. A refresh
-/// keeps the sheet when its options are repeated, but drops the placements, as the help of
-/// the drawing commands says; until a refresh keeps them, they follow every refresh.
-fn replace_views(f: &Fixture, head: &str, cycle: u32) -> String {
+/// Authors the two placed views of the sheet and returns the new document head with the views
+/// as the reply reports them: identity, basis, scale, origin and title.
+fn place_views(f: &Fixture, head: &str, cycle: u32) -> (String, Vec<beamcraft_json::Json>) {
     let op = id(cycle, 6);
     let rev = id(cycle, 7);
     let top = format!("{TOP}:top:10:40,60:TOP");
     let right = format!("{RIGHT}:right:10:40,220:RIGHT");
-    let placed = run(
+    let edited = run(
         f,
         "edit-views",
         &[
@@ -253,7 +260,10 @@ fn replace_views(f: &Fixture, head: &str, cycle: u32) -> String {
             &right,
         ],
     );
-    text(&placed, "revision_id")
+    (
+        text(&edited, "revision_id"),
+        list(&edited, "placed_views").to_vec(),
+    )
 }
 
 /// Where a plate-local point lands in the primary front view at 1:10, in paper millimetres.
@@ -424,23 +434,23 @@ fn the_reference_edits_refresh_the_plate_and_keep_its_published_versions() {
     // fixture is laid out at 115, so the baseline is reached through the owner as well.
     drill(f, "4", "110", EDITS[0]);
     let first = plate(f);
-    let (head, source) = capture(f, None, 1, &[]);
-    let a = release(f, &head, &source, 1);
+    let captured = capture(f, None, 1, &[]);
+    let a = release(f, &captured.head, &captured.source, 1);
 
     // Gauge 170 with four rows: the first edit of the reference.
     drill(f, "4", "170", EDITS[1]);
     let wider = plate(f);
     stale(f, &a);
-    let (head, source) = capture(f, Some(&a), 2, &[]);
-    let b = release(f, &head, &source, 2);
+    let captured = capture(f, Some(&a), 2, &[]);
+    let b = release(f, &captured.head, &captured.source, 2);
     assert_ne!(a.source, b.source);
 
     // Six rows: the second edit.
     drill(f, "6", "170", EDITS[2]);
     let expanded = plate(f);
     stale(f, &b);
-    let (head, source) = capture(f, Some(&b), 3, &[]);
-    let c = release(f, &head, &source, 3);
+    let captured = capture(f, Some(&b), 3, &[]);
+    let c = release(f, &captured.head, &captured.source, 3);
     assert_ne!(b.source, c.source);
     assert_eq!(c.source, f.head());
 
@@ -459,9 +469,9 @@ fn the_reference_edits_refresh_the_plate_and_keep_its_published_versions() {
     assert_eq!(a.files, export(f, &a.version, &a.source, "again"));
 }
 
-/// The sheet of the reference's kind. A refresh does not keep the two placed views today, so
-/// the test authors them again after each one; that the views keep their layout through a
-/// refresh is the next gate, not this one.
+/// The sheet of the reference's kind. The two placed views are authored once and each
+/// refresh keeps them where they are; no `edit-views` follows a refresh. The sheet options
+/// are named again at each refresh, as the help of the drawing commands says.
 #[test]
 fn a_sheet_keeps_its_furniture_and_placed_views_through_every_refresh() {
     let f = &component();
@@ -469,25 +479,28 @@ fn a_sheet_keeps_its_furniture_and_placed_views_through_every_refresh() {
         origin: [60., 150.],
         height: Some(420.),
     };
-    let sheet = |previous: Option<&Pin>, cycle: u32| {
-        let (captured, source) = capture(f, previous, cycle, &SHEET);
-        let views = replace_views(f, &captured, cycle);
-        release(f, &views, &source, cycle)
-    };
 
     drill(f, "4", "110", EDITS[0]);
     let first = plate(f);
-    let a = sheet(None, 1);
+    let captured = capture(f, None, 1, &SHEET);
+    let (authored, placed) = place_views(f, &captured.head, 1);
+    assert_eq!(placed.len(), 2);
+    let a = release(f, &authored, &captured.source, 1);
+
+    // Gauge 170 with four rows: the first edit of the reference.
     drill(f, "4", "170", EDITS[1]);
     let wider = plate(f);
-    let (refreshed, source) = capture(f, Some(&a), 2, &SHEET);
-    // The documented drop: the refresh carried the sheet and neither of the two views.
-    assert!(list(&inspect(f), "placed_views").is_empty());
-    let b = release(f, &replace_views(f, &refreshed, 2), &source, 2);
+    let refreshed = capture(f, Some(&a), 2, &SHEET);
+    assert_eq!(list(&refreshed.reply, "placed_views").to_vec(), placed);
+    let b = release(f, &refreshed.head, &refreshed.source, 2);
     assert_ne!(a.source, b.source);
+
+    // Six rows: the second edit.
     drill(f, "6", "170", EDITS[2]);
     let expanded = plate(f);
-    let c = sheet(Some(&b), 3);
+    let refreshed = capture(f, Some(&b), 3, &SHEET);
+    assert_eq!(list(&refreshed.reply, "placed_views").to_vec(), placed);
+    let c = release(f, &refreshed.head, &refreshed.source, 3);
     assert_ne!(b.source, c.source);
 
     check_rims(&a, &first, 4, 110., &paper, &[&wider, &expanded]);
@@ -510,4 +523,8 @@ fn a_sheet_keeps_its_furniture_and_placed_views_through_every_refresh() {
     differ(&a, &b);
     differ(&b, &c);
     differ(&a, &c);
+    // The earlier versions export the same bytes once the later ones exist.
+    for pin in [&a, &b] {
+        assert_eq!(pin.files, export(f, &pin.version, &pin.source, "again"));
+    }
 }
