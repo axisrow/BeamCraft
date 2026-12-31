@@ -374,9 +374,14 @@ pub fn create_record(
     let footprint = match command.record.payload {
         RecordPayload::EndPlate(ep) => {
             // A column hosts the drilling of its two faces: a second end plate is the side
-            // opposite the first, or it is refused (issue 947.4).
+            // opposite the first, or it is refused (issue 947.4). A binding that repeats the
+            // outputs of an owner is left to the ownership rules below.
             let hosted = listed.iter().find_map(|record| match record.payload {
-                RecordPayload::EndPlate(other) if other.column == ep.column => Some(other),
+                RecordPayload::EndPlate(other)
+                    if other.column == ep.column && other.plate != ep.plate =>
+                {
+                    Some(other)
+                }
                 _ => None,
             });
             if let Some(other) = hosted
