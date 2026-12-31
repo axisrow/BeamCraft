@@ -263,7 +263,7 @@ record() {
 # record_checkpoint: one checkpoint of the current run. Reads `cp`, `recipe`, `id`, `lab`,
 # `cfg` and `run`; appends one row to `rows`.
 record_checkpoint() {
-	local store= k=0 lines args arg pw ph yaw pitch projection zoom pan background grids
+	local store='' k=0 lines args arg pw ph yaw pitch projection zoom pan background grids
 	local png start end elapsed lit window_json
 	lines=$(jq 'length' <<< "$recipe")
 	while [ "$k" -lt "$lines" ]; do

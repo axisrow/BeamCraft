@@ -184,12 +184,15 @@ jq '.id = "another-manifest"' "$TMP/only-a.json" >"$TMP/another.json"
 jq '.checkpoints = []' "$TMP/only-a.json" >"$TMP/none.json"
 
 # record <manifest> <out dir> [extra arguments]: output in $OUT, exit code in $CODE.
+# The third argument is absent or one option: it is split on purpose.
+# shellcheck disable=SC2086
 record() {
 	OUT=$(bash "$PARITY" record "$1" --ui "$BIN/beamcraft-ui" --cli "$BIN/beamcraft" --out "$2" ${3:-} 2>&1)
 	CODE=$?
 }
 
 # compare <manifest> <out dir> <native dir or ->: output in $OUT, exit code in $CODE.
+# shellcheck disable=SC2086
 compare() {
 	NATIVE=
 	[ "$3" = - ] || NATIVE="--native $3"
@@ -199,6 +202,18 @@ compare() {
 
 size_of() {
 	ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0 "$1" | tr ',' 'x'
+}
+
+# broken <name> <sed expression> <least failed assertions> <what the mutation removes>:
+# runs this suite against a copy of the tool with the mutation applied. The copy lives
+# beside a copy of this file, so the copy finds the mutated tool where it expects it.
+broken() {
+	local dir=$TMP/broken-$1 failed
+	mkdir -p "$dir"
+	cp "$ROOT/test-parity.sh" "$dir/"
+	sed -e "$2" "$PARITY" >"$dir/parity.sh"
+	failed=$(PARITY_MUTATED=1 bash "$dir/test-parity.sh" 2>&1 | grep -c '^FAIL ')
+	assert_between "$failed" "$3" 100000 "mutation $1 ($4) fails the suite"
 }
 
 ## 1. No arguments and an unknown mode: the usage and exit 2.
@@ -374,6 +389,18 @@ assert_contains "$OUT" "a report already exists" "the existing report is named"
 OUT=$(bash "$PARITY" compare "$TMP/none.json" --clip "$CLIP" --out "$TMP/cmp-none" 2>&1)
 assert_eq "$?" "2" "no checkpoint exit code"
 assert_contains "$OUT" "the manifest declares no checkpoint" "an empty manifest"
+
+## 17. The suite fails when the tool is broken. The suite is run against a copy of the
+# tool with each mutation applied and must fail. A mutation whose pattern no longer
+# matches leaves the copy whole, the suite passes, and the assertion fails: the mutations
+# cannot go stale quietly. The runs against the copies do not mutate in turn.
+# shellcheck disable=SC2016
+if [ "${PARITY_MUTATED:-}" != 1 ]; then
+	broken no-digest 's|"$(sha256 "$clip")" != "$want_sha"|false|' 20 "the clip's digest is checked"
+	broken hold-is-pass 's|verdict=hold|verdict=pass|' 1 "a hold is never reported as a pass"
+	broken no-smoothing "s|boxblur=luma_radius=5:luma_power=1,geq=lum=.if(gte(lum(X,Y),128),255,0).||" 20 "thin lines are smoothed away"
+	broken ledger-digests 's|sha256 "\$native/\$rel"|echo same|' 1 "the runs are compared by the frames on disk"
+fi
 
 if [ "$FAILED" -ne 0 ]; then
 	echo 'parity tests failed.'

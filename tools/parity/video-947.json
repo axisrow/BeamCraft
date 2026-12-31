@@ -2,7 +2,7 @@
   "schema": 1,
   "id": "video-947",
   "issue": 968,
-  "note": "Checkpoints of the owner's video 2, read from the authorized original by frame number (decoded frames from zero at 60 fps; the player drawn into the picture runs about 1.5 s behind). The clip itself, and every picture cut from it, stay local: none of it is committed. Observed values were read on full-size frames; a value that was not is left out.",
+  "note": "Checkpoints of the owner's video 2, read from the authorized original by frame number (decoded frames from zero at 60 fps; the player drawn into the picture runs about 1.5 s behind). The clip itself, and every picture cut from it, stay local: none of it is committed. Observed values were read on full-size frames; a value that was not is left out. The native blockers were last checked against fork master 0f6cdc3c.",
   "reference": {
     "sha256": "70846f18cdb2a2d8cb02183db833d84f1a7dad62a0d4793e6d7f8e1e0ce3f006",
     "fps": 60,
@@ -197,7 +197,7 @@
       "caption": "Pull the plate.",
       "viewport": [528, 122, 864, 918],
       "native": {
-        "hold": "#967: the engine has no base plate contract"
+        "hold": "#967 slice 1 (#980, in master) binds a plate, its column and an anchor group as base_plate_v1, but the plate's size and thickness stay on the plate: no owner edit changes them, and there is no native window"
       }
     },
     {
@@ -206,7 +206,7 @@
       "caption": "Pull the plate.",
       "viewport": [528, 122, 864, 918],
       "native": {
-        "hold": "#967: the engine has no base plate contract"
+        "hold": "#967 slice 1 (#980, in master) binds a plate, its column and an anchor group as base_plate_v1, but the plate's size and thickness stay on the plate: no owner edit changes them, and there is no native window"
       }
     },
     {
@@ -215,7 +215,7 @@
       "caption": "Add anchors.",
       "viewport": [528, 122, 864, 918],
       "native": {
-        "hold": "#967: the engine has no anchor contract"
+        "hold": "#967 slice 1 (#980, in master) ships one anchor definition, ANCHOR-M30, and the base_plate_v1 binding; this checkpoint's recipe is not written and there is no native window"
       }
     },
     {
@@ -224,7 +224,7 @@
       "caption": "Move them.",
       "viewport": [528, 122, 864, 918],
       "native": {
-        "hold": "#967: the engine has no anchor contract"
+        "hold": "#967 slice 1 (#980, in master) lets the owner edit the stations along the row and one gauge; this checkpoint's recipe is not written and there is no native window"
       }
     },
     {
@@ -233,7 +233,7 @@
       "caption": "Make them bigger.",
       "viewport": [528, 122, 864, 918],
       "native": {
-        "hold": "#967: the engine has no anchor contract"
+        "hold": "#967 slice 1 (#980, in master) ships ANCHOR-M30 only; an anchor size change through the owner is outside that slice, and there is no native window"
       }
     },
     {
@@ -251,7 +251,7 @@
       "caption": "Open any joint. Change it.",
       "viewport": [528, 122, 864, 918],
       "native": {
-        "hold": "#967: editing after a reopen needs a saved revision and the native window"
+        "hold": "#964 (PR #975) is not merged: the native catalog on master is read-only, so a reopened joint cannot be edited in the window"
       }
     }
   ]
