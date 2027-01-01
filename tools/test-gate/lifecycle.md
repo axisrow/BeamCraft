@@ -11,9 +11,11 @@ BEAMCRAFT_GATE_BUILD_PURPOSE=test/disposable cargo run --locked -p beamcraft-tes
 BEAMCRAFT_GATE_BUILD_PURPOSE=qa/retain cargo run --locked -p beamcraft-test-gate -- check --scope full
 ```
 
-A marked gate requires an unset `CARGO_TARGET_DIR` and creates a fresh, exclusive
+A marked gate requires unset `CARGO_TARGET_DIR` and `CARGO_BUILD_BUILD_DIR` and creates a fresh, exclusive
 child under `target/test-gate/build-runs/`. It never adopts a pre-existing
-target, including one left by a crashed process. The wrapper and gate reports
+target, including one left by a crashed process. Cargo metadata must identify both
+the target and intermediate build directory as that exact child before the
+build and before cleanup; external split-cache configuration is refused. The wrapper and gate reports
 are outside this child's Cargo target.
 
 After all ordinary stages finish, the gate writes the normal test report. For

@@ -1242,3 +1242,50 @@ fn marked_disposable_complete_failed_gate_keeps_diagnostics_and_failure_verdict(
     assert_eq!(git(&root, &["rev-parse", "HEAD"]), head);
     assert_eq!(git(&root, &["status", "--porcelain"]), "");
 }
+
+#[test]
+fn marked_gate_refuses_foreign_intermediate_build_directory() {
+    let temp = Temp::new();
+    let (root, base) = lifecycle_fixture(&temp);
+    let shared = root.join("target/shared-intermediates");
+    std::fs::create_dir(&shared).unwrap();
+    std::fs::write(shared.join("keep"), "shared cache").unwrap();
+    let status = gate(&root)
+        .env_remove("CARGO_TARGET_DIR")
+        .env("CARGO_BUILD_BUILD_DIR", &shared)
+        .env("BEAMCRAFT_GATE_BUILD_PURPOSE", "test/disposable")
+        .args(["check", "--scope", "full", "--base", &base])
+        .output()
+        .unwrap();
+    assert!(!status.status.success());
+    assert!(String::from_utf8_lossy(&status.stderr).contains("CARGO_BUILD_BUILD_DIR"));
+
+    // The configuration form has no identifying environment variable.
+    write(
+        &root,
+        ".cargo/config.toml",
+        "[build]\nbuild-dir = \"target/shared-intermediates\"\n",
+    );
+    git(&root, &["add", ".cargo/config.toml"]);
+    git(
+        &root,
+        &["commit", "-m", "shared build directory configuration"],
+    );
+    let head = git(&root, &["rev-parse", "HEAD"]);
+    let status = gate(&root)
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_BUILD_DIR")
+        .env("BEAMCRAFT_GATE_BUILD_PURPOSE", "test/disposable")
+        .args(["check", "--scope", "full", "--base", &head])
+        .output()
+        .unwrap();
+    assert!(!status.status.success());
+    assert!(
+        String::from_utf8_lossy(&status.stderr)
+            .contains("foreign target or intermediate build directory")
+    );
+    assert_eq!(
+        std::fs::read_to_string(shared.join("keep")).unwrap(),
+        "shared cache"
+    );
+}

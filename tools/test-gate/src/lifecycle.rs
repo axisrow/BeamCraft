@@ -104,9 +104,11 @@ impl RunTarget {
             // Existing callers, release builds and unknown purposes keep their target.
             _ => return Ok(None),
         };
-        if std::env::var_os("CARGO_TARGET_DIR").is_some() {
+        if std::env::var_os("CARGO_TARGET_DIR").is_some()
+            || std::env::var_os("CARGO_BUILD_BUILD_DIR").is_some()
+        {
             return fail(
-                "marked local gates require an unset CARGO_TARGET_DIR; a configured target is not run-owned",
+                "marked local gates require unset CARGO_TARGET_DIR and CARGO_BUILD_BUILD_DIR; configured targets are not run-owned",
             );
         }
         let root = root.canonicalize()?;
@@ -146,6 +148,9 @@ impl RunTarget {
             purpose,
         };
         owned.untracked()?;
+        // A Cargo configuration can select a separate shared intermediate
+        // directory even when CARGO_TARGET_DIR is unset. Refuse before building.
+        owned.cargo_target()?;
         if owned.output.starts_with(&owned.target) {
             return fail("gate evidence must be outside the disposable target");
         }
@@ -205,12 +210,29 @@ impl RunTarget {
             "--locked",
             "--offline",
         ]))?)?;
-        let actual = metadata
-            .get("target_directory")
-            .and_then(Value::as_str)
-            .ok_or("Cargo metadata omitted target_directory")?;
-        if Path::new(actual).canonicalize()? != self.target {
-            return fail("Cargo metadata does not identify this run-owned target");
+        for key in ["target_directory", "build_directory"] {
+            let actual = metadata
+                .get(key)
+                .and_then(Value::as_str)
+                .ok_or("Cargo metadata omitted target or intermediate build directory")?;
+            let path = Path::new(actual);
+            let resolved = match fs::symlink_metadata(path) {
+                Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
+                    path.canonicalize()?
+                }
+                // Before the first Cargo stage the exact child does not exist.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => path
+                    .parent()
+                    .ok_or("Cargo directory needs a parent")?
+                    .canonicalize()?
+                    .join(path.file_name().ok_or("Cargo directory needs a name")?),
+                _ => return fail("Cargo metadata directory cannot be verified"),
+            };
+            if resolved != self.target {
+                return fail(
+                    "Cargo metadata points to a foreign target or intermediate build directory",
+                );
+            }
         }
         Ok(())
     }
