@@ -3,6 +3,7 @@
 
 pub mod github;
 pub mod land;
+mod lifecycle;
 pub mod local;
 pub mod mac_recheck;
 pub mod process;

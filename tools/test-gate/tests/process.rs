@@ -536,6 +536,7 @@ fn gate(root: &Path) -> Command {
         .env_remove("AO_SESSION_ID")
         .env_remove("BEAMCRAFT_GATE_QUEUE_STALE_SECS")
         .env_remove("BEAMCRAFT_THEME")
+        .env_remove("BEAMCRAFT_GATE_BUILD_PURPOSE")
         .env("CARGO_TARGET_DIR", root.join("target"))
         .env("XDG_CACHE_HOME", root.join("target/cache"))
         .env("BEAMCRAFT_CONFIG_DIR", fixture_config_dir());
@@ -1026,5 +1027,265 @@ fn a_gate_without_config_isolation_refuses_rather_than_read_the_real_config() {
     assert!(
         !stderr.contains("must not read the real application config"),
         "{stderr}"
+    );
+}
+
+// The real gate, not a deletion mock, builds a tiny workspace and records its
+// inventory. The wrapper and unrelated legacy target must survive either purpose.
+fn lifecycle_fixture(temp: &Temp) -> (PathBuf, String) {
+    let root = applications(temp);
+    write(
+        &root,
+        "apps/beamcraft-cli/Cargo.toml",
+        "[package]\nname=\"beamcraft-cli\"\nversion=\"0.1.0\"\nedition=\"2024\"\n",
+    );
+    for app in ["beamcraft-cli", "beamcraft-ui"] {
+        write(
+            &root,
+            &format!("apps/{app}/src/lib.rs"),
+            "pub fn twice(value: i32) -> i32 {\n    value * 2\n}\n\n#[test]\nfn real_test() {\n    assert_eq!(twice(2), 4);\n}\n",
+        );
+    }
+    let base = initial_commit(&root);
+    write(&root, "target/test-gate/target/keep", "legacy output");
+    (root, base)
+}
+
+fn lifecycle_check(
+    root: &Path,
+    base: &str,
+    name: &str,
+    purpose: &str,
+) -> (Report, serde_json::Value, PathBuf) {
+    let output = root.join("target").join(name);
+    let status = gate(root)
+        .env_remove("CARGO_TARGET_DIR")
+        .env("BEAMCRAFT_GATE_BUILD_PURPOSE", purpose)
+        .env("BEAMCRAFT_GATE_MAX_JOBS", "1")
+        .args(["check", "--scope", "full", "--base", base, "--report"])
+        .arg(output.join("report.json"))
+        .output()
+        .unwrap();
+    assert!(
+        status.status.success(),
+        "{}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let report: Report =
+        serde_json::from_slice(&std::fs::read(output.join("report.json")).unwrap()).unwrap();
+    report.validate().unwrap();
+    let receipt: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(output.join("cleanup-result.json")).unwrap())
+            .unwrap();
+    let target = PathBuf::from(receipt["target"].as_str().unwrap());
+    println!("lifecycle fixture {name}: {receipt}");
+    for log in ["cleanup-dry-run.stderr.log", "cleanup.stderr.log"] {
+        if let Ok(text) = std::fs::read_to_string(output.join(log)) {
+            println!("fixture {log}: {text}");
+        }
+    }
+    if target.exists() {
+        println!(
+            "fixture target root entries: {:?}",
+            std::fs::read_dir(&target)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<Vec<_>>()
+        );
+    }
+    assert_eq!(receipt["purpose"], purpose);
+    assert!(!std::fs::read(output.join("junit.xml")).unwrap().is_empty());
+    assert!(output.join("build-lifecycle.json").is_file());
+    assert_eq!(git(root, &["rev-parse", "HEAD"]), base);
+    assert_eq!(git(root, &["status", "--porcelain"]), "");
+    assert_eq!(
+        std::fs::read_to_string(root.join("target/test-gate/target/keep")).unwrap(),
+        "legacy output"
+    );
+    (report, receipt, target)
+}
+
+#[test]
+fn marked_visual_gate_retains_its_own_real_build() {
+    let temp = Temp::new();
+    let (root, base) = lifecycle_fixture(&temp);
+    let (report, receipt, target) = lifecycle_check(&root, &base, "retained", "qa/retain");
+    assert_eq!(report.executed_tests, 2);
+    assert_eq!(receipt["outcome"]["status"], "retained-for-qa");
+    assert!(receipt["logical_bytes_after"].as_u64().unwrap() > 0);
+    assert!(target.join("debug").is_dir());
+    assert!(!root.join("target/retained/cleanup-started.json").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn marked_disposable_gate_rebuilds_the_same_inventory_without_touching_legacy_output() {
+    let temp = Temp::new();
+    let (root, base) = lifecycle_fixture(&temp);
+    // A platform or runner without a trustworthy no-handle probe must retain,
+    // not silently claim that it reclaimed a target.
+    let probe_dir = root.join("target/probe");
+    std::fs::create_dir(&probe_dir).unwrap();
+    let probe = Command::new("lsof")
+        .args(["-t", "+D"])
+        .arg(&probe_dir)
+        .output()
+        .ok()
+        .is_some_and(|out| {
+            out.status.code() == Some(1) && out.stdout.is_empty() && out.stderr.is_empty()
+        });
+    let abandoned = root.join("target/test-gate/build-runs/interrupted/target");
+    std::fs::create_dir_all(&abandoned).unwrap();
+    std::fs::write(abandoned.join("previous-build"), "must survive").unwrap();
+    let (first, receipt, target) =
+        lifecycle_check(&root, &base, "disposable-one", "test/disposable");
+    assert_eq!(
+        std::fs::read_to_string(abandoned.join("previous-build")).unwrap(),
+        "must survive"
+    );
+    if probe {
+        assert_eq!(receipt["outcome"]["status"], "cleaned", "{receipt}");
+        assert!(receipt["logical_bytes_before"].as_u64().unwrap() > 0);
+        assert_eq!(receipt["logical_bytes_after"], 0);
+        assert!(!target.exists());
+    } else {
+        assert_eq!(receipt["outcome"]["status"], "held-or-incomplete");
+        assert!(target.exists());
+    }
+    let (second, second_receipt, other) =
+        lifecycle_check(&root, &base, "disposable-two", "test/disposable");
+    assert_ne!(target, other);
+    assert_eq!(first.expected_tests, second.expected_tests);
+    assert_eq!(first.executed_tests, second.executed_tests);
+    assert_eq!(second.executed_tests, 2);
+    assert_eq!(
+        receipt["outcome"]["status"],
+        second_receipt["outcome"]["status"]
+    );
+}
+
+#[test]
+fn marked_gate_refuses_to_adopt_the_configured_shared_target() {
+    let temp = Temp::new();
+    let (root, base) = lifecycle_fixture(&temp);
+    let status = gate(&root)
+        .env("BEAMCRAFT_GATE_BUILD_PURPOSE", "test/disposable")
+        .args(["check", "--scope", "full", "--base", &base])
+        .output()
+        .unwrap();
+    assert!(!status.status.success());
+    assert!(String::from_utf8_lossy(&status.stderr).contains("unset CARGO_TARGET_DIR"));
+    assert_eq!(
+        std::fs::read_to_string(root.join("target/test-gate/target/keep")).unwrap(),
+        "legacy output"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn marked_disposable_complete_failed_gate_keeps_diagnostics_and_failure_verdict() {
+    let temp = Temp::new();
+    let (root, _) = lifecycle_fixture(&temp);
+    let source = root.join("apps/beamcraft-cli/src/lib.rs");
+    let text = std::fs::read_to_string(&source).unwrap();
+    assert!(text.contains("assert_eq!(twice(2), 4);"));
+    std::fs::write(
+        &source,
+        text.replace("assert_eq!(twice(2), 4);", "assert_eq!(twice(2), 5);"),
+    )
+    .unwrap();
+    git(&root, &["commit", "-am", "one ordinary failing assertion"]);
+    let head = git(&root, &["rev-parse", "HEAD"]);
+    let output = root.join("target/failed-disposable");
+    let status = gate(&root)
+        .env_remove("CARGO_TARGET_DIR")
+        .env("BEAMCRAFT_GATE_BUILD_PURPOSE", "test/disposable")
+        .env("BEAMCRAFT_GATE_MAX_JOBS", "1")
+        .args(["check", "--scope", "full", "--base", &head, "--report"])
+        .arg(output.join("report.json"))
+        .output()
+        .unwrap();
+    assert!(!status.status.success());
+    let report: Report =
+        serde_json::from_slice(&std::fs::read(output.join("report.json")).unwrap()).unwrap();
+    assert!(report.validate().is_err());
+    assert_eq!(report.executed_tests, 2);
+    let receipt: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(output.join("cleanup-result.json")).unwrap())
+            .unwrap();
+    let junit = std::fs::read_to_string(output.join("junit.xml")).unwrap();
+    let outcome = local::junit(&junit).unwrap();
+    assert_eq!(outcome.failed, 1);
+    assert!(!outcome.passed);
+    let target = PathBuf::from(receipt["target"].as_str().unwrap());
+    let probe_dir = root.join("target/probe");
+    std::fs::create_dir(&probe_dir).unwrap();
+    let probe = Command::new("lsof")
+        .args(["-t", "+D"])
+        .arg(&probe_dir)
+        .output()
+        .ok()
+        .is_some_and(|out| {
+            out.status.code() == Some(1) && out.stdout.is_empty() && out.stderr.is_empty()
+        });
+    println!("complete failed fixture: {receipt}");
+    if probe {
+        assert_eq!(receipt["outcome"]["status"], "cleaned", "{receipt}");
+        assert!(receipt["logical_bytes_before"].as_u64().unwrap() > 0);
+        assert_eq!(receipt["logical_bytes_after"], 0);
+        assert!(!target.exists());
+    } else {
+        assert_eq!(receipt["outcome"]["status"], "held-or-incomplete");
+        assert!(target.exists());
+    }
+    assert!(output.join("tests.stderr.log").is_file());
+    assert_eq!(git(&root, &["rev-parse", "HEAD"]), head);
+    assert_eq!(git(&root, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn marked_gate_refuses_foreign_intermediate_build_directory() {
+    let temp = Temp::new();
+    let (root, base) = lifecycle_fixture(&temp);
+    let shared = root.join("target/shared-intermediates");
+    std::fs::create_dir(&shared).unwrap();
+    std::fs::write(shared.join("keep"), "shared cache").unwrap();
+    let status = gate(&root)
+        .env_remove("CARGO_TARGET_DIR")
+        .env("CARGO_BUILD_BUILD_DIR", &shared)
+        .env("BEAMCRAFT_GATE_BUILD_PURPOSE", "test/disposable")
+        .args(["check", "--scope", "full", "--base", &base])
+        .output()
+        .unwrap();
+    assert!(!status.status.success());
+    assert!(String::from_utf8_lossy(&status.stderr).contains("CARGO_BUILD_BUILD_DIR"));
+
+    // The configuration form has no identifying environment variable.
+    write(
+        &root,
+        ".cargo/config.toml",
+        "[build]\nbuild-dir = \"target/shared-intermediates\"\n",
+    );
+    git(&root, &["add", ".cargo/config.toml"]);
+    git(
+        &root,
+        &["commit", "-m", "shared build directory configuration"],
+    );
+    let head = git(&root, &["rev-parse", "HEAD"]);
+    let status = gate(&root)
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_BUILD_DIR")
+        .env("BEAMCRAFT_GATE_BUILD_PURPOSE", "test/disposable")
+        .args(["check", "--scope", "full", "--base", &head])
+        .output()
+        .unwrap();
+    assert!(!status.status.success());
+    assert!(
+        String::from_utf8_lossy(&status.stderr)
+            .contains("foreign target or intermediate build directory")
+    );
+    assert_eq!(
+        std::fs::read_to_string(shared.join("keep")).unwrap(),
+        "shared cache"
     );
 }
