@@ -874,12 +874,20 @@ fn stages(
         lifecycle::RunTarget::begin(root, output, &before.commit, &before.tree, &base)?
     };
     let target = owned.as_ref().map(lifecycle::RunTarget::target);
+    let observe = |after_stage| {
+        if let Some(owned) = &owned {
+            owned.observe_target(after_stage);
+        }
+    };
     let selection = scope.cargo_args();
     let run = |name, command: &mut Command, limit| {
         if let Some(target) = target {
             command.env("CARGO_TARGET_DIR", target);
         }
-        supervised(name, command, output, limit, Some(guard))
+        observe(false);
+        let stage = supervised(name, command, output, limit, Some(guard));
+        observe(true);
+        stage
     };
     let mut stages = vec![run(
         "format",
@@ -898,7 +906,9 @@ fn stages(
         BUILD_LIMIT,
     ));
     let prerequisites = if scope == Scope::Ui {
+        observe(false);
         let binaries = ui_binaries(root, output, jobs, Some(guard), target);
+        observe(true);
         let ok = binaries.exit_code == 0;
         stages.push(binaries);
         ok
@@ -948,11 +958,13 @@ fn stages(
     };
     let executed = finish_tests(&mut tests, output, expected, scope.budget_ms());
     stages.push(tests);
+    observe(false);
     stages.push(if prepared {
         doctests(root, output, scope, jobs, Some(guard), target)
     } else {
         not_run("doctests")
     });
+    observe(true);
     stages.push(run(
         "docs",
         cargo(root, jobs)

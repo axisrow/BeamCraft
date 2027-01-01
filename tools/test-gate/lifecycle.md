@@ -21,9 +21,9 @@ are outside this child's Cargo target.
 After all ordinary stages finish, the gate writes the normal test report. For
 a disposable run with a successful report or complete ordinary assertion
 failure diagnostics (no killed or incomplete tests), it syncs the evidence, verifies
-the run ownership marker, canonical path, Git index and Cargo metadata, checks
+the run ownership marker, Cargo cache tag, observed device/inode, canonical path, Git index and Cargo metadata, checks
 for open files, runs Cargo's dry-run clean, and rechecks before cleaning the
-exact path. The existing cross-worktree lease remains held throughout.
+exact path. Each entry's identity and change times must still match, not only total bytes. The existing cross-worktree lease remains held throughout.
 See [Cargo metadata](https://doc.rust-lang.org/cargo/commands/cargo-metadata.html)
 and [Cargo clean](https://doc.rust-lang.org/cargo/commands/cargo-clean.html).
 No new dependency or scheduler is introduced.
@@ -37,7 +37,7 @@ leave `cleanup-started.json` without a result: do not infer cleanup succeeded.
 Each new gate owns a different target and never retries this incomplete cleanup.
 
 An incomplete or uncertain failed report, unavailable or uncertain handle probe, unexpected
-top-level artifact, linked/special file, changed ownership, foreign or tracked
+artifact (including nested outputs and unverifiable nonempty build-script output directories), linked/special file, changed ownership, foreign or tracked
 path keeps the target. An ordinary marked build needs `lsof` on Unix to verify
 that there are no open handles; missing probe or non-Unix platform is a hold,
 not a successful cleanup. A QA-retained target deliberately remains after the
