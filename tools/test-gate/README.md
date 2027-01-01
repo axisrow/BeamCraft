@@ -14,6 +14,7 @@ is a file of its own beside it, and a pull request that changes that module writ
 - [MacBook fallback](mac-recheck.md): the nightly `mac-recheck` agent of `src/mac_recheck/`.
 - [Hosted Linux run](hosted-run.md): `recorded-gate.yml` on a GitHub-hosted runner.
 - [Comparing two recorded runs](timing.md): `timing compare` of `src/timing.rs`.
+- [Build lifecycle](lifecycle.md): opt-in disposable local gate targets and retained QA builds.
 
 The gate's directory belongs to `gate and CI` in the [zone map](../../docs/plan/write-zones.md),
 a zone with one writer: one pull request at a time writes in it, and the Agent Orchestrator
@@ -21,14 +22,18 @@ lands such pull requests one at a time, the first of a batch first.
 
 ## Local command
 
-Commit the source and fetch the base first. From any worktree:
+Commit the source and fetch the base first. For a test-only run whose output is
+not needed for manual QA, mark the new child target disposable. For a visual
+QA build use the retain marker instead. From any worktree:
 
 ```sh
-cargo run --locked -p beamcraft-test-gate -- check
+BEAMCRAFT_GATE_BUILD_PURPOSE=test/disposable cargo run --locked -p beamcraft-test-gate -- check
 # Always run the entire workspace:
-cargo run --locked -p beamcraft-test-gate -- check --scope full
+BEAMCRAFT_GATE_BUILD_PURPOSE=test/disposable cargo run --locked -p beamcraft-test-gate -- check --scope full
 # An independent CLI implementation needs an explicit contract assertion:
-cargo run --locked -p beamcraft-test-gate -- check --scope cli --ui-independent-reason "The independent console command does not change UI-consumed options or JSON"
+BEAMCRAFT_GATE_BUILD_PURPOSE=test/disposable cargo run --locked -p beamcraft-test-gate -- check --scope cli --ui-independent-reason "The independent console command does not change UI-consumed options or JSON"
+# Retain a built application for visual/manual QA:
+BEAMCRAFT_GATE_BUILD_PURPOSE=qa/retain cargo run --locked -p beamcraft-test-gate -- check
 # A gate outside the queue, the no-PR sync gate included, refuses to start on a machine over the
 # admission ceilings (see "Memory pressure" in admission.md):
 cargo run --locked -p beamcraft-test-gate -- check --scope full --staged-merge --guard

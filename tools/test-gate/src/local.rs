@@ -2,7 +2,7 @@
 //! Real Cargo/nextest stages, fresh inventories and exact-source verification.
 
 use crate::{
-    Result, capture, fail, git, process, queue, read,
+    Result, capture, fail, git, lifecycle, process, queue, read,
     report::{self, NEXTEST_VERSION, Os, Report, Scope, Stage, oid},
 };
 // Only the macOS probe answers quietly; elsewhere the import would sit unused.
@@ -233,6 +233,7 @@ pub fn cargo(root: &Path, jobs: Option<u32>) -> Command {
     // Match CI's compact test artifacts without disabling runtime assertions.
     command
         .current_dir(root)
+        .env_remove("BEAMCRAFT_GATE_BUILD_PURPOSE")
         .env("CARGO_TARGET_DIR", build_target(root))
         .env("CARGO_PROFILE_TEST_DEBUG", "0")
         .env("CARGO_PROFILE_TEST_DEBUG_ASSERTIONS", "true")
@@ -340,8 +341,12 @@ fn ui_binaries(
     output: &Path,
     jobs: Option<u32>,
     guard: Option<&process::Gate<'_>>,
+    target: Option<&Path>,
 ) -> Stage {
     let mut build = cargo(root, jobs);
+    if let Some(target) = target {
+        build.env("CARGO_TARGET_DIR", target);
+    }
     build
         .args(["build", "--locked", "--profile", "test"])
         .args(Scope::Cli.cargo_args());
@@ -357,10 +362,15 @@ fn doctests(
     scope: Scope,
     jobs: Option<u32>,
     guard: Option<&process::Gate<'_>>,
+    target: Option<&Path>,
 ) -> Stage {
+    let mut command = cargo(root, jobs);
+    if let Some(target) = target {
+        command.env("CARGO_TARGET_DIR", target);
+    }
     let mut docs = supervised(
         "doctests",
-        cargo(root, jobs)
+        command
             .arg("test")
             .args(scope.cargo_args())
             .args(["--doc", "--locked", "--no-fail-fast"]),
@@ -856,9 +866,21 @@ fn stages(
     std::fs::create_dir_all(output)?;
     let (rustc, cargo_version, nextest_version) = tool_versions(root, jobs)?;
     let cfg = config(root, output)?;
+    // A marked check has its own new target. Legacy, shared and staged-sync targets
+    // never acquire cleanup authority.
+    let owned = if options.staged_merge {
+        None
+    } else {
+        lifecycle::RunTarget::begin(root, output, &before.commit, &before.tree, &base)?
+    };
+    let target = owned.as_ref().map(lifecycle::RunTarget::target);
     let selection = scope.cargo_args();
-    let run =
-        |name, command: &mut Command, limit| supervised(name, command, output, limit, Some(guard));
+    let run = |name, command: &mut Command, limit| {
+        if let Some(target) = target {
+            command.env("CARGO_TARGET_DIR", target);
+        }
+        supervised(name, command, output, limit, Some(guard))
+    };
     let mut stages = vec![run(
         "format",
         cargo(root, jobs).args(["fmt", "--all", "--", "--check"]),
@@ -876,7 +898,7 @@ fn stages(
         BUILD_LIMIT,
     ));
     let prerequisites = if scope == Scope::Ui {
-        let binaries = ui_binaries(root, output, jobs, Some(guard));
+        let binaries = ui_binaries(root, output, jobs, Some(guard), target);
         let ok = binaries.exit_code == 0;
         stages.push(binaries);
         ok
@@ -927,7 +949,7 @@ fn stages(
     let executed = finish_tests(&mut tests, output, expected, scope.budget_ms());
     stages.push(tests);
     stages.push(if prepared {
-        doctests(root, output, scope, jobs, Some(guard))
+        doctests(root, output, scope, jobs, Some(guard), target)
     } else {
         not_run("doctests")
     });
@@ -973,6 +995,12 @@ fn stages(
         stages,
     };
     std::fs::write(&report_path, serde_json::to_vec_pretty(&report)?)?;
+    if let Some(owned) = owned
+        && let Err(error) = owned.finish(&report_path, &report, guard)
+    {
+        // Cleanup cannot convert a test failure to a pass or invalidate a real pass.
+        eprintln!("gate: build lifecycle: {error}");
+    }
     eprintln!("gate: report {}", report_path.display());
     Ok((report_path, report))
 }
@@ -989,7 +1017,7 @@ pub fn ci_archive(root: &Path, output: &Path, scope: Scope) -> Result<()> {
         .arg("--archive-file")
         .arg(output.join("nextest-archive.tar.zst"));
     if scope == Scope::Ui {
-        stages.push(ui_binaries(root, output, None, None));
+        stages.push(ui_binaries(root, output, None, None, None));
         // nextest only discovers binaries belonging to the selected packages.
         let mut cfg = read(&root.join(".config/nextest.toml"))?;
         for binary in UI_BINARIES {
@@ -1010,7 +1038,7 @@ pub fn ci_archive(root: &Path, output: &Path, scope: Scope) -> Result<()> {
         not_run("archive")
     };
     let docs = if build.exit_code == 0 {
-        doctests(root, output, scope, None, None)
+        doctests(root, output, scope, None, None, None)
     } else {
         not_run("doctests")
     };
